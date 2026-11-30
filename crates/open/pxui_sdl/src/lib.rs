@@ -127,6 +127,8 @@ pub struct Window {
     pacing: Option<sdl3::pacing::Pacing>,
     #[cfg(target_os = "macos")]
     offscreen: bool,
+    #[cfg(target_os = "macos")]
+    events_polled: bool,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     repaint_hz: u32,
     vsync: bool,
@@ -274,6 +276,8 @@ impl Window {
                 pacing: sdl3::pacing::Pacing::open(&_token),
                 #[cfg(target_os = "macos")]
                 offscreen: hidden,
+                #[cfg(target_os = "macos")]
+                events_polled: false,
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 repaint_hz: 0,
                 vsync,
@@ -313,9 +317,14 @@ impl Window {
     pub fn pump(&mut self, events: &mut Vec<input::Event>) -> bool {
         self.dialog_selections.clear();
         let mut open = true;
-        match router::pump(self.id, &mut self.polled) {
+        #[cfg(target_os = "macos")]
+        let poll = if self.events_polled { Ok(()) } else { router::poll() };
+        #[cfg(not(target_os = "macos"))]
+        let poll = router::poll();
+        match poll {
             Err(error) => self.record(fail(error)),
-            Ok(lost) => {
+            Ok(()) => {
+                let lost = router::take(self.id, &mut self.polled);
                 self.lost.overflow += lost.overflow;
                 self.lost.unrouted += lost.unrouted;
                 for raw in self.polled.drain(..) {
@@ -384,12 +393,15 @@ impl Window {
     }
 
     fn wait_for_event(&mut self, deadline: Option<f64>) -> bool {
+        self.event_timeout(deadline).is_none_or(|ms| sdl3::event::wait(ms).unwrap_or(false))
+    }
+
+    fn event_timeout(&self, deadline: Option<f64>) -> Option<i32> {
         // another window's pump may already have routed events here
         if router::pending(self.id) {
-            return true;
+            return None;
         }
-        let ms = deadline.map_or(i32::MAX, |at| ((at - self.time()).max(0.0) * 1000.0).ceil().min(f64::from(i32::MAX)) as i32);
-        sdl3::event::wait(ms).unwrap_or(false)
+        Some(deadline.map_or(i32::MAX, |at| ((at - self.time()).max(0.0) * 1000.0).ceil().min(f64::from(i32::MAX)) as i32))
     }
 
     /// SDL's id for this window: the surface id its events are routed by, unique for the process's life.

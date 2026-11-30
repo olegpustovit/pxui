@@ -5,6 +5,9 @@ use super::Window;
 pub enum Signal {
     Initialize,
     Frame,
+    /// Draws at the current extent during an AppKit border drag. Input waits for the next Frame.
+    #[cfg(target_os = "macos")]
+    LiveResize,
     Paused,
     Resumed,
     LowMemory,
@@ -51,48 +54,7 @@ pub fn run_with_density(title: &str, width: i64, height: i64, high_density: bool
             }
             #[cfg(target_os = "macos")]
             {
-                let timer_pacing = std::env::var_os("PXUI_TIMER_PACING").as_deref() == Some(std::ffi::OsStr::new("1"));
-                let pacing = window.pacing.clone().filter(|_| !timer_pacing);
-                let mut next = Schedule::NextFrame;
-                loop {
-                    let at = deadline(next)?;
-                    let hz = window.repaint_hz;
-                    let ready_for_link = pacing.is_some() && link_due(at, window.time(), hz);
-                    let woke_for_event = if matches!(next, Schedule::WaitUntil(_)) && !ready_for_link {
-                        if let Some(pacing) = &pacing { pacing.pause(); }
-                        window.wait_for_event(at)
-                    } else {
-                        false
-                    };
-                    let update = if window.presentation().is_some() {
-                        pacing.as_ref().and_then(|pacing| pacing.tick(hz))
-                    } else {
-                        None
-                    };
-                    if update.is_some()
-                        && !woke_for_event
-                        && !frame_due(next, window.time())
-                        && !window.wait_for_event(Some(0.0))
-                    {
-                        continue;
-                    }
-                    if ready_for_link && update.is_none() {
-                        window.wait(at);
-                    }
-                    let visible = window.presentation().is_some();
-                    if let Some(update) = &update {
-                        window.mark_frame_time(update.lead);
-                    }
-                    next = callback(&mut window, if visible { Signal::Frame } else { Signal::Control })?;
-                    if next == Schedule::Exit { return Ok(()); }
-                    // A Control callback may pump events and drain the wake a visibility change posted: draw now
-                    // rather than sleep until some later event (a launch could stay black until the mouse moved).
-                    if !visible && window.presentation().is_some() {
-                        next = Schedule::NextFrame;
-                    } else if !visible && matches!(next, Schedule::NextFrame) {
-                        next = Schedule::WaitUntil(None);
-                    }
-                }
+                mac_loop(&mut window, &mut *callback)
             }
             #[cfg(not(target_os = "macos"))]
             loop {
@@ -114,6 +76,95 @@ pub fn run_with_density(title: &str, width: i64, height: i64, high_density: bool
         let destroyed = window.destroy();
         result.and(finish.map(|_| ())).and(destroyed)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_loop(window: &mut Window, callback: &mut Callback) -> Result<(), String> {
+    use std::cell::{Cell, RefCell};
+
+    let native = window.pacing.clone();
+    let timer_pacing = std::env::var_os("PXUI_TIMER_PACING").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let pacing = native.as_ref().filter(|_| !timer_pacing);
+    let app = RefCell::new((window, callback));
+    let resize_exit = Cell::new(false);
+    let resize_error = RefCell::new(None);
+    let mut redraw = |lead| {
+        if resize_exit.get() || resize_error.borrow().is_some() { return; }
+        let Ok(mut app) = app.try_borrow_mut() else { return };
+        let (window, callback) = &mut *app;
+        window.announce_change();
+        let result = window.sync().and_then(|()| {
+            if window.extent().drawable.0 <= 0 || window.extent().drawable.1 <= 0 {
+                return Ok(Schedule::NextFrame);
+            }
+            window.mark_frame_time(lead);
+            // The ordinary pump still owns input delivery after AppKit finishes tracking.
+            window.events_polled = true;
+            let result = callback(window, Signal::LiveResize);
+            window.events_polled = false;
+            result
+        });
+        match result {
+            Ok(Schedule::Exit) => resize_exit.set(true),
+            Err(error) => *resize_error.borrow_mut() = Some(error),
+            _ => {}
+        }
+    };
+    let wait = |at| {
+        let timeout = app.borrow().0.event_timeout(at);
+        timeout.is_none_or(|ms| sdl3::event::wait(ms).unwrap_or(false))
+    };
+    let run = || {
+        let mut next = Schedule::NextFrame;
+        loop {
+            let at = deadline(next)?;
+            let (now, hz) = {
+                let app = app.borrow();
+                (app.0.time(), app.0.repaint_hz)
+            };
+            let ready_for_link = pacing.is_some() && link_due(at, now, hz);
+            let woke_for_event = if matches!(next, Schedule::WaitUntil(_)) && !ready_for_link {
+                if let Some(pacing) = pacing { pacing.pause(); }
+                wait(at)
+            } else {
+                false
+            };
+            let visible = app.borrow().0.presentation().is_some();
+            let update = if visible { pacing.and_then(|pacing| pacing.tick(hz)) } else { None };
+            let now = app.borrow().0.time();
+            if update.is_some() && !woke_for_event && !frame_due(next, now) && !wait(Some(0.0)) {
+                continue;
+            }
+            if ready_for_link && update.is_none() {
+                wait(at);
+            }
+            // Cocoa may enter its tracking loop from either SDL wait or poll. Keep the app
+            // available to the native redraw while either call is on the stack.
+            let visible = app.borrow().0.presentation().is_some();
+            if visible { super::router::poll().map_err(super::fail)?; }
+            if let Some(error) = resize_error.borrow_mut().take() { return Err(error); }
+            if resize_exit.get() { return Ok(()); }
+            let mut app = app.borrow_mut();
+            let (window, callback) = &mut *app;
+            let visible_after_poll = window.presentation().is_some();
+            if let Some(update) = &update { window.mark_frame_time(update.lead); }
+            window.events_polled = visible;
+            let scheduled = callback(window, if visible_after_poll { Signal::Frame } else { Signal::Control });
+            window.events_polled = false;
+            next = scheduled?;
+            if next == Schedule::Exit { return Ok(()); }
+            // A hidden Control callback can consume the notification that made the window visible.
+            if !visible_after_poll && window.presentation().is_some() {
+                next = Schedule::NextFrame;
+            } else if !visible_after_poll && matches!(next, Schedule::NextFrame) {
+                next = Schedule::WaitUntil(None);
+            }
+        }
+    };
+    let Some(native) = native.as_ref() else { return run() };
+    let mut result = Ok(());
+    native.with_live_resize(pacing.is_some(), &mut redraw, &mut || result = run());
+    result
 }
 
 #[cfg(not(target_os = "ios"))]

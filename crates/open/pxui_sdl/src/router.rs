@@ -109,11 +109,8 @@ pub(crate) fn unregister(window: u32) {
     });
 }
 
-/// Drains the process queue into the windows' queues, then swaps `window`'s queue into `out` (cleared
-/// first; both keep their capacity, so a warm pump allocates nothing). Returns what `window` lost
-/// since its last pump. A poll failure keeps the queues for the next.
-pub(crate) fn pump(window: u32, out: &mut Vec<sdl3::Event>) -> Result<Lost, sdl3::Error> {
-    out.clear();
+/// Drains SDL into the per-window queues. A poll failure keeps the queues for the next poll.
+pub(crate) fn poll() -> Result<(), sdl3::Error> {
     // the queue is drained outside the borrow: SDL's live-resize callback may run app code meanwhile
     let mut polled = ROUTER.with(|router| std::mem::take(&mut router.borrow_mut().polled));
     let result = sdl3::event::poll_coalesced_into(&mut polled);
@@ -126,15 +123,22 @@ pub(crate) fn pump(window: u32, out: &mut Vec<sdl3::Event>) -> Result<Lost, sdl3
         }
         polled.clear();
         router.polled = polled;
-        result?;
-        Ok(match router.routes.iter_mut().find(|route| route.window == window) {
+        result
+    })
+}
+
+/// Takes a window's queued events, preserving both buffers' capacity.
+pub(crate) fn take(window: u32, out: &mut Vec<sdl3::Event>) -> Lost {
+    out.clear();
+    ROUTER.with(|router| {
+        match router.borrow_mut().routes.iter_mut().find(|route| route.window == window) {
             Some(route) => {
                 std::mem::swap(&mut route.queue, out);
                 out.extend(route.closing.take());
                 Lost { overflow: std::mem::take(&mut route.overflow), unrouted: std::mem::take(&mut route.unrouted) }
             }
             None => Lost::default(),
-        })
+        }
     })
 }
 
