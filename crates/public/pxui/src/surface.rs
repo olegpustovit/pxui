@@ -226,6 +226,52 @@ fn reveal_uses_fixed_measured_section_and_grid_geometry_without_warm_allocations
 }
 
 #[test]
+fn late_virtual_scroll_offset_settles_once_without_warm_allocations() {
+    use crate::ui::{SectionList, SectionPart};
+
+    mem_sys::set_peer(crate::library_counter);
+    let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+    ui.verify_views(false);
+    for cycle in 0..10 {
+        mem_sys::local_reset();
+        for (step, offset) in [0.0, 2010.5, 2010.5, 4010.5].into_iter().enumerate() {
+            let revision = cycle * 4 + step;
+            let row = (offset / 20.0) as usize + 1;
+            let mut witness = None;
+            let mut builds = 0;
+            ui.frame(&input(), &mut |ui| {
+                ui.column(Node::column().w_px(100.0).h_px(100.0), |ui| {
+                    ui.view_of("page", &revision, |ui| {
+                        builds += 1;
+                        witness = None;
+                        let list = ui.section_list(
+                            "rows",
+                            &SectionList::new(10_000).row_h(20.0).measured(),
+                            &|i| i as i64,
+                            &mut |ui, part, _| {
+                                if let SectionPart::Row(index) = part {
+                                    let content = ui.node("content", Node::DEFAULT.h_px(20.0));
+                                    if index == row {
+                                        witness = Some(content);
+                                    }
+                                }
+                            },
+                        );
+                        ui.set_scroll_offset(&list.handle, offset);
+                    });
+                });
+            }).unwrap();
+            let expected_builds = if revision == 0 || step == 2 { 1 } else { 2 };
+            assert_eq!(builds, expected_builds, "cycle {cycle}, step {step}");
+            assert_eq!(ui.rect(&witness.unwrap()).y, row as f32 * 20.0 - offset);
+        }
+        if cycle >= 3 {
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+        }
+    }
+}
+
+#[test]
 fn gestures_swipe_long_press_and_stale_handles_through_the_abi_without_warm_allocations() {
     use crate::{Event, GestureOpts, GestureState, SwipeActions, Touch, Str, ui::Size};
     use std::cell::Cell;

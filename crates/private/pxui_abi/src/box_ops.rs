@@ -201,7 +201,7 @@ export!(pub unsafe fn pxui_ui_scroll_offset(ui: *mut PxuiUi, box_: *const PxuiBo
 export!(pub unsafe fn pxui_ui_set_scroll_offset(ui: *mut PxuiUi, box_: *const PxuiBox, value: f32) -> i32 {
     let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
     if !value.is_finite() { return unsafe { fail(ui, "scroll offset is not finite") }; }
-    e.set_scroll_offset(&b, value);
+    e.set_scroll_offset_and_settle(&b, value);
     0
 });
 

@@ -502,6 +502,7 @@ impl Ui {
     }
     /// Sets the settled vertical scroll offset in logical points.
     ///
+    /// If this changes the position after a virtual list has built its rows, the current frame rebuilds them before drawing.
     /// Allocates: never.
     /// Panics: when the library refuses the call.
     ///
