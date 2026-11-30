@@ -33,6 +33,18 @@ impl Ui {
         cache.frame = self.frame_number;
     }
 
+    /// Applies the public scroll setter and rebuilds a virtual window already chosen this build.
+    pub fn set_scroll_offset_and_settle(&mut self, body: &Handle, value: f32) {
+        let changed = self.scroll_position(body) != value;
+        self.set_scroll_offset(body, value);
+        if changed && self.building && self.list_heights.get(&body.box_key).is_some_and(|cache| {
+            cache.frame == self.frame_number && cache.geometry.slot == body.box_slot
+                && cache.geometry.generation == body.generation && !cache.geometry.horizontal
+        }) {
+            self.build_again(body);
+        }
+    }
+
     /// Scroll the minimum needed to show an item in a fixed/measured list or grid. Measured rows
     /// use their cached heights, settling new measurements without replaying input. Stale handles
     /// and out-of-range indices do nothing. A request never allocates.
