@@ -8,7 +8,7 @@ pub use sdl3_sys::chrome;
 pub use sdl3_sys::ax;
 #[cfg(target_os = "ios")]
 pub mod ios {
-    pub use sdl3_sys::ios::{run,Signal,Step,Environment};
+    pub use sdl3_sys::ios::{run, Signal, Step, Environment, Navigation, set_navigation, take_navigation};
     pub fn environment(window:u32)->Result<Environment,super::Error> {
         super::before_main("SDL3.iOS.environment")?;
         sdl3_sys::ios::environment(window).map_err(|e|super::native_error("SDL3.iOS.environment",e))

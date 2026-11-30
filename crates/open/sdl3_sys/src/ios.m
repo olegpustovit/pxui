@@ -9,6 +9,7 @@
 #include "text_ios.h"
 
 enum { PENDING_PAUSE = 1, PENDING_RESUME = 2, PENDING_MEMORY = 4, PENDING_EXIT = 8 };
+enum { SCROLL_TO_TOP = 1, EDGE_BACK = 2 };
 @class PXUIIOSLoop;
 @class PXUIKeyboardGeometryView;
 static PXUIIOSLoop *active_loop;
@@ -16,7 +17,16 @@ static pthread_mutex_t loop_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool ios_event_watch(void *unused, SDL_Event *event);
 static void ios_source(void *context);
 
-@interface PXUIIOSLoop : NSObject {
+@interface PXUIStatusBarScrollView : UIScrollView
+@end
+@implementation PXUIStatusBarScrollView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)point; (void)event;
+    return nil;
+}
+@end
+
+@interface PXUIIOSLoop : NSObject <UIScrollViewDelegate, UIGestureRecognizerDelegate> {
     pxui_ios_callback callback;
     void *user;
     CADisplayLink *fallbackLink;
@@ -35,6 +45,9 @@ static void ios_source(void *context);
     NSUInteger keyboardCurve;
     PXUIKeyboardGeometryView *keyboardGeometry;
     NSArray<NSLayoutConstraint *> *keyboardConstraints;
+    PXUIStatusBarScrollView *statusBarScroll;
+    UIScreenEdgePanGestureRecognizer *edgeBack;
+    uint32_t navigation;
 #ifdef PXUI_SDL3_TEST_UTIL
     unsigned suppressedWakes;
 #endif
@@ -49,6 +62,8 @@ static void ios_source(void *context);
 - (void)observe:(SDL_Event *)event;
 - (int)shutdown:(int)status;
 - (void)environment:(pxui_ios_environment *)out window:(UIWindow *)window;
+- (void)setNavigation:(uint32_t)enabled;
+- (uint32_t)takeNavigation;
 @end
 
 @interface PXUIKeyboardGeometryView : UIView
@@ -82,6 +97,38 @@ static void ios_source(void *context);
     return self;
 }
 - (void)dealloc { if (source) CFRelease(source); }
+- (void)setNavigation:(uint32_t)enabled {
+    statusBarScroll.scrollsToTop = (enabled & SCROLL_TO_TOP) != 0;
+    edgeBack.enabled = (enabled & EDGE_BACK) != 0;
+    navigation &= enabled;
+}
+- (uint32_t)takeNavigation {
+    uint32_t result = navigation;
+    navigation = 0;
+    return result;
+}
+- (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)scrollView {
+    if (scrollView == statusBarScroll && scrollView.scrollsToTop && [self canFrame]) {
+        navigation |= SCROLL_TO_TOP;
+        [self requestWake];
+    }
+    return NO;
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)recognizer {
+    if (recognizer != edgeBack || ![self canFrame]) return NO;
+    CGPoint speed = [edgeBack velocityInView:edgeBack.view];
+    return speed.x > fabs(speed.y);
+}
+- (void)edgeBack:(UIScreenEdgePanGestureRecognizer *)pan {
+    // shortcut: commit on release, add a progress callback if a page needs an interactive preview.
+    if (pan.state != UIGestureRecognizerStateEnded || ![self canFrame]) return;
+    CGFloat travel = [pan translationInView:pan.view].x;
+    CGFloat speed = [pan velocityInView:pan.view].x;
+    if (travel >= MIN(96, pan.view.bounds.size.width / 4) || (travel >= 16 && speed >= 500)) {
+        navigation |= EDGE_BACK;
+        [self requestWake];
+    }
+}
 - (pxui_ios_step)invoke:(int)signal lead:(double)lead {
     busy = YES;
     pxui_ios_step step = callback(user, signal, lead);
@@ -174,6 +221,23 @@ static void ios_source(void *context);
     UIWindow *native = (__bridge UIWindow *)SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, NULL);
     if (!native) { [self failure:"SDL window has no UIKit window"]; return; }
     hostWindow = native;
+    UIView *view = native.rootViewController.view;
+    // UIKit dispatches the status-bar tap to a scroll view with a nonzero offset.
+    statusBarScroll = [[PXUIStatusBarScrollView alloc] initWithFrame:CGRectMake(0, 0, view.bounds.size.width, 1)];
+    statusBarScroll.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    statusBarScroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    statusBarScroll.contentSize = CGSizeMake(1, 2);
+    statusBarScroll.contentOffset = CGPointMake(0, 1);
+    statusBarScroll.showsVerticalScrollIndicator = NO;
+    statusBarScroll.accessibilityElementsHidden = YES;
+    statusBarScroll.scrollsToTop = NO;
+    statusBarScroll.delegate = self;
+    [view addSubview:statusBarScroll];
+    edgeBack = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeBack:)];
+    edgeBack.edges = UIRectEdgeLeft;
+    edgeBack.enabled = NO;
+    edgeBack.delegate = self;
+    [view addGestureRecognizer:edgeBack];
     CFRunLoopSourceContext context = {0}; context.info = (__bridge void *)self; context.perform = ios_source;
     CFRunLoopSourceRef createdSource = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context);
     pthread_mutex_lock(&loop_lock); source = createdSource; pthread_mutex_unlock(&loop_lock);
@@ -227,6 +291,7 @@ static void ios_source(void *context);
 }
 - (void)resign:(NSNotification *)notification {
     (void)notification;
+    navigation = 0;
     [self setPaused:YES];
     if (atomic_exchange(&foreground, false)) atomic_fetch_or(&pending, PENDING_PAUSE);
     [self requestWake];
@@ -365,6 +430,8 @@ static void ios_source(void *context);
     keyboardGeometry.loop = nil;
     [NSLayoutConstraint deactivateConstraints:keyboardConstraints]; keyboardConstraints = nil;
     [keyboardGeometry removeFromSuperview]; keyboardGeometry = nil;
+    [statusBarScroll removeFromSuperview]; statusBarScroll = nil;
+    [edgeBack.view removeGestureRecognizer:edgeBack]; edgeBack = nil;
     pxui_ios_step step = [self invoke:PXUI_IOS_FINISH lead:0];
     if (step.action == PXUI_IOS_FAIL) status = 1;
     pthread_mutex_lock(&loop_lock); active_loop = nil; pthread_mutex_unlock(&loop_lock);
@@ -388,6 +455,12 @@ int32_t pxui_sdl3_ios_wake(void) {
         pthread_mutex_lock(&loop_lock); PXUIIOSLoop *loop = active_loop; pthread_mutex_unlock(&loop_lock);
         return loop ? [loop requestWake] : 0;
     }
+}
+void pxui_sdl3_ios_set_navigation(uint32_t enabled) {
+    if (pthread_main_np()) [active_loop setNavigation:enabled];
+}
+uint32_t pxui_sdl3_ios_take_navigation(void) {
+    return pthread_main_np() ? [active_loop takeNavigation] : 0;
 }
 #ifdef PXUI_SDL3_TEST_UTIL
 int32_t pxui_sdl3_ios_test_nested_wake(void) {

@@ -37,6 +37,10 @@ impl Ui {
     pub fn set_scroll_offset_and_settle(&mut self, body: &Handle, value: f32) {
         let changed = self.scroll_position(body) != value;
         self.set_scroll_offset(body, value);
+        if changed && !self.building && self.live(body) {
+            self.mark_key(body.box_key);
+            self.request_frame();
+        }
         if changed && self.building && self.list_heights.get(&body.box_key).is_some_and(|cache| {
             cache.frame == self.frame_number && cache.geometry.slot == body.box_slot
                 && cache.geometry.generation == body.generation && !cache.geometry.horizontal
