@@ -342,6 +342,65 @@ fn app_loop_opens_a_point_sized_drawable_when_requested() {
     })).unwrap();
 }
 
+#[cfg(target_os = "macos")]
+fn app_loop_draws_at_each_held_size_inside_appkit_tracking() {
+    use pxui_sdl::app::{Schedule, Signal, run_with_density};
+    use sdl3_sys::pacing::{test_resize_drawable_width, test_schedule_live_resize};
+    let mut layer = None;
+    let mut widths = [false; 2];
+    let mut scheduled = false;
+    let mut allocations = 0;
+    let mut last_drawables = [0; 2];
+    let mut events = Vec::with_capacity(64);
+    let mut deadline = 0.0;
+    run_with_density("live resize", 320, 240, false, Box::new(move |window, signal| {
+        match signal {
+            Signal::Initialize => {
+                let token = window.token()?;
+                wait_for_exposure(window, &token);
+                layer = Some(token);
+                deadline = window.time() + 2.0;
+                Ok(Schedule::NextFrame)
+            }
+            Signal::Frame | Signal::Control => {
+                assert!(window.pump(&mut events));
+                events.clear();
+                if scheduled && window.size().0 == 216 {
+                    assert_eq!(widths, [true, true], "both widths need a matching Metal drawable during the drag (last widths: {last_drawables:?})");
+                    return Ok(Schedule::Exit);
+                }
+                assert!(window.time() < deadline, "tracking unfinished: scheduled={scheduled}, size={:?}, matched={widths:?}", window.size());
+                if signal == Signal::Frame && !scheduled {
+                    test_schedule_live_resize(layer.as_ref().unwrap());
+                    scheduled = true;
+                    allocations = mem_sys::local_alloc_count();
+                }
+                Ok(Schedule::WaitUntil(Some(deadline)))
+            }
+            Signal::LiveResize => {
+                assert_eq!(mem_sys::local_alloc_count(), allocations, "live resize dispatch allocated in Rust");
+                let extent = window.extent();
+                let drawable = test_resize_drawable_width(
+                    layer.as_ref().unwrap(),
+                    extent.drawable.0 as u32,
+                    extent.drawable.1 as u32,
+                );
+                let index = match extent.logical {
+                    (280, 240) => 0,
+                    (216, 240) => 1,
+                    _ => return Ok(Schedule::NextFrame),
+                };
+                last_drawables[index] = drawable;
+                if drawable as i64 == extent.drawable.0 {
+                    widths[index] = true;
+                }
+                Ok(Schedule::NextFrame)
+            }
+            _ => Ok(Schedule::Exit),
+        }
+    })).unwrap();
+}
+
 fn app_loop_cleans_up_callbacks_before_the_window_on_success_and_errors() {
     use pxui_sdl::app::{Schedule, Signal};
     use std::{cell::RefCell, rc::Rc};
@@ -453,6 +512,8 @@ fn main() {
         ("native_startup_requires_initial_domain", native_startup_requires_initial_domain),
         #[cfg(target_os = "macos")]
         ("app_loop_opens_a_point_sized_drawable_when_requested", app_loop_opens_a_point_sized_drawable_when_requested),
+        #[cfg(target_os = "macos")]
+        ("app_loop_draws_at_each_held_size_inside_appkit_tracking", app_loop_draws_at_each_held_size_inside_appkit_tracking),
         ("app_loop_cleans_up_callbacks_before_the_window_on_success_and_errors", app_loop_cleans_up_callbacks_before_the_window_on_success_and_errors),
     ]);
 }

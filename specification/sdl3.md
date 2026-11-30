@@ -86,6 +86,12 @@ our poll. It performs no update, effects, autosave, reload, event polling or clo
 tick. Preserve a failure for the next normal loop boundary. Programmatic resizes
 exercise coherent dimensions; a real border-drag check establishes responsiveness.
 
+On macOS the app loop also dispatches `Signal::LiveResize` from AppKit's tracking
+loop with the current extent and display-link drawable. Build and draw from
+settled app state there. Input, effects and the normal frame schedule resume
+after tracking. Keep the previous drawable at its own scale until a new one is
+ready.
+
 ## Events and coordinates
 
 Select platform-specific ABI code and link flags in the owning sys build script.

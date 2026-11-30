@@ -236,7 +236,10 @@ fn main() {
         println!("cargo:rerun-if-changed=src/ax.h");
         let mut chrome = cc::Build::new();
         chrome.files(["src/chrome.m", "src/ax.m", "src/pacing_mac.m"]).flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
-        if env::var_os("CARGO_FEATURE_TEST_UTIL").is_some() { chrome.define("PXUI_SDL3_TEST_UTIL", None); }
+        if env::var_os("CARGO_FEATURE_TEST_UTIL").is_some() {
+            chrome.define("PXUI_SDL3_TEST_UTIL", None);
+            println!("cargo:rustc-link-lib=framework=Metal");
+        }
         apply_cflags(&mut chrome, &run_pkg_config("sdl3", "SDL3", "--cflags"));
         chrome.compile("pxui_sdl3_chrome");
         println!("cargo:rustc-link-lib=framework=AppKit");
