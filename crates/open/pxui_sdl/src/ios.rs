@@ -1,6 +1,7 @@
 //! UIKit owns the run loop; the framework owns display pacing, idle deadlines and callback lifetime.
 use super::Window;
 pub use super::app::{Callback, Schedule, Signal, run};
+pub use sdl3::ios::{Navigation, set_navigation, take_navigation};
 
 /// Runs once on the initial thread. On quit, calls Finish and drops captured app resources before
 /// destroying the window. The native loop exits the process after cleanup; startup rejection returns Err.

@@ -72,6 +72,28 @@ unsafe extern "C" {
         callback: extern "C" fn(*mut c_void, i32, f64) -> Step,
         user: *mut c_void,
     ) -> i32;
+    fn pxui_sdl3_ios_set_navigation(enabled: u32);
+    fn pxui_sdl3_ios_take_navigation() -> u32;
+}
+
+/// Pending UIKit navigation requests for the active iOS loop.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Navigation {
+    pub scroll_to_top: bool,
+    pub edge_back: bool,
+}
+
+/// Enables the status bar tap and left-edge back swipe for the current page.
+/// Call on the iOS loop thread after the app displays the page.
+pub fn set_navigation(enabled: Navigation) {
+    unsafe { pxui_sdl3_ios_set_navigation(u32::from(enabled.scroll_to_top) | (u32::from(enabled.edge_back) << 1)) }
+}
+
+/// Drains the UIKit navigation requests. Each enabled gesture wakes the iOS loop.
+/// Call on the iOS loop thread.
+pub fn take_navigation() -> Navigation {
+    let pending = unsafe { pxui_sdl3_ios_take_navigation() };
+    Navigation { scroll_to_top: pending & 1 != 0, edge_back: pending & 2 != 0 }
 }
 
 /// A callback panic aborts at the C boundary; it cannot unwind through UIKit.
