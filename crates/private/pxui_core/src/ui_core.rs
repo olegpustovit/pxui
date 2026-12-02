@@ -8718,6 +8718,16 @@ fn bounds(i: &Instance) -> Option<Rect> {
     (r.w > 0.0 && r.h > 0.0 && r.x.is_finite() && r.y.is_finite()).then_some(r)
 }
 
+fn join_fill_damage(a: Rect, b: Rect) -> Option<Rect> {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    let right = (a.x + a.w).max(b.x + b.w);
+    let bottom = (a.y + a.h).max(b.y + b.h);
+    let joined = Rect::new(x, y, right - x, bottom - y);
+    // Bound the extra area from a merge and reject a union rounded inwards.
+    (joined.w * joined.h - a.w * a.h <= 2.0 * b.w * b.h
+        && joined.x + joined.w >= right && joined.y + joined.h >= bottom).then_some(joined)
+}
+
 /// Instance coverage before clipping. The renderer adds the device-pixel AA margin after mapping it.
 pub fn cull_bounds(i: &Instance) -> [f32; 4] {
     use crate::draw::{flags, kind};
@@ -9809,6 +9819,32 @@ impl Ui {
         }
     }
 
+    /// Accumulate consecutive dense root fills before inserting them into the damage list.
+    fn damage_dense_fill(&mut self, pending: &mut Option<Rect>, old: &Instance, new: &Instance) {
+        if self.damage.is_full() { return; }
+        if old.view != 0 || new.view != 0 || old.kind != crate::draw::kind::RECT || new.kind != crate::draw::kind::RECT {
+            if let Some(r) = pending.take() { self.add_damage(r); }
+            self.damage_change(old, new);
+            return;
+        }
+        let before = bounds(old);
+        let after = if old.rect == new.rect && old.clip == new.clip { None } else { bounds(new) };
+        if let (Some(a), Some(b)) = (before, after) && let Some(joined) = join_fill_damage(a, b) {
+            self.push_fill_damage(pending, joined);
+        } else {
+            if let Some(a) = before { self.push_fill_damage(pending, a); }
+            if let Some(b) = after { self.push_fill_damage(pending, b); }
+        }
+    }
+
+    fn push_fill_damage(&mut self, pending: &mut Option<Rect>, rect: Rect) {
+        if let Some(previous) = *pending && let Some(joined) = join_fill_damage(previous, rect) {
+            *pending = Some(joined);
+        } else if let Some(previous) = pending.replace(rect) {
+            self.add_damage(previous);
+        }
+    }
+
     fn add_damage(&mut self, r: Rect) {
         let viewport = Rect::new(0.0, 0.0, self.view_w, self.view_h);
         self.damage.add(r, viewport);
@@ -10176,11 +10212,19 @@ impl Ui {
                         }
                     } else {
                         let mut closest = None;
+                        let dense = !track_gaps && kept == 0 && len >= 1024 && end <= old_len;
+                        let mut changes = 0;
+                        let mut pending = None;
                         for (x, new) in s.instances[p.a as usize..p.b as usize].iter().enumerate() {
                             let i = at as usize + x;
                             if i >= old_len || d.instances[i] != *new {
                                 if !track_gaps {
-                                    if i < old_len { self.damage_change(&d.instances[i], new); }
+                                    if dense && changes >= 256 {
+                                        self.damage_dense_fill(&mut pending, &d.instances[i], new);
+                                    } else if i < old_len {
+                                        changes += u32::from(dense);
+                                        self.damage_change(&d.instances[i], new);
+                                    }
                                     else { self.damage_instance(new); }
                                 }
                                 d.instances[i] = *new;
@@ -10189,6 +10233,7 @@ impl Ui {
                                 changed = true;
                             }
                         }
+                        if let Some(r) = pending { self.add_damage(r); }
                     }
                     w = end as u32;
                 } else {

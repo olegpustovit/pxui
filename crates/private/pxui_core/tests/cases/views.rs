@@ -386,6 +386,42 @@ fn window_pxui_fragmented_fresh_uploads_match_dirty_range_reference() {
     ui.destroy();
 }
 
+fn window_pxui_dense_fill_damage_covers_both_poses() {
+    let mut ui = new_ui(None);
+    for frame in 0..6 {
+        mem_sys::local_reset();
+        ui.frame(&at(frame as f64, vec![]), &mut |ui| {
+            let canvas = ui.node_ref("tiles", &Node::DEFAULT.w(Size::Px(320.0)).h(Size::Px(240.0)));
+            ui.canvas(&canvas, move |paint, _| {
+                for i in 0..1024 {
+                    let x = (i / 512 * 190 + i % 32 * 4) as f32;
+                    let y = (i % 512 / 32 * 4) as f32;
+                    let shift = if frame == 3 || (frame == 4 && i == 0) { 1.0 } else { 0.0 };
+                    paint.fill(x + shift, y, 3.0, 3.0, RED);
+                }
+            });
+        });
+        if frame >= 2 { assert_eq!(mem_sys::local_alloc_count(), 0, "frame {frame}"); }
+        let damage = ui.output().damage;
+        if frame == 3 || frame == 4 {
+            assert!(!damage.is_full());
+            assert!(damage.rects().iter().all(|r| r.x + r.w <= 128.0 || r.x >= 190.0));
+            for i in usize::from(frame == 4)..1024 {
+                let x = (i / 512 * 190 + i % 32 * 4) as f32;
+                let y = (i % 512 / 32 * 4) as f32;
+                for left in [x, x + 1.0] {
+                    assert!(damage.covers(Rect::new(left, y, 3.0, 3.0)), "fill {i} at {left}, {y}");
+                }
+            }
+        } else if frame == 5 {
+            assert_eq!(damage.rects(), &[Rect::new(0.0, 0.0, 4.0, 3.0)]);
+            assert_eq!(ui.output().draw[0].dirty, [(0, 1)]);
+        }
+        ui.drawn(0);
+    }
+    ui.destroy();
+}
+
 fn window_pxui_full_damage_uploads_changed_instances() {
     let mut ui = new_ui(None);
     let mut theme = Theme::default();
@@ -1648,6 +1684,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("window_pxui_view_resize_settles", window_pxui_view_resize_settles),
     ("window_pxui_view_kept_atlas_break", window_pxui_view_kept_atlas_break),
     ("window_pxui_fragmented_fresh_uploads_match_dirty_range_reference", window_pxui_fragmented_fresh_uploads_match_dirty_range_reference),
+    ("window_pxui_dense_fill_damage_covers_both_poses", window_pxui_dense_fill_damage_covers_both_poses),
     ("window_pxui_full_damage_uploads_changed_instances", window_pxui_full_damage_uploads_changed_instances),
     ("window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges", window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges),
     ("window_pxui_view_damage", window_pxui_view_damage),
