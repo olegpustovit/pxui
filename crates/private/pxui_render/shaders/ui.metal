@@ -101,6 +101,14 @@ vertex VOut ui_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
              | (legacy || any(vclip != float4(-32768.0, -32768.0, 32767.0, 32767.0)) ? VIEW_CLIP : 0u);
   if (g[0].w > 0.0 && kind == RECT && (flags & 3u) == 0u && I.a.z >> 24u == 255u &&
       va.z == 1.0 && va.w == 1.0 && all(vm == float4(1.0, 0.0, 0.0, 1.0)) && all(piv == float2(0.0))) {
+    // At 1x and 2x this quad extends one point past the fill. Keep another
+    // point for clip AA so every fragment has unit instance-clip coverage.
+    if ((clips & INSTANCE_CLIP) != 0u && (g[0].w == 1.0 || g[0].w == 2.0) &&
+        I.c.x == 0u && I.b.z == 0u && I.b.w == 0u && (I.c.y & 0x7fff0000u) == 0u &&
+        all(r.zw > r.xy) &&
+        all(r.xy >= o.v_clip.xy + 2.0) && all(o.v_clip.zw - 2.0 >= r.zw)) {
+      clips &= ~INSTANCE_CLIP;
+    }
     // The interior is inset beyond both the antialiased edge and any border.
     float pixel = max(1.0 / g[0].w, 1e-4);
     float4 radius = o.v_radii;

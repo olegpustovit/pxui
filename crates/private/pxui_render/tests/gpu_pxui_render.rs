@@ -184,6 +184,7 @@ fn main() {
         ("shared_damage_scissors_preserve_overlap_and_gaps", shared_damage_scissors_preserve_overlap_and_gaps),
         ("shared_public_measured_rows_render_settled_clipped_heights", shared_public_measured_rows_render_settled_clipped_heights),
         ("gpu_one_draw_per_layer", gpu_one_draw_per_layer),
+        ("gpu_redundant_rect_clip_preserves_coverage", gpu_redundant_rect_clip_preserves_coverage),
         ("gpu_warm_frame_allocates_nothing", gpu_warm_frame_allocates_nothing),
         ("gpu_prepared_target_validation", gpu_prepared_target_validation),
         ("gpu_view_scale_and_rotation", gpu_view_scale_and_rotation),
@@ -316,6 +317,63 @@ fn gpu_one_draw_per_layer() {
     pass(&queue, &target, &mut |encoder| assert!(painter.draw(encoder, [W * SCALE, H * SCALE], SCALE as f32, &rows, &bad).is_err(), "unordered breaks are refused"));
     assert!(painter.set_view(0, View::IDENTITY).is_err(), "view 0 stays the identity");
     for texture in [&target, &external] { ok(be::destroy_texture(texture)); }
+    drop(painter);
+    finish(device, queue);
+}
+
+fn gpu_redundant_rect_clip_preserves_coverage() {
+    let Some(device) = open() else { return };
+    let queue = ok(be::create_queue(&device));
+    let mut painter = painter(&device);
+    ok(painter.set_view(1, View {
+        offset: [0.125, -0.25],
+        clip: [8.25, 4.5, 65.0, 40.25],
+        ..View::IDENTITY
+    }));
+    ok(painter.set_view(2, View::rotation(0.25, [22.0, 42.0])));
+    let square = Instance::rect([3.0, 4.0, 32.0, 28.0], RED).clip([1, 2, 34, 30], 0.0);
+    let thin = Instance::rect([10.25, 3.125, 10.875, 34.0], BLUE);
+    let both_clips = Instance::rect([0.0, 0.0, 80.25, 46.5], GREEN).clip([4, 8, 34, 37], 0.0).view(1);
+    let rows = [
+        square,
+        both_clips,
+        thin.clip([0, 0, 20, 40], 0.0).view(1),
+        thin,
+        square.clip([5, 5, 18, 19], 4.0),
+        Instance::rect([19.75, 12.25, 54.25, 45.0], [255, 0, 200, 125]),
+        Instance::rect([11.25, 30.0, 25.25, 52.125], BLUE).view(2),
+    ];
+    let mut reference = rows;
+    for row in &mut reference {
+        // A border-side flag without a border keeps the instance clip with the same paint.
+        row.flags |= flags::rect::TOP;
+    }
+    for scale in [1.0, 1.5, 2.0] {
+        let size = [(127.0 * scale) as u32, (95.0 * scale) as u32];
+        let target = texture(&device, size[0], size[1], &[TextureUsage::RenderAttachment, TextureUsage::TextureCopySrc]);
+        for _ in 0..3 {
+            painter.begin_frame();
+            pass(&queue, &target, &mut |encoder| ok(painter.draw(encoder, size, scale, &rows, &[])));
+        }
+        let mut render = |instances: &[Instance]| {
+            painter.begin_frame();
+            let before = painter.draw_calls();
+            pass(&queue, &target, &mut |encoder| {
+                mem_sys::local_reset();
+                ok(painter.draw(encoder, size, scale, instances, &[]));
+                assert_eq!(mem_sys::local_alloc_count(), 0, "warm rectangle draw");
+            });
+            assert_eq!(painter.draw_calls() - before, 1);
+            ok(be::read_texture(&target, i64::from(size[0]) * 4))
+        };
+        let actual = render(&rows);
+        let expected = render(&reference);
+        let first = actual.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(first, None, "coverage differs at {scale}x");
+        assert_eq!(&actual[0..4], &BG, "clear pixel");
+        assert!(actual.chunks_exact(4).any(|p| p == RED), "opaque rect was drawn");
+        ok(be::destroy_texture(&target));
+    }
     drop(painter);
     finish(device, queue);
 }
