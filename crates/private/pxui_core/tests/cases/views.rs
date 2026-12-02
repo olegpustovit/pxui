@@ -338,6 +338,54 @@ pub fn window_pxui_view_damage() {
     ui.destroy();
 }
 
+fn window_pxui_fragmented_fresh_uploads_match_dirty_range_reference() {
+    const TILES: usize = 1024;
+    const CAP: usize = 64;
+    let mut ui = new_ui(None);
+    let mut previous = Vec::with_capacity(TILES);
+    let mut expected = Vec::with_capacity(CAP + 1);
+    for frame in 0..12 {
+        mem_sys::local_reset();
+        ui.frame(&at(frame as f64, vec![]), &mut |ui| {
+            let canvas = ui.node_ref("tiles", &Node::DEFAULT.w(Size::Px(64.0)).h(Size::Px(64.0)));
+            ui.canvas(&canvas, move |paint, rect| {
+                for i in 0..TILES {
+                    let changed = match frame % 4 {
+                        1 => i % 2 == 0,
+                        2 => i % 5 == 1,
+                        3 => i % 7 == 3,
+                        _ => false,
+                    };
+                    let x = rect.x + (i % 32) as f32 * 2.0;
+                    let y = rect.y + (i / 32) as f32 * 2.0;
+                    paint.fill(x, y, 2.0, 2.0, if changed { BLUE } else { RED });
+                }
+            });
+        });
+        if frame > 2 { assert_eq!(mem_sys::local_alloc_count(), 0, "frame {frame}"); }
+        let output = ui.output();
+        let layer = &output.draw[0];
+        assert_eq!(layer.instances.len(), TILES);
+        if frame > 0 {
+            assert!(!output.damage.is_full());
+            for (i, instance) in layer.instances.iter().enumerate() {
+                if *instance != previous[i] {
+                    pxui_types::draw::add_range(&mut expected, i as u32, i as u32 + 1, CAP);
+                }
+            }
+            if frame == 1 { assert_eq!(expected.len(), CAP, "exercise overflow"); }
+            assert_eq!(layer.dirty, expected, "frame {frame}");
+        }
+        previous.clear();
+        previous.extend_from_slice(&layer.instances);
+        if frame % 3 != 1 {
+            ui.drawn(0);
+            expected.clear();
+        }
+    }
+    ui.destroy();
+}
+
 fn window_pxui_full_damage_uploads_changed_instances() {
     let mut ui = new_ui(None);
     let mut theme = Theme::default();
@@ -1599,6 +1647,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("window_pxui_view_table_2000", window_pxui_view_table_2000),
     ("window_pxui_view_resize_settles", window_pxui_view_resize_settles),
     ("window_pxui_view_kept_atlas_break", window_pxui_view_kept_atlas_break),
+    ("window_pxui_fragmented_fresh_uploads_match_dirty_range_reference", window_pxui_fragmented_fresh_uploads_match_dirty_range_reference),
     ("window_pxui_full_damage_uploads_changed_instances", window_pxui_full_damage_uploads_changed_instances),
     ("window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges", window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges),
     ("window_pxui_view_damage", window_pxui_view_damage),

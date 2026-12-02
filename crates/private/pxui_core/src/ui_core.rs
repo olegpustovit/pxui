@@ -1139,6 +1139,42 @@ fn add_range(ranges: &mut Vec<(u32, u32)>, a: u32, b: u32) {
 /// Dirty ranges a layer keeps before the closest two merge.
 const DIRTY_RANGES: usize = 64;
 
+/// Append newly changed instances in paint order. An overflow removes one gap,
+/// so gaps before it still cost more and any equal-cost successor stays cheapest.
+#[inline]
+fn append_dirty(ranges: &mut Vec<(u32, u32)>, closest: &mut Option<(usize, u32)>, at: u32) {
+    let Some(last) = ranges.last_mut() else { return add_range(ranges, at, at + 1) };
+    if at < last.0 {
+        *closest = None;
+        return add_range(ranges, at, at + 1);
+    }
+    if at <= last.1 {
+        last.1 = last.1.max(at + 1);
+        return;
+    }
+    if ranges.len() < DIRTY_RANGES {
+        ranges.push((at, at + 1));
+        return;
+    }
+    let new_gap = at - ranges[DIRTY_RANGES - 1].1;
+    let gap = |ranges: &[(u32, u32)], i: usize| ranges[i + 1].0 - ranges[i].1;
+    let (index, cost) = *closest.get_or_insert_with(|| {
+        // The general insertion can temporarily hold a sixty-fifth range.
+        // Warm that slot even when appending can merge in place.
+        ranges.reserve(1);
+        (0..DIRTY_RANGES - 1).map(|i| (i, gap(ranges, i))).min_by_key(|&(_, cost)| cost)
+            .expect("a full dirty list has gaps")
+    });
+    if new_gap < cost {
+        ranges[DIRTY_RANGES - 1].1 = at + 1;
+        return;
+    }
+    ranges[index].1 = ranges[index + 1].1;
+    ranges.copy_within(index + 2.., index + 1);
+    ranges[DIRTY_RANGES - 1] = (at, at + 1);
+    *closest = (index..DIRTY_RANGES - 1).find(|&i| gap(ranges, i) == cost).map(|i| (i, cost));
+}
+
 /// What the frame asks of the window system; the host applies it after the frame.
 #[derive(Default)]
 pub struct PlatformOut {
@@ -9746,7 +9782,7 @@ impl Ui {
 
     /// Colour/UV changes cover the same geometry: add those bounds only once.
     fn damage_change(&mut self, old: &Instance, new: &Instance) {
-        if self.full_damage { return; }
+        if self.full_damage || self.damage.is_full() { return; }
         self.damage_instance(old);
         if old.rect != new.rect || old.clip != new.clip || old.kind != new.kind || old.view != new.view
             || old.width != new.width || old.extra != new.extra {
@@ -9756,7 +9792,13 @@ impl Ui {
 
     /// Add an instance's cover to the damage, moved and clipped as its view shows it.
     fn damage_instance(&mut self, i: &Instance) {
-        if self.full_damage { return; }
+        if self.full_damage || self.damage.is_full() { return; }
+        if i.view == 0 {
+            // Root instances are already in window points. Their packed clip
+            // lies wholly inside the root's unbounded view.
+            if let Some(r) = bounds(i) { self.add_damage(r); }
+            return;
+        }
         let v = &self.views[self.index_owner[i.view as usize] as usize];
         // Every instance is clipped to this window-space rectangle after its view transform.
         if self.damage.covers(v.outer) { return; }
@@ -10133,6 +10175,7 @@ impl Ui {
                             changed = true;
                         }
                     } else {
+                        let mut closest = None;
                         for (x, new) in s.instances[p.a as usize..p.b as usize].iter().enumerate() {
                             let i = at as usize + x;
                             if i >= old_len || d.instances[i] != *new {
@@ -10142,7 +10185,7 @@ impl Ui {
                                 }
                                 d.instances[i] = *new;
                                 d.bounds[i] = cull_bounds(new);
-                                add_range(&mut d.dirty, i as u32, i as u32 + 1);
+                                append_dirty(&mut d.dirty, &mut closest, i as u32);
                                 changed = true;
                             }
                         }
