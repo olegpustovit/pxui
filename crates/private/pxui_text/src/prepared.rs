@@ -29,7 +29,7 @@ impl Text {
     /// Later font additions/discovery invalidate this preparer's deliveries.
     pub fn preparer(&mut self) -> Text {
         self.entries.reserve(MAX_LAYOUTS - self.entries.len());
-        self.keys.reserve(MAX_LAYOUTS - self.keys.len());
+        self.uses.reserve(MAX_LAYOUTS - self.uses.len());
         #[cfg(debug_assertions)]
         self.installed.reserve_exact(MAX_INSTALLED - self.installed.len());
         let mut worker = Text::new_with_locale(&[], self.g.fs.locale(), self.atlas_size(AtlasKind::Mask), self.atlas_size(AtlasKind::Color));
@@ -51,9 +51,9 @@ impl Text {
         }
         let key = content_key(style, width, text, spans);
         self.layout_spans(key, text, style, width, spans)?;
-        let mut entry = self.entries.remove(&key)?;
+        let index = self.entries.get(&key)?.use_index;
+        let mut entry = self.detach_layout(index);
         self.layout_bytes -= layout_cost(entry.text.len());
-        self.keys.swap_remove(self.keys.iter().position(|&item| item == key)?);
         self.cache_bytes -= entry.glyphs.capacity() * size_of::<CachedGlyph>();
         entry.cached = false;
         entry.glyphs.clear();
@@ -78,28 +78,31 @@ impl Text {
         #[cfg(not(debug_assertions))]
         let _ = named;
         if !record.ready || !Arc::ptr_eq(&self.font_generation, &record.font_generation)
-            || self.entries.capacity() < MAX_LAYOUTS || self.keys.capacity() < MAX_LAYOUTS {
+            || self.entries.capacity() < MAX_LAYOUTS || self.uses.capacity() < MAX_LAYOUTS {
             return false;
         }
         // a replaced layout a near list row or a live view still owns keeps that owner (and a view's,
         // the frame it was painted); another (a far row of shared text, an evicted entry's reused
         // storage) is unowned, so age keeps it for its new row
-        let owner = self.entries.get(&record.key)
+        let mut usage = self.entries.get(&record.key)
+            .map(|entry| self.uses[entry.use_index])
             .filter(|e| self.list_distance(e).map_or(self.view_owned(e), |d| d <= LIST_KEEP_ROWS))
-            .map_or((0, 0, 0, self.frame), |e| (e.list, e.row, e.view, if self.view_owned(e) { e.frame } else { self.frame }));
+            .unwrap_or(LayoutUse { key: record.key, ..LayoutUse::default() });
+        if !self.view_owned(&usage) { usage.frame = self.frame; }
         if !self.entries.contains_key(&record.key) {
-            let empty = if self.keys.len() == MAX_LAYOUTS {
+            let mut empty = if self.uses.len() == MAX_LAYOUTS {
                 let at = self.victim();
-                let old = self.keys.swap_remove(at);
-                self.entries.remove(&old).expect("layout keys match their entries")
+                self.detach_layout(at)
             } else {
                 self.layout_bytes += layout_cost(0);
-                Entry::empty(&record.entry.style, self.frame)
+                Entry::empty(&record.entry.style)
             };
+            empty.use_index = self.uses.len();
             self.entries.insert(record.key, empty);
-            self.keys.push(record.key);
+            self.uses.push(usage);
         }
         let slot = self.entries.get_mut(&record.key).expect("installed layout slot");
+        let index = slot.use_index;
         let retained = self.cache_bytes - slot.glyphs.capacity() * size_of::<CachedGlyph>();
         if !self.cache_on || retained + record.entry.glyphs.capacity() * size_of::<CachedGlyph>() > CACHE_BYTES {
             std::mem::swap(&mut record.spare, &mut record.entry.glyphs);
@@ -107,7 +110,8 @@ impl Text {
         }
         self.layout_bytes = self.layout_bytes - layout_cost(slot.text.len()) + layout_cost(record.entry.text.len());
         std::mem::swap(slot, &mut record.entry);
-        (slot.list, slot.row, slot.view, slot.frame) = owner;
+        slot.use_index = index;
+        self.uses[index] = usage;
         self.cache_bytes = retained + slot.glyphs.capacity() * size_of::<CachedGlyph>();
         #[cfg(debug_assertions)]
         if named && self.installed.capacity() >= MAX_INSTALLED {
@@ -229,7 +233,7 @@ mod tests {
         }
         assert_eq!(ui.layout_count(), layouts, "installation must not shape on the receiving thread");
         assert_eq!(mem_sys::local_alloc_count(), 0);
-        assert_eq!(ui.keys.len(), ui.entries.len());
+        assert_eq!(ui.uses.len(), ui.entries.len());
         let mut worker = ui.preparer();
         let mut replacement = std::thread::spawn(move || worker.prepare("Track 00000", &style, 200.0, &[]).unwrap()).join().unwrap();
         mem_sys::local_reset();
@@ -259,8 +263,8 @@ mod tests {
         ui.paint_view_end(outer);
         ui.list_end();
         assert!(ui.install(&mut again));
-        let entry = &ui.entries[&key];
-        assert!((entry.list, entry.row, entry.view) == (7, 30, 2) && ui.view_owned(entry));
+        let usage = &ui.uses[ui.entries[&key].use_index];
+        assert!((usage.list, usage.row, usage.view) == (7, 30, 2) && ui.view_owned(usage));
         for _ in 0..2 * KEEP_FRAMES {
             ui.end_frame();
         }
@@ -268,7 +272,7 @@ mod tests {
         // the same text prepared again for a row far below: row 30 no longer holds it, age does
         ui.list_window(7, 5000, 5040);
         assert!(ui.install(&mut later));
-        assert_eq!(ui.entries[&key].list, 0);
+        assert_eq!(ui.uses[ui.entries[&key].use_index].list, 0);
         // a full cache of far list rows: the new layout reuses an evicted one's storage, not its ownership
         let mut worker = ui.preparer();
         let mut fresh = std::thread::spawn(move || worker.prepare("Album 71", &style, 200.0, &[]).unwrap()).join().unwrap();
@@ -279,8 +283,8 @@ mod tests {
         }
         let key = fresh.key;
         assert!(ui.install(&mut fresh));
-        let entry = &ui.entries[&key];
-        assert_eq!((entry.list, entry.view), (0, 0));
+        let usage = &ui.uses[ui.entries[&key].use_index];
+        assert_eq!((usage.list, usage.view), (0, 0));
         std::thread::spawn(move || drop((first, again, later, fresh))).join().unwrap();
     }
 
@@ -337,7 +341,7 @@ mod tests {
         for record in &mut records { assert!(ui.install(record)); }
         assert_eq!(mem_sys::local_alloc_count(), 0);
         assert_eq!(ui.entries.len(), MAX_LAYOUTS);
-        assert_eq!(ui.keys.len(), MAX_LAYOUTS);
+        assert_eq!(ui.uses.len(), MAX_LAYOUTS);
         assert!(ui.cache_bytes <= CACHE_BYTES);
         std::thread::spawn(move || drop(records)).join().unwrap();
     }

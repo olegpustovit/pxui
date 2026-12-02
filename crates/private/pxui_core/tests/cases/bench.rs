@@ -30,6 +30,8 @@ fn bench(name: &str, ui: &mut Ui, n: u32, frame: &mut dyn FnMut(&mut Ui, u64), n
     }
     let mut rounds: Vec<(f64, [f64; PHASES])> = Vec::new();
     let mut allocs = 0;
+    mem_sys::local_reset();
+    let layouts = ui.text_layout_count().unwrap_or(0);
     for _ in 0..ROUNDS {
         let (mut total, mut phases) = (0u128, [0u128; PHASES]);
         let before = mem_sys::local_alloc_count();
@@ -49,7 +51,8 @@ fn bench(name: &str, ui: &mut Ui, n: u32, frame: &mut dyn FnMut(&mut Ui, u64), n
     let (min, (median, phases)) = (rounds[0].0, rounds[ROUNDS / 2]);
     let per_node = if nodes > 0 { format!(" ({:.0} / {:.0} ns per node of {nodes})", min * 1e3 / nodes as f64, median * 1e3 / nodes as f64) } else { String::new() };
     let breakdown: Vec<String> = PHASE_NAMES.iter().zip(phases).map(|(name, us)| format!("{name} {us:.1}")).collect();
-    eprintln!("PXUI_BENCH {name}: min {min:.1} us, median {median:.1} us{per_node}; {}; {} allocations", breakdown.join(", "), allocs);
+    let shaped = ui.text_layout_count().unwrap_or(0) - layouts;
+    eprintln!("PXUI_BENCH {name}: min {min:.1} us, median {median:.1} us{per_node}; {}; {allocs} allocations; {shaped} layouts", breakdown.join(", "));
 }
 
 pub fn pxui_bench() {
@@ -57,6 +60,10 @@ pub fn pxui_bench() {
         return;
     }
     eprintln!("PXUI_BENCH sizes: Node {} B, Look {} B, Instance {} B", size_of::<Node>(), size_of::<Look>(), size_of::<pxui_core::draw::Instance>());
+    if std::env::var("PXUI_BENCH").as_deref() == Ok("dense") {
+        dense_grid();
+        return;
+    }
     // the kit baseline (`window_pxui_baseline`)
     let mut ui = new_ui(Some(11));
     let t = Cell::new(0.0);
@@ -115,6 +122,42 @@ pub fn pxui_bench() {
         stress_popup(ui);
     }), 0);
     ui.destroy();
+}
+
+fn dense_grid() {
+    let labels: Vec<_> = (0..10_000).map(|i| format!("{i:04}")).collect();
+    for (name, with_text, distinct) in [
+        ("dense shapes", false, false),
+        ("dense repeated labels", true, false),
+        ("dense distinct labels", true, true),
+    ] {
+        let mut ui = new_ui(None);
+        let mut frame = frame_at(vec![], 2.0, 0.0, vec![]);
+        frame.input.size = (1200, 800);
+        frame.input.pointer = (-100.0, -100.0);
+        let text_style = pxui_core::ui::Label::DEFAULT.size(5.0).line_height(7.0)
+            .w(Size::Px(12.0)).h_px(8.0).pad(0.0).align(pxui_types::text::TextAlign::Center);
+        let nodes = 10_000 * if with_text { 2 } else { 1 };
+        bench(name, &mut ui, 8, &mut |ui, tick| {
+            frame.input.t = tick as f64 / 60.0;
+            ui.frame(&frame, &mut |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    let x = (i % 100 * 12) as f32;
+                    let y = (i / 100 * 8) as f32;
+                    let color = pxui_core::geom::Rgba::rgb(40 + ((i as u64 + tick) % 12) as u8 * 8, 95, 140);
+                    let b = ui.node_keyed(pxui_types::ui::int_key(17, i as i64), Node::DEFAULT.w(Size::Px(12.0))
+                        .h(Size::Px(8.0)).at(x, y).look(Look::NONE.fill(color)));
+                    if with_text {
+                        ui.within(&b, &mut |ui| {
+                            ui.label(if distinct { label } else { "8888" }, text_style);
+                        });
+                    }
+                }
+            });
+            ui.drawn(0);
+        }, nodes);
+        ui.destroy();
+    }
 }
 
 fn cpu_phase_clock_counts_settling_and_rejects_failed_or_regressing_reads() {

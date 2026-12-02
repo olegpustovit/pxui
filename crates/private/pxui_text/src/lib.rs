@@ -792,12 +792,7 @@ struct Entry {
     rich: Vec<TextSpan>,
     is_rich: bool,
     width: u32,
-    frame: u32,
-    /// the virtual list (0: none) and row that last asked for this layout
-    list: u64,
-    row: u32,
-    /// the view (0: none) whose paint last drew this layout: it owns it while its last paint is `frame`
-    view: u32,
+    use_index: usize,
     m: Metrics,
     /// the first baseline below the top as the shaped glyphs sit (`m.baseline` is the CSS one when the style has a line height)
     raw_baseline: f32,
@@ -816,12 +811,10 @@ struct Entry {
 
 impl Entry {
     /// An evicted entry made ready to be laid out again; its storage is kept.
-    fn recycle(&mut self, frame: u32) {
+    fn recycle(&mut self) {
         self.rich.clear();
         self.is_rich = false;
         self.width = 0;
-        self.frame = frame;
-        (self.list, self.row, self.view) = (0, 0, 0);
         self.m = Metrics::default();
         self.glyphs.clear();
         self.cached = false;
@@ -830,14 +823,33 @@ impl Entry {
         self.shelves = [0; 8];
     }
 
-    fn empty(style: &Style, frame: u32) -> Self {
+    fn empty(style: &Style) -> Self {
         let lh = if style.line_height > 0.0 { style.line_height } else { style.size * 1.2 };
         Self {
             buf: Buffer::new_empty(CMetrics::new(style.size, lh)),
-            text: String::new(), style: *style, rich: Vec::new(), is_rich: false, width: 0, frame, list: 0, row: 0, view: 0,
+            text: String::new(), style: *style, rich: Vec::new(), is_rich: false, width: 0, use_index: 0,
             m: Metrics::default(), raw_baseline: 0.0, glyphs: Vec::new(), cached: false, cacheable: true,
             cached_scale: 0, cached_origin: (0, 0), cached_translates_x: false, cached_evictions: 0, shelves: [0; 8],
         }
+    }
+}
+
+/// Eviction scans these contiguous records without touching the shaped buffers or their hash table.
+#[derive(Clone, Copy, Default)]
+struct LayoutUse {
+    key: u64,
+    /// Last layout frame and the view that last drew it. Zero view means unowned.
+    frame: u32,
+    view: u32,
+    /// Last requesting list and row. Zero list means unowned.
+    list: u64,
+    row: u32,
+}
+
+impl LayoutUse {
+    fn touch(&mut self, frame: u32, scope: (u64, u32)) {
+        self.frame = frame;
+        if scope.0 != 0 { (self.list, self.row) = scope; }
     }
 }
 
@@ -855,8 +867,8 @@ pub struct Text {
     entries: HashMap<u64, Entry, Fast>,
     /// evicted layouts awaiting reuse (at most `SPARE_LAYOUTS`)
     spare: Vec<Entry>,
-    /// every entry's key, and where the incremental sweep goes on
-    keys: Vec<u64>,
+    /// Usage records in sweep order. Each entry points at its record.
+    uses: Vec<LayoutUse>,
     sweep: usize,
     /// per plain text (by `layout_key` at width 0) the widths it was last shaped at, for a node that never laid it out (`recent_widths`)
     recent: Box<[Recent]>,
@@ -931,7 +943,7 @@ impl Text {
             wrap_rows: Vec::new(),
             entries: HashMap::default(),
             spare: Vec::with_capacity(SPARE_LAYOUTS),
-            keys: Vec::new(),
+            uses: Vec::new(),
             sweep: 0,
             recent: vec![Recent { key: 0, widths: [0.0; 2] }; RECENT_SLOTS].into_boxed_slice(),
             frame: 1,
@@ -968,7 +980,7 @@ impl Text {
             if self.g.fs.db().faces().next().is_none() && !system.resolve("A",&mut self.g.fs) { return false; }
             self.system=Some(Box::new(system));
             self.entries.clear();
-            self.keys.clear();
+            self.uses.clear();
             self.sweep=0;
             self.cache_bytes=0;
             self.layout_bytes=0;
@@ -1073,8 +1085,7 @@ impl Text {
                     && (style.ellipsis == Ellipsis::None || (e.m.lines as u32) < style.max_lines.max(1) as u32)))
             };
         if !fits { return None; }
-        e.frame = frame;
-        if self.scope.0 != 0 { (e.list, e.row) = self.scope; }
+        self.uses[e.use_index].touch(frame, self.scope);
         Some(e.m)
     }
 
@@ -1113,13 +1124,30 @@ impl Text {
     /// No-op when `from == to` or `from` is missing. A live `to` is retired into the spare pool.
     pub fn rekey(&mut self, from: u64, to: u64) {
         if from == to { return; }
-        let Some(entry) = self.entries.remove(&from) else { return };
-        if let Some(at) = self.keys.iter().position(|k| *k == from) { self.keys.swap_remove(at); }
-        if let Some(old) = self.entries.insert(to, entry) {
+        let Some(source) = self.entries.get(&from) else { return };
+        let index = source.use_index;
+        let mut usage = self.uses[index];
+        let mut entry = self.detach_layout(index);
+        usage.key = to;
+        if let Some(target) = self.entries.get_mut(&to) {
+            entry.use_index = target.use_index;
+            self.uses[entry.use_index] = usage;
+            let old = std::mem::replace(target, entry);
             self.retire(old);
         } else {
-            self.keys.push(to);
+            entry.use_index = self.uses.len();
+            self.uses.push(usage);
+            self.entries.insert(to, entry);
         }
+    }
+
+    /// Take an entry and repair the back-reference of the record that filled its position.
+    fn detach_layout(&mut self, index: usize) -> Entry {
+        let removed = self.uses.swap_remove(index);
+        if let Some(moved) = self.uses.get(index) {
+            self.entries.get_mut(&moved.key).expect("live layout use").use_index = index;
+        }
+        self.entries.remove(&removed.key).expect("live layout use")
     }
 
     /// `layout`, after moving any previous entry at `from` onto `key` so changed text reshapes in place.
@@ -1138,19 +1166,16 @@ impl Text {
         let width = if max_width.is_finite() && max_width > 0.0 { max_width } else { f32::INFINITY };
         let frame = self.frame;
         if let Some(e) = self.entries.get_mut(&key) {
-            e.frame = frame;
-            if self.scope.0 != 0 { (e.list, e.row) = self.scope; }
             if e.width == width.to_bits() && e.style == *style && e.text == text
                 && e.rich==spans {
+                self.uses[e.use_index].touch(frame, self.scope);
                 return e.m;
             }
-        } else if self.keys.len() >= MAX_LAYOUTS {
+        } else if self.uses.len() >= MAX_LAYOUTS {
             let at = self.victim();
-            let old = self.keys.swap_remove(at);
+            let entry = self.detach_layout(at);
             self.sweep = (at + 1) % MAX_LAYOUTS;
-            if let Some(entry) = self.entries.remove(&old) {
-                self.retire(entry);
-            }
+            self.retire(entry);
         }
         #[cfg(debug_assertions)]
         self.report_style_mismatch(key, text, style, width);
@@ -1160,20 +1185,23 @@ impl Text {
         let lh = if style.line_height > 0.0 { style.line_height } else { style.size * 1.2 };
         let css = self.css_baseline(style);
         let before = self.entries.get(&key).map_or(0, |e| layout_cost(e.text.len()));
-        let keys = &mut self.keys;
+        let uses = &mut self.uses;
         let (spare, cache_bytes) = (&mut self.spare, &mut self.cache_bytes);
         let e = self.entries.entry(key).or_insert_with(|| {
-            keys.push(key);
+            let index = uses.len();
+            uses.push(LayoutUse { key, ..LayoutUse::default() });
             // one whose text storage already fits, so a changing label grows storage only until the pool has seen its longest
             let fit = spare.iter().rposition(|e| e.text.capacity() >= text.len()).or(spare.len().checked_sub(1));
             match fit.map(|at| spare.swap_remove(at)) {
                 Some(mut e) => {
                     *cache_bytes += e.glyphs.capacity() * size_of::<CachedGlyph>();
-                    e.recycle(frame);
+                    e.recycle();
+                    e.use_index = index;
                     e
                 }
                 None => {
-                    let mut e = Entry::empty(style, frame);
+                    let mut e = Entry::empty(style);
+                    e.use_index = index;
                     e.text.reserve(LABEL_BYTES);
                     e.glyphs.reserve_exact(LABEL_GLYPHS);
                     *cache_bytes += e.glyphs.capacity() * size_of::<CachedGlyph>();
@@ -1181,8 +1209,7 @@ impl Text {
                 }
             }
         });
-        e.frame = frame;
-        if self.scope.0 != 0 { (e.list, e.row) = self.scope; }
+        self.uses[e.use_index].touch(frame, self.scope);
         e.cached = false;
         e.cacheable = true;
         e.style = *style;
@@ -1295,15 +1322,14 @@ impl Text {
         while self.layout_bytes > LAYOUT_BYTES {
             let hard = self.layout_bytes > 2 * LAYOUT_BYTES;
             let mut best: Option<(usize, u64)> = None;
-            for (at, key) in self.keys.iter().enumerate() {
-                let Some(e) = self.entries.get(key) else { best = Some((at, u64::MAX)); break };
-                if *key == keep || (!hard && e.frame == self.frame) { continue; }
-                let rank = self.rank(e);
+            for (at, usage) in self.uses.iter().enumerate() {
+                if usage.key == keep || (!hard && usage.frame == self.frame) { continue; }
+                let rank = self.rank(usage);
                 if best.is_none_or(|(_, r)| rank >= r) { best = Some((at, rank)); }
             }
             let Some((at, _)) = best else { return };
-            let old = self.keys.swap_remove(at);
-            if let Some(entry) = self.entries.remove(&old) { self.retire(entry); }
+            let entry = self.detach_layout(at);
+            self.retire(entry);
         }
     }
 
@@ -1425,10 +1451,10 @@ impl Text {
         mut draw: Option<(GlyphPaint, Option<f32>, &mut Vec<Instance>, &mut Vec<Break>)>,
         f: &mut dyn FnMut(Glyph),
     ) {
-        let Text { g, entries, walks, cache_on, cache_bytes, owner, .. } = self;
+        let Text { g, entries, uses, walks, cache_on, cache_bytes, owner, .. } = self;
         let Some(e) = entries.get_mut(&key) else { return };
         if baseline { origin.1 -= e.raw_baseline; }
-        if *owner != 0 { e.view = *owner; }
+        if *owner != 0 { uses[e.use_index].view = *owner; }
         if e.cached && e.cached_scale == scale.to_bits() && e.cached_evictions == g.evictions {
             for k in 0..8 {
                 g.marks[k] |= e.shelves[k];
@@ -1751,17 +1777,17 @@ impl Text {
         }
     }
 
-    fn view_owned(&self, e: &Entry) -> bool {
+    fn view_owned(&self, e: &LayoutUse) -> bool {
         e.view != 0 && self.views.get(e.view as usize) == Some(&e.frame)
     }
 
     /// Rows between an entry's row and its list's window (0 inside it); `None` when not list-owned or its list is untracked.
-    fn list_distance(&self, e: &Entry) -> Option<u32> {
+    fn list_distance(&self, e: &LayoutUse) -> Option<u32> {
         let w = self.list_tracking(e)?;
         Some(w.distance(e.row))
     }
 
-    fn list_tracking(&self, e: &Entry) -> Option<&ListWindow> {
+    fn list_tracking(&self, e: &LayoutUse) -> Option<&ListWindow> {
         if e.list == 0 { return None; }
         self.windows.iter().find(|w| w.list == e.list)
     }
@@ -1769,7 +1795,7 @@ impl Text {
     /// The index in `keys` to evict from a full cache: of the next 64 entries from the sweep, the
     /// farthest list row beyond its keep window, else the oldest one not owned by a list window or a live view, else the sweep's own.
     /// How readily layout `e` goes: higher is evicted first (far list rows, then the longest unused; kept rows and live views never rank above 0).
-    fn rank(&self, e: &Entry) -> u64 {
+    fn rank(&self, e: &LayoutUse) -> u64 {
         match self.list_distance(e) {
             Some(d) if d > LIST_KEEP_ROWS => 1 << 40 | d as u64,
             Some(_) => 0,
@@ -1779,14 +1805,15 @@ impl Text {
     }
 
     fn victim(&mut self) -> usize {
-        let n = self.keys.len();
-        self.sweep %= n;
+        self.sweep %= self.uses.len();
         let (mut best, mut best_rank) = (self.sweep, 0u64);
-        for step in 0..n.min(64) {
-            let at = (self.sweep + step) % n;
-            let Some(e) = self.entries.get(&self.keys[at]) else { return at };
-            let rank = self.rank(e);
-            if rank > best_rank { (best, best_rank) = (at, rank); }
+        let (head, tail) = self.uses.split_at(self.sweep);
+        let tail = tail.iter().enumerate().map(|(i, usage)| (i + self.sweep, usage));
+        for (at, usage) in tail.chain(head.iter().enumerate()).take(64) {
+            let rank = self.rank(usage);
+            if rank > best_rank {
+                (best, best_rank) = (at, rank);
+            }
         }
         best
     }
@@ -1802,32 +1829,28 @@ impl Text {
         self.flush_queue();
         let frame = self.frame;
         self.g.frame = frame + 1;
-        let mut budget = self.keys.len() / SWEEP_FRAMES as usize + 1;
-        while budget > 0 && !self.keys.is_empty() {
+        let mut budget = self.uses.len() / SWEEP_FRAMES as usize + 1;
+        while budget > 0 && !self.uses.is_empty() {
             budget -= 1;
-            if self.sweep >= self.keys.len() {
+            if self.sweep >= self.uses.len() {
                 self.sweep = 0;
             }
-            let key = self.keys[self.sweep];
-            let stale = self.entries.get(&key).is_none_or(|e| {
-                let age = frame.wrapping_sub(e.frame);
-                if let Some(w) = self.list_tracking(e) {
-                    let distance = w.distance(e.row);
-                    let (first, last) = w.departed;
-                    let jumped_from = first < last && (first.saturating_sub(LIST_KEEP_ROWS)..last.saturating_add(LIST_KEEP_ROWS)).contains(&e.row);
-                    distance > LIST_KEEP_ROWS && age >= if jumped_from { JUMP_KEEP_FRAMES } else { SWEEP_FRAMES }
-                } else {
-                    age >= KEEP_FRAMES && !self.view_owned(e)
-                }
-            });
-            if !stale {
+            let usage = &self.uses[self.sweep];
+            let age = frame.wrapping_sub(usage.frame);
+            let stale = if let Some(w) = self.list_tracking(usage) {
+                let distance = w.distance(usage.row);
+                let (first, last) = w.departed;
+                let jumped_from = first < last && (first.saturating_sub(LIST_KEEP_ROWS)..last.saturating_add(LIST_KEEP_ROWS)).contains(&usage.row);
+                distance > LIST_KEEP_ROWS && age >= if jumped_from { JUMP_KEEP_FRAMES } else { SWEEP_FRAMES }
+            } else {
+                age >= KEEP_FRAMES && !self.view_owned(usage)
+            };
+            if stale {
+                let entry = self.detach_layout(self.sweep);
+                self.retire(entry);
+            } else {
                 self.sweep += 1;
-                continue;
             }
-            if let Some(e) = self.entries.remove(&key) {
-                self.retire(e);
-            }
-            self.keys.swap_remove(self.sweep);
         }
         self.frame += 1;
     }
@@ -1884,7 +1907,7 @@ mod layout_cache_tests {
         // 4 x a third of the budget: the two used this frame stay, an older one goes
         assert!(text.entries.contains_key(&3) && text.entries.contains_key(&4));
         assert!(text.layout_bytes <= LAYOUT_BYTES + layout_cost(0) * 4);
-        assert_eq!(text.entries.len(), text.keys.len());
+        assert_eq!(text.entries.len(), text.uses.len());
         let sum: usize = text.entries.values().map(|e| layout_cost(e.text.len())).sum();
         assert_eq!(sum, text.layout_bytes);
     }
@@ -1902,7 +1925,7 @@ mod layout_cache_tests {
         // evicted layouts' glyph storage waits in the pool and is counted only once a layout holds it again
         assert_eq!(text.cache_bytes, held(&text));
         assert_eq!(text.entries.len(), MAX_LAYOUTS);
-        assert_eq!(text.keys.len(), MAX_LAYOUTS);
+        assert_eq!(text.uses.len(), MAX_LAYOUTS);
         for key in MAX_LAYOUTS as u64..=MAX_LAYOUTS as u64 + 8 {
             assert!(text.entries.contains_key(&key));
         }
@@ -1910,8 +1933,37 @@ mod layout_cache_tests {
             text.end_frame();
         }
         assert!(text.entries.is_empty());
-        assert!(text.keys.is_empty());
+        assert!(text.uses.is_empty());
         assert_eq!(text.cache_bytes, 0);
+    }
+
+    #[test]
+    fn layout_use_follows_rekey_and_swap_removal() {
+        let mut text = Text::new(&[PRAGMASEVKA]);
+        let style = Style::default();
+        text.list_window(7, 0, 3);
+        text.list_row(7, 1);
+        text.layout(1, "one", &style, 100.0);
+        text.list_end();
+        text.layout(2, "two", &style, 100.0);
+        text.layout(3, "three", &style, 100.0);
+
+        // Removing the source moves the last record into its place, which is also the destination.
+        text.rekey(1, 3);
+        text.rekey(2, 4);
+        assert!(text.has_text(3, "one") && text.has_text(4, "two"));
+        assert_eq!(text.uses.len(), 2);
+        for (index, usage) in text.uses.iter().enumerate() {
+            assert_eq!(text.entries[&usage.key].use_index, index);
+        }
+        let usage = &text.uses[text.entries[&3].use_index];
+        assert_eq!((usage.list, usage.row), (7, 1));
+        text.sweep = text.uses.len() - 1;
+        let victim = text.victim();
+        assert_eq!(text.uses[victim].key, 4);
+        let entry = text.detach_layout(victim);
+        text.retire(entry);
+        assert_eq!(text.uses[text.entries[&3].use_index].key, 3);
     }
 
     fn is_shaping_allocation(report: &str) -> bool {
