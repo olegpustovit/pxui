@@ -185,6 +185,7 @@ fn main() {
         ("shared_public_measured_rows_render_settled_clipped_heights", shared_public_measured_rows_render_settled_clipped_heights),
         ("gpu_one_draw_per_layer", gpu_one_draw_per_layer),
         ("gpu_redundant_rect_clip_preserves_coverage", gpu_redundant_rect_clip_preserves_coverage),
+        ("gpu_solid_batch_matches_analytic_fallback", gpu_solid_batch_matches_analytic_fallback),
         ("gpu_warm_frame_allocates_nothing", gpu_warm_frame_allocates_nothing),
         ("gpu_prepared_target_validation", gpu_prepared_target_validation),
         ("gpu_view_scale_and_rotation", gpu_view_scale_and_rotation),
@@ -372,6 +373,50 @@ fn gpu_redundant_rect_clip_preserves_coverage() {
         assert_eq!(first, None, "coverage differs at {scale}x");
         assert_eq!(&actual[0..4], &BG, "clear pixel");
         assert!(actual.chunks_exact(4).any(|p| p == RED), "opaque rect was drawn");
+        ok(be::destroy_texture(&target));
+    }
+    drop(painter);
+    finish(device, queue);
+}
+
+fn gpu_solid_batch_matches_analytic_fallback() {
+    let Some(device) = open() else { return };
+    let queue = ok(be::create_queue(&device));
+    let mut painter = painter(&device);
+    for scale in [1.0, 2.0] {
+        let size = [(127.0 * scale) as u32, (95.0 * scale) as u32];
+        let target = texture(&device, size[0], size[1],
+            &[TextureUsage::RenderAttachment, TextureUsage::TextureCopySrc]);
+        let mut rows = vec![Instance::rect([0.0, 0.0, 127.0, 95.0], INK).clip([0, 0, 127, 95], 0.0)];
+        for i in 0..512 {
+            let x = (i % 32 * 4) as f32;
+            let y = (i / 32 * 5) as f32;
+            rows.push(Instance::rect([x, y, (x + 5.0).min(127.0), y + 1.0 / scale], [RED, GREEN, BLUE][i % 3]));
+        }
+        let mut reference = rows.clone();
+        let last = reference.last_mut().unwrap();
+        // A border side on a zero-width border preserves paint and selects the analytic path.
+        last.flags |= flags::rect::TOP;
+        let mut draw = |rows: &[Instance], warmed: bool| {
+            painter.begin_frame();
+            let draws = painter.draw_calls();
+            pass(&queue, &target, &mut |encoder| {
+                mem_sys::local_reset();
+                ok(painter.draw_retained(encoder, size, scale, 0, rows, &[(0, rows.len() as u32)], &[]));
+                if warmed { assert_eq!(mem_sys::local_alloc_count(), 0); }
+            });
+            assert_eq!(painter.draw_calls() - draws, 1);
+            ok(be::read_texture(&target, i64::from(size[0]) * 4))
+        };
+        for _ in 0..3 {
+            draw(&rows, false);
+            draw(&reference, false);
+        }
+        let fast = draw(&rows, true);
+        let analytic = draw(&reference, true);
+        let first = fast.iter().zip(&analytic).position(|(a, b)| a != b);
+        assert_eq!(first, None, "solid batch coverage at {scale}x");
+        assert_eq!(&fast[..4], &RED);
         ok(be::destroy_texture(&target));
     }
     drop(painter);

@@ -60,6 +60,8 @@ pub struct Caps {
     /// A CPU driver (Vulkan's VK_PHYSICAL_DEVICE_TYPE_CPU: lavapipe): it rasterises and rounds blends unlike
     /// hardware and runs heavy work far slower, which pixel tests and time budgets may allow for.
     pub cpu_device: bool,
+    /// Whether a one-sample rasterization uses a pixel-center sample.
+    pub standard_sample_positions: bool,
 }
 
 pub fn minimum_m1() -> Caps {
@@ -84,6 +86,7 @@ pub fn minimum_m1() -> Caps {
         memoryless_attachments: false,
         unified_memory: false,
         cpu_device: false,
+        standard_sample_positions: true,
     }
 }
 

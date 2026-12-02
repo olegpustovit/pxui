@@ -43,7 +43,7 @@ impl Painter {
         // Color surfaces use the backend's portable RGBA format even on BGRA drawables.
         if format == TextureFormat::Bgra8Unorm && self.layer_pipeline.is_none() {
             self.layer_pipeline = Some(pipeline(&self.device, ColorFormat::Rgba8Unorm, DepthFormat::NoDepth, 1,
-                BLEND_LAYER_SHADERS, ["ui_vertex", "ui_fragment"], &UI_SLOTS, Blend::Alpha)?);
+                BLEND_LAYER_SHADERS, ["ui_vertex", "ui_fragment"], &UI_SLOTS, Blend::Alpha, ogpu_core::render_pass::Primitive::TriangleList)?);
         }
         for run in out.promoted {
             let size = [run.swept[2], run.swept[3]].map(|v| (v * density).ceil().max(1.0) as u32);

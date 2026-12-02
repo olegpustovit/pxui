@@ -187,6 +187,7 @@ pub struct Painter {
     /// most four times a frame whatever the layers and breaks.
     headers: [usize; 4],
     header_key: ([u32; 2], u32),
+    solid: Option<Pipeline>,
     legacy_clip: bool,
     no_opaque_fast: bool,
     legacy_blur: bool,
@@ -315,7 +316,7 @@ const BLUR_SLOTS: [Slot; 3] = [
 ];
 
 /// A pipeline from hand-written MSL or checked-in SPIR-V; `names` are the vertex and fragment entry points.
-fn pipeline(device: &Device, format: ColorFormat, depth: DepthFormat, samples: i64, sources: (&str, &[u8], &[u8]), names: [&str; 2], slots: &[Slot], blend: Blend) -> Result<Pipeline, Error> {
+fn pipeline(device: &Device, format: ColorFormat, depth: DepthFormat, samples: i64, sources: (&str, &[u8], &[u8]), names: [&str; 2], slots: &[Slot], blend: Blend, primitive: Primitive) -> Result<Pipeline, Error> {
     let name = ogpu_core::impl_::backend()?;
     let artifact = |stage: Stage| shader::create(shader::Descriptor {
         backend: name.clone(),
@@ -333,14 +334,14 @@ fn pipeline(device: &Device, format: ColorFormat, depth: DepthFormat, samples: i
         vertex: artifact(Stage::Vertex)?, vertex_entry: names[0].into(),
         fragment: Some(artifact(Stage::Fragment)?), fragment_entry: Some(names[1].into()),
         color_format: format, depth_format: depth, sample_count: samples,
-    }, Some(blend), Some(Primitive::TriangleList), Some(false))
+    }, Some(blend), Some(primitive), Some(false))
 }
 
 impl Painter {
     /// A painter for passes of `format`/`depth`/`samples`, owning a `mask_size` R8 atlas and a
     /// `color_size` RGBA8 atlas (both zeroed).
     pub fn new(device: &Device, format: ColorFormat, depth: DepthFormat, samples: i64, mask_size: (u32, u32), color_size: (u32, u32)) -> Result<Painter, Error> {
-        let pipeline = pipeline(device, format, depth, samples, BLEND_LAYER_SHADERS, ["ui_vertex", "ui_fragment"], &UI_SLOTS, Blend::Alpha)?;
+        let general = pipeline(device, format, depth, samples, BLEND_LAYER_SHADERS, ["ui_vertex", "ui_fragment"], &UI_SLOTS, Blend::Alpha, Primitive::TriangleList)?;
         // the smooth sampler filters between an image's mip levels (`ui.metal` picks the level); atlases have one level
         let filtered = |filter: SamplerFilter, mip: MipFilter| backend::create_sampler(device, SamplerDescriptor {
             label: Some("pxui_render".into()), min_filter: filter, mag_filter: filter,
@@ -352,11 +353,21 @@ impl Painter {
         let color = atlas(device, "pxui_render.color", TextureFormat::Rgba8Unorm, color_size)?;
         let region_size = 4096 * 64;
         let (ring, ring_ptr) = host_ring(device, region_size)?;
+        let legacy_clip = std::env::var_os("PXUI_LEGACY_CLIP").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let no_opaque_fast = std::env::var_os("PXUI_NO_OPAQUE_FAST").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let solid = if samples == 1 && depth == DepthFormat::NoDepth && !legacy_clip && !no_opaque_fast
+            && backend::capabilities(device).standard_sample_positions
+        {
+            Some(pipeline(device, format, depth, samples, (
+                include_str!("../shaders/solid.metal"),
+                include_bytes!("../shaders/solid.vert.spv"),
+                include_bytes!("../shaders/solid.frag.spv"),
+            ), ["solid_vertex", "solid_fragment"], &UI_SLOTS[..2], Blend::Replace, Primitive::TriangleStrip)?)
+        } else { None };
         Ok(Painter {
-            device: device.clone(), pipeline, sampler, smooth, mask, color,extra_atlases:[None,None], depth: depth != DepthFormat::NoDepth,
+            device: device.clone(), pipeline: general, sampler, smooth, mask, color,extra_atlases:[None,None], depth: depth != DepthFormat::NoDepth,
             ring, ring_ptr, region_size, region: 0, cursor: 0, retired: Vec::new(),
-            legacy_clip: std::env::var_os("PXUI_LEGACY_CLIP").as_deref() == Some(std::ffi::OsStr::new("1")),
-            no_opaque_fast: std::env::var_os("PXUI_NO_OPAQUE_FAST").as_deref() == Some(std::ffi::OsStr::new("1")),
+            solid, legacy_clip, no_opaque_fast,
             legacy_blur: std::env::var_os("PXUI_LEGACY_BLUR").as_deref() == Some(std::ffi::OsStr::new("1")),
             views: vec![View::IDENTITY], views_len: 1, headers: [usize::MAX; 4], header_key: ([0, 0], 0), draw_calls: 0, cull_ranges: Vec::new(), layers: Vec::new(), retained_bytes: 0, blur: None, retired_textures: Vec::new(), layer_surfaces: Default::default(), layer_pipeline: None,
         })
@@ -661,7 +672,7 @@ impl Painter {
                 }
             }
         } else {
-            let pipeline = match pipeline(&self.device, ColorFormat::Rgba8Unorm, DepthFormat::NoDepth, 1, (BLUR_MSL, BLUR_VERT_SPV, BLUR_FRAG_SPV), ["blur_vertex", "blur_fragment"], &BLUR_SLOTS, Blend::Replace) {
+            let pipeline = match pipeline(&self.device, ColorFormat::Rgba8Unorm, DepthFormat::NoDepth, 1, (BLUR_MSL, BLUR_VERT_SPV, BLUR_FRAG_SPV), ["blur_vertex", "blur_fragment"], &BLUR_SLOTS, Blend::Replace, Primitive::TriangleList) {
                 Ok(p) => p,
                 Err(e) => {
                     for texture in &textures { let _ = backend::destroy_texture(texture); }
@@ -901,6 +912,24 @@ impl Painter {
         // Adjacent instances may have different damage masks.
         let capacity = store.cap;
         self.cull_ranges.reserve(capacity.saturating_sub(self.cull_ranges.len()));
+        // ponytail: classify full batches of at least 256 fills. Cache eligibility
+        // alongside dirty ranges if unchanged dense redraws make this scan visible.
+        let solid = self.solid.is_some() && (scale == 1.0 || scale == 2.0)
+            && size_px[0] <= 4096 && size_px[1] <= 4096 && len >= 256
+            && cull.is_none() && damage.is_none() && breaks.is_empty() && splits.is_empty() && excluded.is_empty()
+            && parts.iter().all(|p| p.1.iter().all(|i| solid_rect(i, scale)));
+        if solid {
+            let buffer = store.buffer.clone();
+            let offset = (store.stride * copy) as i64;
+            let start = self.header(size_px, scale, 0)?;
+            backend::set_render_pipeline(&pass, self.solid.as_ref().expect("solid pipeline checked"))?;
+            backend::set_cull(&pass, Cull::CullNone)?;
+            backend::set_stage_buffer(&pass, ShaderStage::Vertex, 1, Some(start as i64), &self.ring)?;
+            backend::set_stage_buffer(&pass, ShaderStage::Vertex, 0, Some(offset), &buffer)?;
+            backend::draw(&pass, Primitive::TriangleStrip, 0, 4, Some(len as i64))?;
+            self.draw_calls += 1;
+            return Ok(());
+        }
         let culled = if let Some((scissor, layers)) = cull.filter(|_| splits.is_empty()) {
             cull::ranges(scissor, layers, &self.views, scale, &mut self.cull_ranges);
             true
@@ -982,8 +1011,24 @@ impl Painter {
     }
 }
 
+/// A solid fill with binary coverage at one center sample per pixel.
+fn solid_rect(i: &Instance, scale: f32) -> bool {
+    if i.kind != kind::RECT || i.view != 0 || i.flags != 0 || i.width != 0 || i.color[3] != 255
+        || i.radii != [0; 4] || i.clip_radius & 0x7fff != 0
+    { return false; }
+    let [x0, y0, x1, y1] = i.rect;
+    x0 < x1 && y0 < y1
+        && x0 >= i.clip[0] as f32 && y0 >= i.clip[1] as f32
+        && x1 <= i.clip[2] as f32 && y1 <= i.clip[3] as f32
+        && i.rect.iter().all(|v| {
+            let pixel = v * scale;
+            pixel.abs() <= 4096.0 && pixel == pixel.trunc()
+        })
+}
+
 impl Drop for Painter {
     fn drop(&mut self) {
+        if let Some(pipeline) = self.solid.take() { let _ = backend::destroy_pipeline(&pipeline); }
         for surface in &mut self.layer_surfaces { drop(surface.take()); }
         if let Some(pipeline) = self.layer_pipeline.take() { let _ = backend::destroy_pipeline(&pipeline); }
         if let Some(blur) = self.blur.take() {
