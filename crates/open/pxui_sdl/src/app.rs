@@ -153,7 +153,10 @@ fn mac_loop(window: &mut Window, callback: &mut Callback) -> Result<(), String> 
             window.events_polled = false;
             next = scheduled?;
             if next == Schedule::Exit { return Ok(()); }
-            if !visible_after_poll && matches!(next, Schedule::NextFrame) {
+            // A hidden Control callback can consume the wake that made the window visible.
+            if !visible_after_poll && window.presentation().is_some() {
+                next = Schedule::NextFrame;
+            } else if !visible_after_poll && matches!(next, Schedule::NextFrame) {
                 next = Schedule::WaitUntil(None);
             }
         }
