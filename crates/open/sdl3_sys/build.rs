@@ -232,10 +232,11 @@ fn main() {
         println!("cargo:rerun-if-changed=src/chrome.m");
         println!("cargo:rerun-if-changed=src/chrome.h");
         println!("cargo:rerun-if-changed=src/pacing_mac.m");
+        println!("cargo:rerun-if-changed=src/pointing.m");
         println!("cargo:rerun-if-changed=src/ax.m");
         println!("cargo:rerun-if-changed=src/ax.h");
         let mut chrome = cc::Build::new();
-        chrome.files(["src/chrome.m", "src/ax.m", "src/pacing_mac.m"]).flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
+        chrome.files(["src/chrome.m", "src/ax.m", "src/pacing_mac.m", "src/pointing.m"]).flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
         if env::var_os("CARGO_FEATURE_TEST_UTIL").is_some() {
             chrome.define("PXUI_SDL3_TEST_UTIL", None);
             println!("cargo:rustc-link-lib=framework=Metal");

@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 pub mod pacing;
+#[cfg(target_os = "macos")]
+pub mod pointing;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod preferences;
 #[cfg(target_os = "macos")]

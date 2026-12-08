@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 pub use sdl3_sys::pacing;
+#[cfg(target_os = "macos")]
+pub use sdl3_sys::pointing;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use sdl3_sys::preferences;
 #[cfg(target_os = "macos")]

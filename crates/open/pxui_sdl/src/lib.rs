@@ -30,6 +30,8 @@ use std::time::Instant;
 #[cfg(target_os = "macos")]
 pub use sdl3::chrome::{Chrome, Snapshot as ChromeSnapshot};
 #[cfg(target_os = "macos")]
+pub use sdl3::pointing;
+#[cfg(target_os = "macos")]
 pub use sdl3::ax;
 #[cfg(all(target_os = "macos", feature = "test-util"))]
 pub use sdl3::pacing::test_order_front;
