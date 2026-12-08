@@ -805,6 +805,30 @@ fn widgets_focus_idle_and_click() {
     ui.destroy();
 }
 
+fn image_identity_change_damages_unchanged_geometry() {
+    let mut ui = new_ui(None);
+    let stable = Image { handle: Rc::new(()), width: 40, height: 20 };
+    let old = Image { handle: Rc::new(()), width: 40, height: 20 };
+    let new = Image { handle: Rc::new(()), width: 40, height: 20 };
+    let draw = |ui: &mut Ui, current: &Image| {
+        let panel = ui.node_ref("panel", &Node::DEFAULT.w(Size::Px(160.0)).h(Size::Px(40.0)));
+        let (current, stable) = (current.clone(), stable.clone());
+        ui.canvas(&panel, move |paint, rect| {
+            paint.image(rect.x, rect.y, 40.0, 20.0, &current);
+            paint.image(rect.x + 100.0, rect.y, 40.0, 20.0, &stable);
+        });
+    };
+    ui.frame(&at(0.0, vec![]), &mut |ui| draw(ui, &old));
+    ui.frame(&at(0.1, vec![]), &mut |ui| draw(ui, &old));
+    assert!(ui.output().damage.bounds().is_none());
+    ui.frame(&at(0.2, vec![]), &mut |ui| draw(ui, &new));
+    let damage = ui.output().damage.bounds().expect("a replaced texture must repaint");
+    assert!(damage.w >= 40.0 && damage.w < 100.0, "{damage:?}");
+    ui.frame(&at(0.3, vec![]), &mut |ui| draw(ui, &new));
+    assert!(ui.output().damage.bounds().is_none());
+    ui.destroy();
+}
+
 fn widgets_image() {
     let mut s = S::new();
     s.image = Some(Image { handle: Rc::new(()), width: 64, height: 32 });
@@ -928,6 +952,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("widgets_toast_expires", widgets_toast_expires),
     ("widgets_focus_idle_and_click", widgets_focus_idle_and_click),
     ("widgets_image", widgets_image),
+    ("image_identity_change_damages_unchanged_geometry", image_identity_change_damages_unchanged_geometry),
     ("widgets_tab_order", widgets_tab_order),
     ("widgets_zero_alloc", widgets_zero_alloc),
 ];

@@ -10540,6 +10540,38 @@ impl Ui {
         }
         // a texture break with no instance after it is dropped by the painter's rule anyway
         let changed = breaks != d.breaks || images.len() != d.images.len() || images.iter().zip(&d.images).any(|(a, b)| !Rc::ptr_eq(&a.handle, &b.handle));
+        if changed && !self.full_damage && !self.damage.is_full() {
+            // An image can change without altering its instance bytes, for example when a
+            // browser supplies a new texture at the same size. Damage only the affected draws.
+            let mut old = d.breaks.iter().peekable();
+            let mut new = breaks.iter().peekable();
+            let (mut old_tex, mut new_tex) = (None, None);
+            let mut start = 0;
+            while start < d.instances.len() {
+                if old.peek().is_some_and(|b| b.at_instance as usize == start) {
+                    old_tex = d.images.get(old.next().unwrap().image as usize);
+                }
+                if new.peek().is_some_and(|b| b.at_instance as usize == start) {
+                    new_tex = images.get(new.next().unwrap().image as usize);
+                }
+                let end = [old.peek(), new.peek()].into_iter().flatten()
+                    .map(|b| b.at_instance as usize)
+                    .min().unwrap_or(d.instances.len()).min(d.instances.len());
+                let same = match (old_tex, new_tex) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Rc::ptr_eq(&a.handle, &b.handle),
+                    _ => false,
+                };
+                if !same {
+                    for instance in &d.instances[start..end] {
+                        if instance.kind == crate::draw::kind::IMAGE {
+                            self.damage_instance(instance);
+                        }
+                    }
+                }
+                start = end;
+            }
+        }
         std::mem::swap(&mut breaks, &mut d.breaks);
         std::mem::swap(&mut images, &mut d.images);
         // the next rebuild fills these: room for this frame's count now, not on the second frame
