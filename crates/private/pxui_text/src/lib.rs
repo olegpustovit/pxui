@@ -1012,9 +1012,11 @@ impl Text {
             return None;
         };
         let name = ids.first().and_then(|id| self.g.fs.db().face(*id)).and_then(|f| f.families.first()).map(|f| f.0.clone()).unwrap_or_default();
+        // Compare contents only for other copies of the bundled face.
+        let is_kit = || std::ptr::eq(bytes, PRAGMASEVKA) || bytes == PRAGMASEVKA;
         if self.names.is_empty() {
-            self.kit_ascii_cells = bytes == PRAGMASEVKA;
-        } else if self.names[0] == name && bytes != PRAGMASEVKA {
+            self.kit_ascii_cells = is_kit();
+        } else if self.names[0] == name && !is_kit() {
             self.kit_ascii_cells = false;
         }
         self.names.push(name);
@@ -1872,7 +1874,10 @@ mod layout_cache_tests {
     fn static_font_sources_share_the_input_and_survive_a_fork() {
         static ARABIC: &[u8] = include_bytes!("../../../../assets/fonts/NotoSansArabic.ttf");
         let mut text = Text::new(&[PRAGMASEVKA]);
+        assert!(text.kit_ascii_cells());
+        assert!(Text::new(&[&PRAGMASEVKA.to_vec()]).kit_ascii_cells());
         assert_eq!(text.add_static_font(ARABIC), Some(1));
+        assert!(text.kit_ascii_cells());
         assert_eq!(text.add_static_font(b"bad font"), None);
         let worker = text.preparer();
         drop(text);
