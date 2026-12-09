@@ -2477,6 +2477,7 @@ fn custom_text_field_font_sizes_keep_glyphs_caret_hit_selection_and_ime_without_
     use std::cell::Cell;
     thread_local! {
         static SIZE: Cell<i64> = const { Cell::new(20) };
+        static FAMILY: Cell<u16> = const { Cell::new(0) };
         static ROW: Cell<i64> = const { Cell::new(0) };
     }
     fn body(ui: &mut Ui, c: &crate::bodies::TextFieldConfig) { use crate::bodies::BodyConfig;
@@ -2485,8 +2486,8 @@ fn custom_text_field_font_sizes_keep_glyphs_caret_hit_selection_and_ime_without_
         row.h = Size::Px(59.0);
         ui.set_node_layout(&c.row, &row);
         ui.style(&c.row, &crate::theme::States::of(Look::NONE), State::default());
-        let editor = ui.part(Part::EDITOR, Node::DEFAULT.at(18.0, 0.0).w_px(280.0).h_px(59.0).inset(Edges::ZERO.l(2.0))
-            .look(Look::NONE.text(ui.theme().tokens.foreground).font(Font::BODY.size(SIZE.get() as f32))));
+        let editor = ui.part(Part::EDITOR, Node::DEFAULT.flags(crate::Flags::KEEP_TAB).at(18.0, 0.0).w_px(280.0).h_px(59.0).inset(Edges::ZERO.l(2.0))
+            .look(Look::NONE.text(ui.theme().tokens.foreground).font(Font { family: FAMILY.get(), tracking: 0.02, ..Font::BODY.size(SIZE.get() as f32) })));
         if c.state.focused == 0 { ui.text(&editor, c.text_of(&c.value)); }
     }
     mem_sys::set_peer(crate::library_counter);
@@ -2494,28 +2495,40 @@ fn custom_text_field_font_sizes_keep_glyphs_caret_hit_selection_and_ime_without_
         for scale in [1.0,2.0] {
             SIZE.set(size);
             let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+            let font = ui.text_service().add_static_font(include_bytes!("../../../../assets/fonts/Inter-Regular.ttf")).unwrap() as u16;
+            FAMILY.set(font);
+            let style = crate::Label::BODY.font(font).tracking(0.02);
             ui.set_a11y(true);
             ui.register_text_field_body("font-sized-editor",body).unwrap();
             let source = "text_field.body = font-sized-editor";
             ui.set_theme(&crate::ThemeHandle::parse(&source).unwrap()).unwrap();
             let value = "café track 10";
-            let mut build = |ui: &mut Ui| assert!(ui.text_field("Styled",value,&crate::TextField::DEFAULT).changed.is_none());
+            let mut build = |ui: &mut Ui| {
+                assert!(ui.text_field("Styled",value,&crate::TextField::DEFAULT).changed.is_none());
+                ui.button("other", "Other tab stop", &crate::Button::DEFAULT);
+            };
             let frame = input().scale(scale);
             for tick in 0..3 { ui.frame(&frame.time(tick as f64/60.0),&mut build).unwrap(); }
             let glyphs = ui.layers().flat_map(|layer|layer.instances.iter()).filter(|quad|quad.kind==crate::draw::kind::MASK).map(|quad|(quad.rect,quad.aux)).collect::<Vec<_>>();
             assert!(!glyphs.is_empty());
             let points = if size==0 {ui.font_size()} else {Font::BODY.size(size as f32).points(ui.font_size())};
-            let full_width = ui.text_service().width(value,crate::Label::BODY.size(points as f32),None).unwrap();
+            let full_width = ui.text_service().width(value,style.size(points),None).unwrap();
             let focus = Event::key(Event::KEY_PRESSED, crate::KeyCode::Tab.wire());
             ui.frame(&{
                 let mut frame = frame.time(0.1);
                 frame.events = core::slice::from_ref(&focus);
                 frame
             },&mut build).unwrap();
+            ui.frame(&{
+                let mut frame = frame.time(0.15);
+                frame.events = core::slice::from_ref(&focus);
+                frame
+            },&mut build).unwrap();
+            assert!(ui.key_pressed(crate::KeyCode::Tab, crate::Mods::NONE));
             assert_eq!(ui.ime().unwrap().caret,(2.0+full_width).round(),"focused text uses the body's editor font size {size}");
             assert!(ui.layers().flat_map(|layer|layer.instances.iter()).filter(|quad|quad.kind==crate::draw::kind::MASK).map(|quad|(quad.rect,quad.aux)).eq(glyphs.iter().copied()),"focus preserves the exact glyph positions and atlas samples");
             let editor = ui.part_rect(&ui.box_of_key(crate::Key::Resolved(ROW.get())).unwrap(),Part::EDITOR).unwrap();
-            let prefix = ui.text_service().width("café ",crate::Label::BODY.size(points as f32),None).unwrap();
+            let prefix = ui.text_service().width("café ",style.size(points),None).unwrap();
             let x = editor.x+2.0+prefix;
             let y = editor.y+editor.h/2.0;
             if size==20 { SIZE.set(24); }
@@ -2530,7 +2543,7 @@ fn custom_text_field_font_sizes_keep_glyphs_caret_hit_selection_and_ime_without_
             let selected = ui.a11y_nodes().iter().find(|node|node.role==Role::TextField as u32).unwrap();
             assert_eq!(selected.selection,[5,5],"pointer hit testing uses the displayed UTF-8 text at size {size}");
             if size==20 {
-                let width = ui.text_service().width("café ",crate::Label::BODY.size(24 as f32),None).unwrap();
+                let width = ui.text_service().width("café ",style.size(24.0),None).unwrap();
                 assert_eq!(ui.ime().unwrap().caret,(2.0+width).round(),"a body size change paints the new font immediately, after hit testing the previous frame");
             }
             let key = |kind,code: crate::KeyCode| Event::key(kind, code.wire());

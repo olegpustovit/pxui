@@ -2789,9 +2789,12 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
     }
     let config = TextFieldConfig { state: State { hovered, focused, ..State::default() }, row };
     in_body!(this, row.box_key, row, text_field, default_text_field(&config, text, changed.as_deref().unwrap_or(value)));
+    let control = this.part_built(row.box_key, Part::EDITOR).unwrap_or(row);
+    if this.node_at(control.index).flags.any(Flags::KEEP_TAB) {
+        this.node_new(&row).flags |= Flags::KEEP_TAB;
+    }
     if let Some(edit) = edit {
         if focused {
-            let control = this.part_built(row.box_key, Part::EDITOR).unwrap_or(row);
             let field = *this.theme().field.pick(State { focused, ..State::default() });
             let look = this.node_at(control.index).look;
             let font = look.font;

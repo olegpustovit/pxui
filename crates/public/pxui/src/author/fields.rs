@@ -44,8 +44,9 @@ impl Ui {
     /// A single-line text field keyed by `key`: what happened to its row, and the new text when the user changed it.
     ///
     /// `value` is what the field shows; edit it from `changed`. `field` carries the native keyboard traits, the accessible name (the field is
-    /// unnamed without one) and the body variant a registered text field body reads. The text is borrowed from the library, valid until the
-    /// next call on `ui`.
+    /// unnamed without one) and the body variant a registered text field body reads. A custom editor part supplies the font for its
+    /// focused text, selection, caret and pointer hit testing. An editor part with the KEEP_TAB flag leaves Tab to the app
+    /// while the field is focused. The text is borrowed from the library, valid until the next call on `ui`.
     /// Allocates: nothing once warm; typing allocates the new text.
     /// Identity: `key` is unique among its siblings, resolved under the parent's seed (see `Key`); never the field's text or name.
     /// Panics: when the library refuses the call (outside a frame, text too long). A key or identity label over 256 bytes panics (a programmer error).
