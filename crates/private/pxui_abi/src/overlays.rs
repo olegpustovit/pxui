@@ -3,8 +3,8 @@ use crate::{PXUI_ERR_ARGUMENT, PxuiBox, Str};
 use core::{cell::Cell, ffi::c_void};
 use pxui_core::ui_text::{Menu, MenuItem, Chosen, Pick, PickerOpts, PickRows};
 use pxui_types::{ffi::PxuiKeyedDesc, ui::Toast};
-use pxui_types::ui::Key as NodeKey;
-use pxui_types::ffi::{PxuiMenuOptions, PxuiMenuRow, Slice, Strided};
+use pxui_types::ui::{Key as NodeKey, MenuContext, MenuPlacement};
+use pxui_types::ffi::{PxuiMenuContext, PxuiMenuOptions, PxuiMenuRow, Slice, Strided};
 
 const MAX_ROWS: usize = 4096;
 
@@ -61,8 +61,25 @@ export!(trusted pub unsafe fn pxui_ui_context_menu(
     ui: *mut PxuiUi, x: f32, y: f32, label: Str, rows: Strided<PxuiMenuRow>, has_width: u8, width: f32, options: *const PxuiMenuOptions,
     out_tag: *mut u32, out_index: *mut i64,
 ) -> i32 {
+    unsafe { context_menu(ui, (x, y), label, rows, has_width, width, options, None, out_tag, out_index) }
+});
+
+export!(trusted pub unsafe fn pxui_ui_context_menu_with_context(
+    ui: *mut PxuiUi, x: f32, y: f32, label: Str, rows: Strided<PxuiMenuRow>, has_width: u8, width: f32, options: *const PxuiMenuOptions,
+    context: *const PxuiMenuContext, out_tag: *mut u32, out_index: *mut i64,
+) -> i32 {
+    if unsafe { get(ui) }.is_none() { return PXUI_ERR_ARGUMENT; }
+    let Some(context) = (unsafe { decode_context(context) }) else { return unsafe { fail(ui, "invalid menu context") }; };
+    unsafe { context_menu(ui, (x, y), label, rows, has_width, width, options, Some(context), out_tag, out_index) }
+});
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn context_menu(
+    ui: *mut PxuiUi, at: (f32, f32), label: Str, rows: Strided<PxuiMenuRow>, has_width: u8, width: f32, options: *const PxuiMenuOptions,
+    context: Option<MenuContext>, out_tag: *mut u32, out_index: *mut i64,
+) -> i32 {
     let Some(state) = (unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
-    if out_tag.is_null() || out_index.is_null() || !finite(&[x, y]) || has_width > 1 || (has_width != 0 && (!width.is_finite() || width < 0.0))
+    if out_tag.is_null() || out_index.is_null() || !finite(&[at.0, at.1]) || has_width > 1 || (has_width != 0 && (!width.is_finite() || width < 0.0))
         || rows.len > MAX_ROWS || !rows.is_valid() {
         return unsafe { fail(ui, "invalid context menu arguments") };
     }
@@ -71,6 +88,7 @@ export!(trusted pub unsafe fn pxui_ui_context_menu(
     let (mut menu, mut subs) = { let shared = state.shared(); (shared.menu.pop().unwrap_or_default(), shared.menu_sub.pop().unwrap_or_default()) };
     let mut valid = unsafe { decode_rows(&rows, &mut menu, &mut subs) };
     let mut menu_options = Menu::DEFAULT;
+    menu_options.context = context;
     if has_width != 0 { menu_options = menu_options.w_px(width); }
     if valid && !options.is_null() {
         // the whole record (its size, or more): an earlier size is refused
@@ -78,7 +96,7 @@ export!(trusted pub unsafe fn pxui_ui_context_menu(
     }
     let variant = if options.is_null() || !valid { 0 } else { unsafe { (*options).variant } };
     let mut result = Chosen::default();
-    let status = if valid { with_variant!(ui, pxui_types::theme::BodyKind::menu_row, variant, unsafe { crate::trusted::menu(ui, NodeKey::Label(label), (x, y), &menu, &menu_options, &mut result) }) } else { 0 };
+    let status = if valid { with_variant!(ui, pxui_types::theme::BodyKind::menu_row, variant, unsafe { crate::trusted::menu(ui, NodeKey::Label(label), at, &menu, &menu_options, &mut result) }) } else { 0 };
     menu.clear();
     subs.clear();
     { let shared = state.shared(); shared.menu.push(menu); shared.menu_sub.push(subs); }
@@ -87,7 +105,23 @@ export!(trusted pub unsafe fn pxui_ui_context_menu(
     let (tag, index) = match (result.dismissed, result.chosen) { (true, _) => (2, -1), (_, Some(index)) => (1, index as i64), _ => (0, -1) };
     unsafe { *out_tag = tag; *out_index = index; }
     0
-});
+}
+
+unsafe fn decode_context(raw: *const PxuiMenuContext) -> Option<MenuContext> {
+    if raw.is_null() || (unsafe { raw.cast::<u32>().read() } as usize) < core::mem::size_of::<PxuiMenuContext>() { return None; }
+    let raw = unsafe { &*raw };
+    if raw.flags & !0xf != 0 || raw.reserved != [0; 2] || raw.reserved2 != 0 { return None; }
+    let placement = match raw.placement { 0 => MenuPlacement::Below, 1 => MenuPlacement::Above, 2 => MenuPlacement::AboveEnd, _ => return None };
+    let context = MenuContext {
+        bounds: (raw.flags & 1 != 0).then_some(raw.bounds),
+        opened_at: (raw.flags & 2 != 0).then_some(raw.opened_at),
+        closed_at: (raw.flags & 4 != 0).then_some(raw.closed_at),
+        by_key: raw.flags & 8 != 0,
+        placement, clearance: raw.clearance, margin: raw.margin, group_gap: raw.group_gap,
+        shift: raw.shift, input_from: raw.input_from as usize, enter: raw.enter, leave: raw.leave,
+    };
+    context.is_valid().then_some(context)
+}
 
 /// `row` as a menu item, borrowing the caller's strings: `None` for a short record, a flag past 1, a mark past 2, a non-zero reserved byte
 /// or a string that is not UTF-8.

@@ -971,6 +971,42 @@ pub struct PxuiMenuOptions {
     pub reserved3: u32,
 }
 
+/// Contextual placement, input and motion for `pxui_ui_context_menu_with_context`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PxuiMenuContext {
+    /// `size_of::<PxuiMenuContext>()` or more.
+    pub size: u32,
+    /// Flags: bit 0 bounds, bit 1 opened_at, bit 2 closed_at, bit 3 initial keyboard selection.
+    pub flags: u8,
+    /// 0 below, 1 above, 2 above with the right edge aligned.
+    pub placement: u8,
+    /// Zero.
+    pub reserved: [u8; 2],
+    /// Window-point placement bounds, when supplied.
+    pub bounds: crate::geom::Rect,
+    /// Clearance in points used to flip sides.
+    pub clearance: f32,
+    /// Minimum margin in points.
+    pub margin: f32,
+    /// Separator height in points.
+    pub group_gap: f32,
+    /// Opening displacement in points.
+    pub shift: f32,
+    /// The frame event index at which the menu begins listening.
+    pub input_from: u32,
+    /// Zero.
+    pub reserved2: u32,
+    /// Arrival start time in seconds, when supplied.
+    pub opened_at: f64,
+    /// A visual-only exit's starting time in seconds, when supplied.
+    pub closed_at: f64,
+    /// Normal arrival duration in seconds.
+    pub enter: f64,
+    /// Exit and reduced-motion fade duration in seconds.
+    pub leave: f64,
+}
+
 /// What `pxui_ui_diagnostics` reads and writes about one `Ui` (extension set: no stability promise; `PXUI_FEATURE_EXTENSION_SET`). In:
 /// `size`, `timing` (0 leaves the phase timing as it is, 1 turns it on, 2 off; the clock reads cost a little) and `rebuilt_prefix` (empty:
 /// every view). Out: `calls` (calls into the library on this `Ui`, its borrowed handles, renderers and paint handles, since it was created;
@@ -3429,6 +3465,7 @@ pub(crate) mod layout {
         check("PxuiAreaCallbacks", size_of::<PxuiAreaCallbacks>(), align_of::<PxuiAreaCallbacks>(), &[("size", core::mem::offset_of!(PxuiAreaCallbacks, size)), ("reserved", core::mem::offset_of!(PxuiAreaCallbacks, reserved)), ("user", core::mem::offset_of!(PxuiAreaCallbacks, user)), ("on_context", core::mem::offset_of!(PxuiAreaCallbacks, on_context)), ("on_scrub", core::mem::offset_of!(PxuiAreaCallbacks, on_scrub)), ("on_scrub_edit", core::mem::offset_of!(PxuiAreaCallbacks, on_scrub_edit)), ("on_click", core::mem::offset_of!(PxuiAreaCallbacks, on_click)), ("on_caret", core::mem::offset_of!(PxuiAreaCallbacks, on_caret)), ("on_caret_move", core::mem::offset_of!(PxuiAreaCallbacks, on_caret_move)), ("on_select", core::mem::offset_of!(PxuiAreaCallbacks, on_select)), ("on_drop", core::mem::offset_of!(PxuiAreaCallbacks, on_drop)), ("colorize", core::mem::offset_of!(PxuiAreaCallbacks, colorize)), ("brackets", core::mem::offset_of!(PxuiAreaCallbacks, brackets)), ("indent", core::mem::offset_of!(PxuiAreaCallbacks, indent)), ("complete", core::mem::offset_of!(PxuiAreaCallbacks, complete)), ("describe", core::mem::offset_of!(PxuiAreaCallbacks, describe)), ("number_at", core::mem::offset_of!(PxuiAreaCallbacks, number_at)), ("context_at", core::mem::offset_of!(PxuiAreaCallbacks, context_at)), ("rewrite", core::mem::offset_of!(PxuiAreaCallbacks, rewrite))]);
         check("PxuiMenuRow", size_of::<PxuiMenuRow>(), align_of::<PxuiMenuRow>(), &[("size", core::mem::offset_of!(PxuiMenuRow, size)), ("enabled", core::mem::offset_of!(PxuiMenuRow, enabled)), ("danger", core::mem::offset_of!(PxuiMenuRow, danger)), ("checked", core::mem::offset_of!(PxuiMenuRow, checked)), ("selected", core::mem::offset_of!(PxuiMenuRow, selected)), ("has_swatch", core::mem::offset_of!(PxuiMenuRow, has_swatch)), ("has_id", core::mem::offset_of!(PxuiMenuRow, has_id)), ("reserved", core::mem::offset_of!(PxuiMenuRow, reserved)), ("swatch", core::mem::offset_of!(PxuiMenuRow, swatch)), ("id", core::mem::offset_of!(PxuiMenuRow, id)), ("text", core::mem::offset_of!(PxuiMenuRow, text)), ("shortcut", core::mem::offset_of!(PxuiMenuRow, shortcut)), ("submenu", core::mem::offset_of!(PxuiMenuRow, submenu))]);
         check("PxuiMenuOptions", size_of::<PxuiMenuOptions>(), align_of::<PxuiMenuOptions>(), &[("size", core::mem::offset_of!(PxuiMenuOptions, size)), ("variant", core::mem::offset_of!(PxuiMenuOptions, variant)), ("reserved", core::mem::offset_of!(PxuiMenuOptions, reserved)), ("row_h", core::mem::offset_of!(PxuiMenuOptions, row_h)), ("max_rows", core::mem::offset_of!(PxuiMenuOptions, max_rows)), ("padding", core::mem::offset_of!(PxuiMenuOptions, padding)), ("has_name", core::mem::offset_of!(PxuiMenuOptions, has_name)), ("focus_on_click", core::mem::offset_of!(PxuiMenuOptions, focus_on_click)), ("reserved2", core::mem::offset_of!(PxuiMenuOptions, reserved2)), ("name", core::mem::offset_of!(PxuiMenuOptions, name)), ("max_h", core::mem::offset_of!(PxuiMenuOptions, max_h)), ("reserved3", core::mem::offset_of!(PxuiMenuOptions, reserved3))]);
+        check("PxuiMenuContext", size_of::<PxuiMenuContext>(), align_of::<PxuiMenuContext>(), &[("size", core::mem::offset_of!(PxuiMenuContext, size)), ("flags", core::mem::offset_of!(PxuiMenuContext, flags)), ("placement", core::mem::offset_of!(PxuiMenuContext, placement)), ("reserved", core::mem::offset_of!(PxuiMenuContext, reserved)), ("bounds", core::mem::offset_of!(PxuiMenuContext, bounds)), ("clearance", core::mem::offset_of!(PxuiMenuContext, clearance)), ("margin", core::mem::offset_of!(PxuiMenuContext, margin)), ("group_gap", core::mem::offset_of!(PxuiMenuContext, group_gap)), ("shift", core::mem::offset_of!(PxuiMenuContext, shift)), ("input_from", core::mem::offset_of!(PxuiMenuContext, input_from)), ("reserved2", core::mem::offset_of!(PxuiMenuContext, reserved2)), ("opened_at", core::mem::offset_of!(PxuiMenuContext, opened_at)), ("closed_at", core::mem::offset_of!(PxuiMenuContext, closed_at)), ("enter", core::mem::offset_of!(PxuiMenuContext, enter)), ("leave", core::mem::offset_of!(PxuiMenuContext, leave))]);
         check("PxuiDiagnostics", size_of::<PxuiDiagnostics>(), align_of::<PxuiDiagnostics>(), &[("size", core::mem::offset_of!(PxuiDiagnostics, size)), ("timing", core::mem::offset_of!(PxuiDiagnostics, timing)), ("has_text_layouts", core::mem::offset_of!(PxuiDiagnostics, has_text_layouts)), ("has_cpu", core::mem::offset_of!(PxuiDiagnostics, has_cpu)), ("reserved", core::mem::offset_of!(PxuiDiagnostics, reserved)), ("rebuilt_prefix", core::mem::offset_of!(PxuiDiagnostics, rebuilt_prefix)), ("calls", core::mem::offset_of!(PxuiDiagnostics, calls)), ("text_layouts", core::mem::offset_of!(PxuiDiagnostics, text_layouts)), ("rebuilt", core::mem::offset_of!(PxuiDiagnostics, rebuilt)), ("phase_nanos", core::mem::offset_of!(PxuiDiagnostics, phase_nanos)), ("phase_cpu_nanos", core::mem::offset_of!(PxuiDiagnostics, phase_cpu_nanos))]);
         check("Slice", size_of::<Slice<u32>>(), align_of::<Slice<u32>>(), &[("ptr", core::mem::offset_of!(Slice<u32>, ptr)), ("len", core::mem::offset_of!(Slice<u32>, len))]);
         check("Strided", size_of::<Strided<u32>>(), align_of::<Strided<u32>>(), &[("ptr", core::mem::offset_of!(Strided<u32>, ptr)), ("len", core::mem::offset_of!(Strided<u32>, len)), ("stride", core::mem::offset_of!(Strided<u32>, stride))]);

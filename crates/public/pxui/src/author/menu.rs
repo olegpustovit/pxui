@@ -33,11 +33,14 @@ impl Ui {
     /// `menu_row` body; a `MenuItem::selected` row reads as the current choice. The sheet is built by the registered `popup` body, which
     /// may give it a role of its own (else it is a Menu); it is named `Menu::name` (none without), has `Menu::padding` above its first row
     /// and below its last, and past `Menu::max_rows` or `Menu::max_h` (the smaller) it scrolls itself.
+    /// With `Menu::context`, a single-level menu follows the declared placement and supports ordered keyboard navigation and a
+    /// passive exit. Skip the event that invoked it with `MenuContext::input_from`. Keep the same key during its exit to retain its highlight.
     /// Allocates: when retained row/text buffers grow; never on a warm frame, including an open submenu.
     /// Identity: `key` is unique among its siblings, resolved under the parent's seed (see `Key`); it is never the accessible name (`Menu::name`).
     /// A row is keyed under the menu by its `MenuItem::id`, else by its position, never by its text: rows of one text are distinct.
     /// Panics: when the library refuses the arguments (outside a frame, a non-finite position or width, a negative or non-finite padding or
-    /// `max_h`), or when `items` holds more than 4096 rows, more than 64 submenus of 4096 rows, nested submenus, or more than 16 MiB of
+    /// `max_h`, invalid context options), or when `items` holds more than 4096 rows, more than 64 submenus of 4096 rows, nested submenus,
+    /// a submenu with `Menu::context`, or more than 16 MiB of
     /// text and shortcuts after clipping (refused before any row is copied). A key or identity label over 256 bytes panics (a programmer error). Display text past 64 KiB is clipped at a character boundary, never refused.
     ///
     /// ```
@@ -73,7 +76,7 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use crate::bodies::MenuRowConfig;
-    use crate::ui::{Menu, MenuItem, Chosen, Role};
+    use crate::ui::{Menu, MenuContext, MenuItem, Chosen, Role};
     use crate::{testing, FrameIn, Ui};
     use pxui_types::{Event};
     use std::cell::{Cell, RefCell};
@@ -479,5 +482,104 @@ mod tests {
         let sheet = ui.a11y_nodes().iter().find(|n| n.is_role(Role::Menu)).map(|n| n.rect).expect("sheet");
         let crate::ViewSize { width: w, height: h } = ui.view_size();
         assert!(sheet.x >= 0.0 && sheet.y >= 0.0 && sheet.x + sheet.w <= w && sheet.y + sheet.h <= h, "{sheet:?} inside {w} x {h}");
+    }
+
+    #[test]
+    fn contextual_menu_placement_and_ordered_navigation_share_the_grouped_rows() {
+        use crate::{A11yStates, KeyCode, Point, Rect};
+        let rows = [MenuItem::new("First").id(10), MenuItem::new("Unavailable").disabled(true),
+            MenuItem::new(""), MenuItem::new("Last").id(11).danger()];
+        let menu = Menu::DEFAULT.w_px(160.0).row_h(28.0).padding(5.0).name("Actions").context(MenuContext {
+            bounds: Some(Rect::new(12.0, 18.0, 280.0, 180.0)), group_gap: 8.0, by_key: true, ..MenuContext::DEFAULT
+        });
+        let choice = Cell::new(Chosen::default());
+        let mut build = |ui: &mut Ui| {
+            let r = ui.menu("context", Point::new(286.0, 196.0), &rows, &menu);
+            if r != Chosen::default() { choice.set(r); }
+        };
+        let mut ui = crate::doc::frames(2, &mut build);
+        let sheet = testing::find(&ui, Role::Menu, "Actions").unwrap();
+        assert_eq!(sheet, Rect::new(126.0, 90.0, 160.0, 104.0));
+        let first = testing::find(&ui, Role::MenuItem, "First").unwrap();
+        let last = testing::find(&ui, Role::MenuItem, "Last").unwrap();
+        assert_eq!((first.y, last.y, last.h), (96.0, 160.0, 28.0));
+        let selected = |ui: &Ui, label| ui.a11y_nodes().iter().any(|row| row.is_role(Role::MenuItem)
+            && row.states & A11yStates::SELECTED.bits() != 0 && ui.a11y_name_of(row) == label);
+        assert!(selected(&ui, "First"));
+        testing::key(&mut ui, KeyCode::ArrowDown, &mut build);
+        assert!(selected(&ui, "Last"));
+        testing::key(&mut ui, KeyCode::ArrowDown, &mut build);
+        assert!(selected(&ui, "First"));
+        let ordered = [KeyCode::Home, KeyCode::End, KeyCode::Enter].map(|key| Event::key(Event::KEY_PRESSED, key.wire()));
+        testing::frame(&mut ui, &ordered, &mut build);
+        assert_eq!(choice.get().chosen_id, Some(11));
+        assert!(testing::find(&ui, Role::Menu, "Actions").is_none());
+    }
+
+    #[test]
+    fn contextual_menu_owns_the_dismissal_press_and_accepts_an_accessible_press() {
+        use crate::{A11yAction, Button, Point};
+        let rows = [MenuItem::new("First"), MenuItem::new("Last")];
+        let (open, result, clicks) = (Cell::new(true), Cell::new(Chosen::default()), Cell::new(0));
+        let mut build = |ui: &mut Ui| {
+            if open.get() {
+                let choice = ui.menu("context", Point::new(100.0, 80.0), &rows, &Menu::DEFAULT.context(MenuContext::DEFAULT));
+                if choice.dismissed || choice.chosen.is_some() { result.set(choice); open.set(false); }
+            }
+            if ui.button("under", "Under", &Button::sized(80.0, 40.0)).clicked { clicks.set(clicks.get() + 1); }
+        };
+        let mut ui = crate::doc::frames(2, &mut build);
+        let (x, y) = centre(&ui, "First");
+        let (_, other_y) = centre(&ui, "Last");
+        testing::frame(&mut ui, &[Event::pointer(Event::POINTER_PRESSED, 0, x, y)], &mut build);
+        testing::frame(&mut ui, &[Event::pointer(Event::POINTER_MOVED, 0, x, other_y),
+            Event::pointer(Event::POINTER_RELEASED, 0, x, other_y)], &mut build);
+        assert!(result.get().dismissed && result.get().chosen.is_none());
+
+        open.set(true);
+        testing::frame(&mut ui, &[], &mut build);
+        testing::frame(&mut ui, &[Event::pointer(Event::SCROLLED, 0, 0.0, 0.0)], &mut build);
+        assert!(open.get());
+        testing::click(&mut ui, 30.0, 15.0, &mut build);
+        assert!(result.get().dismissed && clicks.get() == 0);
+        testing::click(&mut ui, 30.0, 15.0, &mut build);
+        assert_eq!(clicks.get(), 1);
+
+        open.set(true);
+        testing::frame(&mut ui, &[], &mut build);
+        let row = ui.a11y_nodes().iter().find(|row| row.is_role(Role::MenuItem) && ui.a11y_name_of(row) == "Last").unwrap();
+        ui.inject_a11y(&[A11yAction { id: row.id, action_code: 1, ..Default::default() }]);
+        testing::frame(&mut ui, &[], &mut build);
+        assert_eq!(result.get().chosen, Some(1));
+    }
+
+    #[test]
+    fn contextual_menu_reduced_motion_exit_keeps_only_the_paint() {
+        use crate::{Button, Point};
+        let (closing, clicks) = (Cell::new(None), Cell::new(0));
+        let mut build = |ui: &mut Ui| {
+            let menu = Menu::DEFAULT.name("Actions").context(MenuContext {
+                opened_at: Some(0.0), closed_at: closing.get(), enter: 0.2, leave: 0.12, shift: 4.0, ..MenuContext::DEFAULT
+            });
+            ui.menu("context", Point::new(10.0, 10.0), &[MenuItem::new("First")], &menu);
+            if ui.button("under", "Under", &Button::sized(100.0, 70.0)).clicked { clicks.set(clicks.get() + 1); }
+        };
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        let frame = FrameIn::new(320.0, 240.0).reduced_motion(true);
+        ui.frame(&frame.time(0.06), &mut build).unwrap();
+        assert_eq!(testing::find(&ui, Role::Menu, "Actions").unwrap().y, 10.0);
+        assert!(ui.repaint_at().is_some_and(|t| t <= 0.12));
+
+        closing.set(Some(0.2));
+        ui.dismiss_popup();
+        ui.frame(&frame.time(0.24), &mut build).unwrap();
+        assert_eq!(ui.layer_count(), 2);
+        assert!(testing::find(&ui, Role::Menu, "Actions").is_none());
+        let events = [Event::pointer(Event::POINTER_PRESSED, 0, 30.0, 28.0), Event::pointer(Event::POINTER_RELEASED, 0, 30.0, 28.0)];
+        ui.frame(&frame.time(0.28).events(&events), &mut build).unwrap();
+        assert_eq!(clicks.get(), 1);
+        ui.frame(&frame.time(0.33), &mut build).unwrap();
+        assert_eq!(ui.layer_count(), 1);
     }
 }

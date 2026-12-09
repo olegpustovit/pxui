@@ -690,6 +690,13 @@ pub struct PopupOpts {
     pub dismiss: DismissOpts,
 }
 
+/// Paint-only part of a contextual popup's presentation.
+pub(crate) struct PopupPose {
+    pub opacity: f32,
+    pub dy: f32,
+    pub clip: Option<Rect>,
+}
+
 impl Default for PopupOpts {
     fn default() -> Self {
         PopupOpts { stroke: None, look: None, max_height: None, dismiss_initial: true, attached: false, role: Role::Window, present: Presentation::Centered, dismiss: DismissOpts::DEFAULT }
@@ -707,16 +714,16 @@ impl Ui {
     /// `panel`, returning the panel's root.
     pub fn panel_root(&mut self, key: &str, overlay: &Overlay, f: &mut dyn FnMut(&mut Ui)) -> Handle {
         let opts = panel_opts(overlay, 280.0);
-        self.sheet(&opts, if opts.window { Sheet::Window } else { Sheet::Panel }, key, Some(overlay.name.unwrap_or("")), None, (Presentation::Centered, DismissOpts::DEFAULT), f)
+        self.sheet(&opts, if opts.window { Sheet::Window } else { Sheet::Panel }, key, Some(overlay.name.unwrap_or("")), None, (Presentation::Centered, DismissOpts::DEFAULT), 180.0, f)
     }
 
     /// A sheet of `kind`: its node (named `name`, the label when `None`; given `role` and its states before the body runs, so a
     /// registered body may set another), then the body of that kind around the caller's content.
     /// A bottom or full-screen `present` takes the drag-to-dismiss with `dismiss`'s thresholds and is moved down by the drag.
     #[allow(clippy::too_many_arguments)]
-    fn sheet(&mut self, opts: &PanelOpts, kind: Sheet, label: &str, name: Option<&str>, role: Option<(Role, u32)>, style: (Presentation, DismissOpts), f: &mut dyn FnMut(&mut Ui)) -> UiBox {
+    fn sheet(&mut self, opts: &PanelOpts, kind: Sheet, label: &str, name: Option<&str>, role: Option<(Role, u32)>, style: (Presentation, DismissOpts), min_width: f32, f: &mut dyn FnMut(&mut Ui)) -> UiBox {
         let (present, dismiss) = style;
-        let (node, previous) = self.panel_enter(opts, label);
+        let (node, previous) = self.panel_enter_width(opts, label, min_width);
         if let Some(name) = name { self.a11y_name(&node, name); }
         if let Some((role, states)) = role { self.set_role(&node, role, states); }
         if present != Presentation::Centered {
@@ -739,11 +746,15 @@ impl Ui {
 
     /// Open a panel: the box and the kit state to give back to `panel_leave`.
     pub fn panel_enter(&mut self, opts: &PanelOpts, label: &str) -> (UiBox, (i64, bool)) {
+        self.panel_enter_width(opts, label, 180.0)
+    }
+
+    fn panel_enter_width(&mut self, opts: &PanelOpts, label: &str, min_width: f32) -> (UiBox, (i64, bool)) {
         let row_height = (self.theme().row_h * self.theme().tokens.density).round() as i64;
         if !(opts.padding.is_finite() && opts.padding >= 0.0) {
             panic!("Ui.panel: padding must be non-negative");
         }
-        let width = 180.0f32.max(opts.width);
+        let width = min_width.max(opts.width);
         let max_h = match opts.max_height {
             Some(height) => height.max(row_height as f32 + 2.0 * opts.padding),
             None => f32::INFINITY,
@@ -846,7 +857,7 @@ impl Ui {
         // the sheet's role (a menu, a dialog) is set before its body runs: a registered body's own role stays
         let modal = if opts.role == Role::Dialog { st::MODAL } else { 0 };
         if opts.present == Presentation::Full { popts.height = Some(self.content_rect().h); }
-        let root = self.sheet(&popts, if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup }, label, name, Some((opts.role, modal)), (opts.present, opts.dismiss), f);
+        let root = self.sheet(&popts, if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup }, label, name, Some((opts.role, modal)), (opts.present, opts.dismiss), 180.0, f);
         self.leave(saved);
         self.push_overlay(index, if opts.role == Role::Dialog { LayerRole::Modal } else { LayerRole::Popup });
         if opts.attached {
@@ -855,6 +866,35 @@ impl Ui {
             self.set_modal_key(Some(key));
         }
         Some(root)
+    }
+
+    /// A fixed-size popup whose widget supplies dismissal and placement. The outer node owns the
+    /// modal. Its view moves only the sheet's presentation, leaving the widget's geometry fixed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn contextual_popup(&mut self, label: &str, name: &str, bounds: Rect, pad: f32, pose: PopupPose, passive: bool, f: &mut dyn FnMut(&mut Ui, Handle)) -> (usize, Handle) {
+        let key = key_of(self.current_seed(), label);
+        if !passive {
+            self.set_modal_in_frame(true);
+            if !self.under_routed_modal(key) { self.retain_popup_state(key, &[]); }
+        }
+        let saved = self.enter_root_parent();
+        let index = self.box_count();
+        let root = self.node_ref(label, &Node::stack().at(bounds.x, bounds.y).w_px(bounds.w).h_px(bounds.h)
+            .flags(if passive { Flags::NONE } else { Flags::BLOCKING }));
+        let opts = PanelOpts { look: Some(self.theme().popup.idle), padding: pad, ..PanelOpts::default().at(0.0, 0.0).width(bounds.w).height(bounds.h) };
+        let mut sheet = root;
+        self.view_in(root, "contextual-popup", self.frame_index(), true, false, &mut |ui| {
+            sheet = ui.sheet(&opts, Sheet::Popup, "sheet", Some(name), Some((Role::Menu, 0)),
+                (Presentation::Centered, DismissOpts::DEFAULT), 0.0, &mut |ui| f(ui, root));
+        });
+        self.view_offset(&root, 0.0, pose.dy);
+        self.view_clip(&root, pose.clip);
+        self.view_opacity(&root, pose.opacity);
+        self.leave(saved);
+        self.push_overlay(index, LayerRole::Popup);
+        self.popup_passive(index, passive);
+        if !passive { self.set_modal_key(Some(key)); }
+        (index, sheet)
     }
 
     /// A popup keyed by `key` (hashed under the parent's seed), placed and dressed by `overlay` and named by its name (none without).

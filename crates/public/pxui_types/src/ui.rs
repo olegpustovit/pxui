@@ -1321,6 +1321,71 @@ impl<'a> MenuItem<'a> {
     pub const fn id(mut self, id: i64) -> MenuItem<'a> { self.id = Some(id); self }
 }
 
+/// Where a context menu opens relative to its invocation point.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuPlacement {
+    /// Below and to the right, flipping either axis to fit.
+    #[default]
+    Below,
+    /// Above and to the right, flipping horizontally to fit.
+    Above,
+    /// Above the point with the sheet's right edge aligned to it.
+    AboveEnd,
+}
+
+/// Context-menu placement and presentation for `Menu::context`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuContext {
+    /// Window-point bounds. Without bounds, the menu uses the view.
+    pub bounds: Option<crate::geom::Rect>,
+    /// How the sheet opens at the invocation point.
+    pub placement: MenuPlacement,
+    /// Clearance in points used when deciding whether to flip and when limiting sheet size.
+    pub clearance: f32,
+    /// Minimum distance from the bounds after placement.
+    pub margin: f32,
+    /// Space in points for each separator row.
+    pub group_gap: f32,
+    /// Start with the first enabled row highlighted.
+    pub by_key: bool,
+    /// First frame event the menu can handle. Use 0 on subsequent frames.
+    pub input_from: usize,
+    /// Arrival start time in frame-clock seconds, when supplied.
+    pub opened_at: Option<f64>,
+    /// Time the app removed the menu, for a visual-only exit. Keep declaring it during the fade.
+    pub closed_at: Option<f64>,
+    /// Arrival duration in seconds (0 settles immediately).
+    pub enter: f64,
+    /// Leave duration and reduced-motion fade duration in seconds (0 settles immediately).
+    pub leave: f64,
+    /// Offset in points at the start of an arrival with motion enabled.
+    pub shift: f32,
+}
+
+impl MenuContext {
+    /// A point-anchored context menu with no transition, no initial highlight and the whole view available.
+    pub const DEFAULT: MenuContext = MenuContext {
+        bounds: None, placement: MenuPlacement::Below, clearance: 8.0, margin: 4.0, group_gap: 9.0,
+        by_key: false, input_from: 0, opened_at: None, closed_at: None, enter: 0.0, leave: 0.0, shift: 0.0,
+    };
+
+    /// Whether this value can be used to lay out and animate a context menu.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(pxui_types::ui::MenuContext::DEFAULT.is_valid());
+    /// ```
+    pub fn is_valid(&self) -> bool {
+        self.bounds.is_none_or(|r| [r.x, r.y, r.w, r.h, r.x + r.w, r.y + r.h].into_iter().all(f32::is_finite) && r.w >= 0.0 && r.h >= 0.0)
+            && [self.clearance, self.margin, self.group_gap, self.shift].into_iter().all(|n| (0.0..=65536.0).contains(&n))
+            && self.margin <= self.clearance
+            && [self.enter, self.leave].into_iter().all(|n| n.is_finite() && n >= 0.0)
+            && self.opened_at.is_none_or(f64::is_finite) && self.closed_at.is_none_or(f64::is_finite)
+    }
+}
+
 /// How `Ui::menu` varies the kit's menu, as a `Copy` value built with `const fn` builders from `Menu::DEFAULT`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Menu<'a> {
@@ -1340,11 +1405,27 @@ pub struct Menu<'a> {
     pub focus_on_click: bool,
     /// The most height of the sheet in points, its edge and padding included (`None`: no bound); a menu taller scrolls its sheet.
     pub max_h: Option<f32>,
+    /// Context-menu interaction and presentation. Without it, the menu uses normal popup behavior.
+    pub context: Option<MenuContext>,
 }
 
 impl<'a> Menu<'a> {
     /// The plain kit menu: the theme's row height, at least 150 points wide, every row shown, 6 points above and below the rows, no name.
-    pub const DEFAULT: Menu<'a> = Menu { row_h: None, w: None, max_rows: None, variant: 0, padding: 6.0, name: None, focus_on_click: false, max_h: None };
+    pub const DEFAULT: Menu<'a> = Menu { row_h: None, w: None, max_rows: None, variant: 0, padding: 6.0, name: None, focus_on_click: false, max_h: None, context: None };
+
+    /// Uses context-menu navigation and placement, and sizes the sheet to `w_px` if supplied.
+    /// Arrow keys wrap, Home/End reach the first/last enabled item, and Enter/Space commit the highlighted item.
+    /// A press outside, Escape, focus loss or a moving wheel over an unscrollable sheet dismisses it.
+    /// Padding is applied on every side inside the themed popup border. A context menu accepts one level of rows.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::ui::{Menu, MenuContext};
+    /// const MENU: Menu = Menu::DEFAULT.context(MenuContext::DEFAULT).w_px(160.0);
+    /// assert!(MENU.context.is_some());
+    /// ```
+    pub const fn context(mut self, context: MenuContext) -> Menu<'a> { self.context = Some(context); self }
 
     /// Sets a row's height in points; the label, mark, swatch and shortcut centre in it.
     /// Allocates: never.

@@ -2,7 +2,7 @@ use crate::Handle;
 use core::{cell::Cell, ffi::c_void};
 use pxui_types::{Str, ffi::{PxuiKeyedDesc, PxuiPopupDesc, Slice}, ui::{Key, Menu, MenuItem, Chosen, Overlay, Pick, PickRows, PickerResponse, Toast}};
 #[cfg(not(feature = "static"))]
-use pxui_types::ffi::{PxuiMenuOptions, PxuiMenuRow, Strided};
+use pxui_types::ffi::{PxuiMenuContext, PxuiMenuOptions, PxuiMenuRow, Strided};
 use crate::{composite::{defer_callback_panic, deferred}, check, OverlayResponse, Strs, Ui};
 
 use crate::Picker;
@@ -19,7 +19,7 @@ mod raw {
 #[cfg(not(feature = "static"))]
 mod raw {
     use core::ffi::c_void;
-    use pxui_types::{PxuiBox, Str, ffi::{PxuiKeyedDesc, PxuiMenuOptions, PxuiMenuRow, Slice, Strided}};
+    use pxui_types::{PxuiBox, Str, ffi::{PxuiKeyedDesc, PxuiMenuContext, PxuiMenuOptions, PxuiMenuRow, Slice, Strided}};
     use crate::sys::PxuiUi;
     /// Callback that supplies borrowed rows for a picker query.
     pub type PickerRows = Option<extern "C" fn(*mut c_void, Str, *mut Slice<pxui_types::ffi::PxuiPickRow>)>;
@@ -66,6 +66,7 @@ mod raw {
     /// pxui::doc::frames(1, &mut |ui| { ui.menu("m", pxui::Point::new(10.0, 10.0), &[MenuItem::new("Open")], &Menu::DEFAULT); });
     /// ```
     pub fn pxui_ui_context_menu(ui:*mut PxuiUi,x:f32,y:f32,label:Str,rows:Strided<PxuiMenuRow>,has_width:u8,width:f32,options:*const PxuiMenuOptions,out_tag:*mut u32,out_index:*mut i64)->i32;
+    pub fn pxui_ui_context_menu_with_context(ui:*mut PxuiUi,x:f32,y:f32,label:Str,rows:Strided<PxuiMenuRow>,has_width:u8,width:f32,options:*const PxuiMenuOptions,context:*const PxuiMenuContext,out_tag:*mut u32,out_index:*mut i64)->i32;
     /// The C entry `Ui::picker` calls: a search field over the rows `rows` computes for the query, windowed to `limit` rows; writes the edited
     /// query, the outcome tag (0 none, 1 pick, 2 delete, 3 submit, 4 back, 5 cancel) and the row index; an error code for invalid arguments.
     /// The callbacks run during the call with `user`; the query and the rows they hand over are borrowed until the call returns.
@@ -288,10 +289,24 @@ impl Ui {
         let optioned = menu.row_h.is_some() || menu.max_rows.is_some() || menu.padding != 6.0 || menu.name.is_some() || menu.focus_on_click || menu.max_h.is_some() || menu.variant != 0;
         let (has_width, width) = menu.w.map_or((0, 0.0), |width| (1, width));
         let (mut tag, mut index) = (0, -1i64);
-        check(self, unsafe { raw::pxui_ui_context_menu(
-            self.0.as_ptr(), at.0, at.1, as_str(label), Strided { ptr: rows.as_ptr(), len: n, stride: core::mem::size_of::<PxuiMenuRow>() }, has_width, width,
-            if optioned { &options } else { core::ptr::null() }, &mut tag, &mut index,
-        ) });
+        let rows = Strided::of(rows);
+        let options = if optioned { &options } else { core::ptr::null() };
+        let status = if let Some(context) = menu.context {
+            let context = PxuiMenuContext {
+                size: core::mem::size_of::<PxuiMenuContext>() as u32,
+                flags: (context.bounds.is_some() as u8) | ((context.opened_at.is_some() as u8) << 1)
+                    | ((context.closed_at.is_some() as u8) << 2) | ((context.by_key as u8) << 3),
+                placement: context.placement as u8, reserved: [0; 2], bounds: context.bounds.unwrap_or_default(),
+                clearance: context.clearance, margin: context.margin, group_gap: context.group_gap, shift: context.shift,
+                input_from: context.input_from.min(u32::MAX as usize) as u32, reserved2: 0,
+                opened_at: context.opened_at.unwrap_or_default(), closed_at: context.closed_at.unwrap_or_default(),
+                enter: context.enter, leave: context.leave,
+            };
+            unsafe { raw::pxui_ui_context_menu_with_context(self.0.as_ptr(), at.0, at.1, as_str(label), rows, has_width, width, options, &context, &mut tag, &mut index) }
+        } else {
+            unsafe { raw::pxui_ui_context_menu(self.0.as_ptr(), at.0, at.1, as_str(label), rows, has_width, width, options, &mut tag, &mut index) }
+        };
+        check(self, status);
         if n > ROWS { kept.clear(); let mut pool = MENU_KEPT.take(); pool.push(kept); MENU_KEPT.set(pool); }
         if children != 0 { flat.clear(); let mut pool = MENU_SUB_KEPT.take(); pool.push(flat); MENU_SUB_KEPT.set(pool); }
         match tag { 0 => Chosen::default(), 1 => Chosen { chosen: Some(index as usize), ..Chosen::default() }, 2 => Chosen { dismissed: true, ..Chosen::default() }, _ => unreachable!("the library answers a menu with tag 0, 1 or 2") }

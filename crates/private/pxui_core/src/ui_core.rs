@@ -431,6 +431,8 @@ struct ViewRec {
     palette_labels: bool,
     promote: bool,
     palette_paint: bool,
+    /// A departing popup keeps its paint without exposing its cached children to input or accessibility.
+    paint_only: bool,
     palette_shape_count: u8,
     viewport_independent: bool,
     kit_lead: KitLead,
@@ -527,6 +529,7 @@ impl ViewRec {
             palette_labels: false,
             promote: false,
             palette_paint: false,
+            paint_only: false,
             palette_shape_count: 0,
             viewport_independent: false,
             kit_lead: KitLead::Opaque,
@@ -965,6 +968,7 @@ pub struct Accumulator {
     pub subtree_press: Option<i64>,
     pub released: bool,
     pub clicked: bool,
+    a11y_pressed: bool,
     pub double_clicked: bool,
     pub clicks: i64,
     pub moved: bool,
@@ -2484,7 +2488,11 @@ impl Ui {
             match a.action {
                 // a node shown disabled takes no press, as it takes none from the pointer or the keyboard
                 A11yKind::Press | A11yKind::Expand | A11yKind::Collapse if disabled => {}
-                A11yKind::Press => self.accumulator(key).clicked = true,
+                A11yKind::Press => {
+                    let signal = self.accumulator(key);
+                    signal.clicked = true;
+                    signal.a11y_pressed = true;
+                }
                 A11yKind::Focus => {
                     let b = UiBox { index: NONE, box_key: key, box_slot: slot, generation, ui: self.ui_serial };
                     self.focus_box(&b);
@@ -2585,6 +2593,7 @@ impl Ui {
     fn emit_view(&mut self, t: &mut A11yTree, map: &mut [u32], v: u32) {
         let next_gen = self.a11y_gen + 1;
         let r = &self.views[v as usize];
+        if r.paint_only { return; }
         // what places its rects: the entry of the view that moves it (offset, transform, composed)
         let xf = &self.views[r.xf as usize];
         // its own transform and the composed one around it (`compose` keeps both)
@@ -3045,6 +3054,7 @@ impl Ui {
                     subtree_press: None,
                     released: false,
                     clicked: false,
+                    a11y_pressed: false,
                     double_clicked: false,
                     clicks: 0,
                     moved: false,
@@ -4047,7 +4057,7 @@ impl HoverId {
 }
 
 #[inline]
-fn modifier_bit(key: Key) -> u32 {
+pub(crate) fn modifier_bit(key: Key) -> u32 {
     match key {
         Key::Shift => 1,
         Key::Ctrl => 2,
@@ -7403,7 +7413,12 @@ impl Ui {
                 paint.clip_radius = if flags.any(Flags::ROUND_CLIP) { r[0].max(r[1]).max(r[2]).max(r[3]) } else { 0.0 };
             }
             if view != NO_VIEW {
+                let hit_start = self.hit_count;
                 self.visit_view(paint, index, view, screen_rect, child_clip, parent_hit);
+                if self.views[view as usize].paint_only {
+                    self.hit_count = hit_start;
+                    self.chain_key = 0;
+                }
             } else {
                 let mut child = self.boxes[index].first;
                 if child != NONE && self.slots[slot].holds_rows {
@@ -10750,6 +10765,36 @@ impl Ui {
         }
         if self.focus != 0 && !self.belongs(self.focus, key, related) {
             self.unfocus();
+        }
+    }
+
+    pub(crate) fn context_modifiers(&self) -> u32 {
+        self.frame_modifiers
+    }
+
+    pub(crate) fn consume_popup_keys(&self, first: usize) {
+        for (index, event) in self.frame_events.iter().enumerate().skip(first) {
+            if matches!(event, Event::KeyPressed(_)) { self.taken[index].set(true); }
+        }
+    }
+
+    pub(crate) fn a11y_pressed(&self, b: &UiBox) -> bool {
+        self.signals.get(&b.box_key).is_some_and(|s| s.a11y_pressed)
+    }
+
+    pub(crate) fn popup_scroll(&self, key: i64) -> f32 {
+        self.slot_for(key).map_or(0.0, |slot| self.scroll_y[slot] + self.glides[0][slot].visual as f32)
+    }
+
+    pub(crate) fn popup_passive(&mut self, root: usize, passive: bool) {
+        let view = self.boxes[root].view;
+        if view != NO_VIEW && self.views[view as usize].paint_only != passive {
+            self.views[view as usize].paint_only = passive;
+            self.invalidate_a11y_view(view);
+        }
+        if passive {
+            let node = &mut self.slots[self.boxes[root].slot].node;
+            node.flags = Flags(node.flags.0 & !HIT_FLAGS.0);
         }
     }
 

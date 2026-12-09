@@ -149,3 +149,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.17 | Added `pxui_text_add_static_font` for sharing immutable process-lifetime font bytes. |
 | 2.18 | A text field can request focus or focus and select-all through the first reserved variant byte. Existing descriptors and layouts stay valid. |
 | 2.19 | Added the proportional, wrapped text area through `pxui_ui_text_area_prose`. |
+| 2.20 | Added `pxui_ui_context_menu_with_context` and `PxuiMenuContext` for single-level context-menu placement, keyboard navigation and popup motion. |

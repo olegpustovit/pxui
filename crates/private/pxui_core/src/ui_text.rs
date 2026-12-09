@@ -13,7 +13,7 @@ pub use crate::opts::{Language, PickerOpts, TextAreaOpts, ValueFieldOpts};
 pub use pxui_types::ui::{ScrubPhase, Menu, MenuItem, Chosen, TextEdit, LineStep, CodeContext, Completion, Pick};
 pub use pxui_types::text_edit::{scrubbed, fuzzy_match, fuzzy_score, line_end, line_start};
 pub use pxui_types::ui::PickRows;
-use pxui_types::ui::Key as NodeKey;
+use pxui_types::ui::{Key as NodeKey, MenuContext, MenuPlacement};
 use input::{Event, Key, MouseButton};
 use crate::geom::Rgba;
 use std::collections::VecDeque;
@@ -1709,6 +1709,16 @@ struct MenuLook {
     row_h: f32,
     /// a press focuses its row (`Menu::focus_on_click`)
     focus_on_click: bool,
+    contextual: bool,
+    highlighted: Option<usize>,
+    focus_highlight: bool,
+}
+
+fn menu_row_key(seed: i64, item: &MenuItem, top: bool, index: i64) -> i64 {
+    match item.id.filter(|_| top) {
+        Some(id) => key_of(seed, NodeKey::Id(id).label(&mut [0u8; 17])),
+        None => int_key(seed, index),
+    }
 }
 
 /// The mark slot of a row that keeps one: the accent square sits in it before the label.
@@ -2651,21 +2661,21 @@ fn menu_rows_body(this: &mut Ui, items: &[MenuItem], m: &MenuLook) -> (Option<i6
         let t = this.theme();
         if text.is_empty() {
             let look = t.separator.idle;
-            // a hairline 4 points down in a `gap`-point space
-            let line = this.box_fmt(format_args!("separator-{}", index), BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(1.0)));
+            // Centre the hairline in the separator's allocated space.
+            let line_h = m.gap.min(1.0);
+            let line = this.box_fmt(format_args!("separator-{}", index), BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(line_h)));
             this.set_look(&line, look, State::default());
             this.set_role(&line, Role::Separator, 0);
-            this.node_mut(&line).margin = Edges { t: 4.0, b: m.gap - 5.0, ..Edges::ZERO };
+            let space = (m.gap - line_h) * 0.5;
+            this.node_mut(&line).margin = Edges { t: space, b: space, ..Edges::ZERO };
         } else {
             // a row is keyed by its id, else by its place: never by its text, so rows of one text are distinct (a submenu's by place)
-            let key = match item.id.filter(|_| m.top) {
-                Some(id) => key_of(this.current_seed(), pxui_types::ui::Key::Id(id).label(&mut [0u8; 17])),
-                None => int_key(this.current_seed(), index),
-            };
+            let key = menu_row_key(this.current_seed(), item, m.top, index);
             let tab = if m.focus_on_click { Flags::NONE } else { Flags::TAB_ONLY };
-            let flags = if enabled { Flags::CLICKABLE | Flags::FOCUSABLE | Flags::BLOCKING | tab } else { Flags::BLOCKING };
+            let mark = if m.contextual { Flags::FOCUS_MARK } else { Flags::NONE };
+            let flags = if enabled { Flags::CLICKABLE | Flags::FOCUSABLE | Flags::BLOCKING | tab | mark } else { Flags::BLOCKING };
             let row = this.box_keyed(key, BoxOpts::default().flags(flags).w(Size::Grow).h(Size::Px(m.row_h)));
-            let signal = this.signal_owned(&row);
+            let signal = this.signal(&row);
             if enabled && signal.hovered {
                 hovered = Some(index);
             }
@@ -2673,10 +2683,13 @@ fn menu_rows_body(this: &mut Ui, items: &[MenuItem], m: &MenuLook) -> (Option<i6
             // `checked` on the state is the current choice of a settings menu (`MenuItem::selected`, a row of the menu itself, not of a
             // submenu, whose rows cross the C ABI without it), its look the menu's `checked`
             let current = item.selected && m.top;
-            let state = State { hovered: signal.hovered || m.opened == Some(index), disabled: !enabled, checked: current, ..State::default() };
+            let highlight = m.highlighted == Some(index as usize);
+            if highlight && m.focus_highlight { this.focus_box(&row); }
+            let state = State { hovered: if m.contextual { highlight } else { signal.hovered || m.opened == Some(index) }, disabled: !enabled, checked: current, ..State::default() };
             let selected = item.checked == Some(true);
             let current = if current { crate::a11y::state::CHECKED | crate::a11y::state::SELECTED } else { 0 };
-            this.set_role(&row, Role::MenuItem, current | if selected { crate::a11y::state::CHECKED } else { 0 } | if chevron { crate::a11y::state::EXPANDABLE } else { 0 });
+            let states = current | if selected { crate::a11y::state::CHECKED } else { 0 } | if chevron { crate::a11y::state::EXPANDABLE } else { 0 };
+            this.set_role(&row, Role::MenuItem, states | if highlight { crate::a11y::state::SELECTED } else { 0 });
             this.a11y_name(&row, shown(text));
             let config = MenuRowConfig {
                 state, index, row, selected, chevron, danger: item.danger, lead: if item.checked.is_some() { MENU_LEAD } else { 0.0 },
@@ -2684,7 +2697,8 @@ fn menu_rows_body(this: &mut Ui, items: &[MenuItem], m: &MenuLook) -> (Option<i6
             };
             let key = Some(menu_text(item.shortcut)).filter(|k| !k.is_empty());
             in_item!(this, body, row.box_key, row, default_menu_row(&config, text, key));
-            if enabled && signal.clicked && !chevron && picked.is_none() {
+            let clicked = if m.contextual { this.a11y_pressed(&row) } else { signal.clicked };
+            if enabled && clicked && !chevron && picked.is_none() {
                 picked = Some(index);
             }
         }
@@ -2848,6 +2862,9 @@ pub(crate) fn default_text_field(this: &mut Ui, c: &TextFieldConfig, text: &str,
 }
 
 fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], menu: &Menu) -> Chosen {
+    if let Some(context) = menu.context {
+        return contextual_menu(this, key, at, items, menu, context);
+    }
     let mut label_buf = [0u8; 17];
     let label = key.label(&mut label_buf);
     let (x, y) = at;
@@ -2911,7 +2928,7 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
         let top = ui.box_("menu-top", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
         let open_row = ui.state(&top, -1);
         opened = if open_row >= 0 { Some(open_row) } else { None };
-        let m = MenuLook { opened, top: true, swatch_pad, gap, row_h: row_height, focus_on_click: menu.focus_on_click };
+        let m = MenuLook { opened, top: true, swatch_pad, gap, row_h: row_height, focus_on_click: menu.focus_on_click, contextual: false, highlighted: None, focus_highlight: false };
         let (p, hovered) = ui.menu_rows(items, &m);
         picked = p;
         // the pointer opens the submenu of a row, or closes it on any other
@@ -2940,7 +2957,7 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
     let sub_opts = PopupOpts { look: Some(sheet), attached: true, role: Role::Menu, ..PopupOpts::default() };
     this.popup_with_related(sub_opts, (sx, sy), sw, sh, sub_label, Some(""), &[], &[], &mut |ui: &mut Ui| {
         ui.box_("menu-top", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
-        let m = MenuLook { opened: None, top: false, swatch_pad, gap, row_h: row_height, focus_on_click: menu.focus_on_click };
+        let m = MenuLook { opened: None, top: false, swatch_pad, gap, row_h: row_height, focus_on_click: menu.focus_on_click, contextual: false, highlighted: None, focus_highlight: false };
         let (p, _) = ui.menu_rows(sub, &m);
         sub_picked = p;
         ui.box_("menu-bottom", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
@@ -2952,4 +2969,196 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
         }
         None => open,
     }
+}
+
+/// Placement, row layout and initial hit geometry agree, even before a newly opened sheet has a hit tree.
+struct ContextLayout {
+    bounds: Rect,
+    padding: f32,
+    gap: f32,
+    row_h: f32,
+    scroll: f32,
+    scrolls: bool,
+    above: bool,
+}
+
+impl ContextLayout {
+    fn height(&self, item: &MenuItem) -> f32 {
+        if item.text.is_empty() { self.gap } else { self.row_h }
+    }
+
+    fn row_at(&self, point: (f64, f64), items: &[MenuItem]) -> Option<usize> {
+        let (x, y) = p32(point);
+        let r = self.bounds;
+        let p = self.padding;
+        if !Rect::new(r.x + p, r.y + p, (r.w - 2.0 * p).max(0.0), (r.h - 2.0 * p).max(0.0)).contains((x, y)) {
+            return None;
+        }
+        let mut y = y - r.y - p + self.scroll;
+        for (index, item) in items.iter().enumerate() {
+            let height = self.height(item);
+            if y < height { return (y >= 0.0 && context_enabled(item)).then_some(index); }
+            y -= height;
+        }
+        None
+    }
+}
+
+fn context_enabled(item: &MenuItem) -> bool { item.enabled && !item.text.is_empty() }
+
+/// The two retained row indices fit in a box's scalar state (the ABI caps menus at 4096 rows).
+struct ContextInput {
+    selected: Option<usize>,
+    pressed: Option<usize>,
+    response: Chosen,
+    reveal: bool,
+}
+
+fn contextual_input(ui: &Ui, root: &Handle, ctx: MenuContext, layout: &ContextLayout, items: &[MenuItem]) -> ContextInput {
+    let first = || items.iter().position(context_enabled);
+    let initial = if ctx.by_key { first().map_or(0, |row| row as i64 + 1) } else { 0 };
+    let packed = if ctx.closed_at.is_some() || ctx.input_from == 0 { ui.state(root, initial) } else { initial };
+    let decode = |row: i64| (row as usize).checked_sub(1).filter(|&i| items.get(i).is_some_and(context_enabled));
+    let mut result = ContextInput { selected: decode(packed & 0xffff), pressed: decode(packed >> 16), response: Chosen::default(), reveal: false };
+    if ctx.closed_at.is_some() { return result; }
+    // Tab is handled below, in order with the other keys. A screen reader can also focus a row.
+    if ui.focus_key() != 0 && !ui.frame_events().iter().any(|e| *e == Event::KeyPressed(Key::Tab)) {
+        result.selected = items.iter().enumerate().position(|(i, item)| context_enabled(item)
+            && menu_row_key(ui.current_seed(), item, true, i as i64) == ui.focus_key()).or(result.selected);
+    }
+    let mut modifiers = ui.context_modifiers();
+    for (index, event) in ui.frame_events().iter().enumerate() {
+        match event {
+            Event::KeyPressed(key) => modifiers |= modifier_bit(*key),
+            Event::KeyReleased(key) => modifiers &= !modifier_bit(*key),
+            Event::FocusLost => modifiers = 0,
+            _ => {}
+        }
+        if index < ctx.input_from { continue; }
+        let dismiss = match *event {
+            Event::PointerMoved(point) => { result.selected = layout.row_at(point, items); false }
+            Event::PointerPressed(MouseButton::LeftButton, point) => {
+                result.selected = layout.row_at(point, items);
+                result.pressed = result.selected;
+                !layout.bounds.contains(p32(point))
+            }
+            Event::PointerReleased(MouseButton::LeftButton, point) if result.pressed.is_some() => {
+                if result.pressed == layout.row_at(point, items) { result.response.chosen = result.pressed; }
+                result.response.chosen.is_none()
+            }
+            Event::PointerPressed(_, point) => !layout.bounds.contains(p32(point)) || matches!(event, Event::PointerPressed(MouseButton::RightButton, _)),
+            Event::Scrolled(delta) | Event::TrackpadScrolled { delta, .. } => !layout.scrolls && delta != (0.0, 0.0),
+            Event::FocusLost | Event::VisibilityChanged(false) | Event::PointerCancelled(_) | Event::Pinched(_) | Event::TextInput(_) => true,
+            Event::KeyPressed(key) if modifier_bit(key) != 0 => false,
+            Event::KeyPressed(key) if modifiers & !modifier_bit(Key::Shift) == 0 => {
+                let last = || items.iter().rposition(context_enabled);
+                match key {
+                    Key::Home => { result.selected = first(); result.reveal = true; }
+                    Key::End => { result.selected = last(); result.reveal = true; }
+                    Key::ArrowUp | Key::ArrowDown | Key::Tab => {
+                        let up = key == Key::ArrowUp || key == Key::Tab && modifiers != 0;
+                        let at = result.selected.map_or(if up { 0 } else { items.len().saturating_sub(1) }, |row| row);
+                        result.selected = (1..=items.len()).map(|step| {
+                            (if up { at + items.len() - step } else { at + step }) % items.len()
+                        }).find(|&row| context_enabled(&items[row]));
+                        result.reveal = true;
+                    }
+                    Key::Enter | Key::Space | Key::KeyChar(' ') => {
+                        result.response.chosen = result.selected.or_else(|| items.iter().position(|i| context_enabled(i) && !i.danger));
+                        result.selected = result.response.chosen;
+                        if result.response.chosen.is_none() { return ContextInput { response: Chosen { dismissed: true, ..Chosen::default() }, ..result }; }
+                    }
+                    _ => return ContextInput { response: Chosen { dismissed: true, ..Chosen::default() }, ..result },
+                }
+                false
+            }
+            Event::KeyPressed(_) => true,
+            _ => false,
+        };
+        if dismiss { result.response.dismissed = true; break; }
+        if result.response.chosen.is_some() { break; }
+    }
+    result
+}
+
+fn contextual_pose(ui: &mut Ui, ctx: MenuContext, layout: &ContextLayout) -> Option<PopupPose> {
+    let reduced = ui.theme().tokens.reduced_motion;
+    let rest = PopupPose { opacity: 1.0, dy: 0.0, clip: None };
+    let closing = ctx.closed_at.is_some();
+    let Some(start) = ctx.closed_at.or(ctx.opened_at) else { return Some(rest); };
+    let duration = if reduced || closing { ctx.leave } else { ctx.enter };
+    let elapsed = (ui.now() - start).max(0.0);
+    if elapsed >= duration { return (!closing).then_some(rest); }
+    ui.repaint_at_time((start + duration).min(ui.now() + 1.0 / 60.0));
+    let progress = (elapsed / duration) as f32;
+    let direction = if layout.above { 1.0 } else { -1.0 };
+    if reduced { return Some(PopupPose { opacity: if closing { 1.0 - progress } else { progress }, ..rest }); }
+    if closing {
+        let t = Curve::Bezier { duration: 1.0, points: [0.4, 0.0, 1.0, 1.0] }.at(progress);
+        return Some(PopupPose { opacity: 1.0 - t, dy: ctx.shift * t, clip: None });
+    }
+    let t = Curve::Bezier { duration: 1.0, points: ui.theme().tokens.motion.ease }.at(progress);
+    let dy = direction * ctx.shift * (1.0 - t);
+    let r = layout.bounds;
+    let height = r.h * t;
+    let top = if layout.above { r.y + r.h - height } else { r.y };
+    Some(PopupPose { opacity: 1.0, dy, clip: Some(Rect::new(r.x, top + dy, r.w, height)) })
+}
+
+fn contextual_menu(ui: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], menu: &Menu, ctx: MenuContext) -> Chosen {
+    let (view_w, view_h) = ui.view_size();
+    let view = Rect::new(0.0, 0.0, view_w, view_h);
+    let bounds = ctx.bounds.map_or(view, |bounds| bounds.intersect(view));
+    let row_h = menu.row_h.unwrap_or(ui.row_px() as f32);
+    let edge = ui.theme().popup.idle.border_w;
+    let padding = (menu.padding + edge).min(bounds.w * 0.5).min(bounds.h * 0.5);
+    let swatch_pad = if items.iter().any(|i| i.swatch.is_some()) { 14.0 } else { 0.0 };
+    let width = menu.w.unwrap_or_else(|| ui.menu_measure(150.0, items, true, swatch_pad, 8.max(ui.font_px() - 2)));
+    let w = width.min((bounds.w - 2.0 * ctx.clearance).max(0.0));
+    let height = |items: &[MenuItem]| items.iter().fold(2.0 * padding, |h, item| h + if item.text.is_empty() { ctx.group_gap } else { row_h });
+    let rows = menu.max_rows.unwrap_or(items.len()).min(items.len());
+    let h = height(&items[..rows]).min(menu.max_h.unwrap_or(f32::INFINITY)).min((bounds.h - 2.0 * ctx.clearance).max(0.0));
+    let closed = Chosen { dismissed: true, ..Chosen::default() };
+    if w <= 0.0 || h <= 0.0 || items.is_empty() { return closed; }
+    let above = ctx.placement != MenuPlacement::Below || at.1 + h > bounds.y + bounds.h - ctx.clearance;
+    let left = ctx.placement == MenuPlacement::AboveEnd || at.0 + w > bounds.x + bounds.w - ctx.clearance;
+    let placement = Placement {
+        side: if above { Side::Above } else { Side::Below },
+        align: if left { Along::End } else { Along::Start },
+        margin: ctx.margin, flip: false, ..Placement::BELOW
+    };
+    let rect = place_anchored(Rect::new(at.0, at.1, 0.0, 0.0), (w, h), placement, bounds);
+    let mut label_buf = [0u8; 17];
+    let label = key.label(&mut label_buf);
+    let seed = key_of(ui.current_seed(), label);
+    let scroll = ui.popup_scroll(key_of(seed, "sheet"));
+    let layout = ContextLayout { bounds: rect, padding, gap: ctx.group_gap, row_h, scroll, scrolls: height(items) > h, above };
+    let Some(pose) = contextual_pose(ui, ctx, &layout) else { return closed; };
+    let mut response = Chosen::default();
+    let passive = ctx.closed_at.is_some();
+    if !passive { ui.consume_popup_keys(ctx.input_from); }
+    let mut reveal = None;
+    let (index, sheet) = ui.contextual_popup(label, menu.name.unwrap_or(""), rect, padding, pose, passive, &mut |ui, root| {
+        let input = contextual_input(ui, &root, ctx, &layout, items);
+        let encode = |row: Option<usize>| row.map_or(0, |row| row as i64 + 1);
+        ui.set_state(&root, encode(input.selected) | (encode(input.pressed) << 16));
+        let look = MenuLook { opened: None, top: true, swatch_pad, gap: layout.gap, row_h, focus_on_click: menu.focus_on_click, contextual: true, highlighted: input.selected, focus_highlight: !passive };
+        if !passive && input.selected.is_none() { ui.unfocus(); }
+        let (picked, _) = ui.menu_rows(items, &look);
+        if input.reveal { reveal = input.selected; }
+        response = input.response;
+        if !passive && !response.dismissed && response.chosen.is_none() { response.chosen = picked.map(|row| row as usize); }
+    });
+    if response.dismissed || response.chosen.is_some() {
+        ui.popup_passive(index, true);
+        ui.dismiss_popup();
+        if ctx.leave > 0.0 { ui.repaint_after(1.0 / 60.0); }
+    } else if layout.scrolls && let Some(row) = reveal {
+        let top = items[..row].iter().map(|item| layout.height(item)).sum::<f32>();
+        let available = (rect.h - 2.0 * padding).max(0.0);
+        let offset = ui.scroll_offset(&sheet);
+        let visible = top.min(offset.max(top + row_h - available));
+        if visible != offset { ui.set_scroll_offset(&sheet, visible); }
+    }
+    response
 }

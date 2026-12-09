@@ -72,7 +72,7 @@ pub mod ui {
     pub use pxui_types::text_edit::{scrubbed, fuzzy_match, fuzzy_score, line_end, line_start};
     pub use pxui_types::ui::{
         Checkbox, Chosen, CodeContext, Completion, Cursor, Dropdown, Head, HeadAction, Key, Keyframe, Keyframes,
-        LineStep, ListResponse, Menu, MenuItem, Overlay, PanelOpts, Pick, PickArt, PickRow, PickRows, PickerResponse, Presentation, Rate, Repeat, SectionList,
+        LineStep, ListResponse, Menu, MenuContext, MenuItem, MenuPlacement, Overlay, PanelOpts, Pick, PickArt, PickRow, PickRows, PickerResponse, Presentation, Rate, Repeat, SectionList,
         SectionPart, Segmented, SelectionList, Slider, Target, TextEdit, Toast, TreeResponse,
         UndoKind, DRAG_THRESHOLD, ROOT_KEY, int_key, key_of,
     };
@@ -95,7 +95,7 @@ pub use paint::{Fill, Paint, Stroke};
 mod widgets;
 mod composite;
 mod overlays;
-pub use pxui_types::ui::{Checkbox, DismissOpts, Dropdown, ListResponse, Menu, MenuItem, Chosen, Overlay, Pick, PickArt, PickRow, PickRows, PickerResponse, Presentation, SelectMode, SelectionList, Slider, Toast, TreeResponse};
+pub use pxui_types::ui::{Checkbox, DismissOpts, Dropdown, ListResponse, Menu, MenuContext, MenuItem, MenuPlacement, Chosen, Overlay, Pick, PickArt, PickRow, PickRows, PickerResponse, Presentation, SelectMode, SelectionList, Slider, Toast, TreeResponse};
 mod collections;
 pub mod bodies;
 pub use collections::TreeNode;
