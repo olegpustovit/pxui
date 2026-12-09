@@ -37,6 +37,33 @@ fn ligatures_reduce_glyph_count() {
 }
 
 #[test]
+fn literal_turns_calt_off() {
+    let mut t = Text::new(&[&pragma()]);
+    let plain = Style { size: 14.0, ..Style::default() };
+    let literal = Style { features: Style::FEATURE_NO_LIGATURES, ..plain };
+    for (pair, first, second) in [("->", "-", ">"), ("!=", "!", "=")] {
+        let cell = t.layout(1, first, &plain, 0.0).w;
+        let left = emitted(&mut t, 1)[0].atlas_uv;
+        t.layout(2, second, &plain, 0.0);
+        let right = emitted(&mut t, 2)[0].atlas_uv;
+        t.layout(3, pair, &plain, 0.0);
+        let shaped = emitted(&mut t, 3);
+        assert_ne!([shaped[0].atlas_uv, shaped[1].atlas_uv], [left, right]);
+        assert_eq!(t.layout(3, pair, &literal, 0.0).w, 2.0 * cell);
+        let glyphs = emitted(&mut t, 3);
+        assert_eq!(glyphs.len(), 2);
+        assert_eq!([glyphs[0].atlas_uv, glyphs[1].atlas_uv], [left, right]);
+        mem_sys::local_reset();
+        for _ in 0..100 {
+            t.layout(3, pair, &literal, 0.0);
+            t.glyphs(3, (0.0, 0.0), 1.0, &mut |_| {});
+            t.end_frame();
+        }
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+}
+
+#[test]
 fn bidi_orders_rtl_run_right_to_left() {
     let Some(he) = read("/System/Library/Fonts/SFHebrew.ttf") else { return };
     let mut t = Text::new(&[&pragma(), &he]);

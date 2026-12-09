@@ -387,6 +387,7 @@ fn label_of(has: u8, s: &pxui_types::ffi::PxuiLabelStyle, b: &pxui_types::ffi::P
     l = match s.wrap { 0 => l, 1 => l.wrap(), 2 => l.wrap_glyph(), 3 => l.wrap_spaces(), _ => return None };
     l = match s.ellipsis { 0 => l, 1 => l.ellipsis(), 2 => l.ellipsis_middle(), 3 => l.ellipsis_head(), _ => return None };
     l = l.lines(s.max_lines).align(match s.align { 0 => TextAlign::Start, 1 => TextAlign::Center, 2 => TextAlign::End, _ => return None });
+    if s.features & PxuiTextStyle::FEATURE_NO_LIGATURES != 0 { l = l.literal(); }
     if s.features & PxuiTextStyle::FEATURE_TABULAR_NUMBERS != 0 { l = l.tabular(); }
     if b.set & B::SET_HEIGHT != 0 { l = l.h_px(b.height); }
     if b.set & B::SET_ROLE != 0 {

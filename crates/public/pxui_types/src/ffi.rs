@@ -1094,7 +1094,7 @@ pub struct PxuiTextStyle {
     pub italic: u8,
     /// `Ellipsis as u8`: how cut text ends. max_lines 0 uses one visible line when enabled.
     pub ellipsis: u8,
-    /// OpenType feature bits (`FEATURE_TABULAR_NUMBERS`); 0 preserves the font defaults.
+    /// OpenType feature bits; 0 preserves the font defaults.
     pub features: u32,
     /// Extra space after every glyph, in points.
     pub tracking: f32,
@@ -1122,6 +1122,10 @@ impl Default for PxuiTextStyle {
 impl PxuiTextStyle {
     /// The `features` bit for tabular numbers: every digit one width (`Label::tabular`).
     pub const FEATURE_TABULAR_NUMBERS: u32 = 1;
+    /// Suppress contextual alternates and standard, contextual and discretionary ligatures.
+    pub const FEATURE_NO_LIGATURES: u32 = 2;
+    /// All recognized OpenType feature bits.
+    pub const FEATURES_ALL: u32 = Self::FEATURE_TABULAR_NUMBERS | Self::FEATURE_NO_LIGATURES;
 }
 
 /// C mirror of `Size`; kinds are Px=0, Pct=1, Rel=2, Grow=3, Fit=4.

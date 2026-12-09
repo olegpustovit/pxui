@@ -124,7 +124,10 @@ pub struct Style {
     /// OpenType feature bits; 0 preserves the font defaults.
     pub features: u32,
 }
-impl Style { pub const FEATURE_TABULAR_NUMBERS: u32 = 1; }
+impl Style {
+    pub const FEATURE_TABULAR_NUMBERS: u32 = pxui_types::ffi::PxuiTextStyle::FEATURE_TABULAR_NUMBERS;
+    pub const FEATURE_NO_LIGATURES: u32 = pxui_types::ffi::PxuiTextStyle::FEATURE_NO_LIGATURES;
+}
 impl Default for Style {
     fn default() -> Style {
         Style { font: 0, size: 14.0, weight: 400, italic: false, line_height: 0.0, wrap: Wrap::None, align: Align::Left, max_lines: 0, ellipsis: Ellipsis::None, tracking: 0.0, features: 0 }
@@ -1198,6 +1201,9 @@ impl Text {
         let attrs = if style.tracking != 0.0 { attrs.letter_spacing(style.tracking / style.size) } else { attrs };
         let mut features=FontFeatures::new();
         if style.features & Style::FEATURE_TABULAR_NUMBERS != 0 { features.enable(FeatureTag::new(b"tnum")); }
+        if style.features & Style::FEATURE_NO_LIGATURES != 0 {
+            for tag in [b"calt", b"liga", b"clig", b"dlig"] { features.disable(FeatureTag::new(tag)); }
+        }
         let attrs=attrs.font_features(features);
         let b = &mut e.buf;
         b.set_metrics(CMetrics::new(style.size, lh));

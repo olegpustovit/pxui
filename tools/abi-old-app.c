@@ -26,6 +26,12 @@ int main(void) {
     int32_t status = 0;
     PxuiUi *ui = pxui_ui_create(&desc, NULL, 0, &status);
     if (!ui) FAIL("pxui_ui_create");
+#if PXUI_FIXTURE_MINOR >= 16
+    _Static_assert(PXUI_TEXT_FEATURE_NO_LIGATURES == 2u, "literal text feature bit");
+    PxuiLabelStyle literal = { .size = sizeof literal, .features = PXUI_TEXT_FEATURE_NO_LIGATURES };
+    PxuiTextStyle resolved = { .size = sizeof resolved };
+    if (pxui_ui_resolve_label(ui, &literal, &resolved) || resolved.features != literal.features) FAIL("literal label style");
+#endif
     if (pxui_ui_add_surface(ui, 1) != 0) FAIL("pxui_ui_add_surface");
     for (int frame = 0; frame < 3; frame++) {
         PxuiFrameIn in;

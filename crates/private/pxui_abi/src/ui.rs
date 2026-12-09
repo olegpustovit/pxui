@@ -847,14 +847,14 @@ export!(pub unsafe fn pxui_ui_resolve_label(ui: *mut PxuiUi, style: *const pxui_
 });
 
 /// The `Label` and `digits` flag a caller's record holds; `None` for a null or short record, unknown `set` bits, a flag past 1, a
-/// non-finite set value, an invalid set width, a wrap, align or ellipsis number no style has or a feature bit past tabular numbers.
+/// non-finite set value, an invalid set width, a wrap, align or ellipsis number no style has or an unknown feature bit.
 /// Sizes are the engine's to check (`resolve_label`).
 pub(crate) fn label_style(style: *const pxui_types::ffi::PxuiLabelStyle) -> Option<(pxui_types::text::LabelFields, bool)> {
     use pxui_types::{ffi::{PxuiLabelStyle as S, PxuiTextStyle as TextStyle}, text::LabelFields};
     if style.is_null() { return None; }
     let r = read_desc!(style, S)?;
     if r.set & !S::SET_ALL != 0 || r.caps > 1 || r.digits > 1 || ![r.size_points, r.tracking, r.line_height, r.pad].iter().all(|v| v.is_finite())
-        || r.features & !TextStyle::FEATURE_TABULAR_NUMBERS != 0 { return None; }
+        || r.features & !TextStyle::FEATURES_ALL != 0 { return None; }
     let on = |bit: u32| r.set & bit != 0;
     // decoded straight into the fields the engine reads: one pass, no builder chain
     let mut l = LabelFields::UNSET;
@@ -1528,18 +1528,18 @@ mod label_records {
     }
 
     /// A C label record reads back as the `Label` it came from (its wrap, ellipsis, alignment and tabular numbers as enumerations), and
-    /// a number no `Wrap`, `Ellipsis` or `TextAlign` has, or a feature bit past tabular numbers, is refused where the record is read.
+    /// a number no `Wrap`, `Ellipsis` or `TextAlign` has, or an unknown feature bit, is refused where the record is read.
     #[test]
     fn label_records_round_trip_and_refuse_unknown_numbers() {
         use pxui_types::{ffi::PxuiLabelStyle as S, text::{Ellipsis, TextAlign, Wrap}};
-        let label = Label::BODY.size(13.0).wrap_glyph().lines(2).ellipsis_head().align(TextAlign::End).tabular().caps(true).pad(3.0);
+        let label = Label::BODY.size(13.0).wrap_glyph().lines(2).ellipsis_head().align(TextAlign::End).tabular().literal().caps(true).pad(3.0);
         let record = S::from(&label);
         let (read, digits) = label_style(&record).expect("a label's own record");
         assert!(!digits);
         let (a, b) = (read, *label.fields());
-        assert_eq!((a.wrap, a.ellipsis, a.align, a.features, a.max_lines, a.caps, a.pad), (Wrap::Glyph, Ellipsis::Head, TextAlign::End, 1, 2, Some(true), Some(3.0)));
+        assert_eq!((a.wrap, a.ellipsis, a.align, a.features, a.max_lines, a.caps, a.pad), (Wrap::Glyph, Ellipsis::Head, TextAlign::End, 3, 2, Some(true), Some(3.0)));
         assert_eq!((a.wrap, a.ellipsis, a.align, a.features, a.size), (b.wrap, b.ellipsis, b.align, b.features, b.size));
-        for bad in [S { wrap: 4, ..record }, S { ellipsis: 4, ..record }, S { align: 3, ..record }, S { features: 2, ..record }] {
+        for bad in [S { wrap: 4, ..record }, S { ellipsis: 4, ..record }, S { align: 3, ..record }, S { features: 4, ..record }] {
             assert!(label_style(&bad).is_none(), "{bad:?}");
         }
     }

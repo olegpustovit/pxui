@@ -374,7 +374,7 @@ pub(crate) fn resolve_label(label: &LabelFields, look: &Look, font_size: f32, ro
     let size = label.size.unwrap_or_else(|| look.font.points(font_size));
     let tracking = label.tracking.unwrap_or(look.font.tracking);
     let line_height = label.line_height.unwrap_or(row_height);
-    if !size.is_finite() || size <= 0.0 || !tracking.is_finite() || !line_height.is_finite() || line_height < 0.0 || label.features & !TextStyle::FEATURE_TABULAR_NUMBERS != 0 { return None; }
+    if !size.is_finite() || size <= 0.0 || !tracking.is_finite() || !line_height.is_finite() || line_height < 0.0 || label.features & !TextStyle::FEATURES_ALL != 0 { return None; }
     let style = Style {
         font: label.font.unwrap_or(look.font.family), size, weight: label.weight.unwrap_or(look.font.weight), italic: false, line_height,
         wrap: match label.wrap { T::Wrap::None => Wrap::None, T::Wrap::Word => Wrap::Word, T::Wrap::Glyph => Wrap::Glyph, T::Wrap::WordSpaces => Wrap::WordSpaces },

@@ -89,7 +89,7 @@ pub struct LabelFields {
     pub ellipsis: Ellipsis,
     /// Where lines sit inside the width.
     pub align: TextAlign,
-    /// OpenType feature bits (`ffi::PxuiTextStyle::FEATURE_TABULAR_NUMBERS`).
+    /// OpenType feature bits accepted by `ffi::PxuiTextStyle`.
     pub features: u32,
     /// What a registered label body reads from its config (`PxuiLabelConfig::variant`); 0 for none.
     pub variant: u16,
@@ -379,6 +379,17 @@ impl Label {
     /// ```
     #[inline]
     pub const fn tabular(mut self) -> Label { self.0.features |= crate::ffi::PxuiTextStyle::FEATURE_TABULAR_NUMBERS; self }
+    /// Show literal characters by disabling contextual alternates and optional ligatures.
+    ///
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::{ffi::{PxuiLabelStyle, PxuiTextStyle}, Label};
+    /// assert_eq!(PxuiLabelStyle::from(&Label::BODY.literal()).features, PxuiTextStyle::FEATURE_NO_LIGATURES);
+    /// ```
+    #[inline]
+    pub const fn literal(mut self) -> Label { self.0.features |= crate::ffi::PxuiTextStyle::FEATURE_NO_LIGATURES; self }
     /// This style with the variant a registered label body reads from its config (`variant`, 0 by default): one body builds different
     /// structures by it, so the app picks per call without comparing text. The built-in body ignores it.
     ///

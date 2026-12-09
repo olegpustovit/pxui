@@ -46,7 +46,7 @@ impl Text {
     pub fn prepare(&mut self, text: &str, style: &Style, width: f32, spans: &[TextSpan]) -> Option<Prepared> {
         if text.len() > MAX_PREPARED_BYTES || !width.is_finite() || !valid_spans(text, spans)
             || !style.size.is_finite() || style.size <= 0.0 || !style.line_height.is_finite()
-            || !style.tracking.is_finite() || style.features & !Style::FEATURE_TABULAR_NUMBERS != 0 {
+            || !style.tracking.is_finite() || style.features & !pxui_types::ffi::PxuiTextStyle::FEATURES_ALL != 0 {
             return None;
         }
         let key = content_key(style, width, text, spans);
