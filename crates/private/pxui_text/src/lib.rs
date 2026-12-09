@@ -460,9 +460,14 @@ impl Atlas {
         Atlas { w, h, bpp, px: Vec::new(), shelves: Vec::with_capacity(h as usize / 2 + 1), next_y: 0 }
     }
 
-    /// The texels, `w * h * bpp` of them, allocated (zeroed) on first use.
-    fn pixels(&mut self) -> &mut [u8] {
-        if self.px.is_empty() { self.px = vec![0; (self.w * self.h * self.bpp) as usize]; }
+    /// Keep a geometrically growing prefix. UVs and stride always use the full page dimensions.
+    fn pixels(&mut self, rows: u32) -> &mut [u8] {
+        let stride = self.w as usize * self.bpp as usize;
+        if self.px.len() < rows as usize * stride {
+            let len = rows.next_power_of_two().min(self.h) as usize * stride;
+            self.px.reserve_exact(len - self.px.len());
+            self.px.resize(len, 0);
+        }
         &mut self.px
     }
 
@@ -665,10 +670,12 @@ impl Glyphs {
             let Some((kind,x,y,shelf,evicted))=found else { self.misses+=1; return None };
             let a=&mut self.atlases[idx(kind)];
             s.kind=kind;
+            let width = a.w;
+            let pixels = a.pixels(y + h + 1);
             for row in 0..h {
                 let src = row as usize * stride;
-                let dst = (((y + row) * a.w + x) * bpp) as usize;
-                a.pixels()[dst..dst + (w * bpp) as usize].copy_from_slice(&data[src..src + (w * bpp) as usize]);
+                let dst = (((y + row) * width + x) * bpp) as usize;
+                pixels[dst..dst + (w * bpp) as usize].copy_from_slice(&data[src..src + (w * bpp) as usize]);
             }
             if evicted {
                 self.evictions += 1;
@@ -1593,7 +1600,15 @@ impl Text {
 
     /// The CPU mirror of an atlas, `atlas_size` texels, rows tightly packed (for CPU compositing).
     pub fn atlas_pixels(&mut self, kind: AtlasKind) -> &[u8] {
-        self.g.atlases[idx(kind)].pixels()
+        let atlas = &mut self.g.atlases[idx(kind)];
+        atlas.pixels(atlas.h)
+    }
+
+    /// Occupied shelf rows, including their transparent padding, for synchronizing a zeroed GPU page.
+    pub fn atlas_rows(&self, kind: AtlasKind) -> (u32, &[u8]) {
+        let atlas = &self.g.atlases[idx(kind)];
+        let len = (atlas.next_y * atlas.w * atlas.bpp) as usize;
+        (atlas.next_y, &atlas.px[..len])
     }
 
     pub fn atlas_size(&self, kind: AtlasKind) -> (u32, u32) {

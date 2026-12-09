@@ -227,7 +227,7 @@ fn uploads_cover_only_new_glyphs() {
     assert_eq!(up.len(), 1);
     let (aw, ah) = t.atlas_size(AtlasKind::Mask);
     let (_, x, y, w, h) = up[0];
-    assert!(x + w <= aw && y + h <= ah && t.bytes() >= (aw * ah) as usize);
+    assert!(x + w <= aw && y + h <= ah && t.bytes() >= (aw * (y + h)) as usize);
 }
 
 #[test]
@@ -451,7 +451,16 @@ fn laying_text_out_allocates_no_atlas_until_a_glyph_is_drawn() {
     assert!(t.bytes() < atlases / 4, "layout allocated an atlas: {} bytes", t.bytes());
     t.layout(2, "drawn", &st, 0.0);
     assert!(!emitted(&mut t, 2).is_empty());
-    assert!(t.bytes() > atlases / 4, "a drawn glyph allocated the mirror: {} bytes", t.bytes());
+    let (rows, prefix) = t.atlas_rows(AtlasKind::Mask);
+    assert!(rows > 0 && rows < mask.1);
+    assert_eq!(prefix.len(), (mask.0 * rows) as usize);
+    assert_eq!(t.atlas_rows(AtlasKind::Color), (0, &[][..]));
+    assert!(t.bytes() < atlases / 4, "a few glyphs should only need a few rows");
+    let prefix = prefix.to_vec();
+    let full = t.atlas_pixels(AtlasKind::Mask);
+    assert_eq!(full.len(), (mask.0 * mask.1) as usize);
+    assert!(full.starts_with(&prefix));
+    assert!(full[prefix.len()..].iter().all(|pixel| *pixel == 0));
 }
 
 #[test]

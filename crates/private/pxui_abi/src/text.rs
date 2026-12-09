@@ -397,7 +397,7 @@ unsafe fn rasterize(
         text.glyphs(key, (0.0, 0.0), scale, &mut |glyph| glyphs.push(glyph));
         for &glyph in &glyphs {
             let (atlas_w, atlas_h) = text.atlas_size(glyph.atlas);
-            let atlas = text.atlas_pixels(glyph.atlas);
+            let (_, atlas) = text.atlas_rows(glyph.atlas);
             let (u, v) = ((glyph.uv.x * atlas_w as f32).round() as i64, (glyph.uv.y * atlas_h as f32).round() as i64);
             let (gw, gh, gx, gy) = (glyph.rect.w as i64, glyph.rect.h as i64, glyph.rect.x as i64, glyph.rect.y as i64);
             for row in 0..gh {
