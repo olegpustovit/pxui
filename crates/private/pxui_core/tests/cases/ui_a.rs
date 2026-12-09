@@ -86,11 +86,11 @@ fn scale_3(scale: f64) {
     };
     let mut ui = field_ui();
     ui.frame(&frame_at(vec![], scale, 0.0, vec![]), &mut build);
-    // the text engine's atlas mirrors are allocated by the first glyph that lands in each: this frame draws mask glyphs only, so the
-    // R8 mask atlas is held and the RGBA8 colour one (1024 x 1024 x 4) waits for a colour glyph
-    if ui.bytes().atlas != 1024 * 2048 {
-        fail(&lab("the glyph mirror is not an R8 mask atlas with the colour atlas still unallocated"));
-    }
+    // Only the occupied mask shelves have backing storage for this grayscale control.
+    let (rows, _) = ui.text_mut().atlas_rows(pxui_text::AtlasKind::Mask);
+    assert!(rows > 0);
+    assert_eq!(ui.bytes().atlas, 1024 * rows.next_power_of_two() as usize);
+    assert_eq!(ui.text_mut().atlas_rows(pxui_text::AtlasKind::Color).0, 0);
     // two panes texts, frame after frame: each is coloured once
     let coloured = Rc::new(Cell::new(0));
     let counter = coloured.clone();
