@@ -289,6 +289,14 @@ export!(failing(u32::MAX) pub unsafe fn pxui_text_add_font(ui: *mut PxuiUi, font
     engine.text_mut().add_font(font).and_then(|index| u32::try_from(index).ok()).unwrap_or(u32::MAX)
 });
 
+// The caller guarantees that the font bytes are immutable and live for the process lifetime,
+// including when a forked shaper outlives the registering Ui.
+export!(failing(u32::MAX) pub unsafe fn pxui_text_add_static_font(ui: *mut PxuiUi, font: Str) -> u32 {
+    let Some(engine) = (unsafe { engine(ui) }) else { return u32::MAX; };
+    let Some(font) = (unsafe { font_slice(font) }) else { return u32::MAX; };
+    engine.text_mut().add_static_font(font).and_then(|index| u32::try_from(index).ok()).unwrap_or(u32::MAX)
+});
+
 unsafe fn measure(text: &mut Text, key: u64, value: Str, style_: *const TextStyle, max_width: f32, out: *mut TextMetrics) -> i32 {
     if style_.is_null() || !metrics_out(out) || !max_width.is_finite() { return PXUI_ERR_ARGUMENT; }
     let Some(value) = (unsafe { utf8(value) }) else { return PXUI_ERR_ARGUMENT; };

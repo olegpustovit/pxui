@@ -389,7 +389,7 @@ impl ListWindow {
 }
 
 /// The bundled UI face (the PXUI default theme's font).
-pub const PRAGMASEVKA: &[u8] = include_bytes!("../../../../assets/fonts/Pragmasevka-Regular.ttf");
+pub static PRAGMASEVKA: &[u8] = include_bytes!("../../../../assets/fonts/Pragmasevka-Regular.ttf");
 
 const MASK_SIZE: (u32, u32) = (1024, 2048);
 const COLOR_SIZE: (u32, u32) = (1024, 1024);
@@ -984,8 +984,18 @@ impl Text {
     /// `MAX_FONT_BYTES`, not a parseable font, or past `MAX_FONTS` fonts or `MAX_FONT_TOTAL_BYTES` in all (nothing is kept then).
     /// Existing layouts keep their old shaping until their text, width or style changes.
     pub fn add_font(&mut self, bytes: &[u8]) -> Option<usize> {
+        if std::ptr::eq(bytes, PRAGMASEVKA) { return self.add_static_font(PRAGMASEVKA); }
+        self.load_font(bytes, &|| fontdb::Source::Binary(Arc::new(bytes.to_vec())))
+    }
+
+    /// Register immutable process-lifetime font bytes without duplicating their backing storage.
+    pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Option<usize> {
+        self.load_font(bytes, &|| fontdb::Source::Binary(Arc::new(bytes)))
+    }
+
+    fn load_font(&mut self, bytes: &[u8], source: &dyn Fn() -> fontdb::Source) -> Option<usize> {
         if bytes.is_empty() || bytes.len() > MAX_FONT_BYTES || self.names.len() >= MAX_FONTS || self.font_bytes + bytes.len() > MAX_FONT_TOTAL_BYTES { return None; }
-        let ids = self.g.fs.db_mut().load_font_source(fontdb::Source::Binary(Arc::new(bytes.to_vec())));
+        let ids = self.g.fs.db_mut().load_font_source(source());
         let metrics = ids.first().and_then(|id| self.g.fs.get_font(*id, Weight::NORMAL)).map(|f| {
             let m = f.as_swash().metrics(&[]);
             (m.ascent / m.units_per_em as f32,m.descent.abs() / m.units_per_em as f32)
@@ -1842,6 +1852,21 @@ impl Text {
 #[cfg(test)]
 mod layout_cache_tests {
     use super::*;
+
+    #[test]
+    fn static_font_sources_share_the_input_and_survive_a_fork() {
+        static ARABIC: &[u8] = include_bytes!("../../../../assets/fonts/NotoSansArabic.ttf");
+        let mut text = Text::new(&[PRAGMASEVKA]);
+        assert_eq!(text.add_static_font(ARABIC), Some(1));
+        assert_eq!(text.add_static_font(b"bad font"), None);
+        let worker = text.preparer();
+        drop(text);
+        for (face, source) in worker.g.fs.db().faces().zip([PRAGMASEVKA, ARABIC]) {
+            let fontdb::Source::Binary(data) = &face.source else { panic!("expected a binary source") };
+            assert!(std::ptr::eq(data.as_ref().as_ref(), source));
+        }
+        assert_eq!(worker.g.fs.db().faces().count(), 2);
+    }
 
     #[test]
     fn fonts_are_capped_and_unparseable_ones_refused() {

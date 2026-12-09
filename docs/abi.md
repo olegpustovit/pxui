@@ -146,3 +146,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.14 | Added `pxui_frame_with_snapshot` and `PxuiInputSnapshot` for host-owned held input, pointer, drawable scale and timing. Ordered edges stay in `PxuiFrameIn`. |
 | 2.15 | Added optional range colour and bracket callbacks through `pxui_ui_text_area_ranges`. |
 | 2.16 | Added the literal text feature bit to label and text styles. |
+| 2.17 | Added `pxui_text_add_static_font` for sharing immutable process-lifetime font bytes. |

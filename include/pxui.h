@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 16u)
+#define PXUI_ABI_BUILT ((2u << 16) | 17u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -948,6 +948,9 @@ PxuiStr pxui_default_font(void); /* Pragmasevka, embedded: valid as long as the 
 /* The text service of a Ui: its one font system and glyph atlas, for canvas text an app lays out itself (atlases: pxui_renderer_atlas).
    pxui_text_add_font answers UINT32_MAX, pxui_ui_label_quads and pxui_ui_label_rasterize_rgba SIZE_MAX, for bad arguments and a refused call. */
 uint32_t pxui_text_add_font(PxuiUi *ui, PxuiStr font);
+/* ABI 2.17: the font bytes must stay immutable and accessible for the lifetime of the process.
+   Returns the same family index or UINT32_MAX under the same limits as pxui_text_add_font. */
+uint32_t pxui_text_add_static_font(PxuiUi *ui, PxuiStr font);
 /* The prepare queue. A worker is one thread the host owns and attaches to any number of Uis; each attached Ui
    gets a lane: a fork of its fonts on the worker (font bytes shared) and fixed buffers (128 requests in flight, 16 KiB of text per
    flush, 32 installs per frame). Attached, a Ui's virtual lists request the unseen text of rows they build past the viewport; it is

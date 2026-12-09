@@ -40,6 +40,7 @@ library!(lib {
     fn pxui_shaper_add_font(shaper: *mut PxuiShaper, font: Str) -> u32;
     fn pxui_shaper_rasterize_rgba(shaper: *mut PxuiShaper, key: u64, value: Str, style: *const PxuiTextStyle, max_width: f32, scale: f32, color_r: u8, color_g: u8, color_b: u8, color_a: u8, width: *mut u32, height: *mut u32, out: *mut u8, capacity: usize) -> usize;
     fn pxui_text_add_font(ui: *mut PxuiUi, font: Str) -> u32;
+    fn pxui_text_add_static_font(ui: *mut PxuiUi, font: Str) -> u32;
 });
 
 /// The font the library embeds (Pragmasevka), as bytes for `Text::new` or `UiText::add_font`; valid for the life of the process.
@@ -615,6 +616,20 @@ impl UiText<'_> {
     /// ```
     pub fn add_font(&mut self, bytes: &[u8]) -> Result<u32, Error> {
         let index = unsafe { lib::pxui_text_add_font(self.ui()?, Str { ptr: bytes.as_ptr(), len: bytes.len() }) };
+        if index == u32::MAX { Err(Error::InvalidInput) } else { Ok(index) }
+    }
+    /// Register an embedded font and return its family index. Its immutable bytes are shared with forked shapers.
+    /// The same size and count limits as `add_font` apply.
+    /// Allocates: font tables and cache metadata at registration.
+    /// Panics: never.
+    /// Errors: `Error::InvalidInput` for an invalid font or a font past the service limits.
+    ///
+    /// ```
+    /// let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    /// assert_eq!(ui.text_service().add_static_font(pxui::pragmasevka()), Ok(1));
+    /// ```
+    pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Result<u32, Error> {
+        let index = unsafe { lib::pxui_text_add_static_font(self.ui()?, Str { ptr: bytes.as_ptr(), len: bytes.len() }) };
         if index == u32::MAX { Err(Error::InvalidInput) } else { Ok(index) }
     }
     /// The size of `value` in `style` (resolved as `Ui::resolve` resolves it, so as `ui.label` would shape it) within `max_width`
