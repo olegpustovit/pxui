@@ -233,12 +233,13 @@ export!(build pub unsafe fn pxui_ui_text_area_prose(
     use pxui_core::ui_text::{ProseArea, ProsePreview};
 
     let Some(state) = (unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    if desc.is_null() || out.is_null() { return unsafe { fail(ui, "null prose area argument") }; }
     let Some(d) = read_desc!(desc, Desc) else { return unsafe { fail(ui, "invalid prose area descriptor") }; };
     let Some(node) = (unsafe { crate::node::checked_node(node) }) else { return unsafe { fail(ui, "invalid prose area node") }; };
     if node.grid.is_some() || !d.measure.is_finite() || d.measure < 0.0 || d.flags & !Desc::KNOWN != 0
         || d.flags & (Desc::FOCUS | Desc::BLUR) == (Desc::FOCUS | Desc::BLUR)
         || matches!(&node.transition, pxui_types::node::OptTransition::Some(curve) if !curve.valid())
-        || out.is_null() || unsafe { (*out).size } < core::mem::size_of::<PxuiProseAreaResult>() as u32
+        || unsafe { (*out).size } < core::mem::size_of::<PxuiProseAreaResult>() as u32
     { return unsafe { fail(ui, "invalid prose area arguments") }; }
     let (Some(key), Some(name), Some(value), Some(placeholder), Some(preview)) = (unsafe {
         (crate::state::checked_label(d.key), checked(d.name), checked_text(d.value), checked(d.placeholder), checked_text(d.preview))
