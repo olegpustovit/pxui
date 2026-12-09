@@ -468,7 +468,8 @@ impl Ui {
         if d.has_text_layouts == 1 { d.text_layouts } else { check(self, pxui_types::PXUI_ERR_STATE); 0 }
     }
     /// Scrolls the list `list` by the least amount that shows item (or grid cell) `index`.
-    /// Unvisited measured rows use the list's estimates and settle once measured. A stale handle or an index out of range does nothing.
+    /// A request made in the build updates the visible rows before the frame is returned. Unvisited measured rows use the list's
+    /// estimates and settle once measured. A stale handle or an index out of range does nothing.
     /// Allocates: never.
     /// Panics: when the library refuses the call (a null `Ui`).
     ///

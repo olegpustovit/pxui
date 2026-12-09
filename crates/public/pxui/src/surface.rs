@@ -226,6 +226,32 @@ fn reveal_uses_fixed_measured_section_and_grid_geometry_without_warm_allocations
 }
 
 #[test]
+fn reveal_after_building_a_fixed_list_paints_the_target_in_the_same_frame() {
+    use std::cell::Cell;
+
+    let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+    let target = Cell::new(None);
+    let row = Cell::new(None);
+    let list = Cell::new(None);
+    let mut build = |ui: &mut Ui| {
+        let response = ui.list("rows", 1_000, 20.0, &|i| i as i64, |ui, i| {
+            let item = ui.node("item", crate::Node::DEFAULT.w_px(20.0).h_px(20.0));
+            if i == 500 { row.set(Some(item)); }
+        });
+        list.set(Some(response.handle));
+        if let Some(i) = target.take() { ui.reveal(&response.handle, i); }
+    };
+    let frame = crate::FrameIn::new(120.0, 100.0);
+    ui.frame(&frame, &mut build).unwrap();
+    assert!(row.get().is_none());
+    target.set(Some(500));
+    ui.frame(&frame, &mut build).unwrap();
+    let item = ui.rect(&row.get().expect("the requested row was built"));
+    let viewport = ui.rect(&list.get().unwrap());
+    assert!(item.y >= viewport.y && item.y + item.h <= viewport.y + viewport.h);
+}
+
+#[test]
 fn late_virtual_scroll_offset_settles_once_without_warm_allocations() {
     use crate::ui::{SectionList, SectionPart};
 

@@ -58,7 +58,7 @@ impl Ui {
         if self.building { return; }
         if let Some(mut cache) = self.list_heights.remove(&list.box_key) {
             if cache.geometry.slot == list.box_slot && cache.geometry.generation == list.generation {
-                self.position_reveal(&mut cache, true);
+                self.position_reveal(&mut cache, false);
             }
             self.list_heights.insert(list.box_key, cache);
         } else {
@@ -83,7 +83,7 @@ impl Ui {
         self.list_heights = caches;
     }
 
-    fn position_reveal(&mut self, cache: &mut RowHeights, finish: bool) {
+    fn position_reveal(&mut self, cache: &mut RowHeights, settle_frame: bool) {
         let g = cache.geometry;
         let index = self.slots[g.slot].reveal;
         if index == usize::MAX { return; }
@@ -107,7 +107,7 @@ impl Ui {
             let top = g.before + (index / per) as f32 * g.stride;
             (top, top + g.stride, g.before + g.count.div_ceil(per) as f32 * g.stride + g.after)
         };
-        if room <= 0.0 || !total.is_finite() { if finish { self.slots[g.slot].reveal = usize::MAX; } return; }
+        if room <= 0.0 || !total.is_finite() { self.slots[g.slot].reveal = usize::MAX; return; }
         let header = g.header.min(room);
         let offset = if g.horizontal { self.scroll_xs[g.slot] } else { self.scroll_y[g.slot] };
         let target = if top < offset + header || bottom - top > room - header { top - header }
@@ -120,9 +120,10 @@ impl Ui {
         if !self.glides[0][g.slot].moving() && !self.glides[1][g.slot].moving() { self.moving.retain(|slot| *slot != g.slot); }
         if changed || dirty {
             self.mark_view(self.slots[g.slot].owner);
-            self.settle |= self.building;
+            // A reveal queued by the builder is applied after paint, when building is already false.
+            self.settle |= settle_frame;
             self.frame_requested = true;
-        } else if finish {
+        } else {
             self.slots[g.slot].reveal = usize::MAX;
         }
     }
