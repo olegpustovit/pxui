@@ -89,7 +89,7 @@ fn scale_3(scale: f64) {
     // Only the occupied mask shelves have backing storage for this grayscale control.
     let (rows, _) = ui.text_mut().atlas_rows(pxui_text::AtlasKind::Mask);
     assert!(rows > 0);
-    assert_eq!(ui.bytes().atlas, 1024 * rows.next_power_of_two() as usize);
+    assert_eq!(ui.bytes().atlas, 1024 * i64::from(rows.next_power_of_two()));
     assert_eq!(ui.text_mut().atlas_rows(pxui_text::AtlasKind::Color).0, 0);
     // two panes texts, frame after frame: each is coloured once
     let coloured = Rc::new(Cell::new(0));
