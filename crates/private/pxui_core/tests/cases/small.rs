@@ -495,7 +495,6 @@ pub const CASES: &[(&str, fn())] = &[
     ("menu_padding_name_and_the_current_choice", menu_padding_name_and_the_current_choice),
     ("line_box_glyphs_keep_their_half_leading", line_box_glyphs_keep_their_half_leading),
     ("paint_text_at_is_the_layout_top_and_measure_baseline_the_first_baseline", paint_text_at_is_the_layout_top_and_measure_baseline_the_first_baseline),
-    ("paint_glyph_light_uses_each_text_size_and_density", paint_glyph_light_uses_each_text_size_and_density),
     ("line_box_fades_inherited_and_inline_colors", line_box_fades_inherited_and_inline_colors),
     ("window_pxui_keyboard_signal_reuses_routing_storage", window_pxui_keyboard_signal_reuses_routing_storage),
     ("window_pxui_focused_text_field_warm_ime", window_pxui_focused_text_field_warm_ime),
@@ -585,26 +584,6 @@ fn paint_text_at_is_the_layout_top_and_measure_baseline_the_first_baseline() {
             painted.push(mask(&ui));
         }
         check(painted[0].len() == 3 && painted[0] == painted[1] && painted[0] == painted[2], &format!("line height {line_height}: line box {:?}, text_spans {:?}, text_styled {:?}", painted[0], painted[1], painted[2]));
-    }
-    ui.destroy();
-}
-
-fn paint_glyph_light_uses_each_text_size_and_density() {
-    use pxui_types::draw::{flags, kind, Instance};
-    let mut ui = Ui::create(input::Platform::Apple, None, crate::support::golden_text());
-    let sizes = [14.0, 12.0, 14.0, 22.0, 12.0];
-    for density in [1.0_f32, 2.0, 3.0] {
-        ui.frame(&frame_at(vec![], f64::from(density), 0.0, vec![]), &mut |ui| {
-            let b = ui.box_("ink", BoxOpts::default().w(Size::Px(200.0)).h(Size::Px(60.0)));
-            ui.draw(&b, move |paint, _| {
-                for (i, size) in sizes.into_iter().enumerate() {
-                    let style = pxui_text::Style { size, ..Default::default() };
-                    paint.text_styled((i as f32 * 30.0, 0.0), &style, 0.0, None, "H");
-                }
-            });
-        });
-        let extras = ui.output().draw[0].instances.iter().filter(|i| i.kind == kind::MASK && i.flags & flags::mask::LIGHT != 0).map(|i| i.extra);
-        assert!(extras.eq(sizes.map(|size| Instance::light_extra(size * density, density))));
     }
     ui.destroy();
 }

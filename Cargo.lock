@@ -382,6 +382,7 @@ dependencies = [
  "font_sys",
  "mem_sys",
  "pxui_types",
+ "swash",
 ]
 
 [[package]]

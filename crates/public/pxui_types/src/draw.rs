@@ -55,7 +55,7 @@ pub mod flags {
     pub mod mask {
         /// The glyph is on the second fixed mask atlas page (bit 1).
         pub const GLYPH_PAGE_2: u8 = 2;
-        /// A glyph of the Apple raster (`Instance::light`): the shader adds CoreText's light-on-dark stem growth (bit 4).
+        /// Opt-in light-ink stem growth on an explicit mask (bit 4, `Instance::light`).
         pub const LIGHT: u8 = 16;
     }
     /// Flags of a `kind::IMAGE` (colour glyph or picture) instance.

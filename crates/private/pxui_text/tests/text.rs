@@ -384,8 +384,7 @@ fn texels(t: &mut Text, g: &Glyph) -> Vec<u8> {
 /// ever samples a rewritten texel, and churned text keeps finding room.
 #[test]
 fn atlas_eviction_never_rewrites_texels_in_use() {
-    // Two 92-row pages: about three frames' worth of the unhinted, font-smoothed (dilated) masks every platform now draws
-    // (80 rows held three frames of the old hinted masks); the pressure stays (200+ evictions) and so does the miss bound.
+    // Two 92-row pages hold about three frames of unhinted masks under this workload.
     let mut t = Text::new_sized(&[&pragma()], (128, 92), (16, 16));
     let style = |size: f32| Style { size, ..Style::default() };
     // kept output: emitted once, then shown each frame without emitting until a retirement asks
@@ -709,7 +708,7 @@ fn selection_streams_caret_ranges_across_bidi_ligatures_crlf_and_wrapping_withou
     }
 }
 
-fn apple_glyphs(origin: (f32, f32), size: f32, walk: bool) -> (Vec<Glyph>, Vec<u8>) {
+fn sample_glyphs(origin: (f32, f32), size: f32, walk: bool) -> (Vec<Glyph>, Vec<u8>) {
     let mut t = Text::new(&[&pragma()]);
     t.set_glyph_cache(!walk);
     let st = Style { size, ..Style::default() };
@@ -722,18 +721,17 @@ fn apple_glyphs(origin: (f32, f32), size: f32, walk: bool) -> (Vec<Glyph>, Vec<u
 }
 
 #[test]
-fn apple_raster_is_quantised_and_replays_like_a_walk() {
-    // Apple-style positioning on every platform (cosmic-text coverage, no native raster or emulated smoothing): 13 pt at 2x
-    // is 26 ppem, halves of a pixel in x and whole pixels in y
-    let (apple, _) = apple_glyphs((0.3, 0.2), 13.0, false);
-    assert!(!apple.is_empty() && apple.iter().all(|g| g.rect.w > 0.0));
-    assert!(apple.iter().all(|g| g.rect.y.fract() == 0.0 && g.rect.x.fract() == 0.0));
-    let (walked, _) = apple_glyphs((0.3, 0.2), 13.0, true);
-    assert_eq!(apple, walked, "replay and walk agree");
+fn grayscale_raster_is_quantised_and_replays_like_a_walk() {
+    // Masks carry the subpixel x phase. Their quads have whole device-pixel origins.
+    let (cached, _) = sample_glyphs((0.3, 0.2), 13.0, false);
+    assert!(!cached.is_empty() && cached.iter().all(|g| g.rect.w > 0.0));
+    assert!(cached.iter().all(|g| g.rect.y.fract() == 0.0 && g.rect.x.fract() == 0.0));
+    let (walked, _) = sample_glyphs((0.3, 0.2), 13.0, true);
+    assert_eq!(cached, walked, "replay and walk agree");
 }
 
 #[test]
-fn apple_mask_at_30_ppem_has_two_horizontal_phases() {
+fn grayscale_mask_at_30_ppem_has_four_horizontal_phases() {
     let mut text = Text::new(&[&pragma()]);
     text.layout(1, "H", &Style { size: 15.0, ..Style::default() }, 0.0);
     let mut mask = |x| {
@@ -741,22 +739,21 @@ fn apple_mask_at_30_ppem_has_two_horizontal_phases() {
         text.glyphs_at_baseline(1, (x, 32.0), 2.0, &mut |quad| glyph = Some(quad));
         texels(&mut text, &glyph.expect("visible glyph"))
     };
-    let left = mask(8.0);
-    let middle = mask(8.25);
-    assert_eq!(left, mask(8.5), "a whole pixel repeats the glyph mask");
-    assert_ne!(left, middle, "30 ppem retains the half-pixel mask");
-    assert_eq!(middle, mask(8.25), "the cached glyph keeps that phase");
+    let phases = [8.0, 8.125, 8.25, 8.375].map(&mut mask);
+    for (i, phase) in phases.iter().enumerate() {
+        assert!(!phases[..i].contains(phase), "phase {i} has its own mask");
+        assert_eq!(*phase, mask(8.5 + i as f32 * 0.125), "an integral shift repeats phase {i}");
+    }
 }
 
 #[test]
-fn apple_integral_origins_draw_the_same_quads_as_a_walk() {
+fn integral_origins_draw_the_same_quads_as_a_walk() {
     use pxui_text::GlyphPaint;
-    use pxui_types::draw::{Instance, flags};
+    use pxui_types::draw::Instance;
     let mut cached = Text::new(&[&pragma()]);
     let mut walked = Text::new(&[&pragma()]);
     walked.set_glyph_cache(false);
-    let draw = GlyphPaint { clip: [0, 1, 40, 60], view: 7, color: [1, 2, 3, 99], opacity: 1.0,
-        mask_flags: flags::mask::LIGHT, light: Instance::light_extra(26.0, 2.0) };
+    let draw = GlyphPaint { clip: [0, 1, 40, 60], view: 7, color: [1, 2, 3, 99], opacity: 1.0 };
     for text in [&mut cached, &mut walked] {
         text.layout(1, "Hamburg ilfo", &Style { size: 13.0, ..Style::default() }, 0.0);
     }
@@ -779,7 +776,7 @@ fn apple_integral_origins_draw_the_same_quads_as_a_walk() {
                 let u = glyph.uv;
                 let mut instance = Instance::mask([r.x, r.y, r.x + r.w, r.y + r.h].map(|p| p / scale),
                     [u.x, u.y, u.x + u.w, u.y + u.h], draw.color);
-                (instance.clip, instance.view, instance.flags, instance.extra) = (draw.clip, draw.view, draw.mask_flags, draw.light);
+                (instance.clip, instance.view) = (draw.clip, draw.view);
                 expected.push(instance);
             });
             assert!(!actual.is_empty());
@@ -790,14 +787,20 @@ fn apple_integral_origins_draw_the_same_quads_as_a_walk() {
 }
 
 #[test]
-fn apple_raster_warm_frame_allocates_nothing() {
+fn grayscale_raster_warm_frame_allocates_nothing() {
     let mut t = Text::new(&[&pragma()]);
     let st = Style { size: 13.0, ..Style::default() };
     t.layout(1, "Warm frame text", &st, f32::INFINITY);
     t.glyphs(1, (1.3, 2.7), 2.0, &mut |_| {});
     mem_sys::local_reset();
-    let before = mem_sys::local_alloc_count();
+    t.glyphs(1, (1.3, 2.7), 2.0, &mut |_| {});
+    t.glyphs(1, (5.8, 2.7), 2.0, &mut |_| {});
+    assert_eq!(mem_sys::local_alloc_count(), 0, "an integral shift reuses the warmed masks");
+
+    // Prime the next phase, then revisit both origins.
+    t.glyphs(1, (5.9, 2.7), 2.0, &mut |_| {});
+    mem_sys::local_reset();
     t.glyphs(1, (1.3, 2.7), 2.0, &mut |_| {});
     t.glyphs(1, (5.9, 2.7), 2.0, &mut |_| {});
-    assert_eq!(mem_sys::local_alloc_count() - before, 0);
+    assert_eq!(mem_sys::local_alloc_count(), 0, "cached phases allocate nothing when revisited");
 }

@@ -36,7 +36,7 @@ nothing may reach outside this repository (no `../../..` paths past the root).
 
 ## Contracts
 
-- Dependencies are std and `cc`. The one exception is cosmic-text, in `pxui_text` only.
+- Dependencies are std and `cc`. Only `pxui_text` uses cosmic-text and its Swash rasterizer directly.
 - A warm frame allocates nothing; `mem_sys`'s counting allocator is what the tests assert against. One named exception: shaping a string the text cache has never seen during a fast fling may
   allocate inside the shaping library; it has its own measured workload whose ceiling may only go down (pxui_core
   `window_pxui_fling_shaping_stays_under_its_ceiling`, `FLING_CEILING`). The prepare queue (a host-owned `TextWorker` attached to
@@ -52,11 +52,10 @@ nothing may reach outside this repository (no `../../..` paths past the root).
   overrides. Cached glyph slots require the same scale and live atlas shelves. Integral origin shifts
   may reuse the slots when the subpixel bins stay fixed. Plain masks can emit directly from those
   slots with the same coordinates and atlas usage as a fresh walk. Mutable node access invalidates
-  reused view and positioned-label node templates. One raster everywhere: cosmic-text (swash)
-  coverage, unhinted, with the Apple-style ppem-dependent horizontal phases, rounded baselines and
-  macOS-style font smoothing (`dilate`: CoreText's stem growth, 0.006 x ppem) on every platform, shared
-  by glyph placement and cache replay. No platform rasteriser (CoreText): pxui is cross-platform and
-  draws the same pixels everywhere. One set of pixel fixtures for all platforms.
+  reused view and positioned-label node templates. One raster everywhere: Swash unhinted grayscale
+  coverage with nearest quarter-pixel horizontal phases and rounded baselines.
+  Both ink polarities use the same mask and coverage blend. Atlas misses reuse a Swash bitmap.
+  Placement and cache replay share the same math. One set of pixel fixtures for all platforms.
   Positioned labels with a default pose and no transition use the same layout memo, culling and
   painted range as regular line-box labels. Theme swaps still run through the normal paint path.
   A focused search field shows its empty prompt until text or marked IME input arrives.

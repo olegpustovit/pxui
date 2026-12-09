@@ -6379,7 +6379,6 @@ pub struct Paint {
     pub label_look: Look,
     pub text: Box<Text>,
     // Two recent ppem/density pairs share the Apple shader's packed half values.
-    glyph_light_memo: [([u32; 2], [u32; 2]); 2],
     /// the focused text's input area and caret offset
     pub ime: Option<((i64, i64, i64, i64), i64)>,
     label: String,
@@ -6620,7 +6619,7 @@ impl Paint {
                 let (top,height)=(y+node.inset.t,h-node.inset.t-node.inset.b);
                 let top=if rich.line_box { rich.line_box_baseline(top,height,metrics)-below } else { rich.top(top,height,metrics) };
                 let at=(x+if self.rtl { node.inset.r } else { node.inset.l },top);
-                self.text_laid(at,below,&style,Some(look.text),key,metrics,o,!spans.is_empty());
+                self.text_laid(at,below,Some(look.text),key,metrics,o,!spans.is_empty());
             }
         } else if !text.is_empty() && node.flags.any(Flags::FIT_TEXT_PIXEL) {
             let size=look.font.points(self.font_size as f32);
@@ -6637,7 +6636,7 @@ impl Paint {
             }
             let at=(if self.rtl {x+w-inset.l-metrics.w} else {x+inset.l},text_top_at(size,y+inset.t,h-inset.t-inset.b));
             let below=self.text.ascent(style.font)*style.size;
-            self.text_laid(at,below,&style,Some(fade(look.text)),key,metrics,1.0,false);
+            self.text_laid(at,below,Some(fade(look.text)),key,metrics,1.0,false);
             self.label=buffer;
         } else if !text.is_empty() {
             let size = look.font.points(self.font_size as f32);
@@ -6679,7 +6678,7 @@ impl Paint {
                 let (key, m) = lay_out(&mut self.text, &style, 0.0, text);
                 let at = if self.rtl { (x + w - inset.l - m.w, at.1) } else { at };
                 let below=self.text.ascent(style.font)*style.size;
-                self.text_laid(at, below, &style, ink, key, m,1.0,false);
+                self.text_laid(at, below, ink, key, m,1.0,false);
             }
             self.label = buffer;
         }
@@ -6845,20 +6844,20 @@ impl Paint {
     /// colour glyphs keep their own colours under its alpha.
     pub fn text_styled(&mut self, at: (f32, f32), style: &Style, width: f32, color: Option<Rgba>, text: &str) -> Metrics {
         let (key, m) = lay_out(&mut self.text, style, width, text);
-        self.text_laid(at, m.baseline, style, color, key, m,1.0,false)
+        self.text_laid(at, m.baseline, color, key, m,1.0,false)
     }
 
     /// `text_styled` placed by its em box: the first baseline sits the font's ascent below `at` (kit text and icons).
     fn text_em(&mut self, at: (f32, f32), style: &Style, width: f32, color: Option<Rgba>, text: &str) -> Metrics {
         let (key, m) = lay_out(&mut self.text, style, width, text);
         let below = self.text.ascent(style.font) * style.size;
-        self.text_laid(at, below, style, color, key, m,1.0,false)
+        self.text_laid(at, below, color, key, m,1.0,false)
     }
 
     /// `text_styled` with styled byte ranges; `None` when the spans are invalid.
     pub fn text_spans(&mut self,at:(f32,f32),style:&Style,width:f32,color:Option<Rgba>,text:&str,spans:&[TextSpan])->Option<Metrics> {
         let (key,metrics)=lay_out_spans(&mut self.text,style,width,text,spans)?;
-        Some(self.text_laid(at,metrics.baseline,style,color,key,metrics,1.0,!spans.is_empty()))
+        Some(self.text_laid(at,metrics.baseline,color,key,metrics,1.0,!spans.is_empty()))
     }
 
     pub(crate) fn retained_mono_run(&mut self, saved: &mut MonoRun, at: (f32, f32), char_w: f32, text: &str, ink: Rgba, colors: &[(usize, usize, Rgba)]) {
@@ -6930,7 +6929,7 @@ impl Paint {
                 let s = ch.encode_utf8(&mut tmp);
                 let _ = self.text.layout(key, s, &style, 0.0);
             }
-            let _ = self.text_laid((x, at.1), below, &style, Some(color), key, Metrics::default(), 1.0, false);
+            let _ = self.text_laid((x, at.1), below, Some(color), key, Metrics::default(), 1.0, false);
             x += char_w;
             byte += len;
         }
@@ -6938,14 +6937,14 @@ impl Paint {
 
     /// Draws a layout already made (`lay_out`'s key and metrics) with its first baseline `below` points under `at.1`, on a device pixel:
     /// the font's ascent for text placed by its em box (`text_em`, node text), `Metrics::baseline` for text placed by its layout top.
-    fn text_laid(&mut self, at: (f32, f32), below: f32, style: &Style, color: Option<Rgba>, key: u64, m: Metrics, opacity:f32, decorated:bool) -> Metrics {
+    fn text_laid(&mut self, at: (f32, f32), below: f32, color: Option<Rgba>, key: u64, m: Metrics, opacity:f32, decorated:bool) -> Metrics {
         let d = self.density as f32;
         let snap = |v: f32| (v * d).round() / d;
         let baseline = snap(at.1 + below);
         let left = snap(at.0);
         let origin = (left, if decorated { baseline - self.text.glyph_baseline(key) } else { 0.0 });
         let (clip, view) = (clip_of(self.clip_rect), self.view);
-        let Paint { text: t, layers, layer, glyph_light_memo, .. } = self;
+        let Paint { text: t, layers, layer, .. } = self;
         let layer = &mut layers[*layer];
         let fade=move |mut c:[u8;4]| { if opacity<1.0 { c[3]=(c[3] as f32*opacity).round() as u8; } c };
         let color = fade(rgba(color.unwrap_or(self.theme.foreground)));
@@ -6954,18 +6953,7 @@ impl Paint {
             layer.instances.push(Instance { clip,view,..Instance::rect([origin.0+r.x,origin.1+r.y,origin.0+r.x+r.w,origin.1+r.y+r.h],fade(deco.color)) });
         };
         if decorated { t.decorations(key,false,&mut |deco|decoration(deco,layer)); }
-        let (mask_flags, light) = {
-            let ppem = style.size * d;
-            let key = [ppem.to_bits(), d.to_bits()];
-            let [older, recent] = *glyph_light_memo;
-            let extra = if recent.0 == key { recent.1 } else if older.0 == key { older.1 } else {
-                let extra = Instance::light_extra(ppem, d);
-                *glyph_light_memo = [recent, (key, extra)];
-                extra
-            };
-            (crate::draw::flags::mask::LIGHT, extra)
-        };
-        let glyph_paint = pxui_text::GlyphPaint { clip, view, color, opacity, mask_flags, light };
+        let glyph_paint = pxui_text::GlyphPaint { clip, view, color, opacity };
         t.draw_at_baseline(key, (left, baseline), self.density, glyph_paint, &mut layer.instances, &mut layer.breaks);
         if decorated { t.decorations(key,true,&mut |deco|decoration(deco,layer)); }
         m
@@ -7199,7 +7187,7 @@ impl Ui {
             ) {
                 let below = paint.text.ascent(style.font) * style.size;
                 let top = rich.line_box_baseline(r.y, r.h, metrics) - below;
-                paint.text_laid((r.x, top), below, &style, Some(s.node.look.text), key, metrics, 1.0, false);
+                paint.text_laid((r.x, top), below, Some(s.node.look.text), key, metrics, 1.0, false);
             }
         } else if s.node.template != NodeTemplate::View || s.tween != NO_TWEEN
             || self.swap_frame == self.frame_number || !s.text.is_empty() || s.rich.is_some()
@@ -7541,7 +7529,6 @@ impl Ui {
             colors: self.theme_colors.unwrap_or(self.colors[self.theme.tokens.is_dark() as usize]),
             label_look: self.theme.label.idle,
             text: self.text.take().expect("Ui: painting re-entered"),
-            glyph_light_memo: [([0; 2], [0; 2]); 2],
             ime: None,
             label: std::mem::take(&mut self.label),
             edit_text: std::mem::take(&mut self.edit_paint_text),

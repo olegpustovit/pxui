@@ -485,39 +485,65 @@ fn gpu_plain_keyframe_cached_owner_visibility() {
     }
 }
 
-/// `PXUI_BENCH=1 RAYS_SLOW=1 cargo t -p pxui_core gpu_text_cost`: wall time of drawing and reading back a
-/// screen of text with the Apple raster's light-text shader path (`flags::mask::LIGHT`: four extra taps per
-/// glyph fragment) and without it (other platform): min and median of 200 frames. Off by default.
+fn gpu_grayscale_glyph_coverage() {
+    if !gpu::available() { return; }
+    use pxui_core::{geom::Rgba, text::{PRAGMASEVKA, Style, Text}};
+
+    let mut ui = Ui::create(Platform::Apple, None, Text::new(&[PRAGMASEVKA]));
+    // Coverage of the Pragmasevka Regular H in Chrome's antialiased specimen at 2x.
+    for (tick, size, chrome_sum) in [(0, 12.0, 19_720_u32), (2, 14.0, 26_854)] {
+        let style = Style { size, ..Style::default() };
+        let mut render = |ink, background, tick| {
+            ui.frame(&frame_at(tick, 32, 2), &mut |ui| {
+                let canvas = ui.node("specimen".into(), Node::DEFAULT.w(Size::Px(32.0)).h(Size::Px(32.0)));
+                ui.draw(&canvas, move |paint, _| {
+                    paint.text_styled((4.0, 4.0), &style, 0.0, Some(ink), "H");
+                });
+            });
+            gpu::render(&mut ui, (WIDTH as u32, 32), 2, [background, background, background, 255]).0
+        };
+        let white_on_black = render(Rgba::WHITE, 0, tick);
+        let black_on_white = render(Rgba::BLACK, 255, tick + 1);
+        let sum: u32 = white_on_black.chunks_exact(4).map(|p| u32::from(p[1])).sum();
+        assert!(sum.abs_diff(chrome_sum) <= chrome_sum / 100, "Pragmasevka {size}pt at 2x: {sum} vs Chrome {chrome_sum}");
+        for (white, black) in white_on_black.chunks_exact(4).zip(black_on_white.chunks_exact(4)) {
+            assert!(white[1].abs_diff(255 - black[1]) <= 1, "coverage at {size}pt depends on ink polarity");
+        }
+    }
+    ui.destroy();
+}
+
+/// `PXUI_BENCH=1 RAYS_SLOW=1 cargo t -p pxui_core gpu_text_cost` measures the time to draw and read
+/// back a screen of grayscale text (minimum and median of 200 frames). Off by default.
 fn gpu_text_cost() {
     if std::env::var_os("PXUI_BENCH").is_none() {
         return;
     }
-    for (name, platform) in [("other (no light taps)", Platform::Other), ("apple (light taps)", Platform::Apple)] {
-        let mut ui = Ui::create(platform, None, crate::support::golden_text());
-        let mut build = |ui: &mut Ui| {
-            for _ in 0..12 {
-                ui.label("The quick brown fox jumps over the lazy dog 0123456789 -- pack my box", pxui_core::ui::Label::DEFAULT);
-            }
-        };
-        for count in 0..2 {
-            ui.frame(&frame_at(count, 240, 2), &mut build);
+    let mut ui = Ui::create(Platform::Apple, None, crate::support::golden_text());
+    let mut build = |ui: &mut Ui| {
+        for _ in 0..12 {
+            ui.label("The quick brown fox jumps over the lazy dog 0123456789 -- pack my box", pxui_core::ui::Label::DEFAULT);
         }
-        let quads = ui.output().draw.iter().flat_map(|l| l.instances.iter()).filter(|i| i.kind == pxui_core::draw::kind::MASK).count();
-        let mut painter = gpu::painter(&mut ui);
-        let mut times = Vec::new();
-        for _ in 0..210 {
-            let start = std::time::Instant::now();
-            gpu::render_with(&mut painter, &mut ui, (WIDTH as u32, 240), 2, [0, 0, 0, 255]);
-            times.push(start.elapsed().as_secs_f64() * 1e3);
-        }
-        times.drain(..10);
-        times.sort_by(f64::total_cmp);
-        eprintln!("PXUI_BENCH gpu text {name}: {quads} glyph quads, min {:.3} ms, median {:.3} ms", times[0], times[times.len() / 2]);
-        ui.destroy();
+    };
+    for count in 0..2 {
+        ui.frame(&frame_at(count, 240, 2), &mut build);
     }
+    let quads = ui.output().draw.iter().flat_map(|l| l.instances.iter()).filter(|i| i.kind == pxui_core::draw::kind::MASK).count();
+    let mut painter = gpu::painter(&mut ui);
+    let mut times = Vec::new();
+    for _ in 0..210 {
+        let start = std::time::Instant::now();
+        gpu::render_with(&mut painter, &mut ui, (WIDTH as u32, 240), 2, [0, 0, 0, 255]);
+        times.push(start.elapsed().as_secs_f64() * 1e3);
+    }
+    times.drain(..10);
+    times.sort_by(f64::total_cmp);
+    eprintln!("PXUI_BENCH gpu text: {quads} glyph quads, min {:.3} ms, median {:.3} ms", times[0], times[times.len() / 2]);
+    ui.destroy();
 }
 
 pub const CASES: &[(&str, fn())] = &[
+    ("gpu_grayscale_glyph_coverage", gpu_grayscale_glyph_coverage),
     ("gpu_text_cost", gpu_text_cost),
     ("gpu_plain_keyframe_cached_owner_visibility", gpu_plain_keyframe_cached_owner_visibility),
     ("gpu_focused_text_field_ime_pixels", gpu_focused_text_field_ime_pixels),

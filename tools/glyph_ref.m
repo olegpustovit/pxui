@@ -1,7 +1,7 @@
 // CoreText reference raster for pxui_text's glyph_ref test (macOS only, built on demand):
 //   clang -O1 -fobjc-arc -framework CoreText -framework CoreGraphics -framework Foundation coretext.m -o coretext
 //   coretext <font.ttf> <size_pt> <scale> <black|white> <text> <out.pgm>
-// Canvas 640x56 pt, baseline 40 pt from the top, origin x 8 pt; default context (smoothing on), sRGB
+// Canvas 640x56 pt, baseline 40 pt from the top, origin x 8 pt; grayscale antialiasing without font smoothing, sRGB
 // RGBA, black-on-white or white-on-black. Writes the green channel as a binary PGM.
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
@@ -19,6 +19,10 @@ int main(int argc, char **argv) {
     CGContextRef cx = CGBitmapContextCreate(NULL, w, h, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGContextSetRGBFillColor(cx, white ? 0 : 1, white ? 0 : 1, white ? 0 : 1, 1);
     CGContextFillRect(cx, CGRectMake(0, 0, w, h));
+    CGContextSetShouldAntialias(cx, true);
+    CGContextSetShouldSmoothFonts(cx, false);
+    CGContextSetShouldSubpixelPositionFonts(cx, true);
+    CGContextSetShouldSubpixelQuantizeFonts(cx, false);
     CGContextScaleCTM(cx, scale, scale);
     CGContextSetRGBFillColor(cx, white ? 1 : 0, white ? 1 : 0, white ? 1 : 0, 1);
     NSDictionary *attrs = @{(__bridge id)kCTFontAttributeName: (__bridge id)font,

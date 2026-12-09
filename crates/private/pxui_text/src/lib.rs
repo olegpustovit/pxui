@@ -56,16 +56,18 @@
 use pxui_types::draw::{self, Break, Instance};
 use cosmic_text::{
     Align as CAlign, Attrs, AttrsList, Buffer, CacheKey, CacheKeyFlags, Cursor, Ellipsize, EllipsizeHeightLimit, Family, FeatureTag, FontFeatures, FontSystem, Metrics as CMetrics, Shaping,
-    Style as CStyle, SubpixelBin, SwashCache, SwashContent, Weight, Wrap as CWrap, fontdb,
+    Style as CStyle, SubpixelBin, Weight, Wrap as CWrap, fontdb,
 };
 pub use pxui_types::{TextSpan, TextSpans};
 use std::collections::HashMap;
 use pxui_types::geom::hash;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
+use swash::scale::{ScaleContext, image::{Content, Image}};
 mod system;
 mod prepared;
 mod queue;
+mod raster;
 pub use prepared::Prepared;
 pub use queue::{Worker, INSTALLS_PER_FRAME, MAX_LANES, QUEUE_BYTES, QUEUE_ROWS};
 
@@ -167,8 +169,6 @@ pub struct GlyphPaint {
     pub view: u16,
     pub color: [u8; 4],
     pub opacity: f32,
-    pub mask_flags: u8,
-    pub light: [u32; 2],
 }
 
 impl GlyphPaint {
@@ -181,17 +181,17 @@ impl GlyphPaint {
         let r = glyph.rect;
         let pixels = [r.x, r.y, r.x + r.w, r.y + r.h];
         let rect = if let Some(inv) = inverse { pixels.map(|p| p * inv) } else { pixels.map(|p| p / scale) };
-        let (kind, color, flags, extra) = if glyph.atlas.is_mask() {
-            (draw::kind::MASK, color, self.mask_flags, self.light)
+        let (kind, color) = if glyph.atlas.is_mask() {
+            (draw::kind::MASK, color)
         } else {
             if breaks.last().is_some_and(|b| b.image != draw::ATLAS) {
                 breaks.push(Break { at_instance: out.len() as u32, image: draw::ATLAS });
             }
-            (draw::kind::IMAGE, [255, 255, 255, color[3]], 0, [0; 2])
+            (draw::kind::IMAGE, [255, 255, 255, color[3]])
         };
         let page = if matches!(glyph.atlas, AtlasKind::Mask2 | AtlasKind::Color2) { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
         out.push(Instance { rect, color, aux: glyph.atlas_uv, clip: self.clip, view: self.view,
-            kind, flags: flags | page, extra, ..Instance::DEFAULT });
+            kind, flags: page, ..Instance::DEFAULT });
     }
 }
 
@@ -602,13 +602,15 @@ struct CachedGlyph {
 /// Layouts stop keeping glyph lists past this many bytes in all (a list goes with its layout).
 pub const CACHE_BYTES: usize = 4 << 20;
 
+/// Room for the four horizontal phases of a typical ASCII subset before the first atlas upload.
+const GLYPH_UPLOAD_RESERVE: usize = 128;
+
 /// The parts of `Text` a glyph emission touches (fonts, rasteriser, atlases and their slots), a field
 /// of their own so `glyphs` borrows them beside a layout entry.
 struct Glyphs {
     fs: FontSystem,
-    swash: SwashCache,
-    /// the dilated mask of the glyph being rasterised (reused, so only a larger glyph allocates)
-    scratch: Vec<u8>,
+    scaler: ScaleContext,
+    bitmap: Image,
     atlases: [Atlas; 4],
     slots: HashMap<CacheKey, Slot, Fast>,
     dirty: Vec<(AtlasKind, u32, u32, u32, u32)>,
@@ -631,29 +633,26 @@ impl Glyphs {
             return Some(*s);
         }
         let empty = Slot { kind: AtlasKind::Mask, shelf: 0, generation: 0, x: 0, y: 0, w: 0, h: 0, left: 0, top: 0 };
-        let Some(img) = self.swash.get_image_uncached(&mut self.fs, key) else { return Some(empty) };
+        if !raster::render(&mut self.fs, &mut self.scaler, &mut self.bitmap, key) {
+            return Some(empty);
+        }
+        let img = &self.bitmap;
         let (w, h) = (img.placement.width, img.placement.height);
         let (left, top) = (img.placement.left, img.placement.top);
         let (kind, bpp) = match img.content {
-            SwashContent::Mask => (AtlasKind::Mask, 1),
-            SwashContent::Color => (AtlasKind::Color, 4),
-            SwashContent::SubpixelMask => return Some(empty),
+            Content::Mask => (AtlasKind::Mask, 1),
+            Content::Color => (AtlasKind::Color, 4),
+            Content::SubpixelMask => return Some(empty),
         };
         if img.data.len() != (w * h * bpp) as usize { return Some(empty); }
-        // cosmic-text's (swash) coverage on every platform, with macOS-style font smoothing (`dilate`) on outline masks
-        let (mut s, data, stride) = if kind == AtlasKind::Mask && w > 0 && h > 0 {
-            let (x0, y0, nw, nh) = dilate(&img.data, w, h, 0.006 * f32::from_bits(key.font_size_bits), &mut self.scratch);
-            (Slot { w: nw, h: nh, left: left - 1 + x0 as i32, top: top + 1 - y0 as i32, ..empty }, self.scratch.as_slice(), nw as usize)
-        } else {
-            (Slot { kind, w, h, left, top, ..empty }, img.data.as_slice(), (w * bpp) as usize)
-        };
-        let (primary, w, h) = (s.kind, s.w, s.h);
-        let bpp = self.atlases[idx(primary)].bpp;
+        // Keep the unhinted outline coverage for both light and dark ink.
+        let mut s = Slot { kind, w, h, left, top, ..empty };
+        let stride = (w * bpp) as usize;
         if w > 0 && h > 0 {
-            let second=if primary==AtlasKind::Mask { AtlasKind::Mask2 } else { AtlasKind::Color2 };
+            let second=if kind==AtlasKind::Mask { AtlasKind::Mask2 } else { AtlasKind::Color2 };
             let mut found=None;
             'search: for reuse in [Reuse::Fresh,Reuse::Free,Reuse::Retire] {
-                for kind in [primary,second] {
+                for kind in [kind,second] {
                     let a=&mut self.atlases[idx(kind)];
                     match a.alloc(kind,w,h,self.frame,&self.pinned,reuse) {
                         Alloc::At(x,y,shelf,evicted)=>{ found=Some((kind,x,y,shelf,evicted)); break 'search; }
@@ -675,7 +674,7 @@ impl Glyphs {
             for row in 0..h {
                 let src = row as usize * stride;
                 let dst = (((y + row) * width + x) * bpp) as usize;
-                pixels[dst..dst + (w * bpp) as usize].copy_from_slice(&data[src..src + (w * bpp) as usize]);
+                pixels[dst..dst + stride].copy_from_slice(&img.data[src..src + stride]);
             }
             if evicted {
                 self.evictions += 1;
@@ -716,80 +715,23 @@ impl Glyphs {
 }
 
 
-/// macOS-style font smoothing on every platform: CoreText's stem growth applied to cosmic-text's coverage, a round dilation by `d` pixels shifted up by
-/// `d` is `c + d (|grad c| + dc/dy)` at an edge (empty pixels fill only where the edge crosses in). `out` gets the mask grown by one pixel all round,
-/// then trimmed of empty rows and columns; returns the trim's offset into the grown mask and its size.
-fn dilate(src: &[u8], w: u32, h: u32, d: f32, out: &mut Vec<u8>) -> (u32, u32, u32, u32) {
-    let (w, h) = (w as i32, h as i32);
-    let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= w || y >= h { 0.0 } else { src[(y * w + x) as usize] as f32 };
-    out.clear();
-    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, -1, -1);
-    for y in -1..=h {
-        for x in -1..=w {
-            let gx = (at(x + 1, y) - at(x - 1, y)) * 0.5;
-            let gy = (at(x, y + 1) - at(x, y - 1)) * 0.5;
-            let c = at(x, y);
-            // an empty pixel only fills where the grown edge crosses into it (the top edge grows 2d);
-            // only next to ink, or at large sizes (2d > 1) every empty pixel of the box would fill
-            let grown = if c > 0.0 { c + d * (gx.hypot(gy) + gy) } else {
-                let edge = |n: f32, g: f32| if n > 0.0 { n / 255.0 + g - 1.0 } else { 0.0 };
-                255.0 * edge(at(x - 1, y).max(at(x + 1, y)), d).max(edge(at(x, y + 1), 2.0 * d)).max(0.0)
-            };
-            let v = grown.clamp(0.0, 255.0).round() as u8;
-            if v > 0 {
-                (x0, y0, x1, y1) = (x0.min(x + 1), y0.min(y + 1), x1.max(x + 1), y1.max(y + 1));
-            }
-            out.push(v);
-        }
-    }
-    if x1 < 0 {
-        out.clear();
-        return (0, 0, 0, 0);
-    }
-    let (pw, nw, nh) = (w + 2, x1 - x0 + 1, y1 - y0 + 1);
-    for r in 0..nh {
-        let from = ((y0 + r) * pw + x0) as usize;
-        out.copy_within(from..from + nw as usize, (r * nw) as usize);
-    }
-    out.truncate((nw * nh) as usize);
-    (x0 as u32, y0 as u32, nw as u32, nh as u32)
+/// Nearest quarter-pixel phase for unhinted grayscale text, at every size.
+fn glyph_x(pos: f32) -> (i32, SubpixelBin) {
+    let quarter = pos.mul_add(4.0, 0.5).floor() as i32;
+    let phases = [SubpixelBin::Zero, SubpixelBin::One, SubpixelBin::Two, SubpixelBin::Three];
+    (quarter.div_euclid(4), phases[quarter.rem_euclid(4) as usize])
 }
 
-/// CoreText uses fewer horizontal phases as the em grows.
-#[inline]
-fn apple_x_bins(ppem: f32) -> i32 {
-    if ppem < 100.0 / 9.0 { 4 }
-    else if ppem < 100.0 / 6.0 { 3 }
-    else if ppem < 100.0 / 3.0 { 2 }
-    else { 1 }
-}
-
-/// Where CoreText puts a glyph origin: x floored to 1/4, 1/3, 1/2 or 1 pixel by ppem (a third is
-/// the nearest cosmic-text bin, a quarter or three quarters; their error is under 1/12 pixel).
-fn apple_x(ppem: f32, pos: f32) -> (i32, SubpixelBin) {
-    let n = apple_x_bins(ppem);
-    let m = (pos * n as f32).floor() as i32;
-    // one division: the remainder from the quotient
-    let q = m.div_euclid(n);
-    let bin = match (n, m - q * n) {
-        (_, 0) => SubpixelBin::Zero,
-        (4 | 3, 1) => SubpixelBin::One,
-        (4, 2) | (2, 1) => SubpixelBin::Two,
-        _ => SubpixelBin::Three,
-    };
-    (q, bin)
-}
-
-/// Whether an integral device-pixel origin can translate the cached CoreText x bin.
-fn apple_x_translates(ppem: f32, x: f32) -> bool {
-    // Within ±8192 pixels the f32 rounding of position costs at most 1/512 of a quarter-pixel bin.
-    // A bin boundary itself is exact with a binary denominator and an integral origin.
-    let n = apple_x_bins(ppem);
-    if !(-4096.0..=4096.0).contains(&x) || n == 3 {
+/// Whether adding an integral device-pixel origin preserves the cached x bin.
+fn glyph_x_translates(x: f32) -> bool {
+    // Within ±8192 pixels, float rounding costs at most 1/512 of a quarter-pixel bin.
+    // An exact half bin stays representable after adding an integral origin.
+    if !(-4096.0..=4096.0).contains(&x) {
         return false;
     }
-    let bin = x * n as f32;
-    let gap = bin.ceil() - bin;
+    let quarter = x * 4.0;
+    let half = quarter.floor() + 0.5;
+    let gap = (quarter - half).abs();
     gap == 0.0 || gap >= 1.0 / 256.0
 }
 
@@ -920,11 +862,11 @@ impl Text {
             // not new_with_fonts: that calls load_system_fonts
             g: Glyphs {
                 fs: FontSystem::new_with_locale_and_db(locale.into(), fontdb::Database::new()),
-                swash: SwashCache::new(),
-                scratch: Vec::with_capacity(32 << 10),
+                scaler: ScaleContext::new(),
+                bitmap: Image::new(),
                 atlases: [Atlas::new(mask, 1), Atlas::new(color, 4),Atlas::new(mask,1),Atlas::new(color,4)],
                 slots: HashMap::default(),
-                dirty: Vec::new(),
+                dirty: Vec::with_capacity(GLYPH_UPLOAD_RESERVE),
                 evictions: 0,
                 retirements: 0,
                 misses: 0,
@@ -1415,8 +1357,8 @@ impl Text {
 
     /// Emits the layout's glyph quads at `origin` (points) for `scale`. The first walk through
     /// cosmic-text's runs keeps each glyph's line-relative position, subpixel bin and atlas slot in the
-    /// layout's entry; later calls at any origin replay that list with the same float operations as
-    /// `LayoutGlyph::physical`, so the quads equal a walk's. A glyph whose bin differs at the new
+    /// layout's entry; later calls at any origin replay that list with the same
+    /// placement math as a fresh walk. A glyph whose bin differs at the new
     /// origin (a fractional origin) looks its slot up as a walk would. The list is rebuilt when the
     /// layout is re-shaped, the scale changes or the atlas evicted a shelf. Inside `paint_view` the
     /// layout belongs to that view.
@@ -1474,7 +1416,7 @@ impl Text {
             {
                 // An integral x shift keeps the bins and never has to look a slot up again.
                 let template = Instance { color: paint.color, clip: paint.clip, view: paint.view,
-                    kind: draw::kind::MASK, flags: paint.mask_flags, extra: paint.light, ..Instance::DEFAULT };
+                    kind: draw::kind::MASK, ..Instance::DEFAULT };
                 let mut last_shelf = None;
                 for c in &e.glyphs {
                     let s = &c.slot;
@@ -1492,7 +1434,7 @@ impl Text {
                     let y = (y - s.top) as f32;
                     let rect = [x, y, x + s.w as f32, y + s.h as f32].map(|p| p * *inverse);
                     let page = if s.kind == AtlasKind::Mask2 { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
-                    out.push(Instance { rect, aux: c.atlas_uv, flags: template.flags | page, ..template });
+                    out.push(Instance { rect, aux: c.atlas_uv, flags: page, ..template });
                 }
                 return;
             }
@@ -1500,7 +1442,7 @@ impl Text {
             for c in &e.glyphs {
                 let (x, bin) = if let Some(dx) = shift_x { (c.physical.0 + dx, c.key.x_bin) } else {
                     let px = c.x.mul_add(scale, ox);
-                    apple_x(f32::from_bits(c.key.font_size_bits), px)
+                    glyph_x(px)
                 };
                 let y = if same_y { c.physical.1 } else {
                     // y has no subpixel bin.
@@ -1548,7 +1490,7 @@ impl Text {
             for lg in run.glyphs {
                 let p={
                     let ppem=lg.font_size*scale;
-                    let (x,x_bin)=apple_x(ppem,(lg.x+lg.font_size*lg.x_offset).mul_add(scale,origin.0*scale));
+                    let (x,x_bin)=glyph_x((lg.x+lg.font_size*lg.x_offset).mul_add(scale,origin.0*scale));
                     let y=(lg.y-lg.font_size*lg.y_offset).mul_add(scale,(origin.1+run.line_y)*scale).round() as i32;
                     let cache_key=CacheKey { font_id:lg.font_id, glyph_id:lg.glyph_id, font_size_bits:ppem.to_bits(), x_bin, y_bin:SubpixelBin::Zero, font_weight:lg.font_weight, flags:lg.cache_key_flags };
                     cosmic_text::PhysicalGlyph { cache_key, x, y }
@@ -1557,7 +1499,7 @@ impl Text {
                 glyph_parts(&run,lg,base,spans,&mut |clip,color| {
                     if keep {
                         let (x,y)=(lg.x+lg.font_size*lg.x_offset,lg.y-lg.font_size*lg.y_offset);
-                        translates_x = translates_x && apple_x_translates(f32::from_bits(p.cache_key.font_size_bits), x * scale);
+                        translates_x = translates_x && glyph_x_translates(x * scale);
                         let uv = g.uv(&slot);
                         e.glyphs.push(CachedGlyph { key:p.cache_key,x,y,line_y:run.line_y,physical:(p.x,p.y),slot,uv,atlas_uv:packed_uv(uv),color,clip });
                         if slot.w>0 && slot.h>0 { let (word,bit)=shelf_bit(slot.kind,slot.shelf); e.shelves[word]|=bit; }
@@ -2058,20 +2000,20 @@ mod layout_cache_tests {
     }
 
     #[test]
-    fn apple_x_floors_to_its_ppems_fraction_on_both_sides_of_zero() {
-        for (ppem, n) in [(11.0, 4), (11.25, 3), (13.0, 3), (16.5, 3), (16.75, 2), (20.0, 2), (30.0, 2), (33.0, 2), (33.5, 1), (40.0, 1)] {
-            for k in -40..40 {
-                let pos = k as f32 * 0.1;
-                let m = (pos * n as f32).floor() as i32;
-                let bin = match (n, m.rem_euclid(n)) {
-                    (_, 0) => SubpixelBin::Zero,
-                    (4 | 3, 1) => SubpixelBin::One,
-                    (4, 2) | (2, 1) => SubpixelBin::Two,
-                    _ => SubpixelBin::Three,
-                };
-                assert_eq!(apple_x(ppem, pos), (m.div_euclid(n), bin), "ppem {ppem} at {pos}");
-            }
+    fn glyph_x_rounds_to_nearest_quarter_pixel() {
+        use SubpixelBin::{One, Three, Two, Zero};
+        for (x, expected) in [
+            (-0.876, (-1, Zero)), (-0.875, (-1, One)),
+            (-0.375, (-1, Three)), (-0.125, (0, Zero)),
+            (0.124, (0, Zero)), (0.125, (0, One)), (0.375, (0, Two)),
+            (0.625, (0, Three)), (0.875, (1, Zero)),
+        ] {
+            assert_eq!(glyph_x(x), expected, "x = {x}");
+            assert_eq!(glyph_x(x + 24.0), (expected.0 + 24, expected.1));
         }
+        assert!(!glyph_x_translates(f32::from_bits(0.125_f32.to_bits() - 1)));
+        assert!(!glyph_x_translates(f32::from_bits(0.125_f32.to_bits() + 1)));
+        assert!(glyph_x_translates(0.125));
     }
 
     #[test]
@@ -2149,18 +2091,5 @@ mod layout_cache_tests {
         // the last window's rows are all still cached
         assert!((19_998..20_018).all(|r| text.entries.contains_key(&(1000 + r as u64))));
         assert!(text.entries.len() < 4 * LIST_KEEP_ROWS as usize + 200, "{} layouts after a scroll", text.entries.len());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn dilate_never_fills_empty_pixels_away_from_ink() {
-        // one inked pixel in a 5x5 box at a large size (d = 0.6, 2d > 1)
-        let mut src = [0u8; 25];
-        src[12] = 255;
-        let mut out = Vec::new();
-        let (_, _, w, h) = super::dilate(&src, 5, 5, 0.6, &mut out);
-        assert!(w <= 3 && h <= 3, "grew to {w}x{h}");
     }
 }

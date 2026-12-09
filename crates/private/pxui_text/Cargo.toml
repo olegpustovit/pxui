@@ -8,6 +8,8 @@ license.workspace = true
 font_sys = { path = "../../open/font_sys" }
 pxui_types = { path = "../../public/pxui_types" }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+# Already used by cosmic-text. Render directly into the glyph atlas writer's reused bitmap.
+swash = "0.2.6"
 
 [dev-dependencies]
 mem_sys = { path = "../../open/mem_sys", features = ["counting"] }

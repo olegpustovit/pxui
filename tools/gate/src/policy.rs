@@ -96,7 +96,8 @@ pub fn forbidden_reaches() -> HashMap<String, HashSet<String>> {
 }
 
 /// External crates a package may name (package, dependency); `cc` is allowed everywhere as a build dependency.
-pub const EXTERNAL_CRATES: &[(&str, &str)] = &[("pxui_text", "cosmic-text")];
+// Reuse cosmic-text's Swash rasterizer with an engine-owned output buffer.
+pub const EXTERNAL_CRATES: &[(&str, &str)] = &[("pxui_text", "cosmic-text"), ("pxui_text", "swash")];
 
 /// Direct edges that are forbidden outright (from, to, reason).
 pub const NO_DIRECT: &[(&str, &str, &str)] = &[];

@@ -149,10 +149,10 @@ system. A text draw or measure is keyed by a hash of its text and style, so an
 unchanged label is a layout-cache hit; `Ui::frame` ends the text frame, which
 drops layouts the frame did not use. A layout keeps its glyph list (each glyph's line-relative
 position, subpixel bin and atlas slot, independent of where it is drawn) after its first emission;
-drawing it again at any origin replays the list with the float operations of cosmic-text's
-`physical`, so the quads equal a walk's, with no walk through the layout runs and no glyph-cache
-lookup (a glyph whose bin differs at a fractional origin looks its slot up). The list goes when the
-layout is re-shaped, the density changes or the atlas evicts a shelf; all lists together stop
+drawing it again at any origin uses the same quarter-pixel horizontal phase and rounded baseline
+as a fresh walk. A glyph whose phase changes looks up its mask in the atlas. Atlas misses reuse
+one Swash bitmap. The list goes when the layout is re-shaped, the density changes or the atlas
+evicts a shelf; all lists together stop
 growing at `pxui_text::CACHE_BYTES` (4 MiB, `Ui::bytes().glyph_lists`). The atlas packs shelves of
 about one glyph height (a quarter taller at most) and never rewrites texels something may still
 sample: a shelf is reused only `pxui_text::FRAMES_IN_FLIGHT` (the painter's `FRAMES`, 3) frames after
@@ -706,7 +706,7 @@ crates see; the code names it with `designed limit`.
 | `ogpu_core`, `ogpu_mock`, `ogpu_metal`, `metal_sys`, `ogpu_vulkan`, `vulkan_sys`, `native_layer_token_sys` | move to the PXUI repo |
 | `input`, `cfmt`, `mem_sys`, `sdl3`, `sdl3_sys`, `tools/t` | move (sdl3 image and mixer behind features) |
 | `pxui` | moves after cutting `rays`, `param`, `mem`; absorbs `scene_command::ui_batch` as its draw list; port and zone colours leave |
-| `pxui_text` | new: cosmic-text, the only crate with external dependencies |
+| `pxui_text` | cosmic-text and its Swash rasterizer, the only crate with these external dependencies |
 | `pxui_render` | new: from `renderer::lower_ui` and a hand-written MSL and GLSL UI shader |
 | `pxui_sdl` | new: from `runtime` (window, SDL event pump, surface token) |
 | `pxui_wayland` | new, later |
