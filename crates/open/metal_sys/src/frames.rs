@@ -1,12 +1,17 @@
 //! Reused frame context; native Metal handles never become Rust heap wrappers per frame.
-use native_layer_token_sys::portable::Token;
+pub use native_layer_token_sys::portable::Token;
 use ogpu_core::backend::{self, Device};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
 unsafe extern "C" {
-    fn rays_metal_frames_create(layer: *mut c_void, device: *mut c_void, queue: *mut c_void) -> *mut c_void;
+    fn rays_metal_frames_create(layer: *mut c_void, device: *mut c_void, queue: *mut c_void, direct: bool) -> *mut c_void;
+    #[cfg(target_os = "macos")]
+    fn rays_metal_frames_warmup() -> *mut c_void;
+    fn rays_metal_frames_wait_warmup(warmup: *mut c_void);
+    fn rays_metal_frames_end_warmup(warmup: *mut c_void);
+    fn rays_metal_frames_purge_surface(host: *mut c_void) -> bool;
     fn rays_metal_frames_begin(host: *mut c_void, width: u32, height: u32) -> i32;
     fn rays_metal_frames_can_draw(host: *mut c_void) -> i32;
     fn rays_metal_frames_serial(host: *mut c_void) -> u64;
@@ -18,7 +23,7 @@ unsafe extern "C" {
     fn rays_metal_frames_end_pass(host: *mut c_void) -> *mut c_void;
     fn rays_metal_frames_resume_pass(host: *mut c_void) -> *mut c_void;
     fn rays_metal_frames_acquire(host: *mut c_void, wait_ns: *mut u64) -> i32;
-    fn rays_metal_frames_submit(host: *mut c_void) -> i32;
+    fn rays_metal_frames_submit(host: *mut c_void, in_transaction: bool) -> i32;
     fn rays_metal_frames_present_slot(host: *mut c_void) -> u32;
     fn rays_metal_frames_present(host: *mut c_void, composite_only: bool, rects: *const [u32; 4], count: usize) -> *mut c_void;
     fn rays_metal_frames_capture(host: *mut c_void, on: i32) -> i32;
@@ -35,6 +40,27 @@ unsafe extern "C" {
     fn rays_metal_frames_destroy(host: *mut c_void);
 }
 
+/// A pending default Metal device load. Dropping it joins the short-lived Metal work.
+pub struct MetalWarmup(*mut c_void);
+
+impl MetalWarmup {
+    /// Opens the Metal device while the main thread sets up AppKit. No UI is accessed on the worker.
+    #[cfg(target_os = "macos")]
+    pub fn start() -> Option<Self> {
+        let warmup = unsafe { rays_metal_frames_warmup() };
+        (!warmup.is_null()).then(|| Self(warmup))
+    }
+
+    /// Waits for the worker and keeps the device alive until the main thread opens its frame context.
+    pub fn wait(&self) { unsafe { rays_metal_frames_wait_warmup(self.0) }; }
+}
+
+impl Drop for MetalWarmup {
+    fn drop(&mut self) {
+        unsafe { rays_metal_frames_end_warmup(self.0) }
+    }
+}
+
 pub struct Frames {
     raw: *mut c_void,
     layer: Token,
@@ -42,12 +68,17 @@ pub struct Frames {
 }
 impl Frames {
     pub fn new(device: &Device, layer: Token) -> Result<Self, String> {
+        Self::with_direct_present(device, layer, false)
+    }
+
+    /// Opens a frame context that draws into either a retained canvas or the acquired drawable.
+    pub fn with_direct_present(device: &Device, layer: Token, direct: bool) -> Result<Self, String> {
         let pointer = layer
             .borrow_raw(layer.owner_id(), layer.generation())
             .ok_or("Window layer is unavailable")?;
         let native =
             backend::native_leased(device).map_err(|error| ogpu_core::error::to_string(&error))?;
-        let raw = unsafe { rays_metal_frames_create(pointer.as_ptr(), native.mtl_device, native.queue) };
+        let raw = unsafe { rays_metal_frames_create(pointer.as_ptr(), native.mtl_device, native.queue, direct) };
         if let Some(release) = native.release_owner {
             release(native.owner_token);
         }
@@ -141,7 +172,12 @@ impl Frames {
 
     /// Commits the frame and presents the drawable after its pass ends.
     pub fn submit(&mut self) -> Result<bool, String> {
-        match unsafe { rays_metal_frames_submit(self.raw) } {
+        self.submit_present(false)
+    }
+
+    /// In a host-managed presentation transaction, schedule GPU work before presenting independently.
+    pub fn submit_present(&mut self, in_transaction: bool) -> Result<bool, String> {
+        match unsafe { rays_metal_frames_submit(self.raw, in_transaction) } {
             1 => Ok(true),
             0 => Ok(false),
             _ => Err("Could not submit Metal frame".into()),
@@ -184,6 +220,15 @@ impl Frames {
             Ok(())
         } else {
             Err("Metal GPU execution failed".into())
+        }
+    }
+
+    /// Waits for queued work and releases the retained surface-sized color textures.
+    pub fn purge_surface(&mut self) -> Result<(), String> {
+        if unsafe { rays_metal_frames_purge_surface(self.raw) } {
+            Ok(())
+        } else {
+            Err("Could not release active Metal frame resources".into())
         }
     }
 

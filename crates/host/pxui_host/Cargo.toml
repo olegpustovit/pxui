@@ -8,6 +8,8 @@ license.workspace = true
 harness = false
 
 [features]
+default = ["sdl"]
+sdl = ["dep:pxui_sdl"]
 static = ["pxui/static"]
 test-util = ["metal_sys/test-util"]
 
@@ -17,7 +19,7 @@ mem_sys = { path = "../../open/mem_sys" }
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 input = { path = "../../open/input" }
 pxui = { path = "../../public/pxui" }
-pxui_sdl = { path = "../../open/pxui_sdl" }
+pxui_sdl = { path = "../../open/pxui_sdl", optional = true }
 ogpu_core = { path = "../../open/ogpu_core" }
 ogpu_metal = { path = "../../open/ogpu_metal" }
 metal_sys = { path = "../../open/metal_sys" }

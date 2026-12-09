@@ -1,7 +1,42 @@
-use metal_sys::frames::Frames;
+use metal_sys::frames::{Frames, Token};
+#[cfg(target_os = "macos")]
+pub use metal_sys::frames::MetalWarmup;
 use ogpu_core::backend as be;
 use pxui::{Commands, DamageList, Error, Gpu, Pass, PxuiTargetDesc, Rect, Renderer, Ui};
+#[cfg(feature = "sdl")]
 use pxui_sdl::Window;
+
+/// A window host's current Metal render extent and presentation generation.
+#[derive(Clone, Copy, PartialEq)]
+pub struct MetalSurface {
+    /// Content size in logical points.
+    pub logical: (i64, i64),
+    /// Render extent in backing pixels.
+    pub drawable: (u32, u32),
+    /// Backing pixels per point.
+    pub scale: f32,
+    /// Visible surface identity. Change on exposure and on screen or backing changes.
+    pub generation: Option<u64>,
+    /// The caller configured and opened a synchronized presentation transaction for this draw.
+    pub in_transaction: bool,
+}
+
+#[cfg(feature = "sdl")]
+impl MetalSurface {
+    fn from_window(window: &Window) -> Self {
+        let extent = window.extent();
+        Self {
+            logical: extent.logical,
+            drawable: (extent.drawable.0 as u32, extent.drawable.1 as u32),
+            scale: window.scale() as f32,
+            #[cfg(target_os = "macos")]
+            generation: window.presentation(),
+            #[cfg(target_os = "ios")]
+            generation: None,
+            in_transaction: false,
+        }
+    }
+}
 
 /// One surface's GPU state: its own device, queue, frame pacing (`Frames` on the window's layer),
 /// renderer and bounded image cache (`images`: 1,024 entries, 128 MiB). Owned per surface, so N windows
@@ -17,6 +52,7 @@ pub struct Graphics {
     device: be::Device,
     blur_extent: (u32, u32),
     acquire_wall: std::time::Duration,
+    direct: bool,
     /// Damage of frames that could not start (no drawable, an inactive app, an empty surface), in window points: the next
     /// draw adds it. Forced frames without a damage report redraw the whole viewport.
     held: Option<DamageList>,
@@ -43,7 +79,23 @@ impl Graphics {
     ///
     /// A native startup failure returns `Error::Host` with the operation that failed.
     /// Renderer creation can return `Error::Gpu`. The compositor uses poses from the UI frame clock.
+    #[cfg(feature = "sdl")]
     pub fn open(window: &mut Window, ui: &mut Ui) -> Result<Self, Error> {
+        let layer = window.token().map_err(|_| Error::Host("could not get surface token"))?;
+        Self::open_surface(layer, ui, None, false)
+    }
+
+    /// Opens an AppKit CAMetalLayer with two synchronized drawables and no retained color target.
+    /// Repaints the whole drawable on damage and draws transformed views in the same pass. The UI
+    /// must not use backdrop blur. Invalidate the layer token before releasing the window.
+    /// Call on the main thread.
+    #[cfg(target_os = "macos")]
+    pub fn open_layer(layer: Token, ui: &mut Ui, warmup: Option<&MetalWarmup>) -> Result<Self, Error> {
+        Self::open_surface(layer, ui, warmup, true)
+    }
+
+    fn open_surface(layer: Token, ui: &mut Ui, warmup: Option<&metal_sys::frames::MetalWarmup>, direct: bool) -> Result<Self, Error> {
+        if let Some(warmup) = warmup { warmup.wait(); }
         ogpu_core::impl_::select(ogpu_metal::impl_::implementation());
         let driver = ogpu_core::impl_::create_driver().map_err(|_| Error::Host("could not create graphics driver"))?;
         let device = be::create_device(driver).map_err(|_| Error::Host("could not create graphics device"))?;
@@ -62,10 +114,11 @@ impl Graphics {
             device,
             blur_extent: (0, 0),
             acquire_wall: std::time::Duration::ZERO,
+            direct,
             held: None,
             full_damage: std::env::var_os("PXUI_FULL_DAMAGE").as_deref() == Some(std::ffi::OsStr::new("1")),
             no_cull: std::env::var_os("PXUI_NO_CULL").as_deref() == Some(std::ffi::OsStr::new("1")),
-            no_layers: std::env::var_os("PXUI_NO_LAYERS").as_deref() == Some(std::ffi::OsStr::new("1")),
+            no_layers: direct || std::env::var_os("PXUI_NO_LAYERS").as_deref() == Some(std::ffi::OsStr::new("1")),
             present_debt: false,
             presented_revision: None,
             presenting_layers: false,
@@ -76,8 +129,7 @@ impl Graphics {
             #[cfg(target_os = "macos")]
             presentation: None,
         };
-        let layer = window.token().map_err(|_| Error::Host("could not get surface token"))?;
-        host.frames = Some(Frames::new(&host.device, layer).map_err(|_| Error::Host("could not open native frame context"))?);
+        host.frames = Some(Frames::with_direct_present(&host.device, layer, direct).map_err(|_| Error::Host("could not open native frame context"))?);
         let native = be::native_leased(&host.device).map_err(|_| Error::Host("could not lease graphics device"))?;
         let renderer = Renderer::new_with_target_record(
             ui,
@@ -146,6 +198,7 @@ impl Graphics {
 
     /// Forces the whole scene into the canvas, or enables cached layer composition.
     pub fn set_no_layers(&mut self, ui: &mut Ui, no_layers: bool) {
+        let no_layers = no_layers || self.direct;
         if self.no_layers != no_layers {
             self.no_layers = no_layers;
             ui.set_promotion(!no_layers);
@@ -156,28 +209,51 @@ impl Graphics {
     /// Renders pending damage into the surface. Returns false if nothing needed presenting or no drawable was available.
     ///
     /// Native failures name the operation and renderer errors retain their library category.
+    #[cfg(feature = "sdl")]
     pub fn draw(
         &mut self,
         window: &mut Window,
         ui: &Ui,
         trace: Option<&mut [u64; 4]>,
     ) -> Result<bool, Error> {
-        self.draw_inner(window, ui, trace, false, false)
+        self.draw_inner(MetalSurface::from_window(window), ui, trace, false, false)
     }
 
     /// Presents even when the UI is clean, for workloads that measure a fixed number of GPU frames.
+    #[cfg(feature = "sdl")]
     pub fn draw_forced(
         &mut self,
         window: &mut Window,
         ui: &Ui,
         trace: Option<&mut [u64; 4]>,
     ) -> Result<bool, Error> {
-        self.draw_inner(window, ui, trace, true, false)
+        self.draw_inner(MetalSurface::from_window(window), ui, trace, true, false)
+    }
+
+    /// Records and submits a frame for the caller's current AppKit surface.
+    /// Returns false if there was no drawable or nothing needed presenting.
+    #[cfg(target_os = "macos")]
+    pub fn draw_surface(&mut self, surface: MetalSurface, ui: &Ui, force: bool, trace: Option<&mut [u64; 4]>) -> Result<bool, Error> {
+        self.draw_inner(surface, ui, trace, force, false)
+    }
+
+    /// Releases the retained color target after the caller's window becomes occluded.
+    /// The next visible generation redraws the whole surface, with glyphs and images still warm.
+    #[cfg(target_os = "macos")]
+    pub fn suspend_surface(&mut self) -> Result<(), Error> {
+        self.frames.as_mut().expect("Live frame context").purge_surface()
+            .map_err(|_| Error::Host("could not release occluded Metal surface"))?;
+        self.presentation = None;
+        self.held = None;
+        self.present_debt = false;
+        self.present_history.invalidate();
+        self.present_damage = DamageList::default();
+        Ok(())
     }
 
     fn draw_inner(
         &mut self,
-        window: &mut Window,
+        surface: MetalSurface,
         ui: &Ui,
         trace: Option<&mut [u64; 4]>,
         force: bool,
@@ -192,11 +268,10 @@ impl Graphics {
             }
         };
         let before = count();
-        let extent = window.extent();
-        let size = (extent.drawable.0 as u32, extent.drawable.1 as u32);
-        let viewport = Rect::new(0.0, 0.0, extent.logical.0 as f32, extent.logical.1 as f32);
+        let size = surface.drawable;
+        let viewport = Rect::new(0.0, 0.0, surface.logical.0 as f32, surface.logical.1 as f32);
         #[cfg(target_os = "macos")]
-        let presentation = window.presentation();
+        let presentation = surface.generation;
         #[cfg(target_os = "macos")]
         {
             let Some(generation) = presentation else {
@@ -275,7 +350,7 @@ impl Graphics {
         let mut render = || -> Result<_, Error> {
             let renderer = self.renderer.as_mut().expect("Live graphics renderer");
             let commands = frames.commands();
-            let scale = window.scale() as f32;
+            let scale = surface.scale;
             let mut pass = Pass {
                 mtl_command_buffer: commands,
                 width_px: size.0,
@@ -283,6 +358,23 @@ impl Graphics {
                 scale,
                 ..Pass::default()
             };
+            if self.direct {
+                let (available, waited) = frames.acquire().map_err(|_| Error::Host("could not acquire native drawable"))?;
+                self.acquire_wall += waited;
+                if !available {
+                    frames.cancel();
+                    return Ok((count(), false));
+                }
+                renderer.prepare(&Commands { mtl_command_buffer: commands, ..Commands::default() }, frames.serial(), frames.completed())?;
+                prepared = count();
+                let color = ui.theme().tokens.panel;
+                pass.mtl_render_encoder = frames.pass([color.r, color.g, color.b], &[])
+                    .map_err(|_| Error::Host("could not open drawable render pass"))?.0;
+                renderer.draw_with_split(&pass, &mut |_| Err(Error::Host("direct presentation cannot read the drawable backdrop")))?;
+                let drawn = count();
+                let presented = frames.submit_present(surface.in_transaction).map_err(|_| Error::Host("could not submit native frame"))?;
+                return Ok((drawn, presented));
+            }
             if self.held.is_some() || composite {
                 renderer.exclude_promoted(composite)?;
                 renderer.prepare(
@@ -422,10 +514,12 @@ impl Graphics {
     /// Errors: `Error::Host` when no frame could be drawn (zero extent, hidden or inactive surface)
     /// or the GPU copy failed; renderer errors keep their library category.
     /// Allocates: the returned pixels and, on first use or growth, a retained shared GPU buffer.
+    #[cfg(feature = "sdl")]
     pub fn screenshot(&mut self, window: &mut Window, ui: &Ui) -> Result<(u32, u32, Vec<u8>), Error> {
         self.capture_frame(window, ui, true)
     }
 
+    #[cfg(feature = "sdl")]
     pub(crate) fn capture_frame(&mut self, window: &mut Window, ui: &Ui, full: bool) -> Result<(u32, u32, Vec<u8>), Error> {
         let restore_layers = !self.no_layers && !ui.promoted().is_empty();
         if full || restore_layers {
@@ -434,7 +528,7 @@ impl Graphics {
         }
         let frames = self.frames.as_mut().expect("Live frame context");
         frames.capture(true).map_err(|_| Error::Host("could not start frame capture"))?;
-        let drawn = self.draw_inner(window, ui, None, true, true);
+        let drawn = self.draw_inner(MetalSurface::from_window(window), ui, None, true, true);
         let frames = self.frames.as_mut().expect("Live frame context");
         let stopped = frames.capture(false);
         if restore_layers {
@@ -445,6 +539,7 @@ impl Graphics {
         self.read_capture(drawn)
     }
 
+    #[cfg(feature = "sdl")]
     fn read_capture(&mut self, drawn: bool) -> Result<(u32, u32, Vec<u8>), Error> {
         let frames = self.frames.as_mut().expect("Live frame context");
         let (width, height, mut pixels) = frames
@@ -460,19 +555,20 @@ impl Graphics {
         Ok((width, height, pixels))
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, feature = "sdl", target_os = "macos"))]
     pub(crate) fn test_capture_drawables(&mut self, on: bool) -> Result<(), Error> {
         self.frames.as_mut().expect("Live frame context").capture(on)
             .map_err(|_| Error::Host("could not change frame capture"))
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, feature = "sdl", target_os = "macos"))]
     pub(crate) fn test_presented_pixels(&mut self) -> Result<(u32, u32, Vec<u8>, bool), Error> {
         let (w, h, pixels) = self.read_capture(true)?;
         Ok((w, h, pixels, self.last_partial_present))
     }
 
     /// A newly visible or moved surface needs a full redraw even with an unchanged UI revision.
+    #[cfg(feature = "sdl")]
     pub fn surface_changed(&self, window: &Window) -> bool {
         #[cfg(target_os = "macos")]
         { window.presentation().is_some_and(|generation| Some(generation) != self.presentation) }

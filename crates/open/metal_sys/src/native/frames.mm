@@ -12,6 +12,35 @@
 #endif
 
 namespace {
+struct PXUIFramePipelines {
+    id<MTLRenderPipelineState> fill;
+    id<MTLRenderPipelineState> copy;
+};
+
+struct PXUIFrameWarmup {
+    dispatch_group_t ready;
+    id<MTLDevice> device;
+};
+
+static PXUIFramePipelines compileFramePipelines(id<MTLDevice> device) {
+    // A fullscreen triangle for scissored clears and for copying the retained canvas.
+    static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct V { float4 p [[position]]; };\n"
+        "vertex V pxui_full(uint id [[vertex_id]]) { float2 q = float2((id << 1) & 2, id & 2); V v; v.p = float4(q * 2.0 - 1.0, 0.0, 1.0); return v; }\n"
+        "fragment float4 pxui_fill(constant float4 &c [[buffer(0)]]) { return c; }\n"
+        "fragment float4 pxui_copy(V v [[stage_in]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(v.p.xy)); }\n";
+    id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:nil];
+    if (!library) return {};
+    MTLRenderPipelineDescriptor *pipeline = [MTLRenderPipelineDescriptor new];
+    pipeline.vertexFunction = [library newFunctionWithName:@"pxui_full"];
+    pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pipeline.fragmentFunction = [library newFunctionWithName:@"pxui_fill"];
+    id<MTLRenderPipelineState> fill = [device newRenderPipelineStateWithDescriptor:pipeline error:nil];
+    pipeline.fragmentFunction = [library newFunctionWithName:@"pxui_copy"];
+    id<MTLRenderPipelineState> copy = [device newRenderPipelineStateWithDescriptor:pipeline error:nil];
+    return {fill, copy};
+}
+
 struct PXUIMetalFrames {
     CAMetalLayer *layer;
     id<MTLDevice> device;
@@ -24,6 +53,7 @@ struct PXUIMetalFrames {
     id<CAMetalDrawable> drawable;
     id<MTLCommandBuffer> commands;
     id<MTLRenderCommandEncoder> encoder;
+    bool direct;
     // One-shot readback (`rays_metal_frames_capture`): the next submit also copies its drawable here.
     bool capture;
     id<MTLBuffer> captureBuffer;
@@ -52,6 +82,30 @@ struct PXUIMetalFrames {
 };
 }
 
+#if TARGET_OS_OSX
+void *rays_metal_frames_warmup(void) {
+    auto *warmup = new (std::nothrow) PXUIFrameWarmup{};
+    if (!warmup) return NULL;
+    warmup->ready = dispatch_group_create();
+    dispatch_group_async(warmup->ready, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            warmup->device = MTLCreateSystemDefaultDevice();
+        }
+    });
+    return warmup;
+}
+#endif
+
+void rays_metal_frames_wait_warmup(void *raw) {
+    auto *warmup = static_cast<PXUIFrameWarmup *>(raw);
+    dispatch_group_wait(warmup->ready, DISPATCH_TIME_FOREVER);
+}
+
+void rays_metal_frames_end_warmup(void *raw) {
+    rays_metal_frames_wait_warmup(raw);
+    delete static_cast<PXUIFrameWarmup *>(raw);
+}
+
 int rays_metal_frames_can_draw(void *raw) {
     if (!NSThread.isMainThread || !raw) return 0;
 #if TARGET_OS_IOS
@@ -62,7 +116,7 @@ int rays_metal_frames_can_draw(void *raw) {
 #endif
 }
 
-void *rays_metal_frames_create(void *layerPointer, void *devicePointer, void *queuePointer) {
+void *rays_metal_frames_create(void *layerPointer, void *devicePointer, void *queuePointer, bool direct) {
     @autoreleasepool {
         if (![NSThread isMainThread] || !layerPointer || !devicePointer || !queuePointer) return NULL;
         PXUIMetalFrames *frames = new (std::nothrow) PXUIMetalFrames{};
@@ -73,7 +127,8 @@ void *rays_metal_frames_create(void *layerPointer, void *devicePointer, void *qu
         frames->layer.device = frames->device;
         frames->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         frames->layer.framebufferOnly = YES;
-        frames->layer.maximumDrawableCount = 3;
+        frames->direct = direct;
+        frames->layer.maximumDrawableCount = direct ? 2 : 3;
 #if TARGET_OS_OSX
         frames->layer.displaySyncEnabled = YES;
 #endif
@@ -81,23 +136,12 @@ void *rays_metal_frames_create(void *layerPointer, void *devicePointer, void *qu
         frames->present = [MTLRenderPassDescriptor new];
         frames->present.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         frames->present.colorAttachments[0].storeAction = MTLStoreActionStore;
-        // A fullscreen triangle: `fill` paints the scissored damage the panel colour (Metal has no scissored clear),
-        // `copy` reads the whole canvas texel for texel onto a drawable that needs a full copy.
-        static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal;\n"
-            "struct V { float4 p [[position]]; };\n"
-            "vertex V pxui_full(uint id [[vertex_id]]) { float2 q = float2((id << 1) & 2, id & 2); V v; v.p = float4(q * 2.0 - 1.0, 0.0, 1.0); return v; }\n"
-            "fragment float4 pxui_fill(constant float4 &c [[buffer(0)]]) { return c; }\n"
-            "fragment float4 pxui_copy(V v [[stage_in]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(v.p.xy)); }\n";
-        NSError *error = nil;
-        id<MTLLibrary> library = [frames->device newLibraryWithSource:source options:nil error:&error];
-        MTLRenderPipelineDescriptor *pipeline = [MTLRenderPipelineDescriptor new];
-        pipeline.vertexFunction = [library newFunctionWithName:@"pxui_full"];
-        pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        pipeline.fragmentFunction = [library newFunctionWithName:@"pxui_fill"];
-        if (library) frames->fill = [frames->device newRenderPipelineStateWithDescriptor:pipeline error:&error];
-        pipeline.fragmentFunction = [library newFunctionWithName:@"pxui_copy"];
-        if (library) frames->copy = [frames->device newRenderPipelineStateWithDescriptor:pipeline error:&error];
-        if (!frames->fill || !frames->copy) { delete frames; return NULL; }
+        if (!direct) {
+            auto pipelines = compileFramePipelines(frames->device);
+            frames->fill = pipelines.fill;
+            frames->copy = pipelines.copy;
+            if (!frames->fill || !frames->copy) { delete frames; return NULL; }
+        }
 #if TARGET_OS_IOS
         frames->suspended = UIApplication.sharedApplication.applicationState != UIApplicationStateActive;
         frames->pauseObserver = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *) {
@@ -164,6 +208,18 @@ void *rays_metal_frames_pass(void *raw, double red, double green, double blue, c
         PXUIMetalFrames *frames = static_cast<PXUIMetalFrames *>(raw);
         if (![NSThread isMainThread] || !frames->commands || frames->encoder) return NULL;
         const NSUInteger w = frames->width, h = frames->height;
+        if (frames->direct) {
+            if (!frames->drawable || count) return NULL;
+            auto *color = frames->pass.colorAttachments[0];
+            color.texture = frames->drawable.texture;
+            color.loadAction = MTLLoadActionClear;
+            color.storeAction = MTLStoreActionStore;
+            color.clearColor = MTLClearColorMake(red, green, blue, 1);
+            frames->encoder = [frames->commands renderCommandEncoderWithDescriptor:frames->pass];
+            color.texture = nil;
+            *partial = 0;
+            return (__bridge void *)frames->encoder;
+        }
         if (!frames->canvas || frames->canvas.width != w || frames->canvas.height != h) {
             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:frames->layer.pixelFormat
                 width:w height:h mipmapped:NO];
@@ -250,7 +306,7 @@ int rays_metal_frames_acquire(void *raw, uint64_t *wait_ns) {
         if (frames->failed) return -1;
         if (!rays_metal_frames_can_draw(frames)) return 0;
 #endif
-        if (!frames->commands || !frames->canvasValid) return -1;
+        if (!frames->commands || (!frames->direct && !frames->canvasValid)) return -1;
         [frames->encoder endEncoding];
         frames->encoder = nil;
         const uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -267,7 +323,7 @@ int rays_metal_frames_acquire(void *raw, uint64_t *wait_ns) {
         *wait_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started;
         id<MTLTexture> texture = drawable.texture;
         if (!frames->commands || texture.width != frames->width || texture.height != frames->height ||
-            texture.pixelFormat != frames->canvas.pixelFormat || texture.framebufferOnly != frames->layer.framebufferOnly) {
+            texture.pixelFormat != frames->layer.pixelFormat || texture.framebufferOnly != frames->layer.framebufferOnly) {
             return 0;
         }
         frames->drawable = drawable;
@@ -336,7 +392,7 @@ static bool captureTexture(PXUIMetalFrames *frames, id<MTLTexture> texture) {
     return true;
 }
 
-int rays_metal_frames_submit(void *raw) {
+int rays_metal_frames_submit(void *raw, bool inTransaction) {
     @autoreleasepool {
         PXUIMetalFrames *frames = static_cast<PXUIMetalFrames *>(raw);
         if (![NSThread isMainThread]) return -1;
@@ -344,19 +400,23 @@ int rays_metal_frames_submit(void *raw) {
         if (frames->failed) return -1;
         if (!rays_metal_frames_can_draw(frames)) return 0;
 #endif
-        if (!frames->commands || !frames->canvasValid) return -1;
         const bool displayed = frames->drawable != nil;
+        if (!frames->commands || (frames->direct ? !displayed : !frames->canvasValid)) return -1;
         const NSUInteger slot = (frames->serial - 1) % 3;
         if (displayed) {
             if (!frames->encoder) return -1;
             [frames->encoder endEncoding];
             frames->encoder = nil;
             if (frames->capture && !captureTexture(frames, frames->drawable.texture)) return -1;
-            [frames->commands presentDrawable:frames->drawable];
+            if (!inTransaction) [frames->commands presentDrawable:frames->drawable];
         } else if (frames->capture && displayLinkOwns(frames->layer) && !captureTexture(frames, frames->canvas)) {
             return -1;
         }
         [frames->commands commit];
+        if (displayed && inTransaction) {
+            [frames->commands waitUntilScheduled];
+            [frames->drawable present];
+        }
         frames->pending[slot] = frames->commands;
         frames->serials[slot] = frames->serial;
         frames->commands = nil;
@@ -426,7 +486,7 @@ int rays_metal_frames_end_canvas_check(void *raw) {
         }
         [blit endEncoding];
         // No drawable was acquired. Submit on the same queue to order readback after the damage pass.
-        if (rays_metal_frames_submit(raw) != 0) return -1;
+        if (rays_metal_frames_submit(raw, false) != 0) return -1;
         [commands waitUntilCompleted];
         frames->referenceCanvas = frames->canvas;
         frames->canvas = frames->checkedCanvas;
@@ -468,6 +528,20 @@ void rays_metal_frames_destroy(void *raw) {
         frames->encoder = nil;
         rays_metal_frames_wait(frames);
         delete frames;
+    }
+}
+
+bool rays_metal_frames_purge_surface(void *raw) {
+    @autoreleasepool {
+        auto *frames = static_cast<PXUIMetalFrames *>(raw);
+        if (!NSThread.isMainThread || frames->commands || !rays_metal_frames_wait(raw)) return false;
+        frames->canvas = nil;
+        frames->canvasValid = false;
+        frames->referenceCanvas = nil;
+        frames->captureBuffer = nil;
+        frames->captured = nil;
+        for (auto &texture : frames->presentTextures) texture = nil;
+        return true;
     }
 }
 

@@ -14,6 +14,60 @@ use crate::Graphics;
 mod link_promotion;
 
 #[cfg(target_os = "macos")]
+fn window_direct_draw_matches_canvas_and_reuses_warm_frames() {
+    use crate::{MetalSurface, MetalWarmup, Window};
+    use pxui::{Fill, FrameIn, Node, Rect, Rgba, Ui, ui::ViewTransform};
+
+    let warmup = MetalWarmup::start();
+    let mut window = Window::open_with("PXUI direct drawable", 160, 100, true, true, false).unwrap();
+    let theme = pxui::ThemeHandle::parse("tokens.panel = #284557").unwrap();
+    let mut build = |ui: &mut Ui| {
+        let view = ui.view_of("moved", &0, |ui| {
+            let node = ui.node("fill", Node::stack().w_px(40.).h_px(30.));
+            ui.canvas(&node, |paint, _| paint.fill(Rect::new(0., 0., 40., 30.), Fill::new(Rgba::rgb(81, 110, 31))));
+        });
+        ui.set_view(&view, &ViewTransform::DEFAULT.opacity(0.65));
+        ui.label("Direct canvas", pxui::Label::BODY);
+    };
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut canvas = Graphics::open(&mut window, &mut ui).unwrap();
+    ui.set_theme(&theme).unwrap();
+    ui.frame(&FrameIn::new(160., 100.), &mut build).unwrap();
+    let (_, _, expected) = canvas.screenshot(&mut window, &ui).unwrap();
+    canvas.close().unwrap();
+
+    let token = window.token().unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut direct = Graphics::open_layer(token, &mut ui, warmup.as_ref()).unwrap();
+    drop(warmup);
+    ui.set_theme(&theme).unwrap();
+    ui.frame(&FrameIn::new(160., 100.), &mut build).unwrap();
+    let mut surface = MetalSurface { logical: (160, 100), drawable: (160, 100), scale: 1.0, generation: Some(1), in_transaction: false };
+    direct.test_capture_drawables(true).unwrap();
+    assert!(direct.draw_surface(surface, &ui, true, None).unwrap());
+    assert_eq!(direct.test_presented_pixels().unwrap().2, expected);
+    direct.test_capture_drawables(false).unwrap();
+    for _ in 0..12 {
+        assert!(direct.draw_surface(surface, &ui, true, None).unwrap());
+    }
+    for _ in 0..12 {
+        let mut counts = [0; 4];
+        assert!(direct.draw_surface(surface, &ui, true, Some(&mut counts)).unwrap());
+        assert_eq!(counts, [0; 4]);
+    }
+
+    direct.suspend_surface().unwrap();
+    surface.generation = None;
+    assert!(!direct.draw_surface(surface, &ui, true, None).unwrap());
+    surface.generation = Some(2);
+    direct.test_capture_drawables(true).unwrap();
+    assert!(direct.draw_surface(surface, &ui, false, None).unwrap());
+    assert_eq!(direct.test_presented_pixels().unwrap().2, expected);
+    direct.close().unwrap();
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "macos")]
 fn window_display_link_presents_promoted_layers() {
     use crate::Window;
 
@@ -741,6 +795,7 @@ pub(crate) fn main() {
         ("window_framework_platform_applies_focused_ime_reuses_warm_frames_and_rejects_dead_windows",framework_platform_applies_focused_ime_reuses_warm_frames_and_rejects_dead_windows),
         ("window_framework_host_uploads_exact_rgba_reuses_warm_frames_and_fences_texture_release",framework_host_uploads_exact_rgba_reuses_warm_frames_and_fences_texture_release),
         ("window_framework_host_screenshot_returns_presented_rgba_and_keeps_warm_draws_allocation_free",framework_host_screenshot_returns_presented_rgba_and_keeps_warm_draws_allocation_free),
+        ("window_direct_draw_matches_canvas_and_reuses_warm_frames",window_direct_draw_matches_canvas_and_reuses_warm_frames),
         ("window_framework_window_chrome_preserves_resize_zoom_and_rejects_dead_layers_and_invalid_minimums",framework_window_chrome_preserves_resize_zoom_and_rejects_dead_layers_and_invalid_minimums),
         ("window_voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged",voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged),
         ("window_framework_host_constructor_refusals_release_devices_and_queues",framework_host_constructor_refusals_release_devices_and_queues),

@@ -1,27 +1,25 @@
 //! Framework-owned window/GPU integration. UI calls use the public pxui API; platform backends stay here.
 //!
-//! Ownership is per surface: one `Window` (an SDL window, routed its own events by `pxui_sdl`), one
-//! `Ui`, one `Platform`, one `Graphics` and, on macOS, one `Accessibility` serve one surface; a
-//! multi-window app makes one set per window and never shares a `Platform` or `Graphics` between them.
+//! Ownership is per surface. An SDL window uses one UI, platform, graphics and accessibility
+//! bridge. On macOS an AppKit host can instead supply its own CAMetalLayer and input, without SDL.
 //!
-//! Threading: every type here, the windows and all GPU work belong to the initial thread (SDL's and
-//! AppKit/UIKit's main thread); none is `Send`. Workers hand decoded pixels to the main thread, which
-//! calls `Graphics::upload_image`; `pxui_sdl::wake` is the only call another thread may make.
+//! The UI, windows and frame encoding belong to the initial thread. The optional Metal warmup
+//! opens the default device concurrently with AppKit setup without accessing its windows.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod events;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use events::Events;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
 mod platform;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
 pub use platform::Platform;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "sdl", target_os = "macos"))]
 pub use pxui_sdl::Chrome;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "sdl", target_os = "macos"))]
 mod accessibility;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "sdl", target_os = "macos"))]
 pub use accessibility::Accessibility;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
 pub use pxui_sdl::Window;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod graphics;
@@ -29,8 +27,12 @@ mod graphics;
 mod images;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use graphics::Graphics;
+#[cfg(target_os = "macos")]
+pub use graphics::{MetalSurface, MetalWarmup};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sdl"))]
 mod window_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sdl"))]
 fn main() { window_tests::main(); }
+#[cfg(all(test, not(feature = "sdl")))]
+fn main() {}
