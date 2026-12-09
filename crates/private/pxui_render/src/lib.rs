@@ -187,6 +187,7 @@ pub struct Painter {
     /// most four times a frame whatever the layers and breaks.
     headers: [usize; 4],
     header_key: ([u32; 2], u32),
+    solid_format: Option<ColorFormat>,
     solid: Option<Pipeline>,
     legacy_clip: bool,
     no_opaque_fast: bool,
@@ -351,23 +352,17 @@ impl Painter {
         let (sampler, smooth) = (filtered(SamplerFilter::Nearest, MipFilter::NoMip)?, filtered(SamplerFilter::Linear, MipFilter::LinearMip)?);
         let mask = atlas(device, "pxui_render.mask", TextureFormat::R8Unorm, mask_size)?;
         let color = atlas(device, "pxui_render.color", TextureFormat::Rgba8Unorm, color_size)?;
-        let region_size = 4096 * 64;
+        // Room for the 512-instance damage pack plus its view header. Larger draws grow the ring.
+        let region_size = 64 * 1024;
         let (ring, ring_ptr) = host_ring(device, region_size)?;
         let legacy_clip = std::env::var_os("PXUI_LEGACY_CLIP").as_deref() == Some(std::ffi::OsStr::new("1"));
         let no_opaque_fast = std::env::var_os("PXUI_NO_OPAQUE_FAST").as_deref() == Some(std::ffi::OsStr::new("1"));
-        let solid = if samples == 1 && depth == DepthFormat::NoDepth && !legacy_clip && !no_opaque_fast
-            && backend::capabilities(device).standard_sample_positions
-        {
-            Some(pipeline(device, format, depth, samples, (
-                include_str!("../shaders/solid.metal"),
-                include_bytes!("../shaders/solid.vert.spv"),
-                include_bytes!("../shaders/solid.frag.spv"),
-            ), ["solid_vertex", "solid_fragment"], &UI_SLOTS[..2], Blend::Replace, Primitive::TriangleStrip)?)
-        } else { None };
+        let solid_format = (samples == 1 && depth == DepthFormat::NoDepth && !legacy_clip && !no_opaque_fast
+            && backend::capabilities(device).standard_sample_positions).then_some(format);
         Ok(Painter {
             device: device.clone(), pipeline: general, sampler, smooth, mask, color,extra_atlases:[None,None], depth: depth != DepthFormat::NoDepth,
             ring, ring_ptr, region_size, region: 0, cursor: 0, retired: Vec::new(),
-            solid, legacy_clip, no_opaque_fast,
+            solid_format, solid: None, legacy_clip, no_opaque_fast,
             legacy_blur: std::env::var_os("PXUI_LEGACY_BLUR").as_deref() == Some(std::ffi::OsStr::new("1")),
             views: vec![View::IDENTITY], views_len: 1, headers: [usize::MAX; 4], header_key: ([0, 0], 0), draw_calls: 0, cull_ranges: Vec::new(), layers: Vec::new(), retained_bytes: 0, blur: None, retired_textures: Vec::new(), layer_surfaces: Default::default(), layer_pipeline: None,
         })
@@ -914,11 +909,18 @@ impl Painter {
         self.cull_ranges.reserve(capacity.saturating_sub(self.cull_ranges.len()));
         // ponytail: classify full batches of at least 256 fills. Cache eligibility
         // alongside dirty ranges if unchanged dense redraws make this scan visible.
-        let solid = self.solid.is_some() && (scale == 1.0 || scale == 2.0)
+        let solid = self.solid_format.is_some() && (scale == 1.0 || scale == 2.0)
             && size_px[0] <= 4096 && size_px[1] <= 4096 && len >= 256
             && cull.is_none() && damage.is_none() && breaks.is_empty() && splits.is_empty() && excluded.is_empty()
             && parts.iter().all(|p| p.1.iter().all(|i| solid_rect(i, scale)));
-        if solid {
+        if let Some(format) = self.solid_format.filter(|_| solid) {
+            if self.solid.is_none() {
+                self.solid = Some(pipeline(&self.device, format, DepthFormat::NoDepth, 1, (
+                    include_str!("../shaders/solid.metal"),
+                    include_bytes!("../shaders/solid.vert.spv"),
+                    include_bytes!("../shaders/solid.frag.spv"),
+                ), ["solid_vertex", "solid_fragment"], &UI_SLOTS[..2], Blend::Replace, Primitive::TriangleStrip)?);
+            }
             let buffer = store.buffer.clone();
             let offset = (store.stride * copy) as i64;
             let start = self.header(size_px, scale, 0)?;
