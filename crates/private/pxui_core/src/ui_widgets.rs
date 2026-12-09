@@ -1468,7 +1468,7 @@ fn search_field_body(this: &mut Ui, label: &str, icon: &str, value: &str, placeh
                 let range = ui.stage_edit_paint(&edit.text);
                 ui.canvas(&field, move |paint, rect| {
                     let r = crate::ui_kit::ints(rect);
-                    crate::ui_text::paint_staged_edit(paint, key, range.clone(), size, 2.0, marks, r, crate::ui_kit::label_y(font_size, r.1, r.3), caret, anchor);
+                    crate::ui_text::paint_staged_edit(paint, key, range.clone(), size, 2.0, marks, r, crate::ui_kit::label_y(font_size, r.1, r.3), caret, anchor, None);
                 });
                 ui.edit_work = edit.text;
             }

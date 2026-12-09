@@ -54,8 +54,22 @@ impl ThemeHandle {
     /// ```
     pub fn parse(source: &str) -> Result<ThemeHandle, Error> {
         let theme = Self::make(core::ptr::null()).ok_or(Error::Allocation)?;
-        status(unsafe { lib::pxui_theme_parse(theme.0.as_ptr(), as_text(source)) })?;
+        let mut theme = theme;
+        theme.apply(source)?;
         Ok(theme)
+    }
+
+    /// Applies theme-file overrides to this theme, including registered body names.
+    /// Invalid source returns an error and leaves the theme unchanged.
+    /// Allocates: parser storage and any body names in the source.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let mut theme = pxui::ThemeHandle::from_tokens(pxui::theme::Tokens::DEFAULT);
+    /// theme.apply("text_field.body = default").unwrap();
+    /// ```
+    pub fn apply(&mut self, source: &str) -> Result<(), Error> {
+        status(unsafe { lib::pxui_theme_parse(self.0.as_ptr(), as_text(source)) })
     }
 
     /// Assigns a color to an app token in this theme.

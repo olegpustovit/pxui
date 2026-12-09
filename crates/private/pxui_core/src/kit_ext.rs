@@ -267,7 +267,7 @@ fn picker_body(this: &mut Ui, o: &PickerOpts, (mark, off_fn, image_fn): crate::o
             let (cx, cy, cw, ch) = ints(rect);
             let control = (cx + prefix, cy, 1.max(cw - prefix), ch);
             let y = label_y(line, cy, ch);
-            paint_staged_edit(paint, key, range.clone(), size, inset, marks, control, y, caret, anchor);
+            paint_staged_edit(paint, key, range.clone(), size, inset, marks, control, y, caret, anchor, None);
         });
         this.edit_work = edit.text;
     }
@@ -466,7 +466,7 @@ fn value_field_body(this: &mut Ui, at: (f32, f32), w: f32, h: f32, o: &ValueFiel
         let marks = Some((field.selection, field.caret));
         let key = bx.box_key;
         this.canvas(&bx, move |paint, rect| {
-            paint_staged_edit(paint, key, range.clone(), size, 2.0, marks, ints(rect), rect.y as i64 + ty, caret, anchor);
+            paint_staged_edit(paint, key, range.clone(), size, 2.0, marks, ints(rect), rect.y as i64 + ty, caret, anchor, None);
         });
     }
     if let Some(text) = changed {

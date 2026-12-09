@@ -481,7 +481,8 @@ pub type SearchFieldBody = fn(&mut Ui, &SearchFieldConfig, &str, &mut dyn FnMut(
 /// height that takes presses on its `Part::EDITOR` (the whole row until one has been laid out) and carries the role, name and value.
 /// The body gives it its look for `state` (`hovered`, `focused`), the inset, the label, and builds the editing surface as
 /// `Part::EDITOR`: a node whose rectangle behaviour reads for the caret and the I-beam, which shows `value` unless `state.focused`
-/// (then behaviour paints the text, caret and selection on it). A body that builds none edits on the row.
+/// (then behaviour paints the text, caret and selection on it). The part's font is used for both paint and hit-testing. A custom
+/// selection fill on the part uses the field theme's checked text ink for the selected run. A body with no part edits on the row.
 pub struct TextFieldConfig {
     pub state: State,
     pub row: Handle,

@@ -240,13 +240,13 @@ impl Ui {
         if variant != 0 { self.set_variant(pxui_types::theme::BodyKind::text_field, variant); }
         // static: a Rust key and value are UTF-8 by their types, so the trusted entry checks only their lengths
         #[cfg(feature = "static")]
-        let changed = { let mut changed = None; check(self, unsafe { pxui_abi_link::trusted::text_field(self.0.as_ptr(), label, field.accessible_name(), value, traits, &mut changed, &mut out) }); changed };
+        let changed = { let mut changed = None; check(self, unsafe { pxui_abi_link::trusted::text_field(self.0.as_ptr(), label, field.accessible_name(), value, traits, field.focus, &mut changed, &mut out) }); changed };
         #[cfg(not(feature = "static"))]
         let changed = {
             let (mut changed, mut did_change) = (Str::default(), 0);
             let desc = PxuiTextFieldDesc {
                 size: core::mem::size_of::<PxuiTextFieldDesc>() as u32, autocorrect: traits.autocorrects() as u8, capitalization: traits.capitalizes() as u8, action: traits.return_key() as u8, reserved: 0,
-                key: as_text(label), name: as_str(field.accessible_name()), value: as_text(value), variant, reserved_variant: [0; 6],
+                key: as_text(label), name: as_str(field.accessible_name()), value: as_text(value), variant, reserved_variant: [field.focus, 0, 0, 0, 0, 0],
             };
             check(self, unsafe { lib::pxui_ui_text_field(self.0.as_ptr(), &desc, &mut changed, &mut did_change, &mut out) });
             (did_change != 0).then_some(changed)
@@ -479,6 +479,26 @@ mod tests {
         assert_ne!(handles[0].box_key, handles[1].box_key, "one name under two keys is two fields");
         let names: Vec<&str> = ui.a11y_nodes().iter().filter(|n| n.is_role(Role::TextField)).map(|n| ui.a11y_name_of(n)).collect();
         assert_eq!(names, ["Find songs", "Find songs", ""]);
+    }
+
+    #[test]
+    fn text_field_grab_selects_the_value_through_the_first_edit() {
+        use crate::{Event, FrameIn, Role, TextField};
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        let style = TextField::DEFAULT.name("Address");
+        ui.frame(&FrameIn::new(300., 200.), &mut |ui| {
+            let response = ui.text_field("address", "café", &style.grab(true));
+            assert!(response.response.focused);
+        }).unwrap();
+        let field = ui.a11y_nodes().iter().find(|node| node.is_role(Role::TextField)).unwrap();
+        assert_eq!(field.selection, [0, 4]);
+        assert_eq!(ui.a11y_value_of(field), Some("café"));
+        let text = "新";
+        let events = [Event { text: crate::as_text(text), ..Event::new(Event::TEXT_INPUT) }];
+        ui.frame(&FrameIn::new(300., 200.).events(&events), &mut |ui| {
+            assert_eq!(ui.text_field("address", "café", &style).changed, Some(text));
+        }).unwrap();
     }
 
     #[test]

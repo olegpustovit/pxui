@@ -11,15 +11,16 @@ use pxui_types::{geom::Rgba, ui::{CodeContext, Completion, LineStep, ScrubPhase}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextField<'a> {
     pub(crate) traits: TextTraits,
+    pub(crate) focus: u8,
     pub(crate) variant: u16,
     pub(crate) name: &'a str,
 }
 
 impl<'a> TextField<'a> {
     /// The kit's text field: autocorrect on, sentence capitalization, Return, no variant, unnamed.
-    pub const DEFAULT: TextField<'a> = TextField { traits: TextTraits::DEFAULT, variant: 0, name: "" };
+    pub const DEFAULT: TextField<'a> = TextField { traits: TextTraits::DEFAULT, variant: 0, name: "", focus: 0 };
     /// A search box: no autocorrect, no capitalization, the Search key, unnamed.
-    pub const SEARCH: TextField<'a> = TextField { traits: TextTraits::SEARCH, variant: 0, name: "" };
+    pub const SEARCH: TextField<'a> = TextField { traits: TextTraits::SEARCH, variant: 0, name: "", focus: 0 };
     /// Sets whether the platform keyboard corrects words while typing (on by default).
     /// Allocates: never.
     /// Panics: never.
@@ -67,6 +68,21 @@ impl<'a> TextField<'a> {
     /// let _ = STYLE;
     /// ```
     pub const fn name(mut self, name: &'a str) -> TextField<'a> { self.name = name; self }
+    /// Requests focus when built, optionally selecting all text. Repeating the request with
+    /// select-all resets the selection on each build.
+    /// Allocates: never in the builder. First focus may grow the field's edit buffers.
+    /// Panics: never.
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let field = ui.text_field("address", "example.org", &pxui::TextField::DEFAULT.grab(true));
+    ///     assert!(field.response.focused);
+    /// });
+    /// ```
+    pub const fn grab(mut self, select_all: bool) -> TextField<'a> {
+        self.focus = if select_all { 2 } else { 1 };
+        self
+    }
     /// The keyboard traits the platform reads.
     /// Allocates: never.
     /// Panics: never.

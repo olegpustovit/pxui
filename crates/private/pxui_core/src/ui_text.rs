@@ -352,9 +352,12 @@ pub fn word_at(text: &str, i: usize) -> (usize, usize) {
 impl Ui {
     /// The byte of kit text whose caret is nearest `x` points from its start (pxui_text's hit test).
     pub(crate) fn text_caret_at(&mut self, size: Option<i64>, text: &str, x: f32) -> usize {
-        let style = kit_style(size.unwrap_or(self.font_px()), 0.0);
+        self.styled_caret_at(&kit_style(size.unwrap_or(self.font_px()), 0.0), text, x)
+    }
+
+    fn styled_caret_at(&mut self, style: &pxui_text::Style, text: &str, x: f32) -> usize {
         let t = self.text_mut();
-        let (key, m) = lay_out(t, &style, 0.0, text);
+        let (key, m) = lay_out(t, style, 0.0, text);
         t.hit(key, x, m.h / 2.0).min(text.len())
     }
 
@@ -684,8 +687,12 @@ impl Ui {
     }
 
     pub(crate) fn point_text_caret(&mut self, size: Option<i64>, edit: &mut TextEdit, signal: &Signal, shift: bool, x: f32, right: f32) {
+        self.point_styled_caret(&kit_style(size.unwrap_or(self.font_px()), 0.0), edit, signal, shift, x, right);
+    }
+
+    fn point_styled_caret(&mut self, style: &pxui_text::Style, edit: &mut TextEdit, signal: &Signal, shift: bool, x: f32, right: f32) {
         let scroll = self.edit_scroll_x;
-        let at = |ui: &mut Ui, px: f32, text: &str| ui.text_caret_at(size, text, 0.0f32.max(right.min(px) - x + scroll));
+        let at = |ui: &mut Ui, px: f32, text: &str| ui.styled_caret_at(style, text, 0.0f32.max(right.min(px) - x + scroll));
         let line_of = |e: &TextEdit, _: usize| (0, e.text.len());
         if signal.pressed {
             let a = at(self, signal.press_point.0, &edit.text);
@@ -699,7 +706,7 @@ impl Ui {
                 self.edit_scroll_x += 1.0f32.max(24.0f32.min((px - right) * 0.25));
             }
             let scroll = self.edit_scroll_x;
-            let a = self.text_caret_at(size, &edit.text, 0.0f32.max(right.min(px) - x + scroll));
+            let a = self.styled_caret_at(style, &edit.text, 0.0f32.max(right.min(px) - x + scroll));
             self.drag_select(edit, &line_of, a);
         }
     }
@@ -857,29 +864,32 @@ pub fn paint_text_edit(
     composition: &str,
     edit: &TextEdit,
 ) {
-    paint_text_edit_ref(paint,size,right,inset,marks,control,y,composition,&edit.text,edit.caret,edit.anchor);
+    paint_text_edit_ref(paint,size,right,inset,marks,control,y,composition,&edit.text,edit.caret,edit.anchor,None);
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_staged_edit(
     paint: &mut Paint, key: i64, range: std::ops::Range<usize>, size: Option<i64>, inset: f32,
-    marks: Option<(Rgba, Rgba)>, control: IRect, y: i64, caret: usize, anchor: usize,
+    marks: Option<(Rgba, Rgba)>, control: IRect, y: i64, caret: usize, anchor: usize, custom: Option<(pxui_text::Style, Rgba, Option<Rgba>)>,
 ) {
     let text = std::mem::take(&mut paint.edit_text);
     if paint.edit_focus == key {
         let composition = std::mem::take(&mut paint.composition);
-        paint_text_edit_ref(paint, size, false, inset, marks, control, y, &composition, &text[range], caret, anchor);
+        paint_text_edit_ref(paint, size, false, inset, marks, control, y, &composition, &text[range], caret, anchor, custom);
         paint.composition = composition;
     } else {
         let (ime, scroll) = (paint.ime, paint.edit_scroll_x);
-        paint_text_edit_ref(paint, size, false, inset, marks, control, y, "", &text[range], caret, anchor);
+        paint_text_edit_ref(paint, size, false, inset, marks, control, y, "", &text[range], caret, anchor, custom);
         (paint.ime, paint.edit_scroll_x) = (ime, scroll);
     }
     paint.edit_text = text;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_text_edit_ref(paint:&mut Paint,size:Option<i64>,right:bool,inset:f32,marks:Option<(Rgba,Rgba)>,control:IRect,y:i64,composition:&str,text:&str,caret:usize,anchor:usize) {
+fn paint_text_edit_ref(paint:&mut Paint,size:Option<i64>,right:bool,inset:f32,marks:Option<(Rgba,Rgba)>,control:IRect,y:i64,composition:&str,text:&str,caret:usize,anchor:usize,custom:Option<(pxui_text::Style,Rgba,Option<Rgba>)>) {
+    let (style, ink, selected_ink) = custom.map_or_else(
+        || (kit_style(size.unwrap_or(paint.font_size), 0.0), None, None),
+        |(style, ink, selected_ink)| (style, Some(ink), selected_ink));
     let (cx, cy, cw, ch) = control;
     // the selection and caret colours (the field look's); `None` hides the caret
     let (tint, caret_color) = match marks {
@@ -894,11 +904,11 @@ fn paint_text_edit_ref(paint:&mut Paint,size:Option<i64>,right:bool,inset:f32,ma
     let (selected,count) = paint.composition_selection;
     let marked = (byte(selected),byte(selected.max(0).saturating_add(count.max(0))));
     let visible = 1.max(cw - 4) as f32;
-    let preedit_width = if composing {paint.text_width(size,composition)} else {0.0};
-    let full = if composing {paint.text_width(size,before)+preedit_width+paint.text_width(size,after)} else {paint.text_width(size,&text)};
+    let preedit_width = if composing {paint.text_metrics(&style, 0.0, composition).w} else {0.0};
+    let full = if composing {paint.text_metrics(&style, 0.0, before).w+preedit_width+paint.text_metrics(&style, 0.0, after).w} else {paint.text_metrics(&style, 0.0, text).w};
     let scroll = 0.0f32.max(paint.edit_scroll_x.min(0.0f32.max(full - visible)));
-    let insertion_width = paint.caret_x(size, &text, start);
-    let caret_width = insertion_width + if composing {paint.caret_x(size,composition,marked.1)} else {0.0};
+    let insertion_width = paint.styled_caret_x(&style, &text, start);
+    let caret_width = insertion_width + if composing {paint.styled_caret_x(&style,composition,marked.1)} else {0.0};
     let scroll = if caret_width < scroll {
         caret_width
     } else if caret_width - scroll > visible {
@@ -917,15 +927,21 @@ fn paint_text_edit_ref(paint:&mut Paint,size:Option<i64>,right:bool,inset:f32,ma
     paint.clip_rect = previous_clip.intersect(Rect::new(cx as f32, cy as f32, cw as f32, ch as f32));
     if !composing && caret != anchor {
         let (start, stop) = (caret.min(anchor),caret.max(anchor));
-        paint.selection_fill(size,&text,(start,stop),(text_x,cy as f32+0.5),1.max(ch-2) as f32,tint);
+        paint.styled_selection_fill(&style,&text,(start,stop),(text_x,cy as f32+0.5),1.max(ch-2) as f32,tint);
     }
     if composition.is_empty() {
-        paint.text_with((text_x, y as f32), size, 0.0, None, &text);
+        if let Some(selected_ink) = selected_ink.filter(|_| caret != anchor) {
+            let (start, stop) = (caret.min(anchor), caret.max(anchor));
+            let span = pxui_types::TextSpan::new(start as u32, stop as u32).color(selected_ink);
+            paint.text_em_spans((text_x, y as f32), &style, ink, text, &[span]);
+        } else if !text.is_empty() {
+            paint.text_em((text_x, y as f32), &style, 0.0, ink, text);
+        }
     } else {
-        paint.text_with((text_x, y as f32), size, 0.0, None, &before);
-        paint.selection_fill(size,composition,marked,(insertion_x,cy as f32+0.5),1.max(ch-2) as f32,tint);
-        paint.text_with((insertion_x, y as f32), size, 0.0, None, composition);
-        paint.text_with((insertion_x + preedit_width, y as f32), size, 0.0, None, after);
+        if !before.is_empty() { paint.text_em((text_x, y as f32), &style, 0.0, ink, &before); }
+        paint.styled_selection_fill(&style,composition,marked,(insertion_x,cy as f32+0.5),1.max(ch-2) as f32,tint);
+        if !composition.is_empty() { paint.text_em((insertion_x, y as f32), &style, 0.0, ink, composition); }
+        if !after.is_empty() { paint.text_em((insertion_x + preedit_width, y as f32), &style, 0.0, ink, after); }
         paint.fill(insertion_x,(cy+ch-2) as f32,preedit_width,1.0,caret_color.unwrap_or(paint.theme.foreground));
     }
     // the caret is the line of the text it sits in: 14 of a 20-point field at body size
@@ -984,13 +1000,13 @@ impl Ui {
     /// focused text. The result is the new value on the frames that change it.
     /// A text field keyed and named `text` with the default traits: the new text when it changed.
     pub fn text_field(&mut self, text: &str, value: &str) -> Option<String> {
-        text_field_body(self, text, text, value, pxui_types::TextTraits::default())
+        text_field_body(self, text, text, value, pxui_types::TextTraits::default(), 0)
     }
 
     /// A text field keyed by `key` and named `name` to a screen reader (unnamed when `name` is empty) with the traits `options`: the new text
     /// when it changed.
-    pub fn text_field_keyed(&mut self, key: &str, name: &str, value: &str, options: pxui_types::TextTraits) -> Option<String> {
-        text_field_body(self, key, name, value, options)
+    pub fn text_field_keyed(&mut self, key: &str, name: &str, value: &str, options: pxui_types::TextTraits, focus: u8) -> Option<String> {
+        text_field_body(self, key, name, value, options, focus)
     }
 }
 
@@ -2701,29 +2717,39 @@ pub(crate) fn default_menu_row(this: &mut Ui, c: &MenuRowConfig, text: &str, key
     }
 }
 
-fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: pxui_types::TextTraits) -> Option<String> {
+fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: pxui_types::TextTraits, focus: u8) -> Option<String> {
     // the control, its hit shape and its text sit `space(2)` in from the row's ends at any density (until the body's own editor part has
     // been laid out)
     let side = this.space(2) as i64;
     let row = this.kit_row(Some(Flags::CLICKABLE | Flags::FOCUSABLE | Flags::BLOCKING | Flags::FOCUS_MARK), None, key);
     this.input_box = Some(row);
     this.hit_part(&row, Part::EDITOR);
+    if focus != 0 { this.focus_box(&row); }
     let signal = this.signal(&row);
     let mut focused = this.focused(&row);
     if focused { this.text_input_options = options; }
     let control_at = |ui: &Ui| ui.part_rect(row.box_key, Part::EDITOR).map_or_else(|| value_control_at(ints(ui.rect(&row)), side), |r| ints(r));
     // Pointer geometry and its font describe the editor the user saw last frame.
-    let size = this.part_box(row.box_key, Part::EDITOR).and_then(|part| {
-        let font = this.node_mut(&part).look.font;
-        (font.size != 0).then(|| crate::ui_core::font_px(&font, this.font_px()))
-    });
+    let body_size = this.font_px();
+    let style_for = |font: pxui_types::Font| pxui_text::Style {
+        font: font.family, size: font.points(body_size as f32), weight: font.weight,
+        tracking: font.tracking * font.points(body_size as f32), ..pxui_text::Style::default()
+    };
+    let pointer_style = this.part_box(row.box_key, Part::EDITOR).map_or_else(
+        || kit_style(body_size, 0.0), |part| style_for(this.node_mut(&part).look.font));
     // an unfocused field paints `value` as it is (kept in its slot); only editing copies it
     let edit = if focused {
         let buffer = std::mem::take(&mut this.edit_work);
         let mut edit = this.load_text_edit_into(row.box_key, value, buffer);
         let (cx, _, cw, _) = control_at(this);
         let shift = this.press_shift(&row);
-        this.point_text_caret(size, &mut edit, &signal, shift, (cx + 2) as f32, (cx + cw - 2) as f32);
+        if focus == 2 {
+            edit.anchor = 0;
+            edit.caret = edit.text.len();
+            this.edit_group = None;
+        } else {
+            this.point_styled_caret(&pointer_style, &mut edit, &signal, shift, (cx + 2) as f32, (cx + cw - 2) as f32);
+        }
         this.with_key_events(&row, &mut |ui, keys| {
             for (event, modifiers) in keys {
                 ui.edit_text_event(false, &mut edit, &|_| true, modifiers, event);
@@ -2767,16 +2793,23 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
         if focused {
             let control = this.part_built(row.box_key, Part::EDITOR).unwrap_or(row);
             let field = *this.theme().field.pick(State { focused, ..State::default() });
-            let font = this.node_at(control.index).look.font;
+            let look = this.node_at(control.index).look;
+            let font = look.font;
             let size = (font.size != 0).then(|| crate::ui_core::font_px(&font, this.font_px()));
+            let selected_ink = (look.selection != Rgba::CLEAR).then(|| this.resolve_color(this.theme().field.checked.text));
+            let custom = (font != pxui_types::Font::BODY || look.text != Rgba::CLEAR && look.text != field.text || selected_ink.is_some())
+                .then(|| (style_for(font), this.resolve_color(if look.text == Rgba::CLEAR { field.text } else { look.text }), selected_ink));
             let font_size = size.unwrap_or(this.font_px());
-            let marks = Some((field.selection, field.caret));
+            let marks = Some((
+                if look.selection == Rgba::CLEAR { field.selection } else { this.resolve_color(look.selection) },
+                if look.caret == Rgba::CLEAR { field.caret } else { this.resolve_color(look.caret) },
+            ));
             let (caret, anchor) = (edit.caret, edit.anchor);
             let key = row.box_key;
             let range = this.stage_edit_paint(&edit.text);
             this.canvas(&control, move |paint, rect| {
                 let (x, y, w, h) = ints(rect);
-                paint_staged_edit(paint, key, range.clone(), size, 2.0, marks, (x, y, w, h), label_y(font_size, y - 2, h + 4), caret, anchor);
+                paint_staged_edit(paint, key, range.clone(), size, 2.0, marks, (x, y, w, h), label_y(font_size, y - 2, h + 4), caret, anchor, custom);
             });
         }
         this.edit_work = edit.text;

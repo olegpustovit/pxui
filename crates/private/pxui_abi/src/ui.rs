@@ -884,9 +884,9 @@ export!(trusted pub unsafe fn pxui_ui_text_field(ui: *mut PxuiUi, desc: *const p
     if unsafe { (*desc).size } < core::mem::size_of::<pxui_types::ffi::PxuiTextFieldDesc>() as u32 { return unsafe { fail(ui, "invalid text field descriptor") }; }
     let d = unsafe { *desc };
     let (Some(key), Some(name), Some(value)) = (unsafe { crate::state::checked_key(d.key) }, unsafe { checked(d.name) }, unsafe { crate::state::checked_text(d.value) }) else { return unsafe { fail(ui, "invalid text field text") }; };
-    let Some(traits) = pxui_types::TextTraits::from_numbers(d.autocorrect as u32, d.capitalization as u32, d.action as u32).filter(|_| d.reserved == 0 && d.reserved_variant == [0; 6]) else { return unsafe { fail(ui, "invalid text input options") }; };
+    let Some(traits) = pxui_types::TextTraits::from_numbers(d.autocorrect as u32, d.capitalization as u32, d.action as u32).filter(|_| d.reserved == 0 && d.reserved_variant[0] <= 2 && d.reserved_variant[1..] == [0; 5]) else { return unsafe { fail(ui, "invalid text input options") }; };
     let mut text = None;
-    let rc = with_variant!(ui, pxui_types::theme::BodyKind::text_field, d.variant, unsafe { trusted::text_field(ui, key, name, value, traits, &mut text, response) });
+    let rc = with_variant!(ui, pxui_types::theme::BodyKind::text_field, d.variant, unsafe { trusted::text_field(ui, key, name, value, traits, d.reserved_variant[0], &mut text, response) });
     // a refused call (outside a frame among them) leaves the outputs alone
     if rc == 0 { unsafe { (*changed, *out_changed) = text.map_or((Str::default(), 0), |text| (text, 1)); } }
     rc

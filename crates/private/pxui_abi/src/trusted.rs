@@ -241,12 +241,12 @@ unsafe fn segmented_body<'a>(ui: *mut PxuiUi, key: &str, name: &str, count: usiz
 /// A text field keyed by `key`, named `name` (unnamed when empty), `traits` its keyboard: `changed` takes the new text (borrowed until the
 /// next frame) when the user changed it; `out` what happened to its box. `pxui_ui_text_field`'s body; the key is the caller's checked one.
 #[inline]
-pub unsafe fn text_field(ui: *mut PxuiUi, key: &str, name: &str, value: &str, traits: pxui_types::TextTraits, changed: &mut Option<Str>, out: &mut PxuiResponse) -> i32 {
+pub unsafe fn text_field(ui: *mut PxuiUi, key: &str, name: &str, value: &str, traits: pxui_types::TextTraits, focus: u8, changed: &mut Option<Str>, out: &mut PxuiResponse) -> i32 {
     enter!(ui);
     let name = clip(name);
     if bad_key(key) || value.len() > MAX_TEXT_BYTES { return unsafe { fail(ui, "invalid text field text") }; }
     *changed = None;
-    if let Some(text) = unsafe { engine(ui) }.text_field_keyed(key, name, value, traits) {
+    if let Some(text) = unsafe { engine(ui) }.text_field_keyed(key, name, value, traits, focus) {
         let Ok(text) = (unsafe { &*ui }).give(text) else { return crate::PXUI_ERR_STATE };
         *changed = Some(text);
     }

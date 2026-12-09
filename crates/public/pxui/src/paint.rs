@@ -644,7 +644,7 @@ pub(crate) extern "C" fn icon_draw(user: *mut c_void, raw: *mut c_void, rect: Re
 // the next closure of the same layout (a canvas rebuilt each frame is always the same type) takes it: a settled frame allocates
 // nothing. A zero-sized closure has no storage at all.
 // ponytail: at most POOLED boxes per layout and thread, never returned to the allocator at thread exit; layouts are the distinct closure types, so a bounded handful.
-const POOLED: usize = 64;
+const POOLED: usize = 256;
 thread_local! { static POOL: std::cell::RefCell<Vec<(Layout, Vec<*mut u8>)>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
 /// Storage for a value of `layout`: a pooled box, else a new allocation (a dangling, aligned pointer for a zero-sized value).
@@ -706,7 +706,7 @@ impl crate::Ui {
     ///
     /// `f` is kept (boxed in a pooled slot) until the library lets go of it; it must not call the `Ui`, and a panic in it surfaces at
     /// the frame call. Shapes and text land in call order.
-    /// Allocates: never when warm (a closure of a type seen before reuses its pooled box).
+    /// Allocates: on a miss in the per-thread pool (up to 256 released boxes per capture layout).
     /// Panics: when the library refuses the call (a stale box, outside a frame).
     ///
     /// ```
@@ -820,4 +820,25 @@ mod tests {
         assert!(result.is_err());
         assert!(frame_with(&mut ui, move |p, _| p.fill(Rect::new(0.0, 0.0, 4.0, 4.0), Fill::new(INK))).is_ok(), "the Ui draws again");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn canvas_pool_reuses_a_warm_scroll_views_captures() {
+    let mut ui = crate::Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+    let frame = crate::FrameIn::new(240., 80.);
+    let build = &mut |ui: &mut crate::Ui| {
+        ui.scroll_view("log", crate::Node::column().w_px(240.).h_px(80.), |ui| {
+            for i in 0..96_u64 {
+                let row = ui.node(i, crate::Node::DEFAULT.w_px(240.).h_px(20.));
+                ui.canvas(&row, move |p, rect| {
+                    p.fill(rect, crate::Fill::new(crate::Rgba::rgb(i as u8, 24, 24)));
+                });
+            }
+        });
+    };
+    for _ in 0..8 { ui.frame(&frame, build).unwrap(); }
+    mem_sys::local_reset();
+    ui.frame(&frame, build).unwrap();
+    assert_eq!(mem_sys::local_alloc_count(), 0);
 }

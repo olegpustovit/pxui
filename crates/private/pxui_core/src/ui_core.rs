@@ -6848,10 +6848,17 @@ impl Paint {
     }
 
     /// `text_styled` placed by its em box: the first baseline sits the font's ascent below `at` (kit text and icons).
-    fn text_em(&mut self, at: (f32, f32), style: &Style, width: f32, color: Option<Rgba>, text: &str) -> Metrics {
+    pub(crate) fn text_em(&mut self, at: (f32, f32), style: &Style, width: f32, color: Option<Rgba>, text: &str) -> Metrics {
         let (key, m) = lay_out(&mut self.text, style, width, text);
         let below = self.text.ascent(style.font) * style.size;
         self.text_laid(at, below, color, key, m,1.0,false)
+    }
+
+    pub(crate) fn text_em_spans(&mut self, at: (f32, f32), style: &Style, color: Option<Rgba>, text: &str, spans: &[TextSpan]) {
+        if let Some((key, metrics)) = lay_out_spans(&mut self.text, style, 0.0, text, spans) {
+            let below = self.text.ascent(style.font) * style.size;
+            self.text_laid(at, below, color, key, metrics, 1.0, !spans.is_empty());
+        }
     }
 
     /// `text_styled` with styled byte ranges; `None` when the spans are invalid.
@@ -6995,8 +7002,13 @@ impl Paint {
         self.text.selection(key, a, b, &mut |r| f(r.x, r.w));
     }
 
-    pub(crate) fn selection_fill(&mut self, size: Option<i64>, text: &str, range: (usize,usize), at: (f32,f32), height:f32, color:Rgba) {
-        let (key, _) = lay_out(&mut self.text, &kit_style(size.unwrap_or(self.font_size),0.0),0.0,text);
+    pub(crate) fn styled_caret_x(&mut self, style: &Style, text: &str, at: usize) -> f32 {
+        let (key, _) = lay_out(&mut self.text, style, 0.0, text);
+        self.text.caret(key, at.min(text.len())).x
+    }
+
+    pub(crate) fn styled_selection_fill(&mut self, style: &Style, text: &str, range: (usize, usize), at: (f32, f32), height: f32, color: Rgba) {
+        let (key, _) = lay_out(&mut self.text, style, 0.0, text);
         let (clip,clip_radius,view)=self.stamp();
         let density=self.density as f32;
         let snap=|value:f32|(value*density-0.5).ceil()/density;

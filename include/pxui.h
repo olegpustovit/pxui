@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 17u)
+#define PXUI_ABI_BUILT ((2u << 16) | 18u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -732,6 +732,7 @@ int32_t pxui_ui_resolve_label(PxuiUi *ui, const PxuiLabelStyle *style, PxuiTextS
    until the next call) when out_changed is 1. Each text input reports what happened to its box in one call: `response` (size set by the
    caller; a shorter record is refused) takes the box, hover, press, focus and click; `name` (search, line and value fields, text area)
    names the box to a screen reader. A refused text input call (outside a frame among them) writes none of its outputs. */
+/* ABI 2.18: reserved_variant[0] requests focus (1) or focus and select all (2). Zero keeps normal focus routing. */
 int32_t pxui_ui_text_field(PxuiUi *ui, const PxuiTextFieldDesc *desc, PxuiStr *changed, uint8_t *out_changed, PxuiResponse *response);
 /* action : the on-screen keyboard's return key, 0 Return, 1 Done, 2 Search (no autocorrection or capitalization). */
 int32_t pxui_ui_search_field(PxuiUi *ui, PxuiStr label, PxuiStr icon, PxuiStr value, PxuiStr placeholder, PxuiStr name, uint8_t action, uint16_t variant, uint8_t *changed, PxuiStr *out, PxuiResponse *response);
