@@ -19,6 +19,10 @@ use crate::geom::Rgba;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+mod prose;
+pub use prose::{ProseArea, ProsePreview};
+pub(crate) use prose::ProseState;
+
 pub fn previous_utf8(text: &str, index: usize) -> usize {
     if index == 0 {
         return 0;

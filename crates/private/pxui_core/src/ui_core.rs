@@ -823,6 +823,7 @@ struct Slot {
     has_state_value: bool,
     reveal: usize,
     text_value: Option<String>,
+    prose: Option<Box<crate::ui_text::ProseState>>,
     labels: Vec<Rc<str>>,
     label_count: usize,
     press_time: f64,
@@ -882,6 +883,7 @@ impl Slot {
             has_state_value: false,
             reveal: usize::MAX,
             text_value: None,
+            prose: None,
             labels: Vec::new(),
             label_count: 0,
             press_time: f64::NEG_INFINITY,
@@ -1425,6 +1427,7 @@ pub struct Ui {
     pub edit_value: String,
     pub(crate) edit_work: String,
     edit_paint_text: String,
+    prose_strips: Vec<Rect>,
     /// the text `search_field`, `value_field` and `text_area_submit` return borrowed: valid until the next call on the Ui
     pub(crate) returned: String,
     /// The box of the text input widget (text field, line field, search field, text area, value field) built last.
@@ -1768,6 +1771,7 @@ impl Ui {
             edit_value: String::new(),
             edit_work: String::new(),
             edit_paint_text: String::new(),
+            prose_strips: Vec::new(),
             returned: String::new(),
             input_box: None,
             area_cache: Vec::new(),
@@ -3789,6 +3793,10 @@ impl Ui {
         &self.composition
     }
 
+    pub(crate) fn take_composition(&mut self) -> String { std::mem::take(&mut self.composition) }
+    pub(crate) fn restore_composition(&mut self, text: String) { self.composition = text; }
+    pub(crate) fn marked_selection(&self) -> (i64, i64) { self.composition_selection }
+
     pub(crate) fn pointer(&self) -> (f32, f32) {
         self.pointer
     }
@@ -5066,6 +5074,10 @@ impl Ui {
 
     pub fn set_text_state(&mut self, b: &UiBox, value: Option<String>) {
         self.slots[b.box_slot].text_value = value;
+    }
+
+    pub(crate) fn prose_state(&mut self, area: &UiBox) -> &mut crate::ui_text::ProseState {
+        self.slots[area.box_slot].prose.get_or_insert_with(Box::default)
     }
 
     pub(crate) fn stage_edit_paint(&mut self, text: &str) -> std::ops::Range<usize> {
@@ -6384,6 +6396,7 @@ pub struct Paint {
     label: String,
     /// Text staged together with each deferred edit canvas's selection.
     pub(crate) edit_text: String,
+    pub(crate) prose_strips: Vec<Rect>,
     pub(crate) edit_focus: i64,
     pub(crate) composition: String,
     /// the horizontal scroll of the focused text; painters adjust it
@@ -6412,6 +6425,10 @@ pub struct Paint {
 impl Paint {
     /// Colour token `token` resolved for this painter's theme; transparent past the table.
     #[inline] pub fn color(&self, token: u16) -> Rgba { token_entry(&self.colors, self.theme.accent, token) }
+
+    pub(crate) fn resolve_color(&self, color: Rgba) -> Rgba {
+        color.as_token().map_or(color, |token| token_ink(color, self.color(token.0)))
+    }
 
     /// `text` in `label` at `at`, laid out within `width` (0: unbounded), its unset fields resolved as a label body resolves them
     /// against this painter's theme (`label_look`, its rows and colour tokens); the label's box fields (width, pad) do not apply.
@@ -6944,7 +6961,7 @@ impl Paint {
 
     /// Draws a layout already made (`lay_out`'s key and metrics) with its first baseline `below` points under `at.1`, on a device pixel:
     /// the font's ascent for text placed by its em box (`text_em`, node text), `Metrics::baseline` for text placed by its layout top.
-    fn text_laid(&mut self, at: (f32, f32), below: f32, color: Option<Rgba>, key: u64, m: Metrics, opacity:f32, decorated:bool) -> Metrics {
+    pub(crate) fn text_laid(&mut self, at: (f32, f32), below: f32, color: Option<Rgba>, key: u64, m: Metrics, opacity:f32, decorated:bool) -> Metrics {
         let d = self.density as f32;
         let snap = |v: f32| (v * d).round() / d;
         let baseline = snap(at.1 + below);
@@ -7544,6 +7561,7 @@ impl Ui {
             ime: None,
             label: std::mem::take(&mut self.label),
             edit_text: std::mem::take(&mut self.edit_paint_text),
+            prose_strips: std::mem::take(&mut self.prose_strips),
             edit_focus: self.focus,
             composition: std::mem::take(&mut self.composition),
             edit_scroll_x: self.edit_scroll_x,
@@ -7564,7 +7582,7 @@ impl Ui {
     }
 
     fn paint_end(&mut self, paint: Paint) -> Vec<Layer> {
-        let Paint { layers, text, label, edit_text, composition, l_content, scroll_y, l_content_w, scroll_x, thumbs, mut shown, .. } = paint;
+        let Paint { layers, text, label, edit_text, prose_strips, composition, l_content, scroll_y, l_content_w, scroll_x, thumbs, mut shown, .. } = paint;
         self.thumbs = thumbs;
         // a shown overlay thumb's view repaints when it hides (`hide_thumbs`), the frame waking then
         for &(slot, hide) in &shown {
@@ -7579,6 +7597,7 @@ impl Ui {
         self.text = Some(text);
         self.label = label;
         self.edit_paint_text = edit_text;
+        self.prose_strips = prose_strips;
         self.composition = composition;
         self.l_content = l_content;
         self.scroll_y = scroll_y;

@@ -1338,6 +1338,17 @@ impl Text {
         }
     }
 
+    /// The caret on the visual row containing y, when the byte also belongs to that row.
+    /// A wrapped boundary can be at the end of one row and the start of the next.
+    pub fn caret_on_row(&self, key: u64, byte: usize, y: f32) -> Option<Rect> {
+        let entry = self.entries.get(&key)?;
+        let cursor = Self::line_of(&entry.buf, byte);
+        let run = entry.buf.layout_runs().find(|run| {
+            run.line_i == cursor.line && y >= run.line_top && y < run.line_top + run.line_height
+        })?;
+        Some(Rect { x: run.cursor_position(&cursor)?, y: run.line_top, w: 0.0, h: run.line_height })
+    }
+
     /// One rect per contiguous highlighted span per visual line.
     pub fn selection(&self, key: u64, a: usize, b: usize, f: &mut dyn FnMut(Rect)) {
         let Some(e) = self.entries.get(&key) else { return };

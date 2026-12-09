@@ -740,6 +740,101 @@ impl PxuiTextAreaDesc {
 
 /// Optional language callback returning the absolute colour spans intersecting [start, end).
 pub type AreaColorRange = Option<extern "C" fn(*mut core::ffi::c_void, Str, i64, i64, *mut Slice<PxuiColorSpan>)>;
+
+/// A painted range of document text in a prose text area.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PxuiProseMark {
+    /// Inclusive UTF-8 byte offset.
+    pub start: u32,
+    /// Exclusive UTF-8 byte offset.
+    pub end: u32,
+    /// Background colour or transparent.
+    pub background: Rgba,
+    /// Strike-through colour or transparent.
+    pub strike: Rgba,
+}
+
+/// The authoring and input options of a prose text area (ABI 2.19).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PxuiProseAreaDesc {
+    /// Record size in bytes.
+    pub size: u32,
+    /// The [0m+    /// [0m+    /// Style, selection and focus flags.
+    pub flags: u32,
+    /// Widget identity under the current parent.
+    pub key: Str,
+    /// Accessible name.
+    pub name: Str,
+    /// Current UTF-8 document text.
+    pub value: Str,
+    /// Text shown when the document is empty.
+    pub placeholder: Str,
+    /// Style of the body.
+    pub body: PxuiLabelStyle,
+    /// Style of the first logical line when the heading flag is set.
+    pub heading: PxuiLabelStyle,
+    /// An inline preview shown before [0m+    /// [0m+    /// the specified document offset.
+    pub preview: Str,
+    /// Optional painted ranges in the document.
+    pub marks: Strided<PxuiProseMark>,
+    /// Maximum line measure in points; zero uses the width inside the padding.
+    pub measure: f32,
+    /// Maximum document size after an edit; zero uses the editor text limit.
+    pub max_bytes: u32,
+    /// Byte offset of the display-only preview.
+    pub preview_at: u32,
+    /// Anchor and caret in bytes, used when the selection flag is set.
+    pub selection: [u32; 2],
+    /// Optional edit menu command (ASCII a, c, v or x, 0 for none).
+    pub command: u32,
+    /// Two preview colours: background and strike-through.
+    pub preview_inks: [Rgba; 2],
+    /// Three selection colours: active fill, inactive fill and active text.
+    pub selection_inks: [Rgba; 3],
+    /// Caret colour; transparent uses the theme caret.
+    pub caret_ink: Rgba,
+    /// Empty placeholder colour; transparent uses the theme's subdued text.
+    pub placeholder_ink: Rgba,
+}
+
+impl PxuiProseAreaDesc {
+    /// Use the caller's first-line style.
+    pub const HEADING: u32 = 1;
+    /// Use the host-supplied selection before input.
+    pub const SELECTION: u32 = 2;
+    /// Focus the area this frame.
+    pub const FOCUS: u32 = 4;
+    /// Release keyboard focus from this area.
+    pub const BLUR: u32 = 8;
+    /// Suppress routed keyboard events for a frame handled by the host's context menu.
+    pub const MENU_INPUT: u32 = 16;
+    /// All recognized flags.
+    pub const KNOWN: u32 = Self::HEADING | Self::SELECTION | Self::FOCUS | Self::BLUR | Self::MENU_INPUT;
+}
+
+/// The result of building a prose text area (ABI 2.19).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PxuiProseAreaResult {
+    /// Record size in bytes; set before calling.
+    pub size: u32,
+    /// The node and its interaction this frame.
+    pub response: PxuiResponse,
+    /// The new value when changed is 1.
+    pub text: Str,
+    /// The anchor and caret in bytes of the resulting text.
+    pub selection: [u32; 2],
+    /// The caret rectangle in area-local points.
+    pub caret: Rect,
+    /// 1 when text changed, 0 otherwise.
+    pub changed: u8,
+    /// 1 for a Command- or Ctrl-Enter submit, 0 otherwise.
+    pub submitted: u8,
+    /// Reserved; written as zero.
+    pub reserved: [u8; 6],
+}
 /// Optional language callback returning pairs with an endpoint in [start, end).
 pub type AreaBracketsRange = Option<extern "C" fn(*mut core::ffi::c_void, Str, i64, i64, *mut Slice<PxuiRange>)>;
 /// Editor callback receiving the user pointer and a changed byte range.
@@ -3327,6 +3422,9 @@ pub(crate) mod layout {
         check("PxuiDescription", size_of::<PxuiDescription>(), align_of::<PxuiDescription>(), &[("has", core::mem::offset_of!(PxuiDescription, has)), ("reserved", core::mem::offset_of!(PxuiDescription, reserved)), ("start", core::mem::offset_of!(PxuiDescription, start)), ("end", core::mem::offset_of!(PxuiDescription, end)), ("text", core::mem::offset_of!(PxuiDescription, text))]);
         check("PxuiMaybeRange", size_of::<PxuiMaybeRange>(), align_of::<PxuiMaybeRange>(), &[("has", core::mem::offset_of!(PxuiMaybeRange, has)), ("reserved", core::mem::offset_of!(PxuiMaybeRange, reserved)), ("start", core::mem::offset_of!(PxuiMaybeRange, start)), ("end", core::mem::offset_of!(PxuiMaybeRange, end))]);
         check("PxuiRewrite", size_of::<PxuiRewrite>(), align_of::<PxuiRewrite>(), &[("text", core::mem::offset_of!(PxuiRewrite, text)), ("caret", core::mem::offset_of!(PxuiRewrite, caret))]);
+        check("PxuiProseMark", size_of::<PxuiProseMark>(), align_of::<PxuiProseMark>(), &[("start", core::mem::offset_of!(PxuiProseMark, start)), ("end", core::mem::offset_of!(PxuiProseMark, end)), ("background", core::mem::offset_of!(PxuiProseMark, background)), ("strike", core::mem::offset_of!(PxuiProseMark, strike))]);
+        check("PxuiProseAreaResult", size_of::<PxuiProseAreaResult>(), align_of::<PxuiProseAreaResult>(), &[("size", core::mem::offset_of!(PxuiProseAreaResult, size)), ("response", core::mem::offset_of!(PxuiProseAreaResult, response)), ("text", core::mem::offset_of!(PxuiProseAreaResult, text)), ("selection", core::mem::offset_of!(PxuiProseAreaResult, selection)), ("caret", core::mem::offset_of!(PxuiProseAreaResult, caret)), ("changed", core::mem::offset_of!(PxuiProseAreaResult, changed)), ("submitted", core::mem::offset_of!(PxuiProseAreaResult, submitted)), ("reserved", core::mem::offset_of!(PxuiProseAreaResult, reserved))]);
+        check("PxuiProseAreaDesc", size_of::<PxuiProseAreaDesc>(), align_of::<PxuiProseAreaDesc>(), &[("size", core::mem::offset_of!(PxuiProseAreaDesc, size)), ("flags", core::mem::offset_of!(PxuiProseAreaDesc, flags)), ("key", core::mem::offset_of!(PxuiProseAreaDesc, key)), ("name", core::mem::offset_of!(PxuiProseAreaDesc, name)), ("value", core::mem::offset_of!(PxuiProseAreaDesc, value)), ("placeholder", core::mem::offset_of!(PxuiProseAreaDesc, placeholder)), ("body", core::mem::offset_of!(PxuiProseAreaDesc, body)), ("heading", core::mem::offset_of!(PxuiProseAreaDesc, heading)), ("preview", core::mem::offset_of!(PxuiProseAreaDesc, preview)), ("marks", core::mem::offset_of!(PxuiProseAreaDesc, marks)), ("measure", core::mem::offset_of!(PxuiProseAreaDesc, measure)), ("max_bytes", core::mem::offset_of!(PxuiProseAreaDesc, max_bytes)), ("preview_at", core::mem::offset_of!(PxuiProseAreaDesc, preview_at)), ("selection", core::mem::offset_of!(PxuiProseAreaDesc, selection)), ("command", core::mem::offset_of!(PxuiProseAreaDesc, command)), ("preview_inks", core::mem::offset_of!(PxuiProseAreaDesc, preview_inks)), ("selection_inks", core::mem::offset_of!(PxuiProseAreaDesc, selection_inks)), ("caret_ink", core::mem::offset_of!(PxuiProseAreaDesc, caret_ink)), ("placeholder_ink", core::mem::offset_of!(PxuiProseAreaDesc, placeholder_ink))]);
         check("PxuiTextAreaDesc", size_of::<PxuiTextAreaDesc>(), align_of::<PxuiTextAreaDesc>(), &[("size", core::mem::offset_of!(PxuiTextAreaDesc, size)), ("flags", core::mem::offset_of!(PxuiTextAreaDesc, flags)), ("x", core::mem::offset_of!(PxuiTextAreaDesc, x)), ("y", core::mem::offset_of!(PxuiTextAreaDesc, y)), ("width", core::mem::offset_of!(PxuiTextAreaDesc, width)), ("height", core::mem::offset_of!(PxuiTextAreaDesc, height)), ("reveal", core::mem::offset_of!(PxuiTextAreaDesc, reveal)), ("reveal_nonce", core::mem::offset_of!(PxuiTextAreaDesc, reveal_nonce)), ("select", core::mem::offset_of!(PxuiTextAreaDesc, select)), ("label", core::mem::offset_of!(PxuiTextAreaDesc, label)), ("value", core::mem::offset_of!(PxuiTextAreaDesc, value)), ("errors", core::mem::offset_of!(PxuiTextAreaDesc, errors)), ("messages", core::mem::offset_of!(PxuiTextAreaDesc, messages)), ("spans", core::mem::offset_of!(PxuiTextAreaDesc, spans)), ("splice", core::mem::offset_of!(PxuiTextAreaDesc, splice)), ("chips", core::mem::offset_of!(PxuiTextAreaDesc, chips)), ("comment", core::mem::offset_of!(PxuiTextAreaDesc, comment)), ("pairs", core::mem::offset_of!(PxuiTextAreaDesc, pairs))]);
         check("PxuiAreaCallbacks", size_of::<PxuiAreaCallbacks>(), align_of::<PxuiAreaCallbacks>(), &[("size", core::mem::offset_of!(PxuiAreaCallbacks, size)), ("reserved", core::mem::offset_of!(PxuiAreaCallbacks, reserved)), ("user", core::mem::offset_of!(PxuiAreaCallbacks, user)), ("on_context", core::mem::offset_of!(PxuiAreaCallbacks, on_context)), ("on_scrub", core::mem::offset_of!(PxuiAreaCallbacks, on_scrub)), ("on_scrub_edit", core::mem::offset_of!(PxuiAreaCallbacks, on_scrub_edit)), ("on_click", core::mem::offset_of!(PxuiAreaCallbacks, on_click)), ("on_caret", core::mem::offset_of!(PxuiAreaCallbacks, on_caret)), ("on_caret_move", core::mem::offset_of!(PxuiAreaCallbacks, on_caret_move)), ("on_select", core::mem::offset_of!(PxuiAreaCallbacks, on_select)), ("on_drop", core::mem::offset_of!(PxuiAreaCallbacks, on_drop)), ("colorize", core::mem::offset_of!(PxuiAreaCallbacks, colorize)), ("brackets", core::mem::offset_of!(PxuiAreaCallbacks, brackets)), ("indent", core::mem::offset_of!(PxuiAreaCallbacks, indent)), ("complete", core::mem::offset_of!(PxuiAreaCallbacks, complete)), ("describe", core::mem::offset_of!(PxuiAreaCallbacks, describe)), ("number_at", core::mem::offset_of!(PxuiAreaCallbacks, number_at)), ("context_at", core::mem::offset_of!(PxuiAreaCallbacks, context_at)), ("rewrite", core::mem::offset_of!(PxuiAreaCallbacks, rewrite))]);
         check("PxuiMenuRow", size_of::<PxuiMenuRow>(), align_of::<PxuiMenuRow>(), &[("size", core::mem::offset_of!(PxuiMenuRow, size)), ("enabled", core::mem::offset_of!(PxuiMenuRow, enabled)), ("danger", core::mem::offset_of!(PxuiMenuRow, danger)), ("checked", core::mem::offset_of!(PxuiMenuRow, checked)), ("selected", core::mem::offset_of!(PxuiMenuRow, selected)), ("has_swatch", core::mem::offset_of!(PxuiMenuRow, has_swatch)), ("has_id", core::mem::offset_of!(PxuiMenuRow, has_id)), ("reserved", core::mem::offset_of!(PxuiMenuRow, reserved)), ("swatch", core::mem::offset_of!(PxuiMenuRow, swatch)), ("id", core::mem::offset_of!(PxuiMenuRow, id)), ("text", core::mem::offset_of!(PxuiMenuRow, text)), ("shortcut", core::mem::offset_of!(PxuiMenuRow, shortcut)), ("submenu", core::mem::offset_of!(PxuiMenuRow, submenu))]);

@@ -102,6 +102,8 @@ pub use collections::TreeNode;
 mod image;
 pub use image::ImageStyle;
 mod text_inputs;
+mod prose;
+pub use prose::{ProseArea, ProseAreaResponse, ProseCommand, ProseMark, ProsePreview};
 pub use text_inputs::ScrubPhase;
 mod frame;
 pub use frame::{FrameIn, InputSnapshot};

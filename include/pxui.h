@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 18u)
+#define PXUI_ABI_BUILT ((2u << 16) | 19u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -916,6 +916,25 @@ int32_t pxui_ui_text_area(PxuiUi *ui, const PxuiTextAreaDesc *desc, const PxuiNo
 typedef void (*PxuiAreaColorRange)(void *, PxuiStr, int64_t, int64_t, PxuiColorSpanSpan *);
 typedef void (*PxuiAreaBracketsRange)(void *, PxuiStr, int64_t, int64_t, PxuiRangeSpan *);
 int32_t pxui_ui_text_area_ranges(PxuiUi *ui, const PxuiTextAreaDesc *desc, const PxuiNode *node, const PxuiAreaCallbacks *cbs, PxuiAreaColorRange colors, PxuiAreaBracketsRange brackets, PxuiStr name, PxuiStr *out_text, uint8_t *out_changed, uint8_t *out_submitted, PxuiResponse *response);
+/* ABI 2.19: proportional text area. The selection, marks and preview anchor address UTF-8 bytes.
+   Set out->size. Changed text is library-owned until the next frame. */
+#define PXUI_PROSE_HEADING 1u
+#define PXUI_PROSE_SELECTION 2u
+#define PXUI_PROSE_FOCUS 4u
+#define PXUI_PROSE_BLUR 8u
+#define PXUI_PROSE_MENU_INPUT 16u
+typedef struct { uint32_t start, end; PxuiColor background, strike; } PxuiProseMark;
+typedef struct {
+    uint32_t size, flags; PxuiStr key, name, value, placeholder; PxuiLabelStyle body, heading; PxuiStr preview;
+    struct { const PxuiProseMark *ptr; size_t len, stride; } marks;
+    float measure; uint32_t max_bytes, preview_at, selection[2], command;
+    PxuiColor preview_inks[2], selection_inks[3], caret_ink, placeholder_ink;
+} PxuiProseAreaDesc;
+typedef struct {
+    uint32_t size; PxuiResponse response; PxuiStr text; uint32_t selection[2]; PxuiRect caret;
+    uint8_t changed, submitted, reserved[6];
+} PxuiProseAreaResult;
+int32_t pxui_ui_text_area_prose(PxuiUi *ui, const PxuiProseAreaDesc *desc, const PxuiNode *node, PxuiProseAreaResult *out);
 int32_t pxui_ui_load_text_edit(PxuiUi *ui, int64_t key, PxuiStr text, PxuiStr *out_text, uint64_t *caret, uint64_t *anchor);
 /* pxui_ui_remember into the history of the field keyed `key` (a box key); the active editor never changes. */
 int32_t pxui_ui_remember(PxuiUi *ui, int64_t key, PxuiStr text, uint64_t caret, uint64_t anchor, uint8_t typing);
@@ -1426,6 +1445,9 @@ _Static_assert(sizeof(PxuiDamageList) == 136 && offsetof(PxuiDamageList, count) 
 _Static_assert(sizeof(PxuiPromotedKey) == 40 && offsetof(PxuiPromotedKey, time) == 0 && offsetof(PxuiPromotedKey, rect) == 4 && offsetof(PxuiPromotedKey, opacity) == 20 && offsetof(PxuiPromotedKey, curve) == 24, "PxuiPromotedKey layout");
 _Static_assert(sizeof(PxuiPromoted) == 432 && offsetof(PxuiPromoted, layer) == 0 && offsetof(PxuiPromoted, instance) == 4 && offsetof(PxuiPromoted, view) == 8 && offsetof(PxuiPromoted, count) == 10 && offsetof(PxuiPromoted, autoreverse) == 11 && offsetof(PxuiPromoted, hz) == 12 && offsetof(PxuiPromoted, reserved) == 14 && offsetof(PxuiPromoted, content_revision) == 16 && offsetof(PxuiPromoted, start) == 24 && offsetof(PxuiPromoted, offset) == 32 && offsetof(PxuiPromoted, color) == 36 && offsetof(PxuiPromoted, swept) == 40 && offsetof(PxuiPromoted, clip) == 56 && offsetof(PxuiPromoted, keys) == 72, "PxuiPromoted layout");
 _Static_assert(sizeof(PxuiInputSnapshot) == 120 && offsetof(PxuiInputSnapshot, size) == 0 && offsetof(PxuiInputSnapshot, keys) == 8 && offsetof(PxuiInputSnapshot, buttons) == 24 && offsetof(PxuiInputSnapshot, pointer) == 40 && offsetof(PxuiInputSnapshot, mouse_delta) == 56 && offsetof(PxuiInputSnapshot, pixel_scale) == 72 && offsetof(PxuiInputSnapshot, dt) == 88 && offsetof(PxuiInputSnapshot, frame) == 96 && offsetof(PxuiInputSnapshot, tick) == 104 && offsetof(PxuiInputSnapshot, fps) == 112, "PxuiInputSnapshot layout");
+_Static_assert(sizeof(PxuiProseMark) == 16 && offsetof(PxuiProseMark, start) == 0 && offsetof(PxuiProseMark, end) == 4 && offsetof(PxuiProseMark, background) == 8 && offsetof(PxuiProseMark, strike) == 12, "PxuiProseMark layout");
+_Static_assert(sizeof(PxuiProseAreaResult) == 96 && offsetof(PxuiProseAreaResult, size) == 0 && offsetof(PxuiProseAreaResult, response) == 8 && offsetof(PxuiProseAreaResult, text) == 48 && offsetof(PxuiProseAreaResult, selection) == 64 && offsetof(PxuiProseAreaResult, caret) == 72 && offsetof(PxuiProseAreaResult, changed) == 88 && offsetof(PxuiProseAreaResult, submitted) == 89 && offsetof(PxuiProseAreaResult, reserved) == 90, "PxuiProseAreaResult layout");
+_Static_assert(sizeof(PxuiProseAreaDesc) == 296 && offsetof(PxuiProseAreaDesc, size) == 0 && offsetof(PxuiProseAreaDesc, flags) == 4 && offsetof(PxuiProseAreaDesc, key) == 8 && offsetof(PxuiProseAreaDesc, name) == 24 && offsetof(PxuiProseAreaDesc, value) == 40 && offsetof(PxuiProseAreaDesc, placeholder) == 56 && offsetof(PxuiProseAreaDesc, body) == 72 && offsetof(PxuiProseAreaDesc, heading) == 136 && offsetof(PxuiProseAreaDesc, preview) == 200 && offsetof(PxuiProseAreaDesc, marks) == 216 && offsetof(PxuiProseAreaDesc, measure) == 240 && offsetof(PxuiProseAreaDesc, max_bytes) == 244 && offsetof(PxuiProseAreaDesc, preview_at) == 248 && offsetof(PxuiProseAreaDesc, selection) == 252 && offsetof(PxuiProseAreaDesc, command) == 260 && offsetof(PxuiProseAreaDesc, preview_inks) == 264 && offsetof(PxuiProseAreaDesc, selection_inks) == 272 && offsetof(PxuiProseAreaDesc, caret_ink) == 284 && offsetof(PxuiProseAreaDesc, placeholder_ink) == 288, "PxuiProseAreaDesc layout");
 _Static_assert(sizeof(PxuiDiagnostics) == 160 && offsetof(PxuiDiagnostics, size) == 0 && offsetof(PxuiDiagnostics, timing) == 4 && offsetof(PxuiDiagnostics, has_text_layouts) == 5 && offsetof(PxuiDiagnostics, has_cpu) == 6 && offsetof(PxuiDiagnostics, reserved) == 7 && offsetof(PxuiDiagnostics, rebuilt_prefix) == 8 && offsetof(PxuiDiagnostics, calls) == 24 && offsetof(PxuiDiagnostics, text_layouts) == 32 && offsetof(PxuiDiagnostics, rebuilt) == 40 && offsetof(PxuiDiagnostics, phase_nanos) == 48 && offsetof(PxuiDiagnostics, phase_cpu_nanos) == 104, "PxuiDiagnostics layout");
 _Static_assert(sizeof(PxuiFooterConfig) == 88 && offsetof(PxuiFooterConfig, size) == 0 && offsetof(PxuiFooterConfig, row) == 8 && offsetof(PxuiFooterConfig, has_right) == 40 && offsetof(PxuiFooterConfig, right) == 48 && offsetof(PxuiFooterConfig, hints) == 64 && offsetof(PxuiFooterConfig, variant) == 80, "PxuiFooterConfig layout");
 _Static_assert(sizeof(PxuiFooterDesc) == 40 && offsetof(PxuiFooterDesc, size) == 0 && offsetof(PxuiFooterDesc, has_right) == 4 && offsetof(PxuiFooterDesc, reserved) == 5 && offsetof(PxuiFooterDesc, right) == 8 && offsetof(PxuiFooterDesc, ptr) == 24, "PxuiFooterDesc layout");

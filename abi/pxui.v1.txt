@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 18
+minor 19
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -204,6 +204,7 @@ function pxui_ui_table_head int32_t pxui_ui_table_head ( PxuiUi * ui , const Pxu
 function pxui_ui_tabs int32_t pxui_ui_tabs ( PxuiUi * ui , const PxuiKeyedDesc * keyed , PxuiPickItemSpan items , uint8_t has_selected , size_t selected , uint8_t focus_on_click , PxuiResponse * out , PxuiSegmentedResult * result ) ;
 function pxui_ui_text int32_t pxui_ui_text ( PxuiUi * ui , const PxuiBox * box , PxuiStr value , const PxuiLabelStyle * style , const PxuiTextSpans * spans , uint8_t line_box ) ;
 function pxui_ui_text_area int32_t pxui_ui_text_area ( PxuiUi * ui , const PxuiTextAreaDesc * desc , const PxuiNode * node , const PxuiAreaCallbacks * cbs , PxuiStr name , PxuiStr * out_text , uint8_t * out_changed , uint8_t * out_submitted , PxuiResponse * response ) ;
+function pxui_ui_text_area_prose int32_t pxui_ui_text_area_prose ( PxuiUi * ui , const PxuiProseAreaDesc * desc , const PxuiNode * node , PxuiProseAreaResult * out ) ;
 function pxui_ui_text_area_ranges int32_t pxui_ui_text_area_ranges ( PxuiUi * ui , const PxuiTextAreaDesc * desc , const PxuiNode * node , const PxuiAreaCallbacks * cbs , PxuiAreaColorRange colors , PxuiAreaBracketsRange brackets , PxuiStr name , PxuiStr * out_text , uint8_t * out_changed , uint8_t * out_submitted , PxuiResponse * response ) ;
 function pxui_ui_text_field int32_t pxui_ui_text_field ( PxuiUi * ui , const PxuiTextFieldDesc * desc , PxuiStr * changed , uint8_t * out_changed , PxuiResponse * response ) ;
 function pxui_ui_text_input_focused uint8_t pxui_ui_text_input_focused ( PxuiUi * ui ) ;
@@ -338,6 +339,9 @@ layout PxuiPopupDesc 48 8 0 4 5 6 7 8 12 16 20 24 28 32
 layout PxuiProgressConfig 72 8 0 4 8 16 48 64
 layout PxuiPromoted 432 8 0 4 8 10 11 12 14 16 24 32 36 40 56 72
 layout PxuiPromotedKey 40 4 0 4 20 24
+layout PxuiProseAreaDesc 296 8 0 4 8 24 40 56 72 136 200 216 240 244 248 252 260 264 272 284 288
+layout PxuiProseAreaResult 96 8 0 8 48 64 72 88 89 90
+layout PxuiProseMark 16 4 0 4 8 12
 layout PxuiRange 16 8 0 8
 layout PxuiResponse 40 8 0 4 8
 layout PxuiRewrite 24 8 0 16

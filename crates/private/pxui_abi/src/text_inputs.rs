@@ -1,7 +1,7 @@
 use crate::state::{MAX_TOTAL_TEXT_BYTES, PxuiUi, boxed, checked, checked_text, fail, finite, get};
 use crate::{PXUI_ERR_ARGUMENT, PxuiBox, Str};
 use core::{cell::Cell, ffi::c_void};
-use pxui_types::ffi::{AreaColorRange, AreaBracketsRange, PxuiAreaCallbacks, PxuiResponse, PxuiDescription, PxuiMaybeRange, PxuiRewrite, PxuiTextAreaDesc, PxuiValueFieldDesc, Slice};
+use pxui_types::ffi::{AreaColorRange, AreaBracketsRange, PxuiAreaCallbacks, PxuiResponse, PxuiDescription, PxuiMaybeRange, PxuiProseAreaDesc, PxuiProseAreaResult, PxuiRewrite, PxuiTextAreaDesc, PxuiValueFieldDesc, Slice};
 use std::rc::Rc;
 use pxui_types::Node;
 use pxui_core::ui::Drop;
@@ -224,6 +224,78 @@ unsafe fn text_area(
     if rc == 0 { unsafe { (*out_text, *out_changed, *out_submitted) = (text, changed as u8, submitted as u8); } }
     rc
 }
+
+export!(build pub unsafe fn pxui_ui_text_area_prose(
+    ui: *mut PxuiUi, desc: *const PxuiProseAreaDesc, node: *const Node,
+    out: *mut PxuiProseAreaResult,
+) -> i32 {
+    use pxui_types::{ffi::{PxuiProseAreaDesc as Desc, PxuiProseMark}, geom::Rgba};
+    use pxui_core::ui_text::{ProseArea, ProsePreview};
+
+    let Some(state) = (unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    let Some(d) = read_desc!(desc, Desc) else { return unsafe { fail(ui, "invalid prose area descriptor") }; };
+    let Some(node) = (unsafe { crate::node::checked_node(node) }) else { return unsafe { fail(ui, "invalid prose area node") }; };
+    if node.grid.is_some() || !d.measure.is_finite() || d.measure < 0.0 || d.flags & !Desc::KNOWN != 0
+        || d.flags & (Desc::FOCUS | Desc::BLUR) == (Desc::FOCUS | Desc::BLUR)
+        || matches!(&node.transition, pxui_types::node::OptTransition::Some(curve) if !curve.valid())
+        || out.is_null() || unsafe { (*out).size } < core::mem::size_of::<PxuiProseAreaResult>() as u32
+    { return unsafe { fail(ui, "invalid prose area arguments") }; }
+    let (Some(key), Some(name), Some(value), Some(placeholder), Some(preview)) = (unsafe {
+        (crate::state::checked_label(d.key), checked(d.name), checked_text(d.value), checked(d.placeholder), checked_text(d.preview))
+    }) else { return unsafe { fail(ui, "invalid prose area strings") }; };
+    let boundary = |at: u32| value.is_char_boundary(at as usize);
+    let has = |flag| d.flags & flag != 0;
+    if (!preview.is_empty() && !boundary(d.preview_at))
+        || (has(Desc::SELECTION) && !d.selection.iter().copied().all(boundary))
+        || (!matches!(d.command, 0 | 97 | 99 | 118 | 120))
+        || value.len() + preview.len() > MAX_TOTAL_TEXT_BYTES
+        || d.marks.len > 256 || !d.marks.is_valid() || d.marks.stride != core::mem::size_of::<PxuiProseMark>()
+    { return unsafe { fail(ui, "invalid prose area options") }; }
+    let Some(marks) = (unsafe { d.marks.as_slice() }) else { return unsafe { fail(ui, "invalid prose area marks") }; };
+    if marks.iter().any(|m| m.start >= m.end || !boundary(m.start) || !boundary(m.end)) {
+        return unsafe { fail(ui, "invalid prose area mark range") };
+    }
+    let engine = unsafe { &mut *state.engine };
+    let look = engine.theme().text_area.idle;
+    let ink = |value, default| if value == Rgba::CLEAR { default } else { value };
+    let style = |label| {
+        let (label, _) = crate::ui::label_style(label)?;
+        let style = crate::text::style(engine.resolve(&label)?)?;
+        (style.size <= 1024.0 && style.line_height <= 4096.0 && style.tracking.abs() <= 1024.0)
+            .then(|| (style, label.color.map_or(look.text, |t| engine.color(t.0))))
+    };
+    let Some((body, body_ink)) = style(&d.body) else { return unsafe { fail(ui, "invalid prose area body style") }; };
+    let (heading, heading_ink) = if has(Desc::HEADING) {
+        let Some(heading) = style(&d.heading) else { return unsafe { fail(ui, "invalid prose area heading style") }; };
+        heading
+    } else { (body, body_ink) };
+    let selection_inks = [
+        ink(d.selection_inks[0], look.selection), ink(d.selection_inks[1], look.selection), ink(d.selection_inks[2], body_ink),
+    ].map(|color| engine.resolve_color(color));
+    let o = ProseArea {
+        styles: [body, heading], inks: [body_ink, heading_ink],
+        selection: has(Desc::SELECTION).then(|| d.selection.map(|n| n as usize)),
+        focus: if has(Desc::FOCUS) { Some(true) } else if has(Desc::BLUR) { Some(false) } else { None },
+        menu_input: has(Desc::MENU_INPUT),
+        command: (d.command != 0).then_some(d.command as u8 as char),
+        measure: if d.measure > 0.0 { d.measure } else { f32::MAX },
+        max_bytes: if d.max_bytes == 0 { crate::state::MAX_TEXT_BYTES } else { (d.max_bytes as usize).min(crate::state::MAX_TEXT_BYTES) },
+        placeholder, placeholder_ink: engine.resolve_color(ink(d.placeholder_ink, engine.theme().hint.idle.text)),
+        selection_inks, caret_ink: engine.resolve_color(ink(d.caret_ink, look.caret)),
+        marks, preview: (!preview.is_empty()).then_some(ProsePreview { at: d.preview_at as usize, text: preview,
+            background: d.preview_inks[0], strike: d.preview_inks[1] }),
+    };
+    let (text, selection, caret, submitted) = engine.prose_text_area(key, value, *node, &o);
+    let changed = text.is_some();
+    let text = match text { Some(text) => match state.lend(text) { Ok(text) => text, Err(code) => return code }, None => Str::default() };
+    let mut response = PxuiResponse::EMPTY;
+    let rc = unsafe { crate::trusted::input_response(ui, Some(name), &mut response) };
+    if rc == 0 {
+        unsafe { out.write(PxuiProseAreaResult { size: core::mem::size_of::<PxuiProseAreaResult>() as u32, response, text, selection: selection.map(|n| n as u32), caret,
+            changed: changed as u8, submitted: submitted as u8, reserved: [0; 6] }); }
+    }
+    rc
+});
 
 /// Text a callback wrote, copied into the engine's `String` (refused, and the call fails, when it is not UTF-8 or too long).
 fn produced(invalid: &Cell<bool>, out: Str) -> String {
