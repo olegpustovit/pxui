@@ -1355,6 +1355,26 @@ fn gpu_conformance_render() {
         poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
     }
     expect_pixels([0x00, 0x00, 0xff, 0xff], "indirect command pixels differ");
+    // Re-encoding a retained command rebinds its slot: the replacement colour draws, not the first binding.
+    let recolor = make_buffer(&device, "recolor", 16, &[BufferUsage::Uniform]);
+    be::write_buffer(&recolor, 0, &color_bytes(1., 0., 0., 1.)).unwrap_or_else(|failure| die(failure));
+    be::icb_set_pipeline(&icb, 0, &indirect).unwrap_or_else(|failure| die(failure));
+    be::icb_set_buffer(&icb, 0, ShaderStage::Vertex, 0, None, &offsets).unwrap_or_else(|failure| die(failure));
+    be::icb_set_buffer(&icb, 0, ShaderStage::Fragment, 1, None, &recolor).unwrap_or_else(|failure| die(failure));
+    be::icb_draw_indexed(&icb, 0, Primitive::TriangleList, IndexType::Uint32, &indices, 0, 3, None).unwrap_or_else(|failure| die(failure));
+    clear_target(0., 0., 0., 1.);
+    let commands = be::begin_commands(&queue).unwrap_or_else(|failure| die(failure));
+    let encoder = load_pass(&commands);
+    be::set_viewport(&encoder, full).unwrap_or_else(|failure| die(failure));
+    be::set_render_pipeline(&encoder, &indirect).unwrap_or_else(|failure| die(failure));
+    be::use_resources(
+        &encoder,
+        &[ResourceUse::Buffer(offsets.clone()), ResourceUse::Buffer(recolor.clone()), ResourceUse::Buffer(indices.clone())],
+    ).unwrap_or_else(|failure| die(failure));
+    be::execute_icb(&encoder, &icb, 0, 1).unwrap_or_else(|failure| die(failure));
+    be::end_render(&encoder).unwrap_or_else(|failure| die(failure));
+    poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
+    expect_pixels([0xff, 0x00, 0x00, 0xff], "re-encoded indirect command kept its stale slot binding");
 
     // Argument buffer: a 1x1 texture and sampler bound through one buffer.
     let argument_pipeline = be::create_render_pipeline(
@@ -1516,6 +1536,7 @@ fn gpu_conformance_render() {
     be::destroy_icb(&icb).unwrap_or_else(|failure| die(failure));
     be::destroy_pipeline(&indirect).unwrap_or_else(|failure| die(failure));
     be::destroy_buffer(&color).unwrap_or_else(|failure| die(failure));
+    be::destroy_buffer(&recolor).unwrap_or_else(|failure| die(failure));
     be::destroy_buffer(&indices).unwrap_or_else(|failure| die(failure));
     be::destroy_buffer(&arguments).unwrap_or_else(|failure| die(failure));
     be::destroy_pipeline(&flat).unwrap_or_else(|failure| die(failure));

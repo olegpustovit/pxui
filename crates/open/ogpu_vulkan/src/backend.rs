@@ -99,7 +99,8 @@ enum IcbDraw {
 #[derive(Clone, Default)]
 struct IcbCommand {
     pipeline: Option<Rc<PipelineEntry>>,
-    buffers: Vec<(i64, i64, Rc<BufferEntry>)>,
+    /// One binding per (stage, slot): re-encoding a retained command replaces it, as Metal's ICB does.
+    buffers: Vec<(ShaderStage, i64, i64, Rc<BufferEntry>)>,
     draw: Option<IcbDraw>,
 }
 
@@ -657,9 +658,12 @@ impl DriverIcb for IndirectCommands {
         let entry = pipeline_entry(ICB_OP, pipeline)?;
         self.at(index, &mut |c| c.pipeline = Some(entry.clone()))
     }
-    fn icb_set_buffer(&self, index: ogpu_core::validation::AdmittedIcbIndex, _stage: ShaderStage, slot: i64, offset: i64, buffer: &dyn DriverResource) -> Result<(), Error> {
+    fn icb_set_buffer(&self, index: ogpu_core::validation::AdmittedIcbIndex, stage: ShaderStage, slot: i64, offset: i64, buffer: &dyn DriverResource) -> Result<(), Error> {
         let entry = buffer_entry(ICB_OP, buffer)?;
-        self.at(index, &mut |c| c.buffers.insert(0, (slot, offset, entry.clone())))
+        self.at(index, &mut |c| match c.buffers.iter_mut().find(|(s, i, ..)| *s == stage && *i == slot) {
+            Some(binding) => *binding = (stage, slot, offset, entry.clone()),
+            None => c.buffers.insert(0, (stage, slot, offset, entry.clone())),
+        })
     }
     fn icb_draw(&self, index: ogpu_core::validation::AdmittedIcbIndex, primitive: Primitive, first: i64, count: i64, instances: i64) -> Result<(), Error> {
         self.at(index, &mut |c| c.draw = Some(IcbDraw::Draw { primitive, first, count, instances }))
@@ -1453,7 +1457,7 @@ impl DriverRenderEncoder for Render {
             if let Some(entry) = &command.pipeline {
                 self.bind_pipeline(entry)?;
             }
-            for (slot, offset, buffer) in &command.buffers {
+            for (_, slot, offset, buffer) in &command.buffers {
                 self.bind_buffer(*slot, *offset, buffer)?;
             }
             match command.draw {
