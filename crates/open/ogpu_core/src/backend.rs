@@ -148,8 +148,15 @@ pub trait DriverPipeline {
 #[derive(Clone)]
 pub struct DriverFrame(pub Rc<dyn std::any::Any>);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GpuTiming { pub gpu_seconds: f64 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuTiming {
+    /// Sum of GPU timestamps for completed submissions, in seconds.
+    pub gpu_seconds: f64,
+    /// Last submitted epoch, including work still in flight.
+    pub submitted_epoch: i64,
+    /// Successful explicit waits through this queue. Nonblocking polls are excluded.
+    pub host_waits: u64,
+}
 
 pub enum DriverAcquire {
     Acquired(DriverFrame),
@@ -1034,7 +1041,7 @@ pub fn create_queue(device: &Device) -> Result<Queue, Error> {
     live(OP, device)?;
     let raw = device.0.raw().create_queue()?;
     device.0.children.set(device.0.children.get() + 1);
-    let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(Some(raw)), device: device.clone(), dead: false, submitted: 0, completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming { gpu_seconds: 0.0 }, durations: Vec::new() })));
+    let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(Some(raw)), device: device.clone(), dead: false, submitted: 0, completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default(), durations: Vec::new() })));
     device.0.queues.borrow_mut().push(Rc::downgrade(&queue.0));
     Ok(queue)
 }
@@ -1176,7 +1183,10 @@ fn completed(queue: &Queue, epoch: i64) {
 pub fn complete_through(queue: &Queue, epoch: i64) -> Result<(), Error> {
     if bound_epoch("Backend.complete_through", queue, epoch)? { return Err(make_error("Backend.complete_through", ErrorKind::InvalidArgument, "completion epoch is invalid")); }
     let waited = queue.0.borrow().raw().complete_through(epoch);
-    if waited.is_ok() { completed(queue, epoch); }
+    if waited.is_ok() {
+        queue.0.borrow_mut().gpu_timing.host_waits += 1;
+        completed(queue, epoch);
+    }
     waited
 }
 pub fn poll_through(queue: &Queue, epoch: i64) -> Result<bool, Error> {
@@ -2003,7 +2013,8 @@ pub fn gpu_duration(queue: &Queue, receipt: Receipt) -> Option<f64> {
     queue.0.borrow().durations.iter().find(|(e, _)| *e == receipt.epoch).map(|(_, d)| *d)
 }
 pub fn gpu_timing(queue: &Queue) -> GpuTiming {
-    queue.0.borrow().gpu_timing
+    let q = queue.0.borrow();
+    GpuTiming { submitted_epoch: q.submitted, ..q.gpu_timing }
 }
 pub fn compute_use_accels(encoder: &ComputeEncoder, accels: &[Accel]) -> Result<(), Error> {
     const OP: &str = "Backend.compute_use_accels";
@@ -2912,7 +2923,7 @@ mod ownership_tests {
         let queue = Queue(Rc::new(RefCell::new(QueueInner {
             raw: RefCell::new(None), device: device.clone(), dead: false, submitted: 0, durations: Vec::new(), completed_epoch: 0,
             external_retirement: Cell::new(false), retired_epoch: Cell::new(0),
-            gpu_timing: GpuTiming { gpu_seconds: 0. },
+            gpu_timing: GpuTiming::default(),
         })));
         let commands = Commands(Rc::new(CommandsInner {
             raw: RefCell::new(None), queue, state: Cell::new(CommandsState::Encoding), encoder: RefCell::new(None),
@@ -3048,7 +3059,7 @@ mod ownership_tests {
         depth.texture_descriptor = admitted_test_texture(descriptor);
         assert_eq!(read_texture(&depth, 16).unwrap_err().kind, ErrorKind::Unsupported);
         let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(None), device: device.clone(), dead: false,
-            submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming { gpu_seconds: 0. } })));
+            submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default() })));
         let commands = Commands(Rc::new(CommandsInner { raw: RefCell::new(None), queue,
             state: Cell::new(CommandsState::Recording), encoder: RefCell::new(None), borrowed: Cell::new(false), generation: Cell::new(0) }));
         let blit = BlitEncoder(Rc::new(BlitInner { raw: RefCell::new(None), commands: commands.clone(), open: Cell::new(false) }));
@@ -3128,7 +3139,7 @@ mod ownership_tests {
     fn rejected_acceleration_build_and_compaction_can_retry() {
         let device=device();
         let queue=Queue(Rc::new(RefCell::new(QueueInner {
-            raw: RefCell::new(None),device:device.clone(),dead:false,submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0),gpu_timing:GpuTiming {gpu_seconds:0.},
+            raw: RefCell::new(None),device:device.clone(),dead:false,submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0),gpu_timing:GpuTiming::default(),
         })));
         let commands=Commands(Rc::new(CommandsInner {
             raw:RefCell::new(None),queue,state:Cell::new(CommandsState::Encoding),encoder:RefCell::new(None),
@@ -3243,7 +3254,7 @@ mod ownership_tests {
     fn terminal_commands_and_encoders_release_callbacks_only_after_success() {
         let device = device();
         let queue = Queue(Rc::new(RefCell::new(QueueInner {
-            raw: RefCell::new(None), device, dead: false, submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming { gpu_seconds: 0.0 },
+            raw: RefCell::new(None), device, dead: false, submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default(),
         })));
         let make_commands = |owner: Rc<()>, fail: Rc<Cell<bool>>| {
             Commands(Rc::new(CommandsInner {

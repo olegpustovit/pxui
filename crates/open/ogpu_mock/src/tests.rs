@@ -195,6 +195,11 @@ fn core_caps_frames_in_flight_and_times_completed_epochs() {
     assert!(backend::complete_through(&queue, 9).is_err(), "epoch was never submitted");
     backend::complete_through(&queue, receipts[1].epoch).unwrap();
     assert_eq!(backend::completed_epoch(&queue), 2);
+    let timing = backend::gpu_timing(&queue);
+    assert_eq!(timing.host_waits, 1, "an invalid epoch does not wait");
+    assert_eq!(timing.submitted_epoch, receipts[2].epoch);
+    assert!(backend::poll_through(&queue, receipts[2].epoch).unwrap());
+    assert_eq!(backend::gpu_timing(&queue).host_waits, 1, "polling does not wait");
     assert_eq!(backend::gpu_duration(&queue, receipts[0]), None, "the mock reports no GPU time");
     submit().unwrap();
 }
