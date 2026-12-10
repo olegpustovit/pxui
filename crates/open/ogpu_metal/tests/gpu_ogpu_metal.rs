@@ -181,15 +181,20 @@ fn finish(device: Device) {
 
 fn encode_rows(format: TextureFormat, width: usize, texel: &dyn Fn(usize, usize, usize) -> f64) -> Vec<u8> {
     let mut rows = vec![0u8; 1024];
-    let size = (types::texel_bytes(format) / 4) as usize;
+    let channels = match format {
+        TextureFormat::R16Float => 1,
+        TextureFormat::Rg16Float => 2,
+        _ => 4,
+    };
+    let size = types::texel_bytes(format) as usize / channels;
     for y in 0..width {
         for x in 0..width {
-            for c in 0..4 {
-                let offset = y * 256 + (x * 4 + c) * size;
+            for c in 0..channels {
+                let offset = y * 256 + (x * channels + c) * size;
                 let v = texel(x, y, c);
                 match format {
                     TextureFormat::Rgba8Unorm => rows[offset] = (v as i64 & 255) as u8,
-                    TextureFormat::Rgba16Float => {
+                    TextureFormat::R16Float | TextureFormat::Rg16Float | TextureFormat::Rgba16Float => {
                         rows[offset..offset + 2].copy_from_slice(&(types::half_of_float(v) as u16).to_le_bytes())
                     }
                     TextureFormat::Rgba32Float => put_f32(&mut rows, offset, v),
@@ -351,7 +356,7 @@ fn transfer_and_compute(device: &Device) {
         )
     };
     let sampled = [TextureUsage::TextureBinding, TextureUsage::TextureCopySrc, TextureUsage::TextureCopyDst];
-    for format in [TextureFormat::Rgba8Unorm, TextureFormat::Rgba16Float, TextureFormat::Rgba32Float] {
+    for format in [TextureFormat::Rgba8Unorm, TextureFormat::R16Float, TextureFormat::Rg16Float, TextureFormat::Rgba16Float, TextureFormat::Rgba32Float] {
         let texture = format_texture(4, 3, &sampled, format).unwrap_or_else(|failure| die(failure));
         for mip in 0..3usize {
             let width = 4usize >> mip;

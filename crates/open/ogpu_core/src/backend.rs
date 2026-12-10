@@ -965,6 +965,7 @@ pub fn wrap_texture(device: &Device, native: NativeTexture) -> Result<Texture, E
         0 => TextureFormat::R8Unorm, 1 => TextureFormat::Rgba8Unorm, 2 => TextureFormat::Bgra8Unorm,
         3 => TextureFormat::Bgra8UnormSrgb, 4 => TextureFormat::Rgba16Float,
         5 => TextureFormat::Rgba32Float, 6 => TextureFormat::Depth32Float,
+        7 => TextureFormat::R16Float, 8 => TextureFormat::Rg16Float,
         _ => return Err(make_error(OP, ErrorKind::InvalidArgument, "unknown native texture format")),
     };
     if matches!(format, TextureFormat::Depth32Float) {

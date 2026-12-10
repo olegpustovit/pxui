@@ -256,6 +256,24 @@ fn owned_readback_is_lazy_cross_thread_and_retains_the_allocation() {
 }
 
 #[test]
+fn half_float_texture_round_trip() {
+    select();
+    let device = backend::create_device(virtual_impl::create_driver().unwrap()).unwrap();
+    for (format, bytes_per_texel) in [(TextureFormat::R16Float, 2), (TextureFormat::Rg16Float, 4)] {
+        let texture = backend::create_texture(&device, TextureDescriptor {
+            label: None, width: 3, height: 2, depth: 1, mip_levels: 1, sample_count: 1, format,
+            usage: vec![TextureUsage::TextureCopyDst, TextureUsage::TextureBinding],
+        }).unwrap();
+        let stride = 3 * bytes_per_texel;
+        let pixels: Vec<u8> = (0..2 * stride as u8).collect();
+        backend::write_texture(&texture, None, Origin { x: 0, y: 0, z: 0 },
+            Extent { width: 3, height: 2, depth: 1 }, stride, &pixels).unwrap();
+        assert_eq!(backend::read_texture(&texture, stride).unwrap(), pixels);
+        backend::destroy_texture(&texture).unwrap();
+    }
+}
+
+#[test]
 fn texture_rect_write_and_stable_host_ring() {
     select();
     let device = backend::create_device(virtual_impl::create_driver().unwrap()).unwrap();
