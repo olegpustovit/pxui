@@ -24,6 +24,7 @@
 #include "vendor/vk_mem_alloc.h"
 #include <algorithm>
 #include <atomic>
+#include <vector>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -85,11 +86,15 @@ struct Pipeline {
   uint32_t count{};
   Binding bindings[MAX_PIPELINE_BINDINGS]{};
 };
+struct DispatchTiming { uint64_t tag, epoch; double seconds; };
+constexpr uint32_t MAX_PROFILED_DISPATCHES = 4096;
 struct Command {
   Command *next{}, *all{};
   Queue *queue{};
   VkCommandBuffer cb{};
-  VkQueryPool timestamps{};
+  VkQueryPool timestamps{}, dispatch_timestamps{};
+  std::vector<uint64_t> dispatch_tags;
+  uint64_t pending_tag{};
   uint64_t epoch{}, tick{};
   Chunk *chunks{};
   Command *attached_upload{};
@@ -114,6 +119,8 @@ struct Queue {
   uint64_t duration_epochs[DURATIONS]{};
   double durations[DURATIONS]{};
   uint32_t duration_at{};
+  uint32_t timestamp_bits{};
+  std::vector<DispatchTiming> dispatch_timings;
 };
 struct Device {
   Device *next_live{};
@@ -539,6 +546,7 @@ Command *cmd_take(Queue *q) {
     VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 2;
     if (vkCreateQueryPool(d->device, &qi, nullptr, &c->timestamps) != VK_SUCCESS) { vkFreeCommandBuffers(d->device, q->pool, 1, &c->cb); q->commands = c->all; delete c; return nullptr; }
   }
+  c->dispatch_tags.clear(); c->pending_tag = 0;
   memset(c->slots, 0, sizeof c->slots); c->pipeline = nullptr; c->dirty = c->dispatched = false; c->rendering = false; c->index_buffer = VK_NULL_HANDLE;
   VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -589,7 +597,7 @@ VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaph
 }
 void queue_free(Queue *q) {
   VkDevice dev = q->device->device;
-  while (q->commands) { Command *c = q->commands; q->commands = c->all; chunks_release(q->device, c->chunks); vkDestroyQueryPool(dev, c->timestamps, nullptr); delete c; }
+  while (q->commands) { Command *c = q->commands; q->commands = c->all; chunks_release(q->device, c->chunks); vkDestroyQueryPool(dev, c->timestamps, nullptr); vkDestroyQueryPool(dev, c->dispatch_timestamps, nullptr); delete c; }
   vkDestroyCommandPool(dev, q->pool, nullptr); vkDestroySemaphore(dev, q->timeline, nullptr); delete q;
 }
 void reap_uploads(Device *d) {
@@ -611,6 +619,22 @@ void reap(Queue *q) {
     uint64_t ts[2]{}; VkResult r = vkGetQueryPoolResults(q->device->device, c->timestamps, 0, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT);
     if (r == VK_SUCCESS && ts[1] >= ts[0]) { double sec = (ts[1] - ts[0]) * q->device->properties.limits.timestampPeriod * 1e-9;
       q->total_seconds += sec; q->duration_epochs[q->duration_at] = c->epoch; q->durations[q->duration_at] = sec; q->duration_at = (q->duration_at + 1) % DURATIONS; }
+    if (!c->dispatch_tags.empty()) {
+      std::vector<uint64_t> samples(c->dispatch_tags.size() * 2);
+      VkResult result = vkGetQueryPoolResults(q->device->device, c->dispatch_timestamps, 0,
+        static_cast<uint32_t>(samples.size()), samples.size() * sizeof(uint64_t),
+        samples.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+      if (result == VK_SUCCESS) {
+        uint64_t mask = UINT64_MAX >> (64 - q->timestamp_bits);
+        if (q->dispatch_timings.size() + c->dispatch_tags.size() > MAX_PROFILED_DISPATCHES)
+          q->dispatch_timings.clear();
+        for (size_t i = 0; i < c->dispatch_tags.size(); ++i) {
+          uint64_t ticks = (samples[2 * i + 1] - samples[2 * i]) & mask;
+          q->dispatch_timings.push_back({c->dispatch_tags[i], c->epoch,
+            ticks * q->device->properties.limits.timestampPeriod * 1e-9});
+        }
+      }
+    }
     cmd_recycle(c);
   }
 }
@@ -746,6 +770,14 @@ int32_t rv_queue_wait(void *queue, uint64_t epoch) {
 void rv_queue_poll(void *queue) { reap(static_cast<Queue *>(queue)); }
 double rv_queue_duration(void *queue, uint64_t epoch) {
   auto *q = static_cast<Queue *>(queue); for (uint32_t i = 0; i < DURATIONS; ++i) if (q->duration_epochs[i] == epoch) return q->durations[i]; return -1.;
+}
+bool rv_queue_pop_dispatch_timing(void *queue, uint64_t *tag, uint64_t *epoch, double *seconds) {
+  auto &timings = static_cast<Queue *>(queue)->dispatch_timings;
+  if (timings.empty()) return false;
+  auto sample = timings.back();
+  timings.pop_back();
+  *tag = sample.tag; *epoch = sample.epoch; *seconds = sample.seconds;
+  return true;
 }
 double rv_queue_total_seconds(void *queue) { return static_cast<Queue *>(queue)->total_seconds; }
 void rv_queue_destroy(void *queue) { auto *q = static_cast<Queue *>(queue); if (!q->device->borrowed_device) vkQueueWaitIdle(q->device->main_queue); reap(q); queue_free(q); }
@@ -985,8 +1017,58 @@ int32_t rv_cmd_set_sampler(void *commands, int32_t index, void *sampler) {
   c->slots[index] = {}; c->slots[index].kind = 3; c->slots[index].sampler = reinterpret_cast<VkSampler>(sampler); c->dirty = true; return VK_SUCCESS;
 }
 void rv_compute_begin(void *commands) { static_cast<Command *>(commands)->dispatched = false; }
-void rv_compute_dispatch(void *commands, uint32_t x, uint32_t y, uint32_t z) { auto *c = static_cast<Command *>(commands); before_dispatch(c); vkCmdDispatch(c->cb, x, y, z); }
-void rv_compute_dispatch_indirect(void *commands, void *buffer, uint64_t offset) { auto *c = static_cast<Command *>(commands); before_dispatch(c); vkCmdDispatchIndirect(c->cb, static_cast<Buffer *>(buffer)->buffer, offset); }
+bool rv_compute_profile_next_dispatch(void *commands, uint64_t tag) {
+  auto *c = static_cast<Command *>(commands);
+  if (!tag || c->pending_tag || c->borrowed || c->queue->secondary ||
+      c->dispatch_tags.size() == MAX_PROFILED_DISPATCHES) return false;
+  auto *q = c->queue;
+  auto *d = q->device;
+  if (!q->timestamp_bits) {
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(d->physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(d->physical, &count, families.data());
+    if (d->main_family >= count) return false;
+    q->timestamp_bits = families[d->main_family].timestampValidBits;
+    if (!q->timestamp_bits) return false;
+  }
+  if (!c->dispatch_timestamps) {
+    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = 2 * MAX_PROFILED_DISPATCHES;
+    if (vkCreateQueryPool(d->device, &info, nullptr, &c->dispatch_timestamps) != VK_SUCCESS)
+      return false;
+  }
+  if (c->dispatch_tags.empty())
+    vkCmdResetQueryPool(c->cb, c->dispatch_timestamps, 0, 2 * MAX_PROFILED_DISPATCHES);
+  c->pending_tag = tag;
+  return true;
+}
+void dispatch_timestamp(Command *c, bool end) {
+  if (!c->pending_tag) return;
+  uint32_t index = 2 * static_cast<uint32_t>(c->dispatch_tags.size()) + end;
+  vkCmdWriteTimestamp2(c->cb, end ? VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT
+                                : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       c->dispatch_timestamps, index);
+  if (end) {
+    c->dispatch_tags.push_back(c->pending_tag);
+    c->pending_tag = 0;
+  }
+}
+void rv_compute_dispatch(void *commands, uint32_t x, uint32_t y, uint32_t z) {
+  auto *c = static_cast<Command *>(commands);
+  before_dispatch(c);
+  dispatch_timestamp(c, false);
+  vkCmdDispatch(c->cb, x, y, z);
+  dispatch_timestamp(c, true);
+}
+void rv_compute_dispatch_indirect(void *commands, void *buffer, uint64_t offset) {
+  auto *c = static_cast<Command *>(commands);
+  before_dispatch(c);
+  dispatch_timestamp(c, false);
+  vkCmdDispatchIndirect(c->cb, static_cast<Buffer *>(buffer)->buffer, offset);
+  dispatch_timestamp(c, true);
+}
 void rv_encoder_end(void *commands) { full_barrier(static_cast<Command *>(commands)->cb); }
 int32_t rv_texture_create(void *device, const rv_texture_desc *desc, void **out) {
   auto *d = static_cast<Device *>(device); auto *t = new (std::nothrow) Texture{}; if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;

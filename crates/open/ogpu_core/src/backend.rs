@@ -236,6 +236,7 @@ pub trait DriverComputeEncoder {
     fn set_bytes(&self, index: i64, admitted: crate::validation::AdmittedBytes, bytes: &[u8]) -> Result<(), Error>;
     fn set_texture(&self, index: i64, texture: &dyn DriverResource) -> Result<(), Error>;
     fn set_accel(&self, index: i64, accel: &dyn DriverAccel) -> Result<(), Error>;
+    fn profile_next_dispatch(&self, _tag: u64) -> bool { false }
     fn dispatch_threads(&self, threads: (i64, i64, i64), threadgroup: (i64, i64, i64)) -> Result<(), Error>;
     fn dispatch_indirect(&self, arguments: &dyn DriverResource, offset: i64, threadgroup: (i64, i64, i64)) -> Result<(), Error>;
     fn compute_use_accels(&self, accels: &[Rc<dyn DriverAccel>]) -> Result<(), Error>;
@@ -410,6 +411,7 @@ pub trait DriverQueue {
     }
     fn retire(&self, _completed: u64) -> Result<(), Error> { Ok(()) }
     /// The GPU seconds of a just-completed epoch; asked once, when the core completes it.
+    fn take_dispatch_timings(&self) -> Vec<DispatchTiming> { Vec::new() }
     fn gpu_duration(&self, epoch: i64) -> Option<f64>;
     fn destroy_queue(&self) -> Result<(), Error>;
     /// A sync_file that signals once all work submitted so far completes.
@@ -1818,6 +1820,15 @@ fn threadgroup(operation: &str, encoder: &ComputeEncoder, dimensions: (i64, i64,
     }
     Ok(())
 }
+/// Request one timestamp pair for the next dispatch on this command buffer.
+pub fn profile_next_dispatch(encoder: &ComputeEncoder, tag: u64) -> Result<(), Error> {
+    const OP: &str = "Backend.profile_next_dispatch";
+    open_compute(OP, encoder)?;
+    if !encoder.0.raw().profile_next_dispatch(tag) {
+        return Err(make_error(OP, ErrorKind::InvalidState, "dispatch timestamp unavailable"));
+    }
+    Ok(())
+}
 pub fn dispatch_threads(encoder: &ComputeEncoder, threads: (i64, i64, i64), group: (i64, i64, i64)) -> Result<(), Error> {
     const OP: &str = "Backend.dispatch_threads";
     open_compute(OP, encoder)?;
@@ -2008,6 +2019,17 @@ pub fn abandon(commands: &Commands) -> Result<(), Error> {
             Ok(())
         }
     }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct DispatchTiming {
+    pub tag: u64,
+    pub epoch: u64,
+    pub seconds: f64,
+}
+
+/// Drain the dispatch samples collected by queue polling or waiting.
+pub fn take_dispatch_timings(queue: &Queue) -> Vec<DispatchTiming> {
+    queue.0.borrow().raw().take_dispatch_timings()
 }
 pub fn gpu_duration(queue: &Queue, receipt: Receipt) -> Option<f64> {
     queue.0.borrow().durations.iter().find(|(e, _)| *e == receipt.epoch).map(|(_, d)| *d)

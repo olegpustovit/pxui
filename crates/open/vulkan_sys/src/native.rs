@@ -221,6 +221,7 @@ unsafe extern "C" {
     fn rv_queue_completed(queue: *mut c_void, done: *mut u64) -> i32;
     fn rv_queue_wait(queue: *mut c_void, epoch: u64) -> i32;
     fn rv_queue_poll(queue: *mut c_void);
+    fn rv_queue_pop_dispatch_timing(queue: *mut c_void, tag: *mut u64, epoch: *mut u64, seconds: *mut f64) -> bool;
     fn rv_queue_duration(queue: *mut c_void, epoch: u64) -> f64;
     fn rv_queue_total_seconds(queue: *mut c_void) -> f64;
     fn rv_queue_destroy(queue: *mut c_void);
@@ -252,6 +253,7 @@ unsafe extern "C" {
     fn rv_cmd_set_texture(commands:*mut c_void,index:i32,texture:*mut c_void)->i32;
     fn rv_cmd_set_sampler(commands:*mut c_void,index:i32,sampler:*mut c_void)->i32;
     fn rv_compute_begin(commands:*mut c_void);
+    fn rv_compute_profile_next_dispatch(commands: *mut c_void, tag: u64) -> bool;
     fn rv_compute_dispatch(commands:*mut c_void,x:u32,y:u32,z:u32);
     fn rv_compute_dispatch_indirect(commands:*mut c_void,buffer:*mut c_void,offset:u64);
     fn rv_encoder_end(commands:*mut c_void);
@@ -440,6 +442,15 @@ impl Queue{
     pub fn completed(&self)->Result<u64,Error>{let mut done=0;Error::status(unsafe{rv_queue_completed(self.inner.raw.as_ptr(),&mut done)})?;Ok(done)}
     pub fn wait(&self,epoch:u64)->Result<(),Error>{Error::status(unsafe{rv_queue_wait(self.inner.raw.as_ptr(),epoch)})}
     pub fn poll(&self){unsafe{rv_queue_poll(self.inner.raw.as_ptr())}}
+    pub fn take_dispatch_timings(&self) -> Vec<(u64, u64, f64)> {
+        let mut timings = Vec::new();
+        let (mut tag, mut epoch, mut seconds) = (0, 0, 0.0);
+        while unsafe { rv_queue_pop_dispatch_timing(self.inner.raw.as_ptr(), &mut tag, &mut epoch, &mut seconds) } {
+            timings.push((tag, epoch, seconds));
+        }
+        timings.reverse();
+        timings
+    }
     pub fn duration(&self,epoch:u64)->Option<f64>{let d=unsafe{rv_queue_duration(self.inner.raw.as_ptr(),epoch)};(d>=0.).then_some(d)}
     pub fn total_seconds(&self)->f64{unsafe{rv_queue_total_seconds(self.inner.raw.as_ptr())}}
 }
@@ -462,6 +473,9 @@ impl Commands{
     pub fn set_sampler(&mut self,index:u32,sampler:&Sampler)->Result<(),Error>{same(&self.queue.device,&sampler.device)?;Error::status(unsafe{rv_cmd_set_sampler(self.raw.as_ptr(),index as i32,sampler.raw.as_ptr())})}
     pub fn set_acceleration(&mut self,index:u32,accel:&AccelerationStructure)->Result<(),Error>{same(&self.queue.device,&accel.device)?;Error::status(unsafe{rv_cmd_set_accel(self.raw.as_ptr(),index as i32,accel.raw.as_ptr())})}
     pub fn compute_begin(&mut self){unsafe{rv_compute_begin(self.raw.as_ptr())}}
+    pub fn profile_next_dispatch(&mut self, tag: u64) -> bool {
+        unsafe { rv_compute_profile_next_dispatch(self.raw.as_ptr(), tag) }
+    }
     pub fn dispatch(&mut self,x:u32,y:u32,z:u32){unsafe{rv_compute_dispatch(self.raw.as_ptr(),x,y,z)}}
     pub fn dispatch_indirect(&mut self,buffer:&Buffer,offset:u64)->Result<(),Error>{same(&self.queue.device,&buffer.device)?;if offset.checked_add(12).is_none_or(|end|end>buffer.size){return Err(Error::InvalidInput("indirect dispatch range exceeds buffer"));}unsafe{rv_compute_dispatch_indirect(self.raw.as_ptr(),buffer.raw.as_ptr(),offset)};Ok(())}
     pub fn encoder_end(&mut self){unsafe{rv_encoder_end(self.raw.as_ptr())}}

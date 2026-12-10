@@ -125,6 +125,7 @@ impl Queue {
     pub fn completed(&self) -> Result<u64, Error> { self.0.completed().map_err(|failure| error("queue_completed", failure)) }
     pub fn wait(&self, epoch: u64) -> Result<(), Error> { self.0.wait(epoch).map_err(|failure| error("queue_wait", failure)) }
     pub fn poll(&self) { self.0.poll() }
+    pub fn take_dispatch_timings(&self) -> Vec<(u64, u64, f64)> { self.0.take_dispatch_timings() }
     pub fn duration(&self, epoch: u64) -> Option<f64> { self.0.duration(epoch) }
     pub fn total_seconds(&self) -> f64 { self.0.total_seconds() }
 }
@@ -142,6 +143,7 @@ impl Commands {
     pub fn set_sampler(&mut self, index: u32, sampler: &Sampler) -> Result<(), Error> { self.0.set_sampler(index, &sampler.0).map_err(|failure| error("set_sampler", failure)) }
     pub fn set_acceleration(&mut self, index: u32, accel: &AccelerationStructure) -> Result<(), Error> { self.0.set_acceleration(index, &accel.0).map_err(|failure| error("set_accel", failure)) }
     pub fn compute_begin(&mut self) { self.0.compute_begin() }
+    pub fn profile_next_dispatch(&mut self, tag: u64) -> bool { self.0.profile_next_dispatch(tag) }
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) { self.0.dispatch(x, y, z) }
     pub fn dispatch_indirect(&mut self, buffer: &Buffer, offset: u64) -> Result<(), Error> { self.0.dispatch_indirect(&buffer.0, offset).map_err(|failure| error("dispatch_indirect", failure)) }
     pub fn encoder_end(&mut self) { self.0.encoder_end() }

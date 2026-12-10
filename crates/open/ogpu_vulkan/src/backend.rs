@@ -1149,6 +1149,13 @@ impl DriverComputeEncoder for ComputePass {
         let accel = owned_accel(QUEUE_OP, accel)?;
         self.cmds.run(QUEUE_OP, &mut |c| c.set_acceleration(index as u32, &accel.native))
     }
+    fn profile_next_dispatch(&self, tag: u64) -> bool {
+        let mut profiled = false;
+        self.cmds.run(QUEUE_OP, &mut |c| {
+            profiled = c.profile_next_dispatch(tag);
+            Ok(())
+        }).is_ok() && profiled
+    }
     fn dispatch_threads(&self, (x, y, z): (i64, i64, i64), _threadgroup: (i64, i64, i64)) -> Result<(), Error> {
         let (gx, gy, gz) = self.local.get();
         let groups = |threads: i64, group: i64| ((threads + group - 1) / group).max(0) as u32;
@@ -1647,6 +1654,13 @@ impl DriverQueue for NativeQueue {
     }
     fn retire(&self, completed: u64) -> Result<(), Error> {
         self.dev.device(QUEUE_OP)?.retire(completed).map_err(|failure| of_vk(QUEUE_OP, failure))
+    }
+    fn take_dispatch_timings(&self) -> Vec<ogpu_core::backend::DispatchTiming> {
+        self.state.native(QUEUE_OP).ok().map_or_else(Vec::new, |queue| {
+            queue.take_dispatch_timings().into_iter().map(|(tag, epoch, seconds)| {
+                ogpu_core::backend::DispatchTiming { tag, epoch, seconds }
+            }).collect()
+        })
     }
     fn gpu_duration(&self, epoch: i64) -> Option<f64> {
         self.state.native(QUEUE_OP).ok().and_then(|queue| queue.duration(epoch as u64))
