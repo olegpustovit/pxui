@@ -492,11 +492,17 @@ fn gpu_conformance_transfer_and_compute() {
         be::set_buffer(&compute, 0, &words).unwrap_or_else(|failure| die(failure));
         be::set_bytes(&compute, 1, &bias).unwrap_or_else(|failure| die(failure));
         refused(be::blit_encoder(&commands).err(), ErrorKind::InvalidState, "second encoder opened while one was recording");
+        be::profile_next_dispatch(&compute, factor as u64).unwrap_or_else(|failure| die(failure));
         be::dispatch_threads(&compute, (4, 1, 1), (4, 1, 1)).unwrap_or_else(|failure| die(failure));
         be::end_compute(&compute).unwrap_or_else(|failure| die(failure));
         let receipt = be::commit(&commands).unwrap_or_else(|failure| die(failure));
         refused(be::commit(&commands).err(), ErrorKind::InvalidState, "commands were committed twice");
         poll_epoch(&queue, receipt);
+        let samples = be::take_dispatch_timings(&queue);
+        assert_eq!(samples.len(), 1);
+        assert_eq!((samples[0].tag, samples[0].epoch), (factor as u64, receipt.epoch as u64));
+        assert!(samples[0].seconds.is_finite() && samples[0].seconds >= 0.0);
+        assert!(be::take_dispatch_timings(&queue).is_empty());
         let output = be::read_buffer(&words, 0, 16).unwrap_or_else(|failure| die(failure));
         for i in 0..4 {
             require(i32_at(&output, i * 4) == i as i32 * factor + 5, "encoded compute output differs");
@@ -526,9 +532,15 @@ fn gpu_conformance_transfer_and_compute() {
             "invalid indirect arguments range was accepted",
         );
     }
+    be::profile_next_dispatch(&compute, 42).unwrap_or_else(|failure| die(failure));
     be::dispatch_threadgroups_indirect(&compute, &groups, 0, (2, 1, 1)).unwrap_or_else(|failure| die(failure));
     be::end_compute(&compute).unwrap_or_else(|failure| die(failure));
-    poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
+    let receipt = be::commit(&commands).unwrap_or_else(|failure| die(failure));
+    poll_epoch(&queue, receipt);
+    let samples = be::take_dispatch_timings(&queue);
+    assert_eq!(samples.len(), 1);
+    assert_eq!((samples[0].tag, samples[0].epoch), (42, receipt.epoch as u64));
+    assert!(samples[0].seconds.is_finite() && samples[0].seconds >= 0.0);
     let output = be::read_buffer(&words, 0, 16).unwrap_or_else(|failure| die(failure));
     for (i, expected) in [5, 5, 0, 0].iter().enumerate() {
         require(i32_at(&output, i * 4) == *expected, "indirect dispatch ran a group count other than its buffer's");
