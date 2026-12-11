@@ -59,6 +59,7 @@ impl AdmittedTexture {
     pub fn same(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
     pub fn retire(&self) { self.0.retired.set(true); }
     pub fn retired(&self) -> bool { self.0.retired.get() }
+    pub fn kind(&self) -> TextureKind { self.0.profile.kind }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,7 +300,17 @@ pub fn validate_buffer(capabilities: &Caps, descriptor: &BufferDescriptor) -> Re
     )
 }
 
-pub fn admit_ordinary_texture(capabilities: &Caps, mut descriptor: TextureDescriptor, depth: bool, memoryless: bool) -> Result<AdmittedTexture, Error> {
+pub fn admit_ordinary_texture(capabilities: &Caps, descriptor: TextureDescriptor, depth: bool, memoryless: bool) -> Result<AdmittedTexture, Error> {
+    admit_ordinary_kind(capabilities, descriptor, depth, memoryless, None)
+}
+
+/// A 3D texture of any depth, one slice included. Ordinary creation infers the kind from depth, so
+/// a one-slice volume would otherwise be a 2D texture; callers used to repeat the slice to avoid that.
+pub fn admit_volume_texture(capabilities: &Caps, descriptor: TextureDescriptor) -> Result<AdmittedTexture, Error> {
+    admit_ordinary_kind(capabilities, descriptor, false, false, Some(TextureKind::Texture3d))
+}
+
+fn admit_ordinary_kind(capabilities: &Caps, mut descriptor: TextureDescriptor, depth: bool, memoryless: bool, kind: Option<TextureKind>) -> Result<AdmittedTexture, Error> {
     const OP: &str = "Ogpu.Types.validate_texture";
     let operation = OP;
     if matches!(
@@ -331,7 +342,9 @@ pub fn admit_ordinary_texture(capabilities: &Caps, mut descriptor: TextureDescri
         return Err(invalid(OP, "multisample textures require one attachment-only mip and depth slice"));
     }
     if depth { descriptor.format = TextureFormat::Depth32Float; }
-    admit_texture(capabilities, TextureProfile::ordinary(capabilities, descriptor, depth, memoryless))
+    let mut profile = TextureProfile::ordinary(capabilities, descriptor, depth, memoryless);
+    if let Some(kind) = kind { profile.kind = kind; }
+    admit_texture(capabilities, profile)
 }
 
 pub fn validate_texture(capabilities: &Caps, descriptor: &TextureDescriptor) -> Result<(), Error> {

@@ -944,16 +944,24 @@ pub fn release_mapped_view(buffer: &Buffer) -> Result<(), Error> {
 }
 pub fn buffer_size(buffer: &Buffer) -> i64 { buffer.buffer_descriptor.size }
 
-fn create_texture_kind(operation: &str, device: &Device, descriptor: TextureDescriptor, depth: bool, memoryless: bool) -> Result<Texture, Error> {
+fn create_texture_kind(operation: &str, device: &Device, descriptor: TextureDescriptor, depth: bool, memoryless: bool, volume: bool) -> Result<Texture, Error> {
     live(operation, device)?;
     if memoryless { require(operation, device, Feature::MemorylessAttachments)?; }
-    let descriptor = crate::validation::admit_ordinary_texture(&device.0.capabilities, descriptor, depth, memoryless)?;
+    let descriptor = if volume {
+        crate::validation::admit_volume_texture(&device.0.capabilities, descriptor)?
+    } else {
+        crate::validation::admit_ordinary_texture(&device.0.capabilities, descriptor, depth, memoryless)?
+    };
     let raw = device.0.raw().create_texture(&descriptor)?;
     device.0.children.set(device.0.children.get() + 1);
     Ok(Texture { resource: make_resource(device, raw), texture_descriptor: descriptor, wrapped: false })
 }
 pub fn create_texture(device: &Device, descriptor: TextureDescriptor) -> Result<Texture, Error> {
-    create_texture_kind("Backend.create_texture", device, descriptor, false, false)
+    create_texture_kind("Backend.create_texture", device, descriptor, false, false, false)
+}
+/// A `Texture3d` of any depth, one slice included (`create_texture` infers 2D for depth one).
+pub fn create_volume_texture(device: &Device, descriptor: TextureDescriptor) -> Result<Texture, Error> {
+    create_texture_kind("Backend.create_volume_texture", device, descriptor, false, false, true)
 }
 pub fn wrap_texture(device: &Device, native: NativeTexture) -> Result<Texture, Error> {
     const OP: &str = "Backend.wrap_texture";
@@ -987,10 +995,10 @@ pub fn native_texture(texture: &Texture) -> Result<NativeTexture, Error> {
     texture.resource.0.raw().native_texture()
 }
 pub fn create_depth_texture(device: &Device, descriptor: TextureDescriptor) -> Result<Texture, Error> {
-    create_texture_kind("Backend.create_depth_texture", device, descriptor, true, false)
+    create_texture_kind("Backend.create_depth_texture", device, descriptor, true, false, false)
 }
 pub fn create_memoryless_texture(device: &Device, depth: bool, descriptor: TextureDescriptor) -> Result<Texture, Error> {
-    create_texture_kind("Backend.create_memoryless_texture", device, descriptor, depth, true)
+    create_texture_kind("Backend.create_memoryless_texture", device, descriptor, depth, true, false)
 }
 
 /// Which compositor hooks (dmabuf import, sync_file fences) this device has.

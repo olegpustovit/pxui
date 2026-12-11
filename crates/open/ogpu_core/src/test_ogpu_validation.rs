@@ -309,3 +309,20 @@ fn native_index_ranges_preserve_width_and_partial_primitives() {
     validation::validate_base_vertex("test",0).unwrap();
     validation::validate_base_vertex("test",i64::MAX).unwrap();
 }
+
+// A one-slice volume must stay Texture3d. Ordinary creation infers the kind from depth, which made
+// one slice a 2D texture and forced callers to repeat the slice.
+#[test]
+fn one_slice_volume_is_texture3d_and_ordinary_depth_one_is_not() {
+    let caps = caps::minimum_m1();
+    let descriptor = || TextureDescriptor {
+        label: None, width: 4, height: 4, depth: 1, mip_levels: 1, sample_count: 1,
+        format: TextureFormat::Rg16Float, usage: vec![TextureUsage::TextureBinding],
+    };
+    assert_eq!(validation::admit_ordinary_texture(&caps, descriptor(), false, false).unwrap().kind(), TextureKind::Texture2d);
+    assert_eq!(validation::admit_volume_texture(&caps, descriptor()).unwrap().kind(), TextureKind::Texture3d);
+    let mut multisampled = descriptor();
+    multisampled.sample_count = 2;
+    // a volume is one sample: the device's sample counts refuse 2
+    assert_eq!(validation::admit_volume_texture(&caps, multisampled).unwrap_err().kind, ErrorKind::Unsupported);
+}
