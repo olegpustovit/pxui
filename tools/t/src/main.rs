@@ -37,6 +37,7 @@ struct Args {
     cargo: Vec<OsString>,
     all: bool,
     filter: Option<String>,
+    shard: Option<(usize, usize)>,
     target_dir: Option<PathBuf>,
     test_args: Vec<OsString>,
     ignored: bool,
@@ -481,7 +482,8 @@ fn run_tests(
                 };
             tests.retain(|test| !ignored_tests.contains(test));
         }
-        for test in tests {
+        let (offset, stride) = args.shard.unwrap_or((0, 1));
+        for test in tests.into_iter().skip(offset).step_by(stride) {
             if args.list {
                 println!("{}::{test}: test", executable.crate_name);
                 continue;
@@ -989,6 +991,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut cargo = Vec::new();
     let mut all = false;
     let mut filter = None;
+    let mut shard = None;
     let mut target_dir = None;
     let mut test_args = Vec::new();
     let mut ignored = false;
@@ -1046,6 +1049,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
                 | "--color"
                 | "--target"
                 | "--target-dir"
+                | "--shard"
         );
         if takes_value {
             let has_inline_value = inline_value.is_some();
@@ -1056,6 +1060,16 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
                     .next()
                     .ok_or_else(|| format!("missing value for {option}"))?,
             };
+            if option == "--shard" {
+                let (index, count) = value.to_str().and_then(|value| value.split_once('/'))
+                    .and_then(|(index, count)| Some((index.parse::<usize>().ok()?, count.parse::<usize>().ok()?)))
+                    .filter(|&(index, count)| (1..=count).contains(&index))
+                    .ok_or_else(|| "--shard requires INDEX/COUNT with 1 <= INDEX <= COUNT".to_owned())?;
+                if shard.replace((index - 1, count)).is_some() {
+                    return Err("--shard may only be specified once".into());
+                }
+                continue;
+            }
             if option == "--target-dir" {
                 target_dir = Some(PathBuf::from(value.clone()));
             }
@@ -1113,7 +1127,10 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
         }
     }
 
-    Ok(Args { cargo, all, filter, target_dir, test_args, ignored, list, doc, test_timeout })
+    if shard.is_some() && (doc || all) {
+        return Err("--shard applies to test targets selected with Cargo options".into());
+    }
+    Ok(Args { cargo, all, filter, shard, target_dir, test_args, ignored, list, doc, test_timeout })
 }
 
 fn default_target_dir() -> PathBuf {
@@ -2187,6 +2204,20 @@ fn main() {
             .unwrap()
             .is_some());
         fs::remove_dir_all(target_dir).unwrap();
+    }
+
+    #[test]
+    fn shard_is_one_based_and_removed_from_cargo_arguments() {
+        let parse = |values: &[&str]| parse_args(values.iter().map(OsString::from));
+        let args = parse(&["--lib", "--shard", "2/4"]).unwrap();
+        assert_eq!(args.shard, Some((1, 4)));
+        assert_eq!(args.cargo, vec![OsString::from("--lib")]);
+        assert!(parse(&["--shard=0/4"]).is_err());
+        assert!(parse(&["--shard=5/4"]).is_err());
+        assert!(parse(&["--shard=1/0"]).is_err());
+        assert!(parse(&["--shard=1"]).is_err());
+        assert!(parse(&["--doc", "--shard=1/2"]).is_err());
+        assert!(parse(&["--shard=1/2", "--shard=2/2"]).is_err());
     }
 
     #[test]
