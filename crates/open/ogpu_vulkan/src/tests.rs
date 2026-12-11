@@ -1440,9 +1440,9 @@ fn gpu_conformance_render() {
         &encoder,
         &[ResourceUse::Buffer(offsets.clone()), ResourceUse::Buffer(recolor.clone()), ResourceUse::Buffer(indices.clone())],
     ).unwrap_or_else(|failure| die(failure));
-    let allocations = mem_sys::local_alloc_count();
+    mem_sys::local_reset();
     be::execute_icb(&encoder, &icb, 0, 1).unwrap_or_else(|failure| die(failure));
-    assert_eq!(mem_sys::local_alloc_count(), allocations, "retained indirect draw allocated while replaying bindings");
+    assert_eq!(mem_sys::local_alloc_count(), 0, "retained indirect draw allocated while replaying bindings");
     be::end_render(&encoder).unwrap_or_else(|failure| die(failure));
     poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
     expect_pixels([0xff, 0x00, 0x00, 0xff], "re-encoded indirect command kept its stale slot binding");
