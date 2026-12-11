@@ -660,7 +660,7 @@ impl Pipeline{
     }
     pub fn render(device:&Device,vertex:&ShaderModule,fragment:Option<&ShaderModule>,bindings:&[Binding],descriptor:PipelineDescriptor)->Result<Self,Error>{
         same(&device.inner,&vertex.device)?;if let Some(f)=fragment{same(&device.inner,&f.device)?;}
-        if !(0..=5).contains(&descriptor.blend)||!(0..=2).contains(&descriptor.topology)||![1,2,4,8,16,32,64].contains(&descriptor.samples)||!(0..=6).contains(&descriptor.color_format){return Err(Error::InvalidInput("invalid render pipeline descriptor"));}
+        if !(0..=6).contains(&descriptor.blend)||!(0..=2).contains(&descriptor.topology)||![1,2,4,8,16,32,64].contains(&descriptor.samples)||!(0..=6).contains(&descriptor.color_format){return Err(Error::InvalidInput("invalid render pipeline descriptor"));}
         validate_bindings(bindings)?;
         let d=NativePipelineDescriptor{blend:descriptor.blend,topology:descriptor.topology,color_format:descriptor.color_format,has_depth:descriptor.has_depth as u8,samples:descriptor.samples};let mut raw=std::ptr::null_mut();
         let cache=device.inner.pipeline_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

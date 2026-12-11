@@ -11,7 +11,7 @@ use ogpu_core::{
     binding::{self, Kind as LayoutKind, LayoutEntry, Stage as LayoutStage},
     caps::{self, Feature},
     error::{self, Error, ErrorKind},
-    pipeline::{ColorFormat, DepthFormat, RenderDescriptor},
+    pipeline::{Blend, ColorFormat, DepthFormat, RenderDescriptor},
     render_pass::{Comparison, Cull, IndexType, Load, Primitive, Rect, Store},
     shader::{self, Binding, BindingKind, EntryPoint, Shader, Stage},
     types::{
@@ -1319,6 +1319,22 @@ fn gpu_conformance_render() {
     be::end_render(&encoder).unwrap_or_else(|failure| die(failure));
     poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
     expect_pixels([0xff, 0x00, 0x80, 0xff], "immediate triangle pixels differ");
+
+    let premultiplied = be::create_render_pipeline(
+        &device, &render_descriptor(&flat_layout, &fragment_flat, "flat_fragment"),
+        Some(Blend::Premultiplied), None, None,
+    ).unwrap_or_else(|failure| die(failure));
+    clear_target(0., 1., 0., 1.);
+    let commands = be::begin_commands(&queue).unwrap_or_else(|failure| die(failure));
+    let encoder = load_pass(&commands);
+    be::set_render_pipeline(&encoder, &premultiplied).unwrap_or_else(|failure| die(failure));
+    be::set_stage_buffer(&encoder, ShaderStage::Vertex, 0, None, &offsets).unwrap_or_else(|failure| die(failure));
+    set_color(&encoder, 0.2, 0., 0., 0.4);
+    be::draw(&encoder, Primitive::TriangleList, 0, 3, None).unwrap_or_else(|failure| die(failure));
+    be::end_render(&encoder).unwrap_or_else(|failure| die(failure));
+    poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
+    expect_pixels([51, 153, 0, 255], "premultiplied triangle pixels differ");
+    be::destroy_pipeline(&premultiplied).unwrap_or_else(|failure| die(failure));
 
     // The same triangle as one indexed batch draw.
     let indices = make_buffer(&device, "indices", 12, &[BufferUsage::Index]);
