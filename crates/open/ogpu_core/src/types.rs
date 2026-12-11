@@ -39,6 +39,8 @@ pub enum TextureFormat {
     Rgba8Unorm,
     Bgra8Unorm,
     Bgra8UnormSrgb,
+    R16Float,
+    Rg16Float,
     Rgba16Float,
     Rgba32Float,
     Depth32Float,
@@ -59,6 +61,8 @@ pub struct TextureDescriptor {
 pub fn texel_bytes(format: TextureFormat) -> i64 {
     match format {
         TextureFormat::R8Unorm => 1,
+        TextureFormat::R16Float => 2,
+        TextureFormat::Rg16Float => 4,
         TextureFormat::Rgba8Unorm
         | TextureFormat::Bgra8Unorm
         | TextureFormat::Bgra8UnormSrgb

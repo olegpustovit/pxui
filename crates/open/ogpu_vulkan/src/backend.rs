@@ -99,7 +99,8 @@ enum IcbDraw {
 #[derive(Clone, Default)]
 struct IcbCommand {
     pipeline: Option<Rc<PipelineEntry>>,
-    buffers: Vec<(i64, i64, Rc<BufferEntry>)>,
+    /// One binding per (stage, slot): re-encoding a retained command replaces it, as Metal's ICB does.
+    buffers: Vec<(ShaderStage, i64, i64, Rc<BufferEntry>)>,
     draw: Option<IcbDraw>,
 }
 
@@ -173,6 +174,7 @@ fn blend_index(blend: Blend) -> i32 {
         Blend::Multiply => 3,
         Blend::Screen => 4,
         Blend::Subtract => 5,
+        Blend::Premultiplied => 6,
     }
 }
 
@@ -359,6 +361,7 @@ impl DriverResource for TextureResource {
             types::TextureFormat::Bgra8Unorm => 2, types::TextureFormat::Bgra8UnormSrgb => 3,
             types::TextureFormat::Rgba16Float => 4, types::TextureFormat::Rgba32Float => 5,
             types::TextureFormat::Depth32Float => 6,
+            types::TextureFormat::R16Float => 7, types::TextureFormat::Rg16Float => 8,
         };
         Ok(NativeTexture { size: std::mem::size_of::<NativeTexture>() as u32,
             vk_image_view: self.entry.texture.native_view(), width: self.profile.descriptor.width as u32,
@@ -656,9 +659,12 @@ impl DriverIcb for IndirectCommands {
         let entry = pipeline_entry(ICB_OP, pipeline)?;
         self.at(index, &mut |c| c.pipeline = Some(entry.clone()))
     }
-    fn icb_set_buffer(&self, index: ogpu_core::validation::AdmittedIcbIndex, _stage: ShaderStage, slot: i64, offset: i64, buffer: &dyn DriverResource) -> Result<(), Error> {
+    fn icb_set_buffer(&self, index: ogpu_core::validation::AdmittedIcbIndex, stage: ShaderStage, slot: i64, offset: i64, buffer: &dyn DriverResource) -> Result<(), Error> {
         let entry = buffer_entry(ICB_OP, buffer)?;
-        self.at(index, &mut |c| c.buffers.insert(0, (slot, offset, entry.clone())))
+        self.at(index, &mut |c| match c.buffers.iter_mut().find(|(s, i, ..)| *s == stage && *i == slot) {
+            Some(binding) => *binding = (stage, slot, offset, entry.clone()),
+            None => c.buffers.insert(0, (stage, slot, offset, entry.clone())),
+        })
     }
     fn icb_draw(&self, index: ogpu_core::validation::AdmittedIcbIndex, primitive: Primitive, first: i64, count: i64, instances: i64) -> Result<(), Error> {
         self.at(index, &mut |c| c.draw = Some(IcbDraw::Draw { primitive, first, count, instances }))
@@ -996,7 +1002,7 @@ fn build_accel(dev:&Rc<Dev>,op:&str,descriptor:&DriverAccelDescriptor,generated:
                 *stored=Some(records);
                 created.map_err(|failure|of_vk(op,failure))
             }
-            BuildLayout::Instances { instances,count,kind,motion_transforms,.. } => {
+            BuildLayout::Instances { instances,count,kind,motion_transforms,refit,.. } => {
                 let count32=accel_u32(*count)?;
                 let instance_source=buffer_entry(op,&*buffers[instances.binding])?;
                 if matches!(kind,InstanceKind::MotionInstances) {
@@ -1009,13 +1015,13 @@ fn build_accel(dev:&Rc<Dev>,op:&str,descriptor:&DriverAccelDescriptor,generated:
                         children.push(device.acceleration_blas(&native_geometries(std::slice::from_ref(proxy)),false).map_err(|failure|of_vk(op,failure))?);
                     }
                     let buffer=instance_buffer.buffer.borrow();
-                    device.acceleration_tlas(&buffer,0,count32,&children,true).map_err(|failure|of_vk(op,failure))
+                    device.acceleration_tlas(&buffer,0,count32,&children,*kind,false).map_err(|failure|of_vk(op,failure))
                 } else {
                     let buffer=instance_source;
                     let handles=structures.iter().map(|a|owned_accel(op,&**a).map(|a|a.native.clone())).collect::<Result<Vec<_>,_>>()?;
                     let refs=handles.iter().map(|h|(**h).clone()).collect::<Vec<_>>();
                     let buffer=buffer.buffer.borrow();
-                    device.acceleration_tlas(&buffer,instances.offset,count32,&refs,false).map_err(|failure|of_vk(op,failure))
+                    device.acceleration_tlas(&buffer,instances.offset,count32,&refs,*kind,*refit).map_err(|failure|of_vk(op,failure))
                 }
             }
         },
@@ -1149,6 +1155,13 @@ impl DriverComputeEncoder for ComputePass {
         let accel = owned_accel(QUEUE_OP, accel)?;
         self.cmds.run(QUEUE_OP, &mut |c| c.set_acceleration(index as u32, &accel.native))
     }
+    fn profile_next_dispatch(&self, tag: u64) -> bool {
+        let mut profiled = false;
+        self.cmds.run(QUEUE_OP, &mut |c| {
+            profiled = c.profile_next_dispatch(tag);
+            Ok(())
+        }).is_ok() && profiled
+    }
     fn dispatch_threads(&self, (x, y, z): (i64, i64, i64), _threadgroup: (i64, i64, i64)) -> Result<(), Error> {
         let (gx, gy, gz) = self.local.get();
         let groups = |threads: i64, group: i64| ((threads + group - 1) / group).max(0) as u32;
@@ -1208,8 +1221,14 @@ impl DriverAccelEncoder for AccelPass {
         let accel = owned_accel(QUEUE_OP, accel)?;
         let scratch = buffer_entry(QUEUE_OP, scratch)?;
         let DriverAccelDescriptor::Build { profile,buffers,.. } = descriptor else {
-            return Err(fail(QUEUE_OP, ErrorKind::InvalidArgument, "Vulkan refit requires a BLAS descriptor"));
+            return Err(fail(QUEUE_OP, ErrorKind::InvalidArgument, "Vulkan refit requires a build descriptor"));
         };
+        if let BuildLayout::Instances { instances,count,kind,.. } = profile.layout() {
+            let source = buffer_entry(QUEUE_OP, &*buffers[instances.binding])?;
+            let count = accel_u32(*count)?;
+            return self.cmds.run(QUEUE_OP, &mut |c| c.refit_tlas(&accel.native, &source.buffer.borrow(),
+                instances.offset, count, *kind, &scratch.buffer.borrow(), scratch_offset as u64));
+        }
         let mut generated = Vec::new();
         let records = match geometry_records(&self.cmds.dev, &mut generated, profile, buffers) {
             Ok(records) => records,
@@ -1445,7 +1464,7 @@ impl DriverRenderEncoder for Render {
             if let Some(entry) = &command.pipeline {
                 self.bind_pipeline(entry)?;
             }
-            for (slot, offset, buffer) in &command.buffers {
+            for (_, slot, offset, buffer) in &command.buffers {
                 self.bind_buffer(*slot, *offset, buffer)?;
             }
             match command.draw {
@@ -1648,6 +1667,13 @@ impl DriverQueue for NativeQueue {
     fn retire(&self, completed: u64) -> Result<(), Error> {
         self.dev.device(QUEUE_OP)?.retire(completed).map_err(|failure| of_vk(QUEUE_OP, failure))
     }
+    fn take_dispatch_timings(&self) -> Vec<ogpu_core::backend::DispatchTiming> {
+        self.state.native(QUEUE_OP).ok().map_or_else(Vec::new, |queue| {
+            queue.take_dispatch_timings().into_iter().map(|(tag, epoch, seconds)| {
+                ogpu_core::backend::DispatchTiming { tag, epoch, seconds }
+            }).collect()
+        })
+    }
     fn gpu_duration(&self, epoch: i64) -> Option<f64> {
         self.state.native(QUEUE_OP).ok().and_then(|queue| queue.duration(epoch as u64))
     }
@@ -1803,6 +1829,7 @@ impl DriverDevice for VulkanDevice {
         let format = match native.format { 0 => types::TextureFormat::R8Unorm, 1 => types::TextureFormat::Rgba8Unorm,
             2 => types::TextureFormat::Bgra8Unorm, 3 => types::TextureFormat::Bgra8UnormSrgb,
             4 => types::TextureFormat::Rgba16Float, 5 => types::TextureFormat::Rgba32Float,
+            7 => types::TextureFormat::R16Float, 8 => types::TextureFormat::Rg16Float,
             _ => return Err(fail(OP, ErrorKind::InvalidArgument, "unsupported shared texture format")) };
         if native.vk_image_view.is_null() || native.width == 0 || native.height == 0 {
             return Err(fail(OP, ErrorKind::InvalidArgument, "shared image view or dimensions are invalid"));
@@ -1858,6 +1885,7 @@ impl DriverDevice for VulkanDevice {
     fn instance_layout(&self, kind: InstanceKind) -> Vec<i64> {
         match kind {
             InstanceKind::UserIdInstances => vec![68, 0, -1, 52, 56, 48, -1, -1, -1, -1, -1, -1],
+            InstanceKind::GpuUserIdInstances => vec![64, 0, 48, 52, 60, 56, -1, -1, -1, -1, -1, -1],
             InstanceKind::MotionInstances => vec![44, -1, -1, 0, 4, 8, 12, 16, 20, 24, 28, 32],
         }
     }

@@ -1,0 +1,55 @@
+#version 460
+// glslangValidator --target-env vulkan1.2 -Os --vn rv_tlas_instances_spv -o tlas_instances_spv.h tlas_instances.comp
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+struct PortableInstance {
+    uint transform[12];
+    uint options;
+    uint mask;
+    uint user_id;
+    uint blas_index;
+};
+
+struct NativeInstance {
+    uint transform[12];
+    uint id_and_mask;
+    uint sbt_offset_and_flags;
+    uint64_t blas_reference;
+};
+
+layout(std430, buffer_reference, buffer_reference_align = 4) readonly buffer Source {
+    PortableInstance records[];
+};
+layout(std430, buffer_reference, buffer_reference_align = 16) writeonly buffer Destination {
+    NativeInstance records[];
+};
+layout(std430, buffer_reference, buffer_reference_align = 8) readonly buffer Structures {
+    uint64_t references[];
+};
+layout(push_constant) uniform Arguments {
+    Source source;
+    Destination destination;
+    Structures structures;
+    uint count;
+    uint structure_count;
+} args;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 64u);
+    if (index >= args.count) return;
+    PortableInstance source = args.source.records[index];
+    bool valid = source.blas_index < args.structure_count;
+    NativeInstance instance;
+    for (uint word = 0; word < 12; ++word) {
+        instance.transform[word] = valid ? source.transform[word] : floatBitsToUint(word % 5 == 0 ? 1.0 : 0.0);
+    }
+    instance.id_and_mask = (source.user_id & 0x00ffffffu) | (valid ? (source.mask & 0xffu) << 24 : 0u);
+    // The portable options word is reserved. The SBT offset and Vulkan flags are both zero.
+    instance.sbt_offset_and_flags = 0;
+    // A nonzero address keeps the slot active for Vulkan UPDATE even when its mask is zero.
+    instance.blas_reference = args.structures.references[valid ? source.blas_index : 0u];
+    args.destination.records[index] = instance;
+}

@@ -90,6 +90,8 @@ static int32_t texture_transfer(void *uploads, bool staged, uint8_t write, Metal
       case MTLPixelFormatR8Unorm: texel = 1; break;
       case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm:
       case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatDepth32Float: texel = 4; break;
+      case MTLPixelFormatR16Float: texel = 2; break;
+      case MTLPixelFormatRG16Float: texel = 4; break;
       case MTLPixelFormatRGBA16Float: texel = 8; break;
       case MTLPixelFormatRGBA32Float: texel = 16; break;
       default: return rays_metal_set_unsupported(message, "native CPU transfer pixel format is unsupported");

@@ -1,8 +1,19 @@
 use crate::error::{self, Error, ErrorKind};
 use crate::handle::{self, Device, ResourceHandle};
 
-#[derive(Clone, Copy)]
-pub enum InstanceKind { UserIdInstances, MotionInstances }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InstanceKind {
+    /// Backend-native static records from the instance packer or a GPU kernel.
+    UserIdInstances,
+    /// Backend-native records that index a separate array of motion transforms.
+    MotionInstances,
+    /// Little-endian records with twelve row-major f32 transform values followed by four u32s:
+    /// options at byte 48, mask at 52, user ID at 56, and BLAS index at 60.
+    GpuUserIdInstances,
+}
+
+/// Byte size and stride of a portable GPU instance record.
+pub const GPU_USER_ID_INSTANCE_SIZE: u64 = 64;
 
 #[derive(Clone)]
 pub enum Descriptor {
@@ -80,7 +91,7 @@ impl Acceleration {
         } else {
             Err(invalid(
                 operation,
-                "refit geometry differs in kind, count or stride from the build",
+                "refit geometry or ordered instance references differ from the build",
             ))
         }
     }
@@ -193,7 +204,13 @@ fn validate_bindings(device: &Device, descriptor: &Descriptor) -> Result<(), Err
 }
 
 fn same_shape(first: &Descriptor, second: &Descriptor) -> bool {
-    let (Descriptor::Build { profile:a,.. },Descriptor::Build { profile:b,.. })=(first,second) else { return false };
+    let (Descriptor::Build { profile:a,structures:refs_a,.. },Descriptor::Build { profile:b,structures:refs_b,.. })=(first,second) else { return false };
+    if let (BuildLayout::Instances { kind:a_kind,count:a_count,stride:a_stride,record_size:a_size,.. },
+            BuildLayout::Instances { kind:b_kind,count:b_count,stride:b_stride,record_size:b_size,.. }) = (a.layout(),b.layout()) {
+        return a_kind == b_kind && *a_kind != InstanceKind::MotionInstances
+            && a_count == b_count && a_stride == b_stride && a_size == b_size
+            && refs_a.iter().map(handle::id).eq(refs_b.iter().map(handle::id));
+    }
     let (BuildLayout::Primitive { geometries:a,motion:am,.. },BuildLayout::Primitive { geometries:b,motion:bm,.. })=(a.layout(),b.layout()) else { return false };
     am.map(|m|m.keyframe_count)==bm.map(|m|m.keyframe_count) && a.len()==b.len() && a.iter().zip(b).all(|(a,b)| match(a,b) {
         (BuildGeometry::Triangles { vertices:av,vertex_stride:astride,triangle_count:ac,index:ai,.. },
@@ -548,10 +565,16 @@ pub fn admit_build(capabilities: &crate::caps::Caps, buffer_lengths: Vec<u64>, l
         BuildLayout::Instances { instances, stride, count, record_size, kind, structures, motion_transforms, refit } => {
             if *refit { caps::require(Some(OP), capabilities, &Feature::RayTracingRefit)?; }
             if *record_size == 0 || *structures == 0 { return Err(invalid(OP, "instances require a native layout and bottom-level structures")); }
+            if *kind == InstanceKind::GpuUserIdInstances && (*record_size != GPU_USER_ID_INSTANCE_SIZE || *stride != GPU_USER_ID_INSTANCE_SIZE) {
+                return Err(invalid(OP, "GPU instance records must have a 64-byte stride and size"));
+            }
             build_elements(&buffer_lengths, instances, *stride, *count, *record_size)?;
             if matches!(kind, InstanceKind::MotionInstances) {
+                if *refit { return Err(invalid(OP, "motion instances cannot be refit")); }
                 caps::require(Some(OP), capabilities, &Feature::RayTracingMotion)?;
                 if motion_transforms.is_none() { return Err(invalid(OP, "motion instances require transforms")); }
+            } else if motion_transforms.is_some() {
+                return Err(invalid(OP, "static instances cannot have motion transforms"));
             }
             if let Some((range, count)) = motion_transforms { build_elements(&buffer_lengths, range, 48, *count, 48)?; }
         }

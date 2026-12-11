@@ -23,6 +23,8 @@ pub enum Blend {
     Multiply,
     Screen,
     Subtract,
+    /// Source-over blending for RGB already multiplied by source alpha.
+    Premultiplied,
 }
 
 #[derive(Clone, Debug)]
@@ -276,6 +278,7 @@ pub fn color_attachment(blend: Blend, format: crate::types::TextureFormat) -> Co
     match blend {
         Blend::Replace => {},
         Blend::Alpha => set(BlendFactor::SourceAlpha, BlendFactor::OneMinusSourceAlpha, BlendFactor::One, BlendFactor::OneMinusSourceAlpha),
+        Blend::Premultiplied => set(BlendFactor::One, BlendFactor::OneMinusSourceAlpha, BlendFactor::One, BlendFactor::OneMinusSourceAlpha),
         Blend::Add => set(BlendFactor::One, BlendFactor::One, BlendFactor::One, BlendFactor::One),
         Blend::Multiply => set(BlendFactor::DestinationColor, BlendFactor::Zero, BlendFactor::One, BlendFactor::OneMinusSourceAlpha),
         Blend::Screen => set(BlendFactor::OneMinusDestinationColor, BlendFactor::One, BlendFactor::One, BlendFactor::OneMinusSourceAlpha),

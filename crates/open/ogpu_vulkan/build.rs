@@ -77,7 +77,7 @@ fn main() {
     ] {
         ok &= compile(None, name, src);
     }
-    let traces = ["trace", "trace_instances", "trace_boxes", "trace_masked", "trace_capsules", "trace_motion", "trace_motion_instances"];
+    let traces = ["trace", "trace_instances", "trace_boxes", "trace_masked", "trace_capsules", "trace_motion", "trace_motion_instances", "emit_instances"];
     for name in traces {
         ok &= compile(Some(name), name, &format!("{name}.comp"));
     }

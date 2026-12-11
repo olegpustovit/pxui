@@ -148,8 +148,15 @@ pub trait DriverPipeline {
 #[derive(Clone)]
 pub struct DriverFrame(pub Rc<dyn std::any::Any>);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GpuTiming { pub gpu_seconds: f64 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuTiming {
+    /// Sum of GPU timestamps for completed submissions, in seconds.
+    pub gpu_seconds: f64,
+    /// Last submitted epoch, including work still in flight.
+    pub submitted_epoch: i64,
+    /// Successful explicit waits through this queue. Nonblocking polls are excluded.
+    pub host_waits: u64,
+}
 
 pub enum DriverAcquire {
     Acquired(DriverFrame),
@@ -229,6 +236,7 @@ pub trait DriverComputeEncoder {
     fn set_bytes(&self, index: i64, admitted: crate::validation::AdmittedBytes, bytes: &[u8]) -> Result<(), Error>;
     fn set_texture(&self, index: i64, texture: &dyn DriverResource) -> Result<(), Error>;
     fn set_accel(&self, index: i64, accel: &dyn DriverAccel) -> Result<(), Error>;
+    fn profile_next_dispatch(&self, _tag: u64) -> bool { false }
     fn dispatch_threads(&self, threads: (i64, i64, i64), threadgroup: (i64, i64, i64)) -> Result<(), Error>;
     fn dispatch_indirect(&self, arguments: &dyn DriverResource, offset: i64, threadgroup: (i64, i64, i64)) -> Result<(), Error>;
     fn compute_use_accels(&self, accels: &[Rc<dyn DriverAccel>]) -> Result<(), Error>;
@@ -403,6 +411,7 @@ pub trait DriverQueue {
     }
     fn retire(&self, _completed: u64) -> Result<(), Error> { Ok(()) }
     /// The GPU seconds of a just-completed epoch; asked once, when the core completes it.
+    fn take_dispatch_timings(&self) -> Vec<DispatchTiming> { Vec::new() }
     fn gpu_duration(&self, epoch: i64) -> Option<f64>;
     fn destroy_queue(&self) -> Result<(), Error>;
     /// A sync_file that signals once all work submitted so far completes.
@@ -956,6 +965,7 @@ pub fn wrap_texture(device: &Device, native: NativeTexture) -> Result<Texture, E
         0 => TextureFormat::R8Unorm, 1 => TextureFormat::Rgba8Unorm, 2 => TextureFormat::Bgra8Unorm,
         3 => TextureFormat::Bgra8UnormSrgb, 4 => TextureFormat::Rgba16Float,
         5 => TextureFormat::Rgba32Float, 6 => TextureFormat::Depth32Float,
+        7 => TextureFormat::R16Float, 8 => TextureFormat::Rg16Float,
         _ => return Err(make_error(OP, ErrorKind::InvalidArgument, "unknown native texture format")),
     };
     if matches!(format, TextureFormat::Depth32Float) {
@@ -1034,7 +1044,7 @@ pub fn create_queue(device: &Device) -> Result<Queue, Error> {
     live(OP, device)?;
     let raw = device.0.raw().create_queue()?;
     device.0.children.set(device.0.children.get() + 1);
-    let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(Some(raw)), device: device.clone(), dead: false, submitted: 0, completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming { gpu_seconds: 0.0 }, durations: Vec::new() })));
+    let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(Some(raw)), device: device.clone(), dead: false, submitted: 0, completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default(), durations: Vec::new() })));
     device.0.queues.borrow_mut().push(Rc::downgrade(&queue.0));
     Ok(queue)
 }
@@ -1176,7 +1186,10 @@ fn completed(queue: &Queue, epoch: i64) {
 pub fn complete_through(queue: &Queue, epoch: i64) -> Result<(), Error> {
     if bound_epoch("Backend.complete_through", queue, epoch)? { return Err(make_error("Backend.complete_through", ErrorKind::InvalidArgument, "completion epoch is invalid")); }
     let waited = queue.0.borrow().raw().complete_through(epoch);
-    if waited.is_ok() { completed(queue, epoch); }
+    if waited.is_ok() {
+        queue.0.borrow_mut().gpu_timing.host_waits += 1;
+        completed(queue, epoch);
+    }
     waited
 }
 pub fn poll_through(queue: &Queue, epoch: i64) -> Result<bool, Error> {
@@ -1539,7 +1552,10 @@ fn admitted_build_of(device: &Device, descriptor: &AccelDescriptor, refit: bool)
             BuildLayout::Primitive { geometries:converted,motion,refit,fast_build:false }
         }
         AccelDescriptor::TlasOf { instances,offset,instance_count,kind,structures:source,motion_transforms } => {
-            let stride = device.0.raw().instance_layout(*kind).first().copied().unwrap_or(0);
+            let stride = match kind {
+                InstanceKind::GpuUserIdInstances => acceleration::GPU_USER_ID_INSTANCE_SIZE as i64,
+                _ => device.0.raw().instance_layout(*kind).first().copied().unwrap_or(0),
+            };
             let instances = range(&mut buffers,&mut lengths,instances,*offset,span(stride,*instance_count))?;
             let transforms = match motion_transforms {
                 None => None,
@@ -1559,16 +1575,13 @@ fn admitted_descriptors(device:&Device, descriptor:&AccelDescriptor, refit:bool)
     match descriptor {
         AccelDescriptor::Sized { size,template } => {
             require("Backend.create_accel",device,Feature::RayTracing)?;
-            if refit { return Err(make_error("Backend.create_accel",ErrorKind::InvalidArgument,"only a primitive structure is refittable")); }
+            if refit { return Err(make_error("Backend.create_accel",ErrorKind::InvalidArgument,"a sized structure cannot be refit")); }
             let size=crate::validation::admit_acceleration_size("Ogpu.Acceleration.create",
                 u64::try_from(*size).map_err(|_|make_error("Ogpu.Acceleration.create",ErrorKind::InvalidArgument,"structure size must be positive"))?)?;
             Ok((PortableDescriptor::Sized { size,template:acceleration::handle(&template.0.portable.borrow()) },
                 DriverAccelDescriptor::Sized { size,template:template.0.shared() }))
         }
         _ => {
-            if refit && matches!(descriptor,AccelDescriptor::TlasOf { .. }) {
-                return Err(make_error("Backend.create_accel",ErrorKind::InvalidArgument,"only a primitive structure is refittable"));
-            }
             let (profile,buffers,structures)=admitted_build_of(device,descriptor,refit)?;
             let portable=PortableDescriptor::Build { profile:profile.clone(),
                 buffers:buffers.iter().map(|b|b.resource.0.handle.clone()).collect(),
@@ -1808,6 +1821,15 @@ fn threadgroup(operation: &str, encoder: &ComputeEncoder, dimensions: (i64, i64,
     }
     Ok(())
 }
+/// Request one timestamp pair for the next dispatch on this command buffer.
+pub fn profile_next_dispatch(encoder: &ComputeEncoder, tag: u64) -> Result<(), Error> {
+    const OP: &str = "Backend.profile_next_dispatch";
+    open_compute(OP, encoder)?;
+    if !encoder.0.raw().profile_next_dispatch(tag) {
+        return Err(make_error(OP, ErrorKind::InvalidState, "dispatch timestamp unavailable"));
+    }
+    Ok(())
+}
 pub fn dispatch_threads(encoder: &ComputeEncoder, threads: (i64, i64, i64), group: (i64, i64, i64)) -> Result<(), Error> {
     const OP: &str = "Backend.dispatch_threads";
     open_compute(OP, encoder)?;
@@ -1872,15 +1894,21 @@ pub fn build_accel(encoder: &AccelEncoder, accel: &Accel, scratch: &Buffer, scra
     acceleration::mark_built(&mut accel.0.portable.borrow_mut());
     Ok(())
 }
+/// Updates a refittable structure in place. Static TLAS refits keep the instance kind and count
+/// and the same ordered list of BLAS handles. The caller preserves instance order and the BLAS
+/// index in each record.
 pub fn refit_accel(
     encoder: &AccelEncoder, accel: &Accel, descriptor: AccelDescriptor, scratch: &Buffer, scratch_offset: Option<i64>,
 ) -> Result<(), Error> {
     const OP: &str = "Backend.refit_accel";
     let device = commands_device(&encoder.0.commands);
-    if matches!(&descriptor, AccelDescriptor::TlasOf { .. } | AccelDescriptor::Sized { .. }) {
-        return Err(make_error(OP, ErrorKind::InvalidArgument, "only a primitive structure refits"));
+    if matches!(&descriptor, AccelDescriptor::Sized { .. }) {
+        return Err(make_error(OP, ErrorKind::InvalidArgument, "a sized structure cannot be refit"));
     }
     for buffer in descriptor_buffers(&descriptor) { resource_check(OP, &device, &buffer.resource)?; }
+    if let AccelDescriptor::TlasOf { structures, .. } = &descriptor {
+        for structure in structures { accel_check(OP, &device, structure)?; }
+    }
     open_accel(OP, encoder)?;
     accel_check(OP, &device, accel)?;
     let offset = scratch_offset.unwrap_or(0);
@@ -1889,6 +1917,9 @@ pub fn refit_accel(
     check_scratch(OP, &device, scratch, offset)?;
     let (portable,driver)=admitted_descriptors(&device,&descriptor,true)?;
     acceleration::refit(&device.0.handle, &mut accel.0.portable.borrow_mut(), &portable)?;
+    if accel.0.structures.iter().any(|structure| !is_built(structure)) {
+        return Err(make_error(OP, ErrorKind::InvalidState, "TLAS references an unbuilt structure"));
+    }
     encoder.0.raw().refit(&*accel.0.raw(), &driver, &*scratch.resource.0.raw(), offset)
 }
 pub fn compact_accel(encoder: &AccelEncoder, src: &Accel, dst: &Accel) -> Result<(), Error> {
@@ -1999,11 +2030,23 @@ pub fn abandon(commands: &Commands) -> Result<(), Error> {
         }
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub struct DispatchTiming {
+    pub tag: u64,
+    pub epoch: u64,
+    pub seconds: f64,
+}
+
+/// Drain the dispatch samples collected by queue polling or waiting.
+pub fn take_dispatch_timings(queue: &Queue) -> Vec<DispatchTiming> {
+    queue.0.borrow().raw().take_dispatch_timings()
+}
 pub fn gpu_duration(queue: &Queue, receipt: Receipt) -> Option<f64> {
     queue.0.borrow().durations.iter().find(|(e, _)| *e == receipt.epoch).map(|(_, d)| *d)
 }
 pub fn gpu_timing(queue: &Queue) -> GpuTiming {
-    queue.0.borrow().gpu_timing
+    let q = queue.0.borrow();
+    GpuTiming { submitted_epoch: q.submitted, ..q.gpu_timing }
 }
 pub fn compute_use_accels(encoder: &ComputeEncoder, accels: &[Accel]) -> Result<(), Error> {
     const OP: &str = "Backend.compute_use_accels";
@@ -2912,7 +2955,7 @@ mod ownership_tests {
         let queue = Queue(Rc::new(RefCell::new(QueueInner {
             raw: RefCell::new(None), device: device.clone(), dead: false, submitted: 0, durations: Vec::new(), completed_epoch: 0,
             external_retirement: Cell::new(false), retired_epoch: Cell::new(0),
-            gpu_timing: GpuTiming { gpu_seconds: 0. },
+            gpu_timing: GpuTiming::default(),
         })));
         let commands = Commands(Rc::new(CommandsInner {
             raw: RefCell::new(None), queue, state: Cell::new(CommandsState::Encoding), encoder: RefCell::new(None),
@@ -3048,7 +3091,7 @@ mod ownership_tests {
         depth.texture_descriptor = admitted_test_texture(descriptor);
         assert_eq!(read_texture(&depth, 16).unwrap_err().kind, ErrorKind::Unsupported);
         let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(None), device: device.clone(), dead: false,
-            submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming { gpu_seconds: 0. } })));
+            submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default() })));
         let commands = Commands(Rc::new(CommandsInner { raw: RefCell::new(None), queue,
             state: Cell::new(CommandsState::Recording), encoder: RefCell::new(None), borrowed: Cell::new(false), generation: Cell::new(0) }));
         let blit = BlitEncoder(Rc::new(BlitInner { raw: RefCell::new(None), commands: commands.clone(), open: Cell::new(false) }));
@@ -3128,7 +3171,7 @@ mod ownership_tests {
     fn rejected_acceleration_build_and_compaction_can_retry() {
         let device=device();
         let queue=Queue(Rc::new(RefCell::new(QueueInner {
-            raw: RefCell::new(None),device:device.clone(),dead:false,submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0),gpu_timing:GpuTiming {gpu_seconds:0.},
+            raw: RefCell::new(None),device:device.clone(),dead:false,submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0),gpu_timing:GpuTiming::default(),
         })));
         let commands=Commands(Rc::new(CommandsInner {
             raw:RefCell::new(None),queue,state:Cell::new(CommandsState::Encoding),encoder:RefCell::new(None),
@@ -3243,7 +3286,7 @@ mod ownership_tests {
     fn terminal_commands_and_encoders_release_callbacks_only_after_success() {
         let device = device();
         let queue = Queue(Rc::new(RefCell::new(QueueInner {
-            raw: RefCell::new(None), device, dead: false, submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming { gpu_seconds: 0.0 },
+            raw: RefCell::new(None), device, dead: false, submitted: 0, durations: Vec::new(), completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default(),
         })));
         let make_commands = |owner: Rc<()>, fail: Rc<Cell<bool>>| {
             Commands(Rc::new(CommandsInner {

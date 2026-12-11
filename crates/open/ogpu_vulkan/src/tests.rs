@@ -11,7 +11,7 @@ use ogpu_core::{
     binding::{self, Kind as LayoutKind, LayoutEntry, Stage as LayoutStage},
     caps::{self, Feature},
     error::{self, Error, ErrorKind},
-    pipeline::{ColorFormat, DepthFormat, RenderDescriptor},
+    pipeline::{Blend, ColorFormat, DepthFormat, RenderDescriptor},
     render_pass::{Comparison, Cull, IndexType, Load, Primitive, Rect, Store},
     shader::{self, Binding, BindingKind, EntryPoint, Shader, Stage},
     types::{
@@ -185,15 +185,20 @@ fn finish(device: &Device) {
 
 fn encode_rows(format: TextureFormat, width: usize, texel: &dyn Fn(usize, usize, usize) -> f64) -> Vec<u8> {
     let mut rows = vec![0u8; 1024];
-    let size = (types::texel_bytes(format) / 4) as usize;
+    let channels = match format {
+        TextureFormat::R16Float => 1,
+        TextureFormat::Rg16Float => 2,
+        _ => 4,
+    };
+    let size = types::texel_bytes(format) as usize / channels;
     for y in 0..width {
         for x in 0..width {
-            for c in 0..4 {
-                let offset = y * 256 + (x * 4 + c) * size;
+            for c in 0..channels {
+                let offset = y * 256 + (x * channels + c) * size;
                 let v = texel(x, y, c);
                 match format {
                     TextureFormat::Rgba8Unorm => rows[offset] = (v as i64 & 255) as u8,
-                    TextureFormat::Rgba16Float => {
+                    TextureFormat::R16Float | TextureFormat::Rg16Float | TextureFormat::Rgba16Float => {
                         rows[offset..offset + 2].copy_from_slice(&(types::half_of_float(v) as u16).to_le_bytes())
                     }
                     TextureFormat::Rgba32Float => put_f32(&mut rows, offset, v),
@@ -357,7 +362,7 @@ fn gpu_conformance_transfer_and_compute() {
         )
     };
     let sampled = [TextureUsage::TextureBinding, TextureUsage::TextureCopySrc, TextureUsage::TextureCopyDst];
-    for format in [TextureFormat::Rgba8Unorm, TextureFormat::Rgba16Float, TextureFormat::Rgba32Float] {
+    for format in [TextureFormat::Rgba8Unorm, TextureFormat::R16Float, TextureFormat::Rg16Float, TextureFormat::Rgba16Float, TextureFormat::Rgba32Float] {
         let texture = format_texture(4, 3, &sampled, format).unwrap_or_else(|failure| die(failure));
         for mip in 0..3usize {
             let width = 4usize >> mip;
@@ -487,11 +492,17 @@ fn gpu_conformance_transfer_and_compute() {
         be::set_buffer(&compute, 0, &words).unwrap_or_else(|failure| die(failure));
         be::set_bytes(&compute, 1, &bias).unwrap_or_else(|failure| die(failure));
         refused(be::blit_encoder(&commands).err(), ErrorKind::InvalidState, "second encoder opened while one was recording");
+        be::profile_next_dispatch(&compute, factor as u64).unwrap_or_else(|failure| die(failure));
         be::dispatch_threads(&compute, (4, 1, 1), (4, 1, 1)).unwrap_or_else(|failure| die(failure));
         be::end_compute(&compute).unwrap_or_else(|failure| die(failure));
         let receipt = be::commit(&commands).unwrap_or_else(|failure| die(failure));
         refused(be::commit(&commands).err(), ErrorKind::InvalidState, "commands were committed twice");
         poll_epoch(&queue, receipt);
+        let samples = be::take_dispatch_timings(&queue);
+        assert_eq!(samples.len(), 1);
+        assert_eq!((samples[0].tag, samples[0].epoch), (factor as u64, receipt.epoch as u64));
+        assert!(samples[0].seconds.is_finite() && samples[0].seconds >= 0.0);
+        assert!(be::take_dispatch_timings(&queue).is_empty());
         let output = be::read_buffer(&words, 0, 16).unwrap_or_else(|failure| die(failure));
         for i in 0..4 {
             require(i32_at(&output, i * 4) == i as i32 * factor + 5, "encoded compute output differs");
@@ -521,9 +532,15 @@ fn gpu_conformance_transfer_and_compute() {
             "invalid indirect arguments range was accepted",
         );
     }
+    be::profile_next_dispatch(&compute, 42).unwrap_or_else(|failure| die(failure));
     be::dispatch_threadgroups_indirect(&compute, &groups, 0, (2, 1, 1)).unwrap_or_else(|failure| die(failure));
     be::end_compute(&compute).unwrap_or_else(|failure| die(failure));
-    poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
+    let receipt = be::commit(&commands).unwrap_or_else(|failure| die(failure));
+    poll_epoch(&queue, receipt);
+    let samples = be::take_dispatch_timings(&queue);
+    assert_eq!(samples.len(), 1);
+    assert_eq!((samples[0].tag, samples[0].epoch), (42, receipt.epoch as u64));
+    assert!(samples[0].seconds.is_finite() && samples[0].seconds >= 0.0);
     let output = be::read_buffer(&words, 0, 16).unwrap_or_else(|failure| die(failure));
     for (i, expected) in [5, 5, 0, 0].iter().enumerate() {
         require(i32_at(&output, i * 4) == *expected, "indirect dispatch ran a group count other than its buffer's");
@@ -966,6 +983,59 @@ fn gpu_conformance_ray_tracing() {
     be::destroy_accel(&prototype_blas).unwrap_or_else(|failure| die(failure));
     be::destroy_buffer(&prototype_size).unwrap_or_else(|failure| die(failure));
     let prototype_blas = compacted_prototype;
+
+    // A compute producer, native TLAS BUILD/UPDATE, and traversal are ordered in the same submission.
+    let emit_shader = make_shader("emit-instances", shader_bytes("emit_instances"), &[("emit_instances", Stage::Compute)], vec![]);
+    let emit_library = be::create_library(&device, &emit_shader).unwrap_or_else(|failure| die(failure));
+    let emit = be::create_compute_pipeline_from(&emit_library, "emit_instances", None, &[
+        compute_binding(0, BindingKind::StorageBuffer), compute_binding(1, BindingKind::UniformBuffer),
+    ]).unwrap_or_else(|failure| die(failure));
+    let gpu_instances = |label, offset: i64| local_buffer(&device, label, offset + 3 * 64, &[BufferUsage::Storage]);
+    let original = gpu_instances("gpu-instances", 4);
+    let replacement = gpu_instances("gpu-instances-refit", 68);
+    let gpu_tlas_of = |buffer: &Buffer, offset| AccelDescriptor::TlasOf {
+        instances: buffer.clone(), offset, instance_count: 3, kind: InstanceKind::GpuUserIdInstances,
+        structures: vec![blas.clone(), prototype_blas.clone()], motion_transforms: None,
+    };
+    let gpu_tlas = be::create_accel(&device, gpu_tlas_of(&original, 4), true).unwrap_or_else(|failure| die(failure));
+    let sizes = be::accel_sizes(&gpu_tlas);
+    let gpu_scratch = local_buffer(&device, "gpu-tlas-scratch", sizes.build_scratch_size.max(sizes.refit_scratch_size), &[BufferUsage::Storage]);
+    for (update, offset, source) in [(0i32, 4i32, &original), (1, 68, &replacement)] {
+        let commands = be::begin_commands(&queue).unwrap_or_else(|failure| die(failure));
+        let compute = be::compute_encoder(&commands).unwrap_or_else(|failure| die(failure));
+        let args = [offset / 4, update, 0, 0].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>();
+        be::set_pipeline(&compute, &emit).unwrap_or_else(|failure| die(failure));
+        be::set_buffer(&compute, 0, source).unwrap_or_else(|failure| die(failure));
+        be::set_bytes(&compute, 1, &args).unwrap_or_else(|failure| die(failure));
+        be::dispatch_threads(&compute, (4, 1, 1), (4, 1, 1)).unwrap_or_else(|failure| die(failure));
+        be::end_compute(&compute).unwrap_or_else(|failure| die(failure));
+        let encoder = be::accel_encoder(&commands).unwrap_or_else(|failure| die(failure));
+        if update == 0 {
+            be::build_accel(&encoder, &gpu_tlas, &gpu_scratch, None).unwrap_or_else(|failure| die(failure));
+        } else {
+            be::refit_accel(&encoder, &gpu_tlas, gpu_tlas_of(source, i64::from(offset)), &gpu_scratch, None).unwrap_or_else(|failure| die(failure));
+            be::destroy_buffer(source).unwrap_or_else(|failure| die(failure));
+        }
+        be::end_accel(&encoder).unwrap_or_else(|failure| die(failure));
+        query_in(&commands, &trace_instances, &gpu_tlas);
+        poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
+        let (left, right) = if update == 0 { ((0, 7, 2.), (1, 9, 0.5)) } else { ((1, 19, 0.5), (0, 17, 2.)) };
+        check_hits("GPU TLAS ordered instances", &rt.read_hits(), &[
+            triangle_hit(0, left.0, left.2), triangle_hit(1, left.0, left.2),
+            triangle_hit(0, right.0, right.2), triangle_hit(1, right.0, right.2),
+        ]);
+        for (mask, expected) in [(1, [triangle_hit(0, left.1, left.2), triangle_hit(1, left.1, left.2), NO_HIT, NO_HIT]),
+            (2, [NO_HIT, NO_HIT, triangle_hit(0, right.1, right.2), triangle_hit(1, right.1, right.2)])] {
+            let hits = rt.query(&masked_pipeline, &gpu_tlas, &Extras { bytes: Some(mask_bytes(mask)), ..Extras::default() });
+            check_hits("GPU TLAS mask and custom index", &hits, &expected);
+        }
+    }
+    be::destroy_accel(&gpu_tlas).unwrap_or_else(|failure| die(failure));
+    be::destroy_buffer(&gpu_scratch).unwrap_or_else(|failure| die(failure));
+    be::destroy_buffer(&original).unwrap_or_else(|failure| die(failure));
+    be::destroy_pipeline(&emit).unwrap_or_else(|failure| die(failure));
+    be::destroy_library(&emit_library).unwrap_or_else(|failure| die(failure));
+
     let prototype_records = be::pack_instance_records(&device, &[instance(&IDENTITY, 1, 0, 0), instance(&IDENTITY, 1, 1, 1)]).unwrap_or_else(|failure| die(failure));
     let prototype_record_buffer =
         make_buffer(&device, "motion-prototypes", prototype_records.len() as i64, &[BufferUsage::Storage, BufferUsage::CopyDst]);
@@ -1250,6 +1320,22 @@ fn gpu_conformance_render() {
     poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
     expect_pixels([0xff, 0x00, 0x80, 0xff], "immediate triangle pixels differ");
 
+    let premultiplied = be::create_render_pipeline(
+        &device, &render_descriptor(&flat_layout, &fragment_flat, "flat_fragment"),
+        Some(Blend::Premultiplied), None, None,
+    ).unwrap_or_else(|failure| die(failure));
+    clear_target(0., 1., 0., 1.);
+    let commands = be::begin_commands(&queue).unwrap_or_else(|failure| die(failure));
+    let encoder = load_pass(&commands);
+    be::set_render_pipeline(&encoder, &premultiplied).unwrap_or_else(|failure| die(failure));
+    be::set_stage_buffer(&encoder, ShaderStage::Vertex, 0, None, &offsets).unwrap_or_else(|failure| die(failure));
+    set_color(&encoder, 0.2, 0., 0., 0.4);
+    be::draw(&encoder, Primitive::TriangleList, 0, 3, None).unwrap_or_else(|failure| die(failure));
+    be::end_render(&encoder).unwrap_or_else(|failure| die(failure));
+    poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
+    expect_pixels([51, 153, 0, 255], "premultiplied triangle pixels differ");
+    be::destroy_pipeline(&premultiplied).unwrap_or_else(|failure| die(failure));
+
     // The same triangle as one indexed batch draw.
     let indices = make_buffer(&device, "indices", 12, &[BufferUsage::Index]);
     let mut index_bytes = [0u8; 12];
@@ -1338,6 +1424,26 @@ fn gpu_conformance_render() {
         poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
     }
     expect_pixels([0x00, 0x00, 0xff, 0xff], "indirect command pixels differ");
+    // Re-encoding a retained command rebinds its slot: the replacement colour draws, not the first binding.
+    let recolor = make_buffer(&device, "recolor", 16, &[BufferUsage::Uniform]);
+    be::write_buffer(&recolor, 0, &color_bytes(1., 0., 0., 1.)).unwrap_or_else(|failure| die(failure));
+    be::icb_set_pipeline(&icb, 0, &indirect).unwrap_or_else(|failure| die(failure));
+    be::icb_set_buffer(&icb, 0, ShaderStage::Vertex, 0, None, &offsets).unwrap_or_else(|failure| die(failure));
+    be::icb_set_buffer(&icb, 0, ShaderStage::Fragment, 1, None, &recolor).unwrap_or_else(|failure| die(failure));
+    be::icb_draw_indexed(&icb, 0, Primitive::TriangleList, IndexType::Uint32, &indices, 0, 3, None).unwrap_or_else(|failure| die(failure));
+    clear_target(0., 0., 0., 1.);
+    let commands = be::begin_commands(&queue).unwrap_or_else(|failure| die(failure));
+    let encoder = load_pass(&commands);
+    be::set_viewport(&encoder, full).unwrap_or_else(|failure| die(failure));
+    be::set_render_pipeline(&encoder, &indirect).unwrap_or_else(|failure| die(failure));
+    be::use_resources(
+        &encoder,
+        &[ResourceUse::Buffer(offsets.clone()), ResourceUse::Buffer(recolor.clone()), ResourceUse::Buffer(indices.clone())],
+    ).unwrap_or_else(|failure| die(failure));
+    be::execute_icb(&encoder, &icb, 0, 1).unwrap_or_else(|failure| die(failure));
+    be::end_render(&encoder).unwrap_or_else(|failure| die(failure));
+    poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
+    expect_pixels([0xff, 0x00, 0x00, 0xff], "re-encoded indirect command kept its stale slot binding");
 
     // Argument buffer: a 1x1 texture and sampler bound through one buffer.
     let argument_pipeline = be::create_render_pipeline(
@@ -1499,6 +1605,7 @@ fn gpu_conformance_render() {
     be::destroy_icb(&icb).unwrap_or_else(|failure| die(failure));
     be::destroy_pipeline(&indirect).unwrap_or_else(|failure| die(failure));
     be::destroy_buffer(&color).unwrap_or_else(|failure| die(failure));
+    be::destroy_buffer(&recolor).unwrap_or_else(|failure| die(failure));
     be::destroy_buffer(&indices).unwrap_or_else(|failure| die(failure));
     be::destroy_buffer(&arguments).unwrap_or_else(|failure| die(failure));
     be::destroy_pipeline(&flat).unwrap_or_else(|failure| die(failure));

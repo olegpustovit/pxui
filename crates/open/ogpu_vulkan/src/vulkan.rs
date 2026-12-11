@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use native_layer_token_sys::portable::Token;
+use ogpu_core::acceleration::InstanceKind;
 use std::error::Error as StdError;
 use std::fmt;
 use ogpu_core::backend::PresentStats;
@@ -82,9 +83,9 @@ impl Device {
         let native = geometries.iter().map(Geometry::native).collect::<Vec<_>>();
         self.0.acceleration_blas(&native, allow_refit).map_err(|failure| error("accel_create_blas", failure)).map(AccelerationStructure)
     }
-    pub fn acceleration_tlas(&self, instances: &Buffer, offset: u64, count: u32, structures: &[AccelerationStructure], build_children: bool) -> Result<AccelerationStructure, Error> {
+    pub fn acceleration_tlas(&self, instances: &Buffer, offset: u64, count: u32, structures: &[AccelerationStructure], kind: InstanceKind, allow_refit: bool) -> Result<AccelerationStructure, Error> {
         let structures = structures.iter().map(|a| &a.0).collect::<Vec<_>>();
-        self.0.acceleration_tlas(&instances.0, offset, count, &structures, build_children).map_err(|failure| error("accel_create_tlas", failure)).map(AccelerationStructure)
+        self.0.acceleration_tlas(&instances.0, offset, count, &structures, kind, allow_refit).map_err(|failure| error("accel_create_tlas", failure)).map(AccelerationStructure)
     }
     pub fn acceleration_sized(&self, size: std::num::NonZeroU64, template: &AccelerationStructure) -> Result<AccelerationStructure, Error> {
         self.0.acceleration_sized(size, &template.0).map_err(|failure| error("accel_create_sized", failure)).map(AccelerationStructure)
@@ -125,6 +126,7 @@ impl Queue {
     pub fn completed(&self) -> Result<u64, Error> { self.0.completed().map_err(|failure| error("queue_completed", failure)) }
     pub fn wait(&self, epoch: u64) -> Result<(), Error> { self.0.wait(epoch).map_err(|failure| error("queue_wait", failure)) }
     pub fn poll(&self) { self.0.poll() }
+    pub fn take_dispatch_timings(&self) -> Vec<(u64, u64, f64)> { self.0.take_dispatch_timings() }
     pub fn duration(&self, epoch: u64) -> Option<f64> { self.0.duration(epoch) }
     pub fn total_seconds(&self) -> f64 { self.0.total_seconds() }
 }
@@ -142,6 +144,7 @@ impl Commands {
     pub fn set_sampler(&mut self, index: u32, sampler: &Sampler) -> Result<(), Error> { self.0.set_sampler(index, &sampler.0).map_err(|failure| error("set_sampler", failure)) }
     pub fn set_acceleration(&mut self, index: u32, accel: &AccelerationStructure) -> Result<(), Error> { self.0.set_acceleration(index, &accel.0).map_err(|failure| error("set_accel", failure)) }
     pub fn compute_begin(&mut self) { self.0.compute_begin() }
+    pub fn profile_next_dispatch(&mut self, tag: u64) -> bool { self.0.profile_next_dispatch(tag) }
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) { self.0.dispatch(x, y, z) }
     pub fn dispatch_indirect(&mut self, buffer: &Buffer, offset: u64) -> Result<(), Error> { self.0.dispatch_indirect(&buffer.0, offset).map_err(|failure| error("dispatch_indirect", failure)) }
     pub fn encoder_end(&mut self) { self.0.encoder_end() }
@@ -168,6 +171,9 @@ impl Commands {
     pub fn refit_acceleration(&mut self, accel: &AccelerationStructure, geometries: &[Geometry], scratch: &Buffer, offset: u64) -> Result<(), Error> {
         let native = geometries.iter().map(Geometry::native).collect::<Vec<_>>();
         self.0.refit_acceleration(&accel.0, &native, &scratch.0, offset).map_err(|failure| error("accel_refit", failure))
+    }
+    pub fn refit_tlas(&mut self, accel: &AccelerationStructure, instances: &Buffer, instances_offset: u64, count: u32, kind: InstanceKind, scratch: &Buffer, offset: u64) -> Result<(), Error> {
+        self.0.refit_tlas(&accel.0, &instances.0, instances_offset, count, kind, &scratch.0, offset).map_err(|failure| error("accel_refit_tlas", failure))
     }
     pub fn compact_acceleration(&mut self, source: &AccelerationStructure, destination: &AccelerationStructure) -> Result<(), Error> { self.0.compact_acceleration(&source.0, &destination.0).map_err(|failure| error("accel_compact", failure)) }
     pub fn write_compacted_size(&mut self, accel: &AccelerationStructure, buffer: &Buffer, output:ogpu_core::validation::AdmittedCompactedSize) -> Result<(), Error> { self.0.write_compacted_size(&accel.0, &buffer.0, output).map_err(|failure| error("accel_write_compacted", failure)) }

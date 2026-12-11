@@ -67,3 +67,48 @@ fn acceleration_lifecycle_validation() {
     assert!(packed.len()==44 && i32_at(&packed,0)==2 && i32_at(&packed,4)==3 && i32_at(&packed,12)==0xff && i32_at(&packed,24)==4
         && i32_at(&packed,32)==1 && f32::from_bits(i32_at(&packed,40) as u32) as f64==0.75,"motion instance packing drift");
 }
+
+#[test]
+fn static_tlas_refit_preserves_shape_and_ordered_blas() {
+    let device = handle::create_device();
+    let first = handle::create(&device);
+    let second = handle::create(&device);
+    let other = handle::create(&device);
+    let profile = |kind, stride, count, structures, motion_transforms| {
+        acceleration::admit_build(&caps(), vec![256, 96], BuildLayout::Instances {
+            instances: BuildRange { binding: 0, offset: 4, length: 252 },
+            stride, count, record_size: stride, kind, structures, motion_transforms, refit: true,
+        })
+    };
+    let descriptor = |kind, stride, count, structures: Vec<handle::ResourceHandle>| Descriptor::Build {
+        profile: profile(kind, stride, count, structures.len(), None).unwrap(),
+        buffers: vec![handle::create(&device), handle::create(&device)],
+        structures,
+    };
+    let refs = || vec![first.clone(), second.clone()];
+    for (kind, stride, other_kind, other_stride) in [
+        (InstanceKind::UserIdInstances, 68, InstanceKind::GpuUserIdInstances, 64),
+        (InstanceKind::GpuUserIdInstances, 64, InstanceKind::UserIdInstances, 68),
+    ] {
+        let mut tlas = acceleration::create(&device, descriptor(kind, stride, 2, refs())).unwrap();
+        acceleration::mark_built(&mut tlas);
+        acceleration::refit(&device, &mut tlas, &descriptor(kind, stride, 2, refs())).unwrap();
+        for update in [
+            descriptor(kind, stride, 1, refs()),
+            descriptor(other_kind, other_stride, 2, refs()),
+            descriptor(kind, stride, 2, vec![first.clone(), other.clone()]),
+            descriptor(kind, stride, 2, vec![second.clone(), first.clone()]),
+            descriptor(kind, stride, 2, vec![first.clone()]),
+        ] {
+            assert_eq!(acceleration::refit(&device, &mut tlas, &update).unwrap_err().kind, ErrorKind::InvalidArgument);
+        }
+    }
+    let transforms = Some((BuildRange { binding: 1, offset: 0, length: 96 }, 2));
+    for (kind, stride, transforms) in [
+        (InstanceKind::MotionInstances, 44, transforms),
+        (InstanceKind::GpuUserIdInstances, 68, None),
+        (InstanceKind::GpuUserIdInstances, 64, transforms),
+    ] {
+        assert_eq!(profile(kind, stride, 2, 1, transforms).err().unwrap().kind, ErrorKind::InvalidArgument);
+    }
+}

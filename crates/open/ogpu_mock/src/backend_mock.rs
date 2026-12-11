@@ -227,6 +227,7 @@ impl DriverResource for MockResource {
         let format = match storage.descriptor.format {
             TextureFormat::R8Unorm => 0, TextureFormat::Rgba8Unorm => 1, TextureFormat::Bgra8Unorm => 2,
             TextureFormat::Bgra8UnormSrgb => 3, TextureFormat::Rgba16Float => 4, TextureFormat::Rgba32Float => 5,
+            TextureFormat::R16Float => 7, TextureFormat::Rg16Float => 8,
             TextureFormat::Depth32Float => return Err(fail("Backend_mock.native_texture", ErrorKind::Unsupported, "depth texture export is unsupported")),
         };
         Ok(NativeTexture { size: std::mem::size_of::<NativeTexture>() as u32, vk_image_view: self.id as usize as *mut std::ffi::c_void,
@@ -709,6 +710,7 @@ impl DriverDevice for MockDevice {
         match kind {
             InstanceKind::UserIdInstances => vec![68, 0, 48, 52, 60, 64, -1, -1, -1, -1, -1, -1],
             InstanceKind::MotionInstances => vec![44, -1, 8, 12, 20, 24, 0, 4, 28, 32, 36, 40],
+            InstanceKind::GpuUserIdInstances => Vec::new(),
         }
     }
     fn create_sampler(&self, _: &ogpu_core::validation::AdmittedSampler) -> Result<Box<dyn DriverSampler>, Error> {

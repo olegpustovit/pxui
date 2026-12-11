@@ -273,7 +273,7 @@ fn gpu_pipeline() {
         depth_format: DepthFormat::NoDepth,
         sample_count: 1,
     };
-    for blend in [Blend::Replace, Blend::Alpha, Blend::Add, Blend::Multiply, Blend::Screen, Blend::Subtract] {
+    for blend in [Blend::Replace, Blend::Alpha, Blend::Add, Blend::Multiply, Blend::Screen, Blend::Subtract, Blend::Premultiplied] {
         let value = make_render_owned(false, ogpu_metal::native::pipeline::PrimitiveTopology::TriangleList, blend, &device, &descriptor).unwrap_or_else(|failure| die(failure));
         value.destroy().unwrap_or_else(|failure| die(failure));
     }
@@ -283,7 +283,7 @@ fn gpu_pipeline() {
     other.destroy().unwrap_or_else(|failure| die(failure));
     drop((compute, library_value, descriptor, device, other));
     assert_eq!(live() + 2, before, "pipeline live-handle delta");
-    println!("ogpu_metal pipeline: reflected compute from library, six owned render blends, typed rejections, zero live-handle delta");
+    println!("ogpu_metal pipeline: reflected compute from library, seven owned render blends, typed rejections, zero live-handle delta");
 }
 
 const ARGUMENT_SOURCE: &str = "#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 position [[position]]; float2 uv; };\nvertex V scene_vertex(uint i [[vertex_id]]) { constexpr float2 p[3]={{-1.,-1.},{3.,-1.},{-1.,3.}}; V v; v.position=float4(p[i],0.,1.); v.uv=(p[i]+1.)*.5; return v; }\nstruct Args { texture2d<float, access::sample> image [[id(0)]]; sampler sampling [[id(1)]]; };\nfragment float4 scene_fragment_argument(V v [[stage_in]], constant Args &args [[buffer(1)]]) { return args.image.sample(args.sampling, v.uv); }\n";

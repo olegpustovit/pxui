@@ -195,6 +195,11 @@ fn core_caps_frames_in_flight_and_times_completed_epochs() {
     assert!(backend::complete_through(&queue, 9).is_err(), "epoch was never submitted");
     backend::complete_through(&queue, receipts[1].epoch).unwrap();
     assert_eq!(backend::completed_epoch(&queue), 2);
+    let timing = backend::gpu_timing(&queue);
+    assert_eq!(timing.host_waits, 1, "an invalid epoch does not wait");
+    assert_eq!(timing.submitted_epoch, receipts[2].epoch);
+    assert!(backend::poll_through(&queue, receipts[2].epoch).unwrap());
+    assert_eq!(backend::gpu_timing(&queue).host_waits, 1, "polling does not wait");
     assert_eq!(backend::gpu_duration(&queue, receipts[0]), None, "the mock reports no GPU time");
     submit().unwrap();
 }
@@ -248,6 +253,24 @@ fn owned_readback_is_lazy_cross_thread_and_retains_the_allocation() {
     drop(device);
     // Allocation-lifetime conformance only: normal callers stop using readers at semantic free.
     assert_eq!(std::thread::spawn(move || readback(0, 8).unwrap()).join().unwrap(), [2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+#[test]
+fn half_float_texture_round_trip() {
+    select();
+    let device = backend::create_device(virtual_impl::create_driver().unwrap()).unwrap();
+    for (format, bytes_per_texel) in [(TextureFormat::R16Float, 2), (TextureFormat::Rg16Float, 4)] {
+        let texture = backend::create_texture(&device, TextureDescriptor {
+            label: None, width: 3, height: 2, depth: 1, mip_levels: 1, sample_count: 1, format,
+            usage: vec![TextureUsage::TextureCopyDst, TextureUsage::TextureBinding],
+        }).unwrap();
+        let stride = 3 * bytes_per_texel;
+        let pixels: Vec<u8> = (0..2 * stride as u8).collect();
+        backend::write_texture(&texture, None, Origin { x: 0, y: 0, z: 0 },
+            Extent { width: 3, height: 2, depth: 1 }, stride, &pixels).unwrap();
+        assert_eq!(backend::read_texture(&texture, stride).unwrap(), pixels);
+        backend::destroy_texture(&texture).unwrap();
+    }
 }
 
 #[test]

@@ -182,6 +182,7 @@ impl DriverResource for MetalTexture {
             ogpu_core::types::TextureFormat::Rgba16Float => 4,
             ogpu_core::types::TextureFormat::Rgba32Float => 5,
             ogpu_core::types::TextureFormat::Depth32Float => 6,
+            ogpu_core::types::TextureFormat::R16Float => 7, ogpu_core::types::TextureFormat::Rg16Float => 8,
         };
         Ok(ogpu_core::backend::NativeTexture { size: std::mem::size_of::<ogpu_core::backend::NativeTexture>() as u32,
             mtl_texture: self.value.metal().native_ptr()?, width: descriptor.width as u32, height: descriptor.height as u32, format, ..Default::default() })
@@ -293,7 +294,11 @@ fn create_accel(dev: &Rc<Dev>, descriptor: &DriverAccelDescriptor) -> Result<Box
 }
 
 fn instance_layout(kind: InstanceKind) -> Vec<i64> {
-    let kind = match kind { InstanceKind::UserIdInstances => 1, InstanceKind::MotionInstances => 2 };
+    let kind = match kind {
+        InstanceKind::UserIdInstances => 1,
+        InstanceKind::MotionInstances => 2,
+        InstanceKind::GpuUserIdInstances => return Vec::new(),
+    };
     metal_sys::native::acceleration::instance_layout(kind).expect("Metal instance layout").to_vec()
 }
 
@@ -502,7 +507,7 @@ impl DriverAccelEncoder for AccelRecorder {
             c.keep_buffer(b)?;
             Ok(b.clone())
         };
-        structure.encode_refit(&self.encoder, &c.device, descriptor, &resolve, scratch, scratch_offset)
+        structure.encode_refit(&self.encoder, descriptor, &resolve, scratch, scratch_offset)
     }
     fn end_accel(&self) -> Result<(), Error> {
         *self.context.open_encoder.borrow_mut() = None;
@@ -883,6 +888,7 @@ impl DriverDevice for MetalDevice {
             0 => ogpu_core::types::TextureFormat::R8Unorm, 1 => ogpu_core::types::TextureFormat::Rgba8Unorm,
             2 => ogpu_core::types::TextureFormat::Bgra8Unorm, 3 => ogpu_core::types::TextureFormat::Bgra8UnormSrgb,
             4 => ogpu_core::types::TextureFormat::Rgba16Float, 5 => ogpu_core::types::TextureFormat::Rgba32Float,
+            7 => ogpu_core::types::TextureFormat::R16Float, 8 => ogpu_core::types::TextureFormat::Rg16Float,
             _ => return Err(fail("Ogpu_metal.Backend.wrap_texture", ErrorKind::InvalidArgument, "unsupported native texture format")),
         };
         let descriptor = ogpu_core::types::TextureDescriptor { label: None, width: native.width as i64, height: native.height as i64, depth: 1,
