@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use ogpu_core::acceleration::{InstanceKind, GPU_USER_ID_INSTANCE_SIZE};
 use std::ffi::{c_char, c_void, CString};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::RefCell;
@@ -285,13 +286,14 @@ unsafe extern "C" {
     fn rv_surface_captured(surface:*mut c_void,out:*mut c_void,bytes:u64)->i32;
     fn rv_surface_destroy(surface:*mut c_void);
     fn rv_accel_create_blas(device:*mut c_void,geometries:*const NativeGeometry,count:u32,refit:bool,out:*mut *mut c_void)->i32;
-    fn rv_accel_create_tlas(device:*mut c_void,instances:*mut c_void,offset:u64,count:u32,structures:*const *mut c_void,structure_count:u32,children:bool,out:*mut *mut c_void)->i32;
+    fn rv_accel_create_tlas(device:*mut c_void,instances:*mut c_void,offset:u64,count:u32,structures:*const *mut c_void,structure_count:u32,children:bool,gpu:bool,refit:bool,out:*mut *mut c_void)->i32;
     fn rv_accel_create_sized(device:*mut c_void,size:u64,template:*mut c_void,out:*mut *mut c_void)->i32;
     fn rv_accel_sizes(accel:*mut c_void,out:*mut NativeAccelSizes);
     fn rv_accel_destroy(accel:*mut c_void);
     fn rv_cmd_set_accel(commands:*mut c_void,index:i32,accel:*mut c_void)->i32;
     fn rv_accel_build(commands:*mut c_void,accel:*mut c_void,scratch:*mut c_void,offset:u64)->i32;
     fn rv_accel_refit(commands:*mut c_void,accel:*mut c_void,geometries:*const NativeGeometry,count:u32,scratch:*mut c_void,offset:u64)->i32;
+    fn rv_accel_refit_tlas(commands:*mut c_void,accel:*mut c_void,instances:*mut c_void,instances_offset:u64,count:u32,gpu:bool,scratch:*mut c_void,offset:u64)->i32;
     fn rv_accel_compact(commands:*mut c_void,source:*mut c_void,destination:*mut c_void);
     fn rv_accel_write_compacted(commands:*mut c_void,accel:*mut c_void,buffer:*mut c_void,offset:u64,uint64:u8)->i32;
 }
@@ -401,12 +403,15 @@ impl Device {
         let raw=nonnull(raw)?;let buffers=geometries.iter().map(|g|g.buffer.inner.clone()).collect();
         Ok(acceleration(raw,self.inner.clone(),buffers,Vec::new()))
     }
-    pub fn acceleration_tlas(&self,instances:&Buffer,offset:u64,count:u32,structures:&[&AccelerationStructure],build_children:bool)->Result<AccelerationStructure,Error>{
+    pub fn acceleration_tlas(&self,instances:&Buffer,offset:u64,count:u32,structures:&[&AccelerationStructure],kind:InstanceKind,allow_refit:bool)->Result<AccelerationStructure,Error>{
         self.check_device(&instances.device)?;for a in structures{self.check_device(&a.device)?;}
-        let bytes=(count as u64).checked_mul(68).ok_or(Error::InvalidInput("instance buffer range overflow"))?;
-        if offset%4!=0||offset.checked_add(bytes).is_none_or(|end|end>instances.size){return Err(Error::InvalidInput("instance records exceed buffer"));}
+        check_instance_range(instances,offset,count,kind)?;
+        let structure_count=u32::try_from(structures.len()).map_err(|_|Error::InvalidInput("too many BLAS references"))?;
         let raws=structures.iter().map(|a|a.raw()).collect::<Vec<_>>();let mut raw=std::ptr::null_mut();
-        Error::status(unsafe{rv_accel_create_tlas(self.raw(),instances.raw(),offset,count,raws.as_ptr(),raws.len() as u32,build_children,&mut raw)})?;
+        // The first GPU TLAS creates its translation pipeline using this device's pipeline cache.
+        let gpu=kind==InstanceKind::GpuUserIdInstances;
+        let _cache=if gpu { Some(self.inner.pipeline_cache.lock().map_err(|_|Error::InvalidHandle)?) } else { None };
+        Error::status(unsafe{rv_accel_create_tlas(self.raw(),instances.raw(),offset,count,raws.as_ptr(),structure_count,kind==InstanceKind::MotionInstances,gpu,allow_refit,&mut raw)})?;
         let raw=nonnull(raw)?;let buffers=vec![instances.inner.clone()];
         let children=structures.iter().map(|a|a.inner.clone()).collect();
         Ok(acceleration(raw,self.inner.clone(),buffers,children))
@@ -436,10 +441,10 @@ impl Drop for QueueInner{fn drop(&mut self){unsafe{rv_queue_destroy(self.raw.as_
 pub struct Queue{inner:Arc<QueueInner>}
 impl Queue{
     pub fn begin(&self)->Result<Commands,Error>{let mut raw=std::ptr::null_mut();Error::status(unsafe{rv_commands_begin(self.inner.raw.as_ptr(),&mut raw)})?;
-        Ok(Commands{raw:nonnull(raw)?,queue:self.inner.clone(),active:true,borrowed:false,_not_send:PhantomData})}
+        Ok(Commands{raw:nonnull(raw)?,queue:self.inner.clone(),active:true,borrowed:false,instance_sources:Vec::new(),_not_send:PhantomData})}
     /// Record into the app's command buffer of frame `serial`; outside a pass, pending uploads run first in it.
     pub fn adopt_commands(&self, command_buffer:*mut c_void, serial:u64, inside_pass:bool)->Result<Commands,Error>{let mut raw=std::ptr::null_mut();Error::status(unsafe{rv_commands_adopt(self.inner.raw.as_ptr(),command_buffer,serial,inside_pass,&mut raw)})?;
-        Ok(Commands{raw:nonnull(raw)?,queue:self.inner.clone(),active:true,borrowed:true,_not_send:PhantomData})}
+        Ok(Commands{raw:nonnull(raw)?,queue:self.inner.clone(),active:true,borrowed:true,instance_sources:Vec::new(),_not_send:PhantomData})}
     pub fn completed(&self)->Result<u64,Error>{let mut done=0;Error::status(unsafe{rv_queue_completed(self.inner.raw.as_ptr(),&mut done)})?;Ok(done)}
     pub fn wait(&self,epoch:u64)->Result<(),Error>{Error::status(unsafe{rv_queue_wait(self.inner.raw.as_ptr(),epoch)})}
     pub fn poll(&self){unsafe{rv_queue_poll(self.inner.raw.as_ptr())}}
@@ -456,7 +461,7 @@ impl Queue{
     pub fn total_seconds(&self)->f64{unsafe{rv_queue_total_seconds(self.inner.raw.as_ptr())}}
 }
 
-pub struct Commands{raw:NonNull<c_void>,queue:Arc<QueueInner>,active:bool,borrowed:bool,_not_send:PhantomData<Rc<()>>}
+pub struct Commands{raw:NonNull<c_void>,queue:Arc<QueueInner>,active:bool,borrowed:bool,instance_sources:Vec<Arc<BufferInner>>,_not_send:PhantomData<Rc<()>>}
 impl Commands{
     pub fn commit(mut self)->Result<u64,Error>{if self.borrowed{return Err(Error::InvalidInput("borrowed command buffers cannot be submitted"));}let mut epoch=0;let r=unsafe{rv_commands_commit(self.raw.as_ptr(),&mut epoch)};self.active=false;Error::status(r)?;Ok(epoch)}
     pub fn native(&self)->*mut c_void{unsafe{rv_commands_native(self.raw.as_ptr())}}
@@ -535,6 +540,19 @@ impl Commands{
         let mut retained=accel.inner._buffers.borrow_mut();
         retained.extend(geometries.iter().map(|g|g.buffer.inner.clone()));
         Error::status(unsafe{rv_accel_refit(self.raw.as_ptr(),accel.raw.as_ptr(),native.as_ptr(),native.len() as u32,scratch.raw.as_ptr(),offset)})
+    }
+    pub fn refit_tlas(&mut self,accel:&AccelerationStructure,instances:&Buffer,instances_offset:u64,count:u32,kind:InstanceKind,scratch:&Buffer,offset:u64)->Result<(),Error>{
+        same(&self.queue.device,&accel.device)?;
+        same(&self.queue.device,&instances.device)?;
+        same(&self.queue.device,&scratch.device)?;
+        check_instance_range(instances,instances_offset,count,kind)?;
+        if offset.checked_add(accel.sizes().update_scratch_bytes).is_none_or(|end|end>scratch.size){return Err(Error::InvalidInput("acceleration update scratch exceeds buffer"));}
+        let gpu=kind==InstanceKind::GpuUserIdInstances;
+        Error::status(unsafe{rv_accel_refit_tlas(self.raw.as_ptr(),accel.raw(),instances.raw(),instances_offset,count,gpu,scratch.raw(),offset)})?;
+        // A replaced GPU source may be released by the caller before submit. Once submitted,
+        // BufferInner's normal native retirement defers destruction past the recorded work.
+        if gpu { self.instance_sources.push(instances.inner.clone()); }
+        Ok(())
     }
     pub fn compact_acceleration(&mut self,source:&AccelerationStructure,destination:&AccelerationStructure)->Result<(),Error>{same(&self.queue.device,&source.device)?;same(&self.queue.device,&destination.device)?;unsafe{rv_accel_compact(self.raw.as_ptr(),source.raw.as_ptr(),destination.raw.as_ptr())};Ok(())}
     pub fn write_compacted_size(&mut self,accel:&AccelerationStructure,buffer:&Buffer,output:ogpu_core::validation::AdmittedCompactedSize)->Result<(),Error>{let offset=output.offset();let uint64=output.size_type()==ogpu_core::validation::CompactedSizeType::Uint64;same(&self.queue.device,&accel.device)?;same(&self.queue.device,&buffer.device)?;if offset.checked_add(output.bytes()).is_none_or(|end|end>buffer.size){return Err(Error::InvalidInput("compacted-size write exceeds buffer"));}Error::status(unsafe{rv_accel_write_compacted(self.raw.as_ptr(),accel.raw.as_ptr(),buffer.raw.as_ptr(),offset,uint64.into())})}
@@ -736,6 +754,13 @@ impl Surface{
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct SurfaceState{pub generation:u64,pub images:u32,pub width:u32,pub height:u32,pub incremental:bool}
 impl Drop for Surface{fn drop(&mut self){unsafe{rv_surface_destroy(self.raw.as_ptr())}}}
+
+fn check_instance_range(instances:&Buffer,offset:u64,count:u32,kind:InstanceKind)->Result<(),Error>{
+    let stride=if kind==InstanceKind::GpuUserIdInstances { GPU_USER_ID_INSTANCE_SIZE } else { 68 };
+    let bytes=u64::from(count)*stride;
+    if count==0||offset%4!=0||offset.checked_add(bytes).is_none_or(|end|end>instances.size){return Err(Error::InvalidInput("instance records exceed buffer"));}
+    Ok(())
+}
 
 struct AccelInner { raw:NonNull<c_void>,_device:Arc<DeviceInner>,_buffers:RefCell<Vec<Arc<BufferInner>>>,_children:Vec<Arc<AccelInner>> }
 impl Drop for AccelInner { fn drop(&mut self){unsafe{rv_accel_destroy(self.raw.as_ptr())}} }

@@ -31,6 +31,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include "tlas_instances_spv.h"
 
 namespace {
 constexpr int RV_NO_DEVICE = -100000;
@@ -137,6 +138,8 @@ struct Device {
   // command buffer of frame `adopted_serial` is free once the app reports `retired` >= that serial.
   uint64_t adopted_serial{}, retired{}, features{};
   VkPipelineCache pipeline_cache{};
+  Pipeline *tlas_translator{};
+  VkPhysicalDeviceAccelerationStructurePropertiesKHR accel_properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
   std::atomic<int64_t> held{};
   VkSemaphore ticks{};
   uint64_t next_tick{1};
@@ -220,6 +223,7 @@ struct Accel {
   uint32_t instance_count{}, structure_count{};
   void **structures{};
   bool build_children{};
+  Buffer *native_instances{}, *blas_addresses{};
   VkDeviceSize structure_size{}, build_scratch{}, update_scratch{}, child_scratch{};
 };
 
@@ -358,7 +362,12 @@ int create_device(bool validation, bool fatal, Device **out) {
   }
   d->ray_tracing = !failure;
   for (const char *name : ray_extensions) d->ray_tracing = d->ray_tracing && has_extension(available, available_count, name);
-  if (d->ray_tracing) for (const char *name : ray_extensions) enabled[enabled_count++] = name;
+  if (d->ray_tracing) {
+    for (const char *name : ray_extensions) enabled[enabled_count++] = name;
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props.pNext = &d->accel_properties;
+    vkGetPhysicalDeviceProperties2(d->physical, &props);
+  }
   if (failure || !has_extension(available, available_count, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) ||
       !has_extension(available, available_count, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
     delete d; return failure ? failure : RV_MISSING;
@@ -743,6 +752,7 @@ int32_t rv_device_memory(void *handle, uint64_t *held, uint64_t *budget) {
   *budget = 0; for (uint32_t i = 0; i < m.memoryHeapCount; ++i) if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) *budget += b[i].budget;
   *held = static_cast<uint64_t>(d->held.load(std::memory_order_relaxed)); return VK_SUCCESS;
 }
+static void destroy_pipeline_now(Device *d, void *payload);
 void rv_device_destroy(void *handle) {
   auto *d = static_cast<Device *>(handle);
   { std::lock_guard<std::mutex> lock(process_mutex); for (Device **at = &exit_devices; *at; at = &(*at)->next_live) if (*at == d) { *at = d->next_live; break; } }
@@ -755,6 +765,7 @@ void rv_device_destroy(void *handle) {
   while (d->free_chunks) { Chunk *c = d->free_chunks; d->free_chunks = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c; }
   vkDestroyFence(d->device, d->transfer_fence, nullptr); vkDestroyCommandPool(d->device, d->transfer_pool, nullptr);
   vkDestroySemaphore(d->device, d->ticks, nullptr);
+  if (d->tlas_translator) destroy_pipeline_now(d, d->tlas_translator);
   if (d->owns_pipeline_cache) vkDestroyPipelineCache(d->device, d->pipeline_cache, nullptr);
   vmaDestroyAllocator(d->allocator);
   if (!d->borrowed_device) vkDestroyDevice(d->device, nullptr);
@@ -817,7 +828,7 @@ void rv_commands_abandon(void *commands) {
   if (c->borrowed) { { std::lock_guard<std::recursive_mutex> lock(c->queue->device->qlock); if (c->queue->device->adopted_open == c) c->queue->device->adopted_open = nullptr; } if (c->chunks) { if (!c->rendering) full_barrier(c->cb); defer(c->queue->device, release_chunks_now, c->chunks); } delete c; return; }
   if (c->rendering) vkCmdEndRendering(c->cb); vkEndCommandBuffer(c->cb); cmd_recycle(c);
 }
-int32_t rv_buffer_create(void *device, uint64_t size, int32_t kind, void **out) {
+static int32_t create_buffer(void *device, uint64_t size, int32_t kind, VkDeviceSize alignment, void **out) {
   auto *d = static_cast<Device *>(device); auto *b = new (std::nothrow) Buffer{}; if (!b) return VK_ERROR_OUT_OF_HOST_MEMORY;
   b->device = d; b->size = size; uint32_t families[2] = {d->main_family, d->transfer_family}; bool concurrent = d->main_family != d->transfer_family;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = size;
@@ -827,10 +838,13 @@ int32_t rv_buffer_create(void *device, uint64_t size, int32_t kind, void **out) 
   bi.sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE; bi.queueFamilyIndexCount = concurrent ? 2 : 0; bi.pQueueFamilyIndices = families;
   VmaAllocationCreateInfo ai{}; ai.usage = VMA_MEMORY_USAGE_AUTO;
   if (kind == 0) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; else ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-  VmaAllocationInfo out_info{}; VkResult r = vmaCreateBuffer(d->allocator, &bi, &ai, &b->buffer, &b->allocation, &out_info);
+  VmaAllocationInfo out_info{}; VkResult r = vmaCreateBufferWithAlignment(d->allocator, &bi, &ai, alignment, &b->buffer, &b->allocation, &out_info);
   if (r != VK_SUCCESS) { delete b; return r; }
   d->held.fetch_add(static_cast<int64_t>(size), std::memory_order_relaxed); b->map = static_cast<char *>(out_info.pMappedData);
   if (b->map) memset(b->map, 0, size); *out = b; return VK_SUCCESS;
+}
+int32_t rv_buffer_create(void *device, uint64_t size, int32_t kind, void **out) {
+  return create_buffer(device, size, kind, 1, out);
 }
 void destroy_buffer_now(Device *d, void *payload) { auto *b = static_cast<Buffer *>(payload); vmaDestroyBuffer(d->allocator, b->buffer, b->allocation); delete b; }
 void rv_buffer_destroy(void *buffer) { auto *b = static_cast<Buffer *>(buffer); b->device->held.fetch_sub(static_cast<int64_t>(b->size), std::memory_order_relaxed); defer(b->device, destroy_buffer_now, b); }
@@ -876,7 +890,7 @@ static VkFormat rv_color_format(int format) {
     case 7: return VK_FORMAT_R16_SFLOAT; case 8: return VK_FORMAT_R16G16_SFLOAT;
     default: return VK_FORMAT_D32_SFLOAT; }
 }
-static VkResult rv_pipeline_layout(Pipeline *p, const rv_binding *interface, uint32_t count) {
+static VkResult rv_pipeline_layout(Pipeline *p, const rv_binding *interface, uint32_t count, uint32_t push_bytes = 0) {
   if (count > MAX_PIPELINE_BINDINGS) return VK_ERROR_TOO_MANY_OBJECTS;
   VkDescriptorSetLayoutBinding bindings[MAX_PIPELINE_BINDINGS]{};
   p->count = count;
@@ -888,6 +902,8 @@ static VkResult rv_pipeline_layout(Pipeline *p, const rv_binding *interface, uin
   si.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; si.bindingCount = count; si.pBindings = bindings;
   VkResult r = vkCreateDescriptorSetLayout(p->device->device, &si, nullptr, &p->set_layout); if (r != VK_SUCCESS) return r;
   VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; li.setLayoutCount = 1; li.pSetLayouts = &p->set_layout;
+  VkPushConstantRange constants{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
+  if (push_bytes) { li.pushConstantRangeCount = 1; li.pPushConstantRanges = &constants; }
   r = vkCreatePipelineLayout(p->device->device, &li, nullptr, &p->layout);
   if (r != VK_SUCCESS) vkDestroyDescriptorSetLayout(p->device->device, p->set_layout, nullptr); return r;
 }
@@ -950,14 +966,17 @@ int32_t rv_shader_create(void *device, const void *bytes, uint64_t length, void 
   if (r == VK_SUCCESS) *out = reinterpret_cast<void *>(module); return r;
 }
 void rv_shader_destroy(void *device, void *module) { vkDestroyShaderModule(static_cast<Device *>(device)->device, reinterpret_cast<VkShaderModule>(module), nullptr); }
-int32_t rv_compute_pipeline_create(void *device, void *module, const char *entry, const rv_binding *bindings, uint32_t count, void **out) {
+static int32_t create_compute_pipeline(void *device, void *module, const char *entry, const rv_binding *bindings, uint32_t count, uint32_t push_bytes, void **out) {
   auto *d = static_cast<Device *>(device); auto *p = new (std::nothrow) Pipeline{}; if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY; p->device = d; p->point = VK_PIPELINE_BIND_POINT_COMPUTE;
-  VkResult r = rv_pipeline_layout(p, bindings, count); if (r != VK_SUCCESS) { delete p; return r; }
+  VkResult r = rv_pipeline_layout(p, bindings, count, push_bytes); if (r != VK_SUCCESS) { delete p; return r; }
   VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO}; ci.layout = p->layout;
   ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, reinterpret_cast<VkShaderModule>(module), entry, nullptr};
   r = vkCreateComputePipelines(d->device, d->pipeline_cache, 1, &ci, nullptr, &p->pipeline);
   if (r != VK_SUCCESS) { vkDestroyPipelineLayout(d->device, p->layout, nullptr); vkDestroyDescriptorSetLayout(d->device, p->set_layout, nullptr); delete p; return r; }
   *out = p; return VK_SUCCESS;
+}
+int32_t rv_compute_pipeline_create(void *device, void *module, const char *entry, const rv_binding *bindings, uint32_t count, void **out) {
+  return create_compute_pipeline(device, module, entry, bindings, count, 0, out);
 }
 int32_t rv_render_pipeline_create(void *device, void *vertex, void *fragment, const rv_binding *bindings, uint32_t count, const rv_pipeline_desc *options, void **out) {
   auto *d = static_cast<Device *>(device); auto *p = new (std::nothrow) Pipeline{}; if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY; p->device = d; p->point = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -1589,6 +1608,9 @@ static VkDeviceAddress rv_accel_address(Accel *a) {
   VkAccelerationStructureDeviceAddressInfoKHR i{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR}; i.accelerationStructure=a->handle;
   return vkGetAccelerationStructureDeviceAddressKHR(a->device->device,&i);
 }
+static VkDeviceAddress aligned_address(VkDeviceAddress address, VkDeviceSize alignment) {
+  return (address + alignment - 1) & ~(alignment - 1);
+}
 static void rv_set_geometries(Accel *a, const rv_geometry *geometries) {
   for(uint32_t i=0;i<a->geometry_count;++i){
     auto *b=static_cast<Buffer *>(geometries[i].buffer);VkDeviceAddress address=rv_buffer_address(a->device,b->buffer)+geometries[i].offset;
@@ -1631,7 +1653,8 @@ static void rv_measure(Accel *a) {
     a->level==VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR?&n:a->primitives,&sizes);
   a->structure_size=sizes.accelerationStructureSize;a->child_scratch=0;
   if(a->build_children)for(uint32_t i=0;i<a->structure_count;++i){auto *child=static_cast<Accel *>(a->structures[i]);a->child_scratch+=(child->build_scratch+255)&~VkDeviceSize(255);}
-  a->build_scratch=sizes.buildScratchSize+128+a->child_scratch;a->update_scratch=sizes.updateScratchSize+128;
+  auto alignment = a->device->accel_properties.minAccelerationStructureScratchOffsetAlignment;
+  a->build_scratch=sizes.buildScratchSize+alignment+a->child_scratch;a->update_scratch=sizes.updateScratchSize+alignment;
 }
 int32_t rv_accel_create_blas(void *device,const rv_geometry *geometries,uint32_t count,bool refit,void **out) {
   auto *a=new(std::nothrow) Accel{};if(!a)return VK_ERROR_OUT_OF_HOST_MEMORY;a->device=static_cast<Device *>(device);
@@ -1643,13 +1666,62 @@ int32_t rv_accel_create_blas(void *device,const rv_geometry *geometries,uint32_t
   rv_set_geometries(a,geometries);rv_measure(a);VkResult r=rv_accel_storage(a);
   if(r!=VK_SUCCESS){delete[]a->geometries;delete[]a->primitives;delete a;return r;}*out=a;return VK_SUCCESS;
 }
-int32_t rv_accel_create_tlas(void *device,void *instances,uint64_t offset,uint32_t count,void *const *structures,uint32_t structure_count,bool children,void **out) {
+struct TlasTranslation {
+  VkDeviceAddress source, destination, structures;
+  uint32_t count, structure_count;
+};
+static_assert(sizeof(TlasTranslation) == 32);
+static_assert(sizeof(VkAccelerationStructureInstanceKHR) == 64);
+static int32_t rv_create_gpu_instance_buffers(Accel *a) {
+  auto *d = a->device;
+  if (!d->tlas_translator) {
+    void *module{};
+    int32_t status = rv_shader_create(d, rv_tlas_instances_spv, sizeof rv_tlas_instances_spv, &module);
+    if (status != VK_SUCCESS) return status;
+    void *pipeline{};
+    status = create_compute_pipeline(d, module, "main", nullptr, 0, sizeof(TlasTranslation), &pipeline);
+    rv_shader_destroy(d, module);
+    if (status != VK_SUCCESS) return status;
+    d->tlas_translator = static_cast<Pipeline *>(pipeline);
+  }
+  void *buffer{};
+  int32_t status = create_buffer(d, VkDeviceSize(a->instance_count) * sizeof(VkAccelerationStructureInstanceKHR), 1, 16, &buffer);
+  if (status != VK_SUCCESS) return status;
+  a->native_instances = static_cast<Buffer *>(buffer);
+  VkDeviceSize bytes = VkDeviceSize(a->structure_count) * sizeof(VkDeviceAddress);
+  status = create_buffer(d, bytes, 0, alignof(VkDeviceAddress), &buffer);
+  if (status != VK_SUCCESS) return status;
+  a->blas_addresses = static_cast<Buffer *>(buffer);
+  for (uint32_t i = 0; i < a->structure_count; ++i) {
+    auto address = rv_accel_address(static_cast<Accel *>(a->structures[i]));
+    if (!address) return VK_ERROR_VALIDATION_FAILED_EXT;
+    memcpy(a->blas_addresses->map + size_t(i) * sizeof address, &address, sizeof address);
+  }
+  return vmaFlushAllocation(d->allocator, a->blas_addresses->allocation, 0, bytes);
+}
+static void rv_destroy_tlas_inputs(Accel *a) {
+  if (a->native_instances) rv_buffer_destroy_immediate(a->native_instances);
+  if (a->blas_addresses) rv_buffer_destroy_immediate(a->blas_addresses);
+  delete[] a->structures;
+}
+int32_t rv_accel_create_tlas(void *device,void *instances,uint64_t offset,uint32_t count,void *const *structures,uint32_t structure_count,bool children,bool gpu,bool refit,void **out) {
+  auto *d = static_cast<Device *>(device);
+  if (!d->ray_tracing) return RV_MISSING;
+  if (count > d->accel_properties.maxInstanceCount || (gpu && (!count || !structure_count || children))) return VK_ERROR_VALIDATION_FAILED_EXT;
+  if (refit && children) return VK_ERROR_FEATURE_NOT_PRESENT;
+  for (uint32_t i = 0; i < structure_count; ++i) {
+    if (static_cast<Accel *>(structures[i])->level != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) return VK_ERROR_VALIDATION_FAILED_EXT;
+  }
   auto *a=new(std::nothrow) Accel{};if(!a)return VK_ERROR_OUT_OF_HOST_MEMORY;a->device=static_cast<Device *>(device);
   a->level=VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;a->flags=VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+  if (refit) a->flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
   a->instances=static_cast<Buffer *>(instances);a->instances_offset=offset;a->instance_count=count;a->structure_count=structure_count;a->build_children=children;
   a->structures=new(std::nothrow) void*[structure_count?structure_count:1];if(!a->structures){delete a;return VK_ERROR_OUT_OF_HOST_MEMORY;}
-  for(uint32_t i=0;i<structure_count;++i)a->structures[i]=structures[i];rv_measure(a);VkResult r=rv_accel_storage(a);
-  if(r!=VK_SUCCESS){delete[]a->structures;delete a;return r;}*out=a;return VK_SUCCESS;
+  for(uint32_t i=0;i<structure_count;++i)a->structures[i]=structures[i];
+  int32_t status = gpu ? rv_create_gpu_instance_buffers(a) : VK_SUCCESS;
+  if (status == VK_SUCCESS) { rv_measure(a); status = rv_accel_storage(a); }
+  if (status != VK_SUCCESS) { rv_destroy_tlas_inputs(a); delete a; return status; }
+  *out=a;return VK_SUCCESS;
 }
 int32_t rv_accel_create_sized(void *device,uint64_t size,void *template_,void **out) {
   auto *t=static_cast<Accel *>(template_);auto *a=new(std::nothrow) Accel{};if(!a)return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1658,7 +1730,7 @@ int32_t rv_accel_create_sized(void *device,uint64_t size,void *template_,void **
 void rv_accel_sizes(void *accel,rv_accel_sizes_t *out) { auto *a=static_cast<Accel *>(accel);*out={a->structure_size,a->build_scratch,a->update_scratch}; }
 static void destroy_accel_now(Device *d,void *payload) {
   auto *a=static_cast<Accel *>(payload);if(a->wrap)destroy_accel_now(d,a->wrap);vkDestroyAccelerationStructureKHR(d->device,a->handle,nullptr);
-  vmaDestroyBuffer(d->allocator,a->buffer,a->allocation);delete[]a->geometries;delete[]a->primitives;delete[]a->structures;delete a;
+  vmaDestroyBuffer(d->allocator,a->buffer,a->allocation);delete[]a->geometries;delete[]a->primitives;rv_destroy_tlas_inputs(a);delete a;
 }
 void rv_accel_destroy(void *accel) {
   auto *a=static_cast<Accel *>(accel);a->device->held.fetch_sub(static_cast<int64_t>(a->structure_size),std::memory_order_relaxed);
@@ -1674,7 +1746,7 @@ static VkResult rv_wrap_primitive(Command *c,Accel *a,VkAccelerationStructureKHR
   memcpy(room,&instance,sizeof instance);if(!arena(c,w->build_scratch,256,&scratch,&scratch_at))return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   VkAccelerationStructureBuildGeometryInfoKHR info{};VkAccelerationStructureGeometryKHR geometry{};rv_build_info(w,&info,&geometry);
   geometry.geometry.instances.data.deviceAddress=rv_buffer_address(d,chunk)+at;info.mode=VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;info.dstAccelerationStructure=w->handle;
-  info.scratchData.deviceAddress=(rv_buffer_address(d,scratch)+scratch_at+127)&~VkDeviceAddress(127);
+  info.scratchData.deviceAddress=aligned_address(rv_buffer_address(d,scratch)+scratch_at,d->accel_properties.minAccelerationStructureScratchOffsetAlignment);
   VkAccelerationStructureBuildRangeInfoKHR range{};range.primitiveCount=1;const VkAccelerationStructureBuildRangeInfoKHR *ranges=&range;
   full_barrier(c->cb);vkCmdBuildAccelerationStructuresKHR(c->cb,1,&info,&ranges);full_barrier(c->cb);*out=w->handle;return VK_SUCCESS;
 }
@@ -1683,12 +1755,31 @@ int32_t rv_cmd_set_accel(void *commands,int32_t index,void *accel) {
   VkAccelerationStructureKHR h=a->handle;if(a->level==VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR){VkResult r=rv_wrap_primitive(c,a,&h);if(r!=VK_SUCCESS)return r;}
   c->slots[index]={};c->slots[index].kind=4;c->slots[index].accel=h;c->dirty=true;return VK_SUCCESS;
 }
-static VkResult rv_native_instances(Command *c,Accel *a,VkDeviceAddress *address) {
+static VkResult rv_translate_instances(Command *c, Accel *a, Buffer *source, VkDeviceSize offset, VkDeviceAddress *address) {
+  auto *d = a->device;
+  TlasTranslation args{rv_buffer_address(d, source->buffer) + offset,
+    rv_buffer_address(d, a->native_instances->buffer), rv_buffer_address(d, a->blas_addresses->buffer),
+    a->instance_count, a->structure_count};
+  if (args.source % 4 || args.destination % 16 || args.structures % 8) return VK_ERROR_VALIDATION_FAILED_EXT;
+  // 32K groups per row fit the portable dispatch limit and keep the last shader index in uint32_t.
+  uint32_t groups = static_cast<uint32_t>((uint64_t(a->instance_count) + 63) / 64);
+  uint32_t width = std::min(groups, 32768u);
+  full_barrier(c->cb);
+  auto *pipeline = d->tlas_translator;
+  vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline);
+  vkCmdPushConstants(c->cb, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof args, &args);
+  vkCmdDispatch(c->cb, width, (groups + width - 1) / width, 1);
+  c->pipeline = nullptr;
+  full_barrier(c->cb);
+  *address = args.destination;
+  return VK_SUCCESS;
+}
+static VkResult rv_native_instances(Command *c,Accel *a,Buffer *source,VkDeviceSize offset,VkDeviceAddress *address) {
   VkBuffer chunk{};VkDeviceSize at{};VkDeviceSize bytes=static_cast<VkDeviceSize>(a->instance_count)*sizeof(VkAccelerationStructureInstanceKHR);
   char *room=arena(c,bytes?bytes:64,16,&chunk,&at);if(!room)return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   VkDeviceSize records=static_cast<VkDeviceSize>(a->instance_count)*68;if(records>SIZE_MAX)return VK_ERROR_OUT_OF_HOST_MEMORY;
   char *host=static_cast<char *>(malloc(records?static_cast<size_t>(records):1));if(!host)return VK_ERROR_OUT_OF_HOST_MEMORY;
-  VkResult r=staged_read(a->instances,a->instances_offset,records,host);if(r!=VK_SUCCESS){free(host);return r;}
+  VkResult r=staged_read(source,offset,records,host);if(r!=VK_SUCCESS){free(host);return r;}
   const char *from=host;
   for(uint32_t i=0;i<a->instance_count;++i,from+=68){const float *m=reinterpret_cast<const float *>(from);uint32_t user_id,mask,index,prototype;
     memcpy(&user_id,from+48,4);memcpy(&mask,from+52,4);memcpy(&index,from+56,4);memcpy(&prototype,from+60,4);
@@ -1700,7 +1791,7 @@ static VkResult rv_native_instances(Command *c,Accel *a,VkDeviceAddress *address
     out.accelerationStructureReference=rv_accel_address(static_cast<Accel *>(a->structures[index]));memcpy(room+i*sizeof out,&out,sizeof out);}
   free(host);*address=rv_buffer_address(a->device,chunk)+at;return VK_SUCCESS;
 }
-static VkResult rv_record_build(Command *c,Accel *a,Buffer *scratch,uint64_t offset,bool update) {
+static VkResult rv_record_build(Command *c,Accel *a,Buffer *scratch,uint64_t offset,bool update,Buffer *source=nullptr,uint64_t source_offset=0) {
   if(a->build_children){uint64_t child_offset=offset;for(uint32_t i=0;i<a->structure_count;++i){auto *child=static_cast<Accel *>(a->structures[i]);
     VkResult r=rv_record_build(c,child,scratch,child_offset,false);if(r!=VK_SUCCESS)return r;child_offset+=(child->build_scratch+255)&~uint64_t(255);}offset+=a->child_scratch;}
   VkAccelerationStructureBuildGeometryInfoKHR info{};VkAccelerationStructureGeometryKHR instance{};rv_build_info(a,&info,&instance);
@@ -1708,20 +1799,28 @@ static VkResult rv_record_build(Command *c,Accel *a,Buffer *scratch,uint64_t off
   VkAccelerationStructureBuildRangeInfoKHR *ranges=stack_ranges;
   if(info.geometryCount>8){ranges=static_cast<VkAccelerationStructureBuildRangeInfoKHR *>(calloc(info.geometryCount,sizeof(*ranges)));if(!ranges)return VK_ERROR_OUT_OF_HOST_MEMORY;}
   VkResult r=VK_SUCCESS;
-  if(a->level==VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR){VkDeviceAddress data=0;r=rv_native_instances(c,a,&data);
+  if(a->level==VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR){VkDeviceAddress data=0;
+    if (!source) { source = a->instances; source_offset = a->instances_offset; }
+    r=a->native_instances?rv_translate_instances(c,a,source,source_offset,&data):rv_native_instances(c,a,source,source_offset,&data);
     if(r==VK_SUCCESS){instance.geometry.instances.data.deviceAddress=data;ranges[0].primitiveCount=a->instance_count;}}
   else for(uint32_t i=0;i<info.geometryCount;++i)ranges[i].primitiveCount=a->primitives[i];
   if(r==VK_SUCCESS){
     VkDeviceAddress scratch_at=rv_buffer_address(a->device,scratch->buffer)+offset;info.mode=update?VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR:VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-    info.srcAccelerationStructure=update?a->handle:VK_NULL_HANDLE;info.dstAccelerationStructure=a->handle;info.scratchData.deviceAddress=(scratch_at+127)&~VkDeviceAddress(127);
+    info.srcAccelerationStructure=update?a->handle:VK_NULL_HANDLE;info.dstAccelerationStructure=a->handle;
+    info.scratchData.deviceAddress=aligned_address(scratch_at,a->device->accel_properties.minAccelerationStructureScratchOffsetAlignment);
     const VkAccelerationStructureBuildRangeInfoKHR *ptr=ranges;vkCmdBuildAccelerationStructuresKHR(c->cb,1,&info,&ptr);full_barrier(c->cb);
   }
   if(ranges!=stack_ranges)free(ranges);return r;
 }
 int32_t rv_accel_build(void *commands,void *accel,void *scratch,uint64_t offset) { return rv_record_build(static_cast<Command *>(commands),static_cast<Accel *>(accel),static_cast<Buffer *>(scratch),offset,false); }
 int32_t rv_accel_refit(void *commands,void *accel,const rv_geometry *geometries,uint32_t count,void *scratch,uint64_t offset) {
-  auto *a=static_cast<Accel *>(accel);if(count!=a->geometry_count)return VK_ERROR_VALIDATION_FAILED_EXT;rv_set_geometries(a,geometries);
+  auto *a=static_cast<Accel *>(accel);if(a->level!=VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR||count!=a->geometry_count)return VK_ERROR_VALIDATION_FAILED_EXT;rv_set_geometries(a,geometries);
   return rv_record_build(static_cast<Command *>(commands),a,static_cast<Buffer *>(scratch),offset,true);
+}
+int32_t rv_accel_refit_tlas(void *commands,void *accel,void *instances,uint64_t instances_offset,uint32_t count,bool gpu,void *scratch,uint64_t offset) {
+  auto *a = static_cast<Accel *>(accel);
+  if (a->level != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR || !(a->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) || count != a->instance_count || gpu != (a->native_instances != nullptr)) return VK_ERROR_VALIDATION_FAILED_EXT;
+  return rv_record_build(static_cast<Command *>(commands), a, static_cast<Buffer *>(scratch), offset, true, static_cast<Buffer *>(instances), instances_offset);
 }
 void rv_accel_compact(void *commands,void *source,void *destination) {
   auto *c=static_cast<Command *>(commands);VkCopyAccelerationStructureInfoKHR i{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};

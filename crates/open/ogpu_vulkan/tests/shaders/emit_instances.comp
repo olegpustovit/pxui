@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0) writeonly buffer Instances { uint words[]; };
+layout(set = 0, binding = 1) uniform Arguments { uint first_word; uint update; } args;
+
+void main() {
+    uint instance = gl_GlobalInvocationID.x;
+    if (instance >= 3) return;
+    uint at = args.first_word + 16 * instance;
+    bool shifted = instance < 2 && instance != args.update;
+    for (uint word = 0; word < 12; ++word) {
+        float value = word % 5 == 0 ? 1.0 : (word == 3 && shifted ? 8.0 : 0.0);
+        words[at + word] = floatBitsToUint(value);
+    }
+    words[at + 12] = 0;
+    words[at + 13] = instance == 2 ? 0xff : (shifted ? 0x202 : 0x101);
+    words[at + 14] = 0xab000007u + 2 * instance + 10 * args.update;
+    words[at + 15] = instance == 2 ? 0xffffffffu : instance;
+}

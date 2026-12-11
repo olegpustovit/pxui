@@ -28,17 +28,10 @@ struct AccelInner {
 #[derive(Clone)]
 pub struct Acceleration(Rc<AccelInner>);
 
-fn primitive_build(operation:&str, device:&Device, descriptor:&DriverAccelDescriptor,
-    resolve:&dyn Fn(&dyn DriverResource)->Result<Buffer,Error>) -> Result<(ma::BuildDescriptor,Vec<Buffer>),Error> {
-    let DriverAccelDescriptor::Build { profile,buffers,structures }=descriptor else {
-        return Err(fail(operation,ErrorKind::InvalidArgument,"a primitive descriptor is required"));
-    };
-    if !matches!(profile.layout(),ogpu_core::acceleration::BuildLayout::Primitive { .. }) || !structures.is_empty() {
-        return Err(fail(operation,ErrorKind::InvalidArgument,"a primitive descriptor is required"));
-    }
-    let buffers=buffers.iter().map(|r|resolve(&**r)).collect::<Result<Vec<_>,_>>()?;
-    let build=ma::BuildDescriptor::create(device.metal(),profile.clone(),buffers.iter().map(|b|b.metal().clone()).collect(),Vec::new())?;
-    Ok((build,buffers))
+fn build_descriptor(device: &Device, profile: &ogpu_core::acceleration::AdmittedBuild, buffers: &[Buffer], structures: &[Acceleration]) -> Result<ma::BuildDescriptor, Error> {
+    ma::BuildDescriptor::create(device.metal(), profile.clone(),
+        buffers.iter().map(|b| b.metal().clone()).collect(),
+        structures.iter().map(|s| s.0.metal.clone()).collect())
 }
 
 fn allocate(device: &Device, descriptor: Option<ma::BuildDescriptor>, sizes: ma::Sizes, size: std::num::NonZeroU64, buffers: Vec<Buffer>, structures: Vec<Acceleration>) -> Result<Acceleration, Error> {
@@ -62,8 +55,7 @@ pub(crate) fn create(device: &Device, descriptor: &DriverAccelDescriptor, resolv
         DriverAccelDescriptor::Build { profile,buffers,structures } => {
             let buffers=buffers.iter().map(|r|resolve_buffer(&**r)).collect::<Result<Vec<_>,_>>()?;
             let structures=structures.iter().map(|a|resolve_structure(&**a)).collect::<Result<Vec<_>,_>>()?;
-            let build=ma::BuildDescriptor::create(device.metal(),profile.clone(),
-                buffers.iter().map(|b|b.metal().clone()).collect(),structures.iter().map(|s|s.0.metal.clone()).collect())?;
+            let build=build_descriptor(device,profile,&buffers,&structures)?;
             match build.sizes() {
                 Err(e)=>{ let _=build.destroy();Err(e) }
                 Ok(sizes)=>allocate(device,Some(build),sizes,
@@ -118,9 +110,14 @@ impl Acceleration {
     }
 
     /// The structure keeps the refit's descriptor (its buffers are the ones a later refit replaces).
-    pub(crate) fn encode_refit(&self, encoder: &ma::AccelerationEncoder, device: &Device, descriptor: &DriverAccelDescriptor, resolve_buffer: &dyn Fn(&dyn DriverResource) -> Result<Buffer, Error>, scratch: &Buffer, scratch_offset: i64) -> Result<(), Error> {
+    pub(crate) fn encode_refit(&self, encoder: &ma::AccelerationEncoder, descriptor: &DriverAccelDescriptor, resolve_buffer: &dyn Fn(&dyn DriverResource) -> Result<Buffer, Error>, scratch: &Buffer, scratch_offset: i64) -> Result<(), Error> {
         let operation = "Ogpu_metal.Acceleration.encode_refit";
-        let (build, buffers) = primitive_build(operation, device, descriptor, resolve_buffer)?;
+        let DriverAccelDescriptor::Build { profile, buffers, .. } = descriptor else {
+            return Err(fail(operation, ErrorKind::InvalidArgument, "a build descriptor is required"));
+        };
+        let buffers = buffers.iter().map(|r| resolve_buffer(&**r)).collect::<Result<Vec<_>, _>>()?;
+        // Core checks that a TLAS refit keeps the original ordered BLAS bindings.
+        let build = build_descriptor(&self.0.device, profile, &buffers, &self.0.structures.borrow())?;
         match encoder.refit_with(&self.0.metal, &build, scratch.metal(), scratch_offset as u64) {
             Err(e) => {
                 let _ = build.destroy();

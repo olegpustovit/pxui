@@ -294,7 +294,11 @@ fn create_accel(dev: &Rc<Dev>, descriptor: &DriverAccelDescriptor) -> Result<Box
 }
 
 fn instance_layout(kind: InstanceKind) -> Vec<i64> {
-    let kind = match kind { InstanceKind::UserIdInstances => 1, InstanceKind::MotionInstances => 2 };
+    let kind = match kind {
+        InstanceKind::UserIdInstances => 1,
+        InstanceKind::MotionInstances => 2,
+        InstanceKind::GpuUserIdInstances => return Vec::new(),
+    };
     metal_sys::native::acceleration::instance_layout(kind).expect("Metal instance layout").to_vec()
 }
 
@@ -503,7 +507,7 @@ impl DriverAccelEncoder for AccelRecorder {
             c.keep_buffer(b)?;
             Ok(b.clone())
         };
-        structure.encode_refit(&self.encoder, &c.device, descriptor, &resolve, scratch, scratch_offset)
+        structure.encode_refit(&self.encoder, descriptor, &resolve, scratch, scratch_offset)
     }
     fn end_accel(&self) -> Result<(), Error> {
         *self.context.open_encoder.borrow_mut() = None;

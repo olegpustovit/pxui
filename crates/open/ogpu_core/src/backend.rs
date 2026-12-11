@@ -1552,7 +1552,10 @@ fn admitted_build_of(device: &Device, descriptor: &AccelDescriptor, refit: bool)
             BuildLayout::Primitive { geometries:converted,motion,refit,fast_build:false }
         }
         AccelDescriptor::TlasOf { instances,offset,instance_count,kind,structures:source,motion_transforms } => {
-            let stride = device.0.raw().instance_layout(*kind).first().copied().unwrap_or(0);
+            let stride = match kind {
+                InstanceKind::GpuUserIdInstances => acceleration::GPU_USER_ID_INSTANCE_SIZE as i64,
+                _ => device.0.raw().instance_layout(*kind).first().copied().unwrap_or(0),
+            };
             let instances = range(&mut buffers,&mut lengths,instances,*offset,span(stride,*instance_count))?;
             let transforms = match motion_transforms {
                 None => None,
@@ -1572,16 +1575,13 @@ fn admitted_descriptors(device:&Device, descriptor:&AccelDescriptor, refit:bool)
     match descriptor {
         AccelDescriptor::Sized { size,template } => {
             require("Backend.create_accel",device,Feature::RayTracing)?;
-            if refit { return Err(make_error("Backend.create_accel",ErrorKind::InvalidArgument,"only a primitive structure is refittable")); }
+            if refit { return Err(make_error("Backend.create_accel",ErrorKind::InvalidArgument,"a sized structure cannot be refit")); }
             let size=crate::validation::admit_acceleration_size("Ogpu.Acceleration.create",
                 u64::try_from(*size).map_err(|_|make_error("Ogpu.Acceleration.create",ErrorKind::InvalidArgument,"structure size must be positive"))?)?;
             Ok((PortableDescriptor::Sized { size,template:acceleration::handle(&template.0.portable.borrow()) },
                 DriverAccelDescriptor::Sized { size,template:template.0.shared() }))
         }
         _ => {
-            if refit && matches!(descriptor,AccelDescriptor::TlasOf { .. }) {
-                return Err(make_error("Backend.create_accel",ErrorKind::InvalidArgument,"only a primitive structure is refittable"));
-            }
             let (profile,buffers,structures)=admitted_build_of(device,descriptor,refit)?;
             let portable=PortableDescriptor::Build { profile:profile.clone(),
                 buffers:buffers.iter().map(|b|b.resource.0.handle.clone()).collect(),
@@ -1894,15 +1894,21 @@ pub fn build_accel(encoder: &AccelEncoder, accel: &Accel, scratch: &Buffer, scra
     acceleration::mark_built(&mut accel.0.portable.borrow_mut());
     Ok(())
 }
+/// Updates a refittable structure in place. Static TLAS refits keep the instance kind and count
+/// and the same ordered list of BLAS handles. The caller preserves instance order and the BLAS
+/// index in each record.
 pub fn refit_accel(
     encoder: &AccelEncoder, accel: &Accel, descriptor: AccelDescriptor, scratch: &Buffer, scratch_offset: Option<i64>,
 ) -> Result<(), Error> {
     const OP: &str = "Backend.refit_accel";
     let device = commands_device(&encoder.0.commands);
-    if matches!(&descriptor, AccelDescriptor::TlasOf { .. } | AccelDescriptor::Sized { .. }) {
-        return Err(make_error(OP, ErrorKind::InvalidArgument, "only a primitive structure refits"));
+    if matches!(&descriptor, AccelDescriptor::Sized { .. }) {
+        return Err(make_error(OP, ErrorKind::InvalidArgument, "a sized structure cannot be refit"));
     }
     for buffer in descriptor_buffers(&descriptor) { resource_check(OP, &device, &buffer.resource)?; }
+    if let AccelDescriptor::TlasOf { structures, .. } = &descriptor {
+        for structure in structures { accel_check(OP, &device, structure)?; }
+    }
     open_accel(OP, encoder)?;
     accel_check(OP, &device, accel)?;
     let offset = scratch_offset.unwrap_or(0);
@@ -1911,6 +1917,9 @@ pub fn refit_accel(
     check_scratch(OP, &device, scratch, offset)?;
     let (portable,driver)=admitted_descriptors(&device,&descriptor,true)?;
     acceleration::refit(&device.0.handle, &mut accel.0.portable.borrow_mut(), &portable)?;
+    if accel.0.structures.iter().any(|structure| !is_built(structure)) {
+        return Err(make_error(OP, ErrorKind::InvalidState, "TLAS references an unbuilt structure"));
+    }
     encoder.0.raw().refit(&*accel.0.raw(), &driver, &*scratch.resource.0.raw(), offset)
 }
 pub fn compact_accel(encoder: &AccelEncoder, src: &Accel, dst: &Accel) -> Result<(), Error> {

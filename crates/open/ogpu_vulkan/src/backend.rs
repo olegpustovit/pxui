@@ -1002,7 +1002,7 @@ fn build_accel(dev:&Rc<Dev>,op:&str,descriptor:&DriverAccelDescriptor,generated:
                 *stored=Some(records);
                 created.map_err(|failure|of_vk(op,failure))
             }
-            BuildLayout::Instances { instances,count,kind,motion_transforms,.. } => {
+            BuildLayout::Instances { instances,count,kind,motion_transforms,refit,.. } => {
                 let count32=accel_u32(*count)?;
                 let instance_source=buffer_entry(op,&*buffers[instances.binding])?;
                 if matches!(kind,InstanceKind::MotionInstances) {
@@ -1015,13 +1015,13 @@ fn build_accel(dev:&Rc<Dev>,op:&str,descriptor:&DriverAccelDescriptor,generated:
                         children.push(device.acceleration_blas(&native_geometries(std::slice::from_ref(proxy)),false).map_err(|failure|of_vk(op,failure))?);
                     }
                     let buffer=instance_buffer.buffer.borrow();
-                    device.acceleration_tlas(&buffer,0,count32,&children,true).map_err(|failure|of_vk(op,failure))
+                    device.acceleration_tlas(&buffer,0,count32,&children,*kind,false).map_err(|failure|of_vk(op,failure))
                 } else {
                     let buffer=instance_source;
                     let handles=structures.iter().map(|a|owned_accel(op,&**a).map(|a|a.native.clone())).collect::<Result<Vec<_>,_>>()?;
                     let refs=handles.iter().map(|h|(**h).clone()).collect::<Vec<_>>();
                     let buffer=buffer.buffer.borrow();
-                    device.acceleration_tlas(&buffer,instances.offset,count32,&refs,false).map_err(|failure|of_vk(op,failure))
+                    device.acceleration_tlas(&buffer,instances.offset,count32,&refs,*kind,*refit).map_err(|failure|of_vk(op,failure))
                 }
             }
         },
@@ -1221,8 +1221,14 @@ impl DriverAccelEncoder for AccelPass {
         let accel = owned_accel(QUEUE_OP, accel)?;
         let scratch = buffer_entry(QUEUE_OP, scratch)?;
         let DriverAccelDescriptor::Build { profile,buffers,.. } = descriptor else {
-            return Err(fail(QUEUE_OP, ErrorKind::InvalidArgument, "Vulkan refit requires a BLAS descriptor"));
+            return Err(fail(QUEUE_OP, ErrorKind::InvalidArgument, "Vulkan refit requires a build descriptor"));
         };
+        if let BuildLayout::Instances { instances,count,kind,.. } = profile.layout() {
+            let source = buffer_entry(QUEUE_OP, &*buffers[instances.binding])?;
+            let count = accel_u32(*count)?;
+            return self.cmds.run(QUEUE_OP, &mut |c| c.refit_tlas(&accel.native, &source.buffer.borrow(),
+                instances.offset, count, *kind, &scratch.buffer.borrow(), scratch_offset as u64));
+        }
         let mut generated = Vec::new();
         let records = match geometry_records(&self.cmds.dev, &mut generated, profile, buffers) {
             Ok(records) => records,
@@ -1879,6 +1885,7 @@ impl DriverDevice for VulkanDevice {
     fn instance_layout(&self, kind: InstanceKind) -> Vec<i64> {
         match kind {
             InstanceKind::UserIdInstances => vec![68, 0, -1, 52, 56, 48, -1, -1, -1, -1, -1, -1],
+            InstanceKind::GpuUserIdInstances => vec![64, 0, 48, 52, 60, 56, -1, -1, -1, -1, -1, -1],
             InstanceKind::MotionInstances => vec![44, -1, -1, 0, 4, 8, 12, 16, 20, 24, 28, 32],
         }
     }

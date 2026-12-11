@@ -710,6 +710,7 @@ impl DriverDevice for MockDevice {
         match kind {
             InstanceKind::UserIdInstances => vec![68, 0, 48, 52, 60, 64, -1, -1, -1, -1, -1, -1],
             InstanceKind::MotionInstances => vec![44, -1, 8, 12, 20, 24, 0, 4, 28, 32, 36, 40],
+            InstanceKind::GpuUserIdInstances => Vec::new(),
         }
     }
     fn create_sampler(&self, _: &ogpu_core::validation::AdmittedSampler) -> Result<Box<dyn DriverSampler>, Error> {

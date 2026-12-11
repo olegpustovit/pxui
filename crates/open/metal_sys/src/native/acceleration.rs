@@ -134,6 +134,10 @@ fn admission_error(error: ogpu_core::error::Error) -> Error {
 }
 impl Descriptor {
     pub fn create(device: &Handle, admission: AdmittedBuild, buffers: Vec<Handle>, structures: Vec<Handle>) -> Result<Self, Error> {
+        if let BuildLayout::Instances { kind, .. } = admission.layout() {
+            let layout = instance_layout(instance_code(*kind)?)?;
+            admission.bind_instance_record_size(layout[0] as u64).map_err(admission_error)?;
+        }
         // Check real OS allocation/device/kind bindings once, at their owning boundary.
         // These pointer arrays are transient ABI arguments, never admission identities.
         admission.bind_structures(structures.len()).map_err(admission_error)?;
@@ -152,10 +156,6 @@ impl Descriptor {
         }
         #[cfg(not(target_vendor = "apple"))]
         { let _ = (&pointers, &structure_pointers); return Err(Error::Unavailable); }
-        if let BuildLayout::Instances { kind, .. } = admission.layout() {
-            let layout = instance_layout(instance_code(*kind))?;
-            admission.bind_instance_record_size(layout[0] as u64).map_err(admission_error)?;
-        }
         let prepared = prepare_admitted(&admission, &buffers, &structures)?;
         Ok(Self { admission, device:device.clone(), _buffers:buffers, _structures:structures, prepared })
     }
@@ -167,7 +167,13 @@ impl Descriptor {
     }
 }
 fn border_code(border: Border) -> i32 { match border { Border::Clamp => 0, Border::Vanish => 1 } }
-fn instance_code(kind: InstanceKind) -> i32 { match kind { InstanceKind::UserIdInstances => 1, InstanceKind::MotionInstances => 2 } }
+fn instance_code(kind: InstanceKind) -> Result<i32, Error> {
+    match kind {
+        InstanceKind::UserIdInstances => Ok(1),
+        InstanceKind::MotionInstances => Ok(2),
+        InstanceKind::GpuUserIdInstances => Err(Error::Unsupported("Metal requires native GPU instance records".into())),
+    }
+}
 fn raw_admitted_frames(ranges: &[BuildRange], buffers: &[Handle]) -> Result<Vec<RawKeyframe>, Error> {
     ranges.iter().map(|range| Ok(RawKeyframe { buffer:buffers[range.binding].as_native_ptr()?, offset:range.offset })).collect()
 }
@@ -236,7 +242,7 @@ fn prepare_admitted(admission: &AdmittedBuild, buffers: &[Handle], structures: &
                 Some((range,count))=>(1,pointer(range)?,range.offset,*count),None=>(0,null_mut(),0,0),
             };
             prepared.instances=Some(RawInstancesDescriptor { buffer:pointer(instances)?,offset:instances.offset,stride:*stride,count:*count,
-                instance_kind:instance_code(*kind),structures:prepared.structure_handles.as_ptr(),structure_count:prepared.structure_handles.len(),
+                instance_kind:instance_code(*kind)?,structures:prepared.structure_handles.as_ptr(),structure_count:prepared.structure_handles.len(),
                 has_motion_transforms,motion_transform_buffer,motion_transform_offset,motion_transform_count,refit:(*refit).into() });
         }
     }

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/vulkan_sys.cpp");
+    println!("cargo:rerun-if-changed=src/tlas_instances_spv.h");
     println!("cargo:rerun-if-changed=vendor/volk.c");
     println!("cargo:rerun-if-changed=vendor/volk.h");
     println!("cargo:rerun-if-changed=vendor/vk_mem_alloc.h");

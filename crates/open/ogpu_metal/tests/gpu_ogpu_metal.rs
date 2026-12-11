@@ -666,7 +666,7 @@ fn ray_tracing(device: &Device) {
     let ray_shader = make_shader(
         "conformance-rays",
         shader_bytes("rays"),
-        &[("trace", Stage::Compute), ("trace_instances", Stage::Compute)],
+        &[("trace", Stage::Compute), ("trace_instances", Stage::Compute), ("write_native_instances", Stage::Compute)],
         vec![],
     );
     // Two triangles in z=0 (primitive 0 around x=0, primitive 1 around x=4).
@@ -749,6 +749,52 @@ fn ray_tracing(device: &Device) {
         &rt.read_hits(),
         &[triangle_hit(0, 0, 2.), triangle_hit(1, 0, 2.), triangle_hit(0, 1, 2.), triangle_hit(1, 1, 2.)],
     );
+
+    let write_instances = be::create_compute_pipeline_from(&ray_library, "write_native_instances", None, &[
+        compute_binding(0, BindingKind::StorageBuffer), compute_binding(1, BindingKind::UniformBuffer),
+    ]).unwrap_or_else(|failure| die(failure));
+    let initial_records = local_buffer(device, "initial-native-instances", 2 * 68, &[BufferUsage::Storage]);
+    let updated_records = local_buffer(device, "updated-native-instances", 2 * 68, &[BufferUsage::Storage]);
+    let native_tlas = |records| tlas_of(records, 2, vec![blas.clone()]);
+    let native = be::create_accel(device, native_tlas(&initial_records), true).unwrap_or_else(|failure| die(failure));
+    let portable = AccelDescriptor::TlasOf {
+        instances: initial_records.clone(), offset: 0, instance_count: 2,
+        kind: InstanceKind::GpuUserIdInstances, structures: vec![blas.clone()], motion_transforms: None,
+    };
+    refused(be::create_accel(device, portable, true).err(), ErrorKind::Unsupported,
+        "Metal accepted portable GPU instance records");
+    let sizes = be::accel_sizes(&native);
+    let native_scratch = local_buffer(device, "native-tlas-scratch", 256.max(sizes.build_scratch_size).max(sizes.refit_scratch_size), &[BufferUsage::Storage]);
+    for (records, shift, refit) in [(&initial_records, 0.0f32, false), (&updated_records, -8.0, true)] {
+        let commands = be::begin_commands(&queue).unwrap_or_else(|failure| die(failure));
+        let compute = be::compute_encoder(&commands).unwrap_or_else(|failure| die(failure));
+        be::set_pipeline(&compute, &write_instances).unwrap_or_else(|failure| die(failure));
+        be::set_buffer(&compute, 0, records).unwrap_or_else(|failure| die(failure));
+        be::set_bytes(&compute, 1, &shift.to_le_bytes()).unwrap_or_else(|failure| die(failure));
+        be::dispatch_threads(&compute, (2, 1, 1), (2, 1, 1)).unwrap_or_else(|failure| die(failure));
+        be::end_compute(&compute).unwrap_or_else(|failure| die(failure));
+        let encoder = be::accel_encoder(&commands).unwrap_or_else(|failure| die(failure));
+        if refit {
+            refused(be::refit_accel(&encoder, &native, tlas_of(records, 1, vec![blas.clone()]), &native_scratch, None).err(),
+                ErrorKind::InvalidArgument, "TLAS refit accepted an instance count change");
+            be::refit_accel(&encoder, &native, native_tlas(records), &native_scratch, None).unwrap_or_else(|failure| die(failure));
+        } else {
+            be::build_accel(&encoder, &native, &native_scratch, None).unwrap_or_else(|failure| die(failure));
+        }
+        be::end_accel(&encoder).unwrap_or_else(|failure| die(failure));
+        query_in(&commands, &trace_instances, &native);
+        poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
+        if refit {
+            check_hits("refit GPU-written TLAS", &rt.read_hits(), &[triangle_hit(0, 1, 2.), triangle_hit(1, 1, 2.), NO_HIT, NO_HIT]);
+        } else {
+            check_hits("build GPU-written TLAS", &rt.read_hits(), &[triangle_hit(0, 0, 2.), triangle_hit(1, 0, 2.), triangle_hit(0, 1, 2.), triangle_hit(1, 1, 2.)]);
+        }
+    }
+    be::destroy_accel(&native).unwrap_or_else(|failure| die(failure));
+    be::destroy_pipeline(&write_instances).unwrap_or_else(|failure| die(failure));
+    for buffer in [&initial_records, &updated_records, &native_scratch] {
+        be::destroy_buffer(buffer).unwrap_or_else(|failure| die(failure));
+    }
 
     // Refit: a refittable structure updated in place from new vertex data of the same shape (the
     // triangles moved to z = 1, so the rays from z = 2 hit at t = 1).

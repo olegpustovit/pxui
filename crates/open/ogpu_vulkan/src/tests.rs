@@ -983,6 +983,59 @@ fn gpu_conformance_ray_tracing() {
     be::destroy_accel(&prototype_blas).unwrap_or_else(|failure| die(failure));
     be::destroy_buffer(&prototype_size).unwrap_or_else(|failure| die(failure));
     let prototype_blas = compacted_prototype;
+
+    // A compute producer, native TLAS BUILD/UPDATE, and traversal are ordered in the same submission.
+    let emit_shader = make_shader("emit-instances", shader_bytes("emit_instances"), &[("emit_instances", Stage::Compute)], vec![]);
+    let emit_library = be::create_library(&device, &emit_shader).unwrap_or_else(|failure| die(failure));
+    let emit = be::create_compute_pipeline_from(&emit_library, "emit_instances", None, &[
+        compute_binding(0, BindingKind::StorageBuffer), compute_binding(1, BindingKind::UniformBuffer),
+    ]).unwrap_or_else(|failure| die(failure));
+    let gpu_instances = |label, offset: i64| local_buffer(&device, label, offset + 3 * 64, &[BufferUsage::Storage]);
+    let original = gpu_instances("gpu-instances", 4);
+    let replacement = gpu_instances("gpu-instances-refit", 68);
+    let gpu_tlas_of = |buffer: &Buffer, offset| AccelDescriptor::TlasOf {
+        instances: buffer.clone(), offset, instance_count: 3, kind: InstanceKind::GpuUserIdInstances,
+        structures: vec![blas.clone(), prototype_blas.clone()], motion_transforms: None,
+    };
+    let gpu_tlas = be::create_accel(&device, gpu_tlas_of(&original, 4), true).unwrap_or_else(|failure| die(failure));
+    let sizes = be::accel_sizes(&gpu_tlas);
+    let gpu_scratch = local_buffer(&device, "gpu-tlas-scratch", sizes.build_scratch_size.max(sizes.refit_scratch_size), &[BufferUsage::Storage]);
+    for (update, offset, source) in [(0i32, 4i32, &original), (1, 68, &replacement)] {
+        let commands = be::begin_commands(&queue).unwrap_or_else(|failure| die(failure));
+        let compute = be::compute_encoder(&commands).unwrap_or_else(|failure| die(failure));
+        let args = [offset / 4, update, 0, 0].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>();
+        be::set_pipeline(&compute, &emit).unwrap_or_else(|failure| die(failure));
+        be::set_buffer(&compute, 0, source).unwrap_or_else(|failure| die(failure));
+        be::set_bytes(&compute, 1, &args).unwrap_or_else(|failure| die(failure));
+        be::dispatch_threads(&compute, (4, 1, 1), (4, 1, 1)).unwrap_or_else(|failure| die(failure));
+        be::end_compute(&compute).unwrap_or_else(|failure| die(failure));
+        let encoder = be::accel_encoder(&commands).unwrap_or_else(|failure| die(failure));
+        if update == 0 {
+            be::build_accel(&encoder, &gpu_tlas, &gpu_scratch, None).unwrap_or_else(|failure| die(failure));
+        } else {
+            be::refit_accel(&encoder, &gpu_tlas, gpu_tlas_of(source, i64::from(offset)), &gpu_scratch, None).unwrap_or_else(|failure| die(failure));
+            be::destroy_buffer(source).unwrap_or_else(|failure| die(failure));
+        }
+        be::end_accel(&encoder).unwrap_or_else(|failure| die(failure));
+        query_in(&commands, &trace_instances, &gpu_tlas);
+        poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
+        let (left, right) = if update == 0 { ((0, 7, 2.), (1, 9, 0.5)) } else { ((1, 19, 0.5), (0, 17, 2.)) };
+        check_hits("GPU TLAS ordered instances", &rt.read_hits(), &[
+            triangle_hit(0, left.0, left.2), triangle_hit(1, left.0, left.2),
+            triangle_hit(0, right.0, right.2), triangle_hit(1, right.0, right.2),
+        ]);
+        for (mask, expected) in [(1, [triangle_hit(0, left.1, left.2), triangle_hit(1, left.1, left.2), NO_HIT, NO_HIT]),
+            (2, [NO_HIT, NO_HIT, triangle_hit(0, right.1, right.2), triangle_hit(1, right.1, right.2)])] {
+            let hits = rt.query(&masked_pipeline, &gpu_tlas, &Extras { bytes: Some(mask_bytes(mask)), ..Extras::default() });
+            check_hits("GPU TLAS mask and custom index", &hits, &expected);
+        }
+    }
+    be::destroy_accel(&gpu_tlas).unwrap_or_else(|failure| die(failure));
+    be::destroy_buffer(&gpu_scratch).unwrap_or_else(|failure| die(failure));
+    be::destroy_buffer(&original).unwrap_or_else(|failure| die(failure));
+    be::destroy_pipeline(&emit).unwrap_or_else(|failure| die(failure));
+    be::destroy_library(&emit_library).unwrap_or_else(|failure| die(failure));
+
     let prototype_records = be::pack_instance_records(&device, &[instance(&IDENTITY, 1, 0, 0), instance(&IDENTITY, 1, 1, 1)]).unwrap_or_else(|failure| die(failure));
     let prototype_record_buffer =
         make_buffer(&device, "motion-prototypes", prototype_records.len() as i64, &[BufferUsage::Storage, BufferUsage::CopyDst]);
