@@ -967,7 +967,7 @@ int32_t rv_render_pipeline_create(void *device, void *vertex, void *fragment, co
     {VK_BLEND_FACTOR_DST_COLOR,VK_BLEND_FACTOR_ZERO,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA},
     {VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA},
     {VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA},
-    {VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA}};
+    {VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA}};
   VkPipelineShaderStageCreateInfo stages[2]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = reinterpret_cast<VkShaderModule>(vertex); stages[0].pName = "main";
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = reinterpret_cast<VkShaderModule>(fragment); stages[1].pName = "main";
@@ -978,7 +978,7 @@ int32_t rv_render_pipeline_create(void *device, void *vertex, void *fragment, co
   VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; raster.polygonMode = VK_POLYGON_MODE_FILL; raster.lineWidth = 1.f;
   VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(options->samples);
   VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; VkPipelineColorBlendAttachmentState att{}; att.colorWriteMask = 0xf;
-  int b = options->blend; if (b > 0 && b < 6) {
+  int b = options->blend; if (b > 0 && b < static_cast<int>(sizeof(blend) / sizeof(blend[0]))) {
     att.blendEnable = VK_TRUE; att.srcColorBlendFactor = blend[b][0]; att.dstColorBlendFactor = blend[b][1];
     att.srcAlphaBlendFactor = blend[b][2]; att.dstAlphaBlendFactor = blend[b][3];
     att.colorBlendOp = b == 5 ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;

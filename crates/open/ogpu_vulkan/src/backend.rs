@@ -174,6 +174,7 @@ fn blend_index(blend: Blend) -> i32 {
         Blend::Multiply => 3,
         Blend::Screen => 4,
         Blend::Subtract => 5,
+        Blend::Premultiplied => 6,
     }
 }
 
