@@ -90,13 +90,12 @@ struct PipelineEntry {
 
 /// designed limit (specification/pxui.md): an indirect command buffer is its recorded calls, replayed into the encoder; secondary
 /// command buffers if replay shows in a frame's CPU time.
-#[derive(Clone)]
 enum IcbDraw {
     Draw { primitive: Primitive, first: i64, count: i64, instances: i64 },
     Indexed { primitive: Primitive, index_type: IndexType, buffer: Rc<BufferEntry>, offset: i64, count: i64, instances: i64 },
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct IcbCommand {
     pipeline: Option<Rc<PipelineEntry>>,
     /// One binding per (stage, slot): re-encoding a retained command replaces it, as Metal's ICB does.
@@ -684,7 +683,7 @@ impl DriverIcb for IndirectCommands {
 
 fn create_icb(profile: &ogpu_core::validation::AdmittedIcb) -> Result<Box<dyn DriverIcb>, Error> {
     live_add(1);
-    let commands = Rc::new(RefCell::new(vec![IcbCommand::default(); profile.capacity()]));
+    let commands = Rc::new(RefCell::new(std::iter::repeat_with(IcbCommand::default).take(profile.capacity()).collect()));
     Ok(Box::new(IndirectCommands { commands }))
 }
 
@@ -1456,8 +1455,11 @@ impl DriverRenderEncoder for Render {
         let Some(IndirectCommands { commands: recorded }) = icb.as_any().downcast_ref::<IndirectCommands>() else {
             return Err(fail(QUEUE_OP, ErrorKind::InvalidArgument, "indirect commands are unknown"));
         };
+        // Replaying a retained command only reads its bindings. Cloning the command
+        // allocated a new binding vector for each draw on every frame.
+        let recorded = recorded.borrow();
         for i in location..location + length {
-            let command = usize::try_from(i).ok().and_then(|i| recorded.borrow().get(i).cloned());
+            let command = usize::try_from(i).ok().and_then(|i| recorded.get(i));
             let Some(command) = command else {
                 return Err(fail(QUEUE_OP, ErrorKind::InvalidArgument, "indirect command index is out of range"));
             };
@@ -1467,10 +1469,10 @@ impl DriverRenderEncoder for Render {
             for (_, slot, offset, buffer) in &command.buffers {
                 self.bind_buffer(*slot, *offset, buffer)?;
             }
-            match command.draw {
-                Some(IcbDraw::Draw { primitive, first, count, instances }) => self.draw(primitive, first, count, instances)?,
+            match &command.draw {
+                Some(IcbDraw::Draw { primitive, first, count, instances }) => self.draw(*primitive, *first, *count, *instances)?,
                 Some(IcbDraw::Indexed { primitive, index_type, buffer, offset, count, instances }) => {
-                    self.draw_indexed_entry(primitive, index_type, &buffer, offset, count, instances)?
+                    self.draw_indexed_entry(*primitive, *index_type, buffer, *offset, *count, *instances)?
                 }
                 None => (),
             }
