@@ -14,6 +14,9 @@ vulkan_sys = { path = "../vulkan_sys" }
 native_layer_token_sys = { path = "../native_layer_token_sys" }
 
 
+[dev-dependencies]
+mem_sys = { path = "../mem_sys", features = ["counting"] }
+
 [build-dependencies]
 cc = "1"
 
