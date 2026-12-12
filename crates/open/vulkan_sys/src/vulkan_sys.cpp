@@ -887,7 +887,7 @@ static VkFormat rv_color_format(int format) {
   switch (format) { case 0: return VK_FORMAT_R8_UNORM; case 1: return VK_FORMAT_R8G8B8A8_UNORM;
     case 2: return VK_FORMAT_B8G8R8A8_UNORM; case 3: return VK_FORMAT_B8G8R8A8_SRGB;
     case 4: return VK_FORMAT_R16G16B16A16_SFLOAT; case 5: return VK_FORMAT_R32G32B32A32_SFLOAT;
-    case 7: return VK_FORMAT_R16_SFLOAT; case 8: return VK_FORMAT_R16G16_SFLOAT;
+    case 7: return VK_FORMAT_R16_SFLOAT; case 8: return VK_FORMAT_R16G16_SFLOAT; case 9: return VK_FORMAT_R32_SFLOAT;
     default: return VK_FORMAT_D32_SFLOAT; }
 }
 static VkResult rv_pipeline_layout(Pipeline *p, const rv_binding *interface, uint32_t count, uint32_t push_bytes = 0) {

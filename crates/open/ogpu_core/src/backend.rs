@@ -235,6 +235,9 @@ pub trait DriverComputeEncoder {
     fn set_buffer(&self, index: i64, offset: i64, buffer: &dyn DriverResource) -> Result<(), Error>;
     fn set_bytes(&self, index: i64, admitted: crate::validation::AdmittedBytes, bytes: &[u8]) -> Result<(), Error>;
     fn set_texture(&self, index: i64, texture: &dyn DriverResource) -> Result<(), Error>;
+    fn set_sampler(&self, _index: i64, _sampler: &dyn DriverSampler) -> Result<(), Error> {
+        Err(make_error("Backend.set_compute_sampler", ErrorKind::Unsupported, "compute sampler binding is unavailable"))
+    }
     fn set_accel(&self, index: i64, accel: &dyn DriverAccel) -> Result<(), Error>;
     fn profile_next_dispatch(&self, _tag: u64) -> bool { false }
     fn dispatch_threads(&self, threads: (i64, i64, i64), threadgroup: (i64, i64, i64)) -> Result<(), Error>;
@@ -252,6 +255,7 @@ pub trait DriverAccelEncoder {
 }
 
 pub trait DriverBlitEncoder {
+    fn supports_tight_texture_rows(&self) -> bool { false }
     fn buffer_to_texture(&self, source: &dyn DriverResource, offset: i64, row: i64, image: i64, destination: &dyn DriverResource, mip: i64, origin: Origin, extent: Extent) -> Result<(), Error>;
     fn end_blit(&self) -> Result<(), Error>;
 }
@@ -973,7 +977,7 @@ pub fn wrap_texture(device: &Device, native: NativeTexture) -> Result<Texture, E
         0 => TextureFormat::R8Unorm, 1 => TextureFormat::Rgba8Unorm, 2 => TextureFormat::Bgra8Unorm,
         3 => TextureFormat::Bgra8UnormSrgb, 4 => TextureFormat::Rgba16Float,
         5 => TextureFormat::Rgba32Float, 6 => TextureFormat::Depth32Float,
-        7 => TextureFormat::R16Float, 8 => TextureFormat::Rg16Float,
+        7 => TextureFormat::R16Float, 8 => TextureFormat::Rg16Float, 9 => TextureFormat::R32Float,
         _ => return Err(make_error(OP, ErrorKind::InvalidArgument, "unknown native texture format")),
     };
     if matches!(format, TextureFormat::Depth32Float) {
@@ -1807,6 +1811,16 @@ pub fn set_texture(encoder: &ComputeEncoder, index: i64, texture: &Texture) -> R
         return Err(make_error(OP, ErrorKind::InvalidArgument, "texture lacks shader binding usage"));
     }
     encoder.0.raw().set_texture(index, &*texture.resource.0.raw())
+}
+pub fn set_compute_sampler(encoder: &ComputeEncoder, index: i64, sampler: &Sampler) -> Result<(), Error> {
+    const OP: &str = "Backend.set_compute_sampler";
+    open_compute(OP, encoder)?;
+    check_slot(OP, index)?;
+    if sampler.0.dead.get() { return Err(make_error(OP, ErrorKind::StaleHandle, "sampler is destroyed")); }
+    if !Rc::ptr_eq(&sampler.0.device.0, &commands_device(&encoder.0.commands).0) {
+        return Err(make_error(OP, ErrorKind::CrossDevice, "sampler belongs to another device"));
+    }
+    encoder.0.raw().set_sampler(index, &*sampler.0.raw())
 }
 pub fn set_accel(encoder: &ComputeEncoder, index: i64, accel: &Accel) -> Result<(), Error> {
     const OP: &str = "Backend.set_accel";
@@ -2779,24 +2793,25 @@ fn texture_range(descriptor: &TextureDescriptor, mip: i64, origin: Origin, exten
         && origin.y <= mip_dimension(descriptor.height, mip) - extent.height
         && origin.z <= mip_dimension(descriptor.depth, mip) - extent.depth
 }
-fn valid_pitches(texel_bytes: i64, extent: Extent, row: i64, image: i64) -> bool {
+fn valid_pitches(texel_bytes: i64, extent: Extent, row: i64, image: i64, tight: bool) -> bool {
     let Some(min_row) = extent.width.checked_mul(texel_bytes) else { return false; };
     let Some(min_image) = row.checked_mul(extent.height) else { return false; };
-    extent.height > 0 && row >= min_row && row % 256 == 0 && image >= min_image
+    extent.height > 0 && row >= min_row && ((row % 256 == 0 && image >= min_image)
+        || (tight && row % texel_bytes == 0 && image == min_image))
 }
 fn image_footprint(image: i64, depth: i64) -> Option<i64> {
     if image <= 0 || depth <= 0 { None } else { image.checked_mul(depth) }
 }
 fn buffer_texture_region(
     operation: &str, buffer_usage: BufferUsage, texture_usage: TextureUsage, buffer: &Buffer,
-    offset: i64, row: i64, image: i64, texture: &Texture, mip: i64, origin: Origin, extent: Extent,
+    offset: i64, row: i64, image: i64, texture: &Texture, mip: i64, origin: Origin, extent: Extent, tight: bool,
 ) -> Result<(), Error> {
     if !buffer.buffer_descriptor.usage.contains(&buffer_usage) || !texture.texture_descriptor.usage.contains(&texture_usage) {
         return Err(make_error(operation, ErrorKind::InvalidArgument, "buffer or texture usage does not permit the copy"));
     }
     if texture.texture_descriptor.sample_count != 1
         || !texture_range(&texture.texture_descriptor, mip, origin, extent)
-        || !valid_pitches(types::texel_bytes(texture.texture_descriptor.format), extent, row, image)
+        || !valid_pitches(types::texel_bytes(texture.texture_descriptor.format), extent, row, image, tight && offset % 4 == 0)
     {
         return Err(make_error(operation, ErrorKind::InvalidArgument, "texture region or row pitch is invalid"));
     }
@@ -2818,7 +2833,8 @@ pub fn buffer_to_texture(
     let offset = offset.unwrap_or(0);
     let mip = mip.unwrap_or(0);
     let origin = origin.unwrap_or(Origin { x: 0, y: 0, z: 0 });
-    buffer_texture_region(OP, BufferUsage::CopySrc, TextureUsage::TextureCopyDst, src, offset, bytes_per_row, bytes_per_image, dst, mip, origin, extent)?;
+    let tight = encoder.0.raw().supports_tight_texture_rows();
+    buffer_texture_region(OP, BufferUsage::CopySrc, TextureUsage::TextureCopyDst, src, offset, bytes_per_row, bytes_per_image, dst, mip, origin, extent, tight)?;
     encoder.0.raw().buffer_to_texture(
         &*src.resource.0.raw(), offset, bytes_per_row, bytes_per_image, &*dst.resource.0.raw(), mip, origin, extent,
     )

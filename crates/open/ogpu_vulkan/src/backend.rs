@@ -360,7 +360,7 @@ impl DriverResource for TextureResource {
             types::TextureFormat::Bgra8Unorm => 2, types::TextureFormat::Bgra8UnormSrgb => 3,
             types::TextureFormat::Rgba16Float => 4, types::TextureFormat::Rgba32Float => 5,
             types::TextureFormat::Depth32Float => 6,
-            types::TextureFormat::R16Float => 7, types::TextureFormat::Rg16Float => 8,
+            types::TextureFormat::R16Float => 7, types::TextureFormat::Rg16Float => 8, types::TextureFormat::R32Float => 9,
         };
         Ok(NativeTexture { size: std::mem::size_of::<NativeTexture>() as u32,
             vk_image_view: self.entry.texture.native_view(), width: self.profile.descriptor.width as u32,
@@ -1150,6 +1150,10 @@ impl DriverComputeEncoder for ComputePass {
         let entry = texture_entry(QUEUE_OP, texture)?;
         self.cmds.run(QUEUE_OP, &mut |c| c.set_texture(index as u32, &entry.texture))
     }
+    fn set_sampler(&self, index: i64, sampler: &dyn DriverSampler) -> Result<(), Error> {
+        let sampler = native_sampler(QUEUE_OP, sampler)?;
+        self.cmds.run(QUEUE_OP, &mut |c| c.set_sampler(index as u32, &sampler))
+    }
     fn set_accel(&self, index: i64, accel: &dyn DriverAccel) -> Result<(), Error> {
         let accel = owned_accel(QUEUE_OP, accel)?;
         self.cmds.run(QUEUE_OP, &mut |c| c.set_acceleration(index as u32, &accel.native))
@@ -1265,6 +1269,7 @@ struct BlitPass {
 }
 
 impl DriverBlitEncoder for BlitPass {
+    fn supports_tight_texture_rows(&self) -> bool { true }
     fn buffer_to_texture(
         &self,
         src: &dyn DriverResource,
@@ -1831,7 +1836,7 @@ impl DriverDevice for VulkanDevice {
         let format = match native.format { 0 => types::TextureFormat::R8Unorm, 1 => types::TextureFormat::Rgba8Unorm,
             2 => types::TextureFormat::Bgra8Unorm, 3 => types::TextureFormat::Bgra8UnormSrgb,
             4 => types::TextureFormat::Rgba16Float, 5 => types::TextureFormat::Rgba32Float,
-            7 => types::TextureFormat::R16Float, 8 => types::TextureFormat::Rg16Float,
+            7 => types::TextureFormat::R16Float, 8 => types::TextureFormat::Rg16Float, 9 => types::TextureFormat::R32Float,
             _ => return Err(fail(OP, ErrorKind::InvalidArgument, "unsupported shared texture format")) };
         if native.vk_image_view.is_null() || native.width == 0 || native.height == 0 {
             return Err(fail(OP, ErrorKind::InvalidArgument, "shared image view or dimensions are invalid"));

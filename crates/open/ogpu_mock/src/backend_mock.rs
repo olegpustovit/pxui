@@ -227,7 +227,7 @@ impl DriverResource for MockResource {
         let format = match storage.descriptor.format {
             TextureFormat::R8Unorm => 0, TextureFormat::Rgba8Unorm => 1, TextureFormat::Bgra8Unorm => 2,
             TextureFormat::Bgra8UnormSrgb => 3, TextureFormat::Rgba16Float => 4, TextureFormat::Rgba32Float => 5,
-            TextureFormat::R16Float => 7, TextureFormat::Rg16Float => 8,
+            TextureFormat::R16Float => 7, TextureFormat::Rg16Float => 8, TextureFormat::R32Float => 9,
             TextureFormat::Depth32Float => return Err(fail("Backend_mock.native_texture", ErrorKind::Unsupported, "depth texture export is unsupported")),
         };
         Ok(NativeTexture { size: std::mem::size_of::<NativeTexture>() as u32, vk_image_view: self.id as usize as *mut std::ffi::c_void,

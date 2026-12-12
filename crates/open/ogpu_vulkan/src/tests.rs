@@ -186,7 +186,7 @@ fn finish(device: &Device) {
 fn encode_rows(format: TextureFormat, width: usize, texel: &dyn Fn(usize, usize, usize) -> f64) -> Vec<u8> {
     let mut rows = vec![0u8; 1024];
     let channels = match format {
-        TextureFormat::R16Float => 1,
+        TextureFormat::R16Float | TextureFormat::R32Float => 1,
         TextureFormat::Rg16Float => 2,
         _ => 4,
     };
@@ -201,7 +201,7 @@ fn encode_rows(format: TextureFormat, width: usize, texel: &dyn Fn(usize, usize,
                     TextureFormat::R16Float | TextureFormat::Rg16Float | TextureFormat::Rgba16Float => {
                         rows[offset..offset + 2].copy_from_slice(&(types::half_of_float(v) as u16).to_le_bytes())
                     }
-                    TextureFormat::Rgba32Float => put_f32(&mut rows, offset, v),
+                    TextureFormat::R32Float | TextureFormat::Rgba32Float => put_f32(&mut rows, offset, v),
                     _ => panic!("conformance image writer requires an RGBA color format"),
                 }
             }
@@ -362,7 +362,7 @@ fn gpu_conformance_transfer_and_compute() {
         )
     };
     let sampled = [TextureUsage::TextureBinding, TextureUsage::TextureCopySrc, TextureUsage::TextureCopyDst];
-    for format in [TextureFormat::Rgba8Unorm, TextureFormat::R16Float, TextureFormat::Rg16Float, TextureFormat::Rgba16Float, TextureFormat::Rgba32Float] {
+    for format in [TextureFormat::Rgba8Unorm, TextureFormat::R16Float, TextureFormat::Rg16Float, TextureFormat::R32Float, TextureFormat::Rgba16Float, TextureFormat::Rgba32Float] {
         let texture = format_texture(4, 3, &sampled, format).unwrap_or_else(|failure| die(failure));
         for mip in 0..3usize {
             let width = 4usize >> mip;
@@ -385,6 +385,15 @@ fn gpu_conformance_transfer_and_compute() {
                     compact[y * row..(y + 1) * row].copy_from_slice(&rows[y * 256..y * 256 + row]);
                 }
                 require(be::read_texture(&texture, row as i64).unwrap_or_else(|failure| die(failure)) == compact, "format host read differs");
+                if format == TextureFormat::R32Float {
+                    compact[..4].copy_from_slice(&123_f32.to_le_bytes());
+                    be::write_buffer(&format_rows, 0, &compact).unwrap_or_else(|failure| die(failure));
+                    blit(&|encoder| {
+                        be::buffer_to_texture(encoder, &format_rows, None, row as i64, compact.len() as i64,
+                            &texture, None, None, extent).unwrap_or_else(|failure| die(failure));
+                    });
+                    require(be::read_texture(&texture, row as i64).unwrap_or_else(|failure| die(failure)) == compact, "tight R32 copy differs");
+                }
             }
         }
         be::destroy_texture(&texture).unwrap_or_else(|failure| die(failure));

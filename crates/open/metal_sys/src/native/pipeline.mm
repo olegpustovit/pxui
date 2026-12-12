@@ -610,6 +610,7 @@ extern "C" int32_t rays_metal_blit_encoder_copy_buffer_to_texture(
       case MTLPixelFormatBGRA8Unorm_sRGB:
       case MTLPixelFormatDepth32Float: bytes_per_block = 4; break;
       case MTLPixelFormatR16Float: bytes_per_block = 2; break;
+      case MTLPixelFormatR32Float:
       case MTLPixelFormatRG16Float: bytes_per_block = 4; break;
       case MTLPixelFormatRGBA16Float: bytes_per_block = 8; break;
       case MTLPixelFormatRGBA32Float: bytes_per_block = 16; break;
