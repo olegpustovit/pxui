@@ -371,6 +371,14 @@ fn gpu_conformance_transfer_and_compute() {
     let bytes: Vec<u8> = (0..16).map(|i| ((i * 13) & 255) as u8).collect();
     be::write_buffer(&source, 0, &bytes).unwrap_or_else(|failure| die(failure));
     require(be::read_buffer(&source, 0, 16).unwrap_or_else(|failure| die(failure)) == bytes, "buffer round trip differs");
+    let mut readback = [0; 8];
+    mem_sys::local_reset();
+    let allocations = mem_sys::local_alloc_count();
+    be::read_buffer_into(&source, 4, &mut readback).unwrap();
+    assert_eq!(mem_sys::local_alloc_count() - allocations, 0);
+    assert_eq!(readback, bytes[4..12]);
+    refused(be::read_buffer_into(&source, 12, &mut readback).err(), ErrorKind::InvalidArgument, "out-of-range read accepted");
+
 
     // a mapped buffer: host view and device copy meet only at flush and invalidate; a view outlives
     // the buffer

@@ -1195,6 +1195,15 @@ pub fn read_buffer(buffer: &Buffer, offset: i64, length: i64) -> Result<Vec<u8>,
     buffer_range(OP, buffer, offset, length)?;
     buffer.resource.0.raw().read(offset, length)
 }
+/// Read into caller-owned storage, with the same admission as read_buffer.
+pub fn read_buffer_into(buffer: &Buffer, offset: i64, bytes: &mut [u8]) -> Result<(), Error> {
+    const OP: &str = "Backend.read_buffer_into";
+    if buffer.resource.0.dead.get() { return Err(make_error(OP, ErrorKind::StaleHandle, "buffer is destroyed")); }
+    if buffer.memory == Memory::DeviceLocal { return Err(make_error(OP, ErrorKind::Unsupported, "device-local buffers are not host readable")); }
+    buffer_range(OP, buffer, offset, bytes.len())?;
+    buffer.resource.0.raw().read_into(offset, bytes, 0, bytes.len())
+}
+
 /// A wrapped app texture is only sampled: its image is the app's to read, write, copy or present.
 fn not_wrapped(operation: &str, texture: &Texture) -> Result<(), Error> {
     if texture.wrapped { Err(make_error(operation, ErrorKind::Unsupported, "a wrapped app texture is only sampled")) } else { Ok(()) }
