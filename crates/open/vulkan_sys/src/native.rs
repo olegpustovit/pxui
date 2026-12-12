@@ -249,6 +249,7 @@ unsafe extern "C" {
     fn rv_render_pipeline_create(device:*mut c_void,vertex:*mut c_void,fragment:*mut c_void,bindings:*const Binding,count:u32,options:*const NativePipelineDescriptor,out:*mut *mut c_void)->i32;
     fn rv_pipeline_destroy(pipeline:*mut c_void);
     fn rv_cmd_set_pipeline(commands:*mut c_void,pipeline:*mut c_void);
+    fn rv_cmd_set_buffer_range(commands: *mut c_void, index: i32, offset: u64, size: u64, buffer: *mut c_void) -> i32;
     fn rv_cmd_set_buffer(commands:*mut c_void,index:i32,offset:u64,buffer:*mut c_void)->i32;
     fn rv_cmd_set_bytes(commands:*mut c_void,index:i32,bytes:*const c_void,length:u64)->i32;
     fn rv_cmd_set_texture(commands:*mut c_void,index:i32,texture:*mut c_void)->i32;
@@ -495,6 +496,12 @@ impl ComputeRecording {
         Ok(())
     }
 
+    pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
+        self.commands.set_buffer_range(index, offset, size, buffer)?;
+        self.retain_buffer(buffer);
+        Ok(())
+    }
+
     pub fn set_bytes(&mut self, index: u32, bytes: &[u8]) -> Result<(), Error> {
         self.commands.set_bytes(index, bytes)
     }
@@ -556,6 +563,10 @@ impl Commands{
         Error::status(unsafe{rv_cmd_write_texture(self.raw.as_ptr(),texture.raw.as_ptr(),bytes.as_ptr().cast(),&n)})
     }
     pub fn set_pipeline(&mut self,pipeline:&Pipeline)->Result<(),Error>{same(&self.queue.device,&pipeline.inner.device)?;unsafe{rv_cmd_set_pipeline(self.raw.as_ptr(),pipeline.inner.raw.as_ptr())};Ok(())}
+    pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
+        same(&self.queue.device, &buffer.device)?;
+        Error::status(unsafe { rv_cmd_set_buffer_range(self.raw.as_ptr(), index as i32, offset, size, buffer.raw.as_ptr()) })
+    }
     pub fn set_buffer(&mut self,index:u32,offset:u64,buffer:&Buffer)->Result<(),Error>{same(&self.queue.device,&buffer.device)?;if offset>buffer.size{return Err(Error::InvalidInput("buffer offset exceeds size"));}Error::status(unsafe{rv_cmd_set_buffer(self.raw.as_ptr(),index as i32,offset,buffer.raw.as_ptr())})}
     pub fn set_bytes(&mut self,index:u32,bytes:&[u8])->Result<(),Error>{Error::status(unsafe{rv_cmd_set_bytes(self.raw.as_ptr(),index as i32,bytes.as_ptr().cast(),bytes.len() as u64)})}
     pub fn set_texture(&mut self,index:u32,texture:&Texture)->Result<(),Error>{same(&self.queue.device,&texture.device)?;Error::status(unsafe{rv_cmd_set_texture(self.raw.as_ptr(),index as i32,texture.raw.as_ptr())})}

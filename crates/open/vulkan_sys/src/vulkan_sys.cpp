@@ -1061,6 +1061,18 @@ int32_t rv_cmd_set_buffer(void *commands, int32_t index, uint64_t offset, void *
   auto *c = static_cast<Command *>(commands); auto *b = static_cast<Buffer *>(buffer); if (index < 0 || index >= static_cast<int>(MAX_SLOTS) || offset > b->size) return VK_ERROR_TOO_MANY_OBJECTS;
   c->slots[index] = {1, b->buffer, offset, b->size - offset}; c->dirty = true; return VK_SUCCESS;
 }
+int32_t rv_cmd_set_buffer_range(void *commands, int32_t index, uint64_t offset, uint64_t size, void *buffer) {
+  auto *c = static_cast<Command *>(commands);
+  auto *b = static_cast<Buffer *>(buffer);
+  const auto &limits = c->queue->device->properties.limits;
+  if (index < 0 || index >= static_cast<int>(MAX_SLOTS) || !size || offset > b->size ||
+      size > b->size - offset || offset % limits.minStorageBufferOffsetAlignment ||
+      offset % limits.minUniformBufferOffsetAlignment)
+    return VK_ERROR_VALIDATION_FAILED_EXT;
+  c->slots[index] = {1, b->buffer, offset, size};
+  c->dirty = true;
+  return VK_SUCCESS;
+}
 int32_t rv_cmd_set_bytes(void *commands, int32_t index, const void *bytes, uint64_t length) {
   auto *c = static_cast<Command *>(commands); if (index < 0 || index >= static_cast<int>(MAX_SLOTS)) return VK_ERROR_TOO_MANY_OBJECTS;
   VkBuffer chunk{}; VkDeviceSize at{}; VkDeviceSize align = c->queue->device->properties.limits.minUniformBufferOffsetAlignment;

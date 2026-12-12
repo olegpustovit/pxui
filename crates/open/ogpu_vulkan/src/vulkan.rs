@@ -142,6 +142,9 @@ impl ComputeRecording {
     pub fn set_buffer(&mut self, index: u32, offset: u64, buffer: &Buffer) -> Result<(), Error> {
         self.0.set_buffer(index, offset, &buffer.0).map_err(|failure| error("set_buffer", failure))
     }
+    pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
+        self.0.set_buffer_range(index, offset, size, &buffer.0).map_err(|failure| error("set_buffer_range", failure))
+    }
     pub fn set_bytes(&mut self, index: u32, bytes: &[u8]) -> Result<(), Error> {
         self.0.set_bytes(index, bytes).map_err(|failure| error("set_bytes", failure))
     }
@@ -171,6 +174,9 @@ impl Commands {
     pub fn invalidate(&mut self) { self.0.invalidate() }
     pub fn write_texture(&mut self, texture: &Texture, bytes: &[u8], args: BlitDescriptor) -> Result<(), Error> { self.0.write_texture(&texture.0, bytes, args).map_err(|failure| error("texture_write", failure)) }
     pub fn set_pipeline(&mut self, pipeline: &Pipeline) -> Result<(), Error> { self.0.set_pipeline(&pipeline.0).map_err(|failure| error("set_pipeline", failure)) }
+    pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
+        self.0.set_buffer_range(index, offset, size, &buffer.0).map_err(|failure| error("set_buffer_range", failure))
+    }
     pub fn set_buffer(&mut self, index: u32, offset: u64, buffer: &Buffer) -> Result<(), Error> { self.0.set_buffer(index, offset, &buffer.0).map_err(|failure| error("set_buffer", failure)) }
     pub fn set_bytes(&mut self, index: u32, bytes: &[u8]) -> Result<(), Error> { self.0.set_bytes(index, bytes).map_err(|failure| error("set_bytes", failure)) }
     pub fn set_texture(&mut self, index: u32, texture: &Texture) -> Result<(), Error> { self.0.set_texture(index, &texture.0).map_err(|failure| error("set_texture", failure)) }

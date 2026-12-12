@@ -1142,6 +1142,10 @@ impl DriverComputeEncoder for ComputePass {
         let entry = buffer_entry(QUEUE_OP, buffer)?;
         self.cmds.run(QUEUE_OP, &mut |c| c.set_buffer(index as u32, offset as u64, &entry.buffer.borrow()))
     }
+    fn set_buffer_range(&self, index: i64, offset: i64, size: i64, buffer: &dyn DriverResource) -> Result<(), Error> {
+        let entry = buffer_entry(QUEUE_OP, buffer)?;
+        self.cmds.run(QUEUE_OP, &mut |c| c.set_buffer_range(index as u32, offset as u64, size as u64, &entry.buffer.borrow()))
+    }
     fn set_bytes(&self, index: i64, admitted: ogpu_core::validation::AdmittedBytes, bytes: &[u8]) -> Result<(), Error> {
         admitted.bind(bytes.len())?;
         self.cmds.run(QUEUE_OP, &mut |c| c.set_bytes(index as u32, bytes))

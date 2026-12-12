@@ -233,6 +233,9 @@ pub struct Instance {
 pub trait DriverComputeEncoder {
     fn set_pipeline(&self, pipeline: &dyn DriverPipeline) -> Result<(), Error>;
     fn set_buffer(&self, index: i64, offset: i64, buffer: &dyn DriverResource) -> Result<(), Error>;
+    fn set_buffer_range(&self, index: i64, offset: i64, _size: i64, buffer: &dyn DriverResource) -> Result<(), Error> {
+        self.set_buffer(index, offset, buffer)
+    }
     fn set_bytes(&self, index: i64, admitted: crate::validation::AdmittedBytes, bytes: &[u8]) -> Result<(), Error>;
     fn set_texture(&self, index: i64, texture: &dyn DriverResource) -> Result<(), Error>;
     fn set_accel(&self, index: i64, accel: &dyn DriverAccel) -> Result<(), Error>;
@@ -1790,6 +1793,20 @@ pub fn set_buffer(encoder: &ComputeEncoder, index: i64, buffer: &Buffer) -> Resu
     resource_check(OP, &device, &buffer.resource)?;
     if buffer.buffer_descriptor.size <= 0 { return Err(make_error(OP, ErrorKind::InvalidArgument, "buffer is empty")); }
     encoder.0.raw().set_buffer(index, 0, &*buffer.resource.0.raw())
+}
+/// Bind an aligned subrange of a scratch allocation. Kernels must bound their
+/// accesses to the slice on backends whose buffer bindings carry only an offset.
+pub fn set_buffer_range(encoder: &ComputeEncoder, index: i64, buffer: &Buffer, offset: i64, size: i64) -> Result<(), Error> {
+    const OP: &str = "Backend.set_buffer_range";
+    open_compute(OP, encoder)?;
+    check_slot(OP, index)?;
+    resource_check(OP, &commands_device(&encoder.0.commands), &buffer.resource)?;
+    if offset < 0 || offset % 256 != 0 || size <= 0 ||
+        offset.checked_add(size).is_none_or(|end| end > buffer.buffer_descriptor.size)
+    {
+        return Err(make_error(OP, ErrorKind::InvalidArgument, "buffer range is empty, misaligned or out of bounds"));
+    }
+    encoder.0.raw().set_buffer_range(index, offset, size, &*buffer.resource.0.raw())
 }
 pub fn set_bytes(encoder: &ComputeEncoder, index: i64, bytes: &[u8]) -> Result<(), Error> {
     const OP: &str = "Backend.set_bytes";

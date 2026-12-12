@@ -89,12 +89,12 @@ fn gpu_compute_recording_replays_with_updated_uniforms() {
         vk::Binding { binding: 0, kind: 1 },
         vk::Binding { binding: 1, kind: 0 },
     ]).unwrap();
-    let values = device.buffer(8, vk::BufferKind::Shared).unwrap();
+    let values = device.buffer(512, vk::BufferKind::Shared).unwrap();
     let mut bias = device.buffer(4, vk::BufferKind::Shared).unwrap();
     values.zero().unwrap();
     let mut commands = queue.begin_compute_recording().unwrap();
     commands.set_pipeline(&pipeline).unwrap();
-    commands.set_buffer(0, 0, &values).unwrap();
+    commands.set_buffer_range(0, 256, 8, &values).unwrap();
     commands.set_buffer(1, 0, &bias).unwrap();
     commands.dispatch(1, 1, 1);
     let recording = commands.finish();
@@ -108,7 +108,7 @@ fn gpu_compute_recording_replays_with_updated_uniforms() {
         assert_eq!(epoch, index as u64 + 1);
         queue.wait(epoch).unwrap();
         let mut bytes = [0; 8];
-        values.read(0, &mut bytes).unwrap();
+        values.read(256, &mut bytes).unwrap();
         expected = 2 * expected + update;
         assert_eq!(bytes[..4], expected.to_le_bytes());
         assert_eq!(bytes[4..], expected.to_le_bytes());
