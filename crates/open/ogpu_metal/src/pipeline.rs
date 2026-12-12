@@ -140,8 +140,12 @@ pub fn create_compute_from_library(device: &Device, library_value: &Library, adm
     let op = "Ogpu_metal.Pipeline.create_compute_from_library";
     let native = library_value.metal();
     let function = native::Function::create(native, admitted)?;
-    // Recordable: `record_compute` puts these in indirect command buffers.
-    let pipeline_value = match native::ComputePipeline::create_for_recording(&function, &admitted.pipeline_options(true)) {
+    // Recordable where Metal allows it (`record_compute` puts these in indirect command buffers); a kernel it refuses
+    // there is made plain, and recording one refuses so its caller encodes directly.
+    let options = admitted.pipeline_options(true);
+    let pipeline_value = match native::ComputePipeline::create_for_recording(&function, &options)
+        .or_else(|_| native::ComputePipeline::create(&function, &options))
+    {
         Ok(p) => p,
         Err(e) => {
             let _ = function.destroy();
