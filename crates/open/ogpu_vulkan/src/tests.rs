@@ -118,6 +118,45 @@ fn gpu_compute_recording_replays_with_updated_uniforms() {
     device.release_check().unwrap();
 }
 
+#[test]
+fn gpu_compute_storage_range_keeps_neighbouring_storage() {
+    let Some(device) = open() else { return };
+    let queue = be::create_queue(&device).unwrap();
+    let shader = make_shader("storage-range", shader_bytes("scale2"), &[("scale2", Stage::Compute)], vec![]);
+    let library = be::create_library(&device, &shader).unwrap();
+    let pipeline = be::create_compute_pipeline_from(&library, "scale2", None, &[
+        compute_binding(0, BindingKind::StorageBuffer), compute_binding(1, BindingKind::UniformBuffer),
+    ]).unwrap();
+    let arena = make_buffer(&device, "compute arena", 512, &[BufferUsage::Storage, BufferUsage::CopyDst]);
+    let first = be::storage_range(&arena, 0, 8).unwrap();
+    let second = be::storage_range(&arena, 256, 8).unwrap();
+    assert_ne!(be::buffer_id(&first), be::buffer_id(&second));
+    assert_ne!(be::buffer_id(&arena), be::buffer_id(&second));
+    assert!(be::storage_range(&arena, 1, 8).is_err());
+    be::write_buffer(&first, 0, &[9; 8]).unwrap();
+    be::write_buffer(&second, 0, &[0; 8]).unwrap();
+    let commands = be::begin_commands(&queue).unwrap();
+    let encoder = be::compute_encoder(&commands).unwrap();
+    be::set_pipeline(&encoder, &pipeline).unwrap();
+    be::set_buffer(&encoder, 0, &second).unwrap();
+    be::set_bytes(&encoder, 1, &7u32.to_le_bytes()).unwrap();
+    be::dispatch_threads(&encoder, (2, 1, 1), (2, 1, 1)).unwrap();
+    be::end_compute(&encoder).unwrap();
+    let receipt = be::commit(&commands).unwrap();
+    be::complete_through(&queue, receipt.epoch).unwrap();
+    assert_eq!(be::read_buffer(&first, 0, 8).unwrap(), [9; 8]);
+    assert_eq!(be::read_buffer(&arena, 256, 8).unwrap(), [7, 0, 0, 0, 7, 0, 0, 0]);
+    be::destroy_buffer(&second).unwrap();
+    assert_eq!(be::read_buffer(&first, 0, 8).unwrap(), [9; 8]);
+    be::destroy_buffer(&arena).unwrap();
+    refused(be::read_buffer(&first, 0, 8).err(), ErrorKind::StaleHandle, "view could read a destroyed arena");
+    be::destroy_buffer(&first).unwrap();
+    be::destroy_pipeline(&pipeline).unwrap();
+    be::destroy_library(&library).unwrap();
+    be::destroy_queue(&queue).unwrap();
+    be::destroy_device(&device).unwrap();
+}
+
 fn put_f32(bytes: &mut [u8], offset: usize, value: f64) {
     bytes[offset..offset + 4].copy_from_slice(&(value as f32).to_le_bytes());
 }

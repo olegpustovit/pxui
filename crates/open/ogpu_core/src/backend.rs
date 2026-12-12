@@ -541,6 +541,37 @@ struct ResourceInner {
 }
 #[derive(Clone)]
 pub struct Buffer { resource: Resource, buffer_descriptor: AdmittedBuffer, memory: Memory }
+/// Driver payload for a compute-only view into a storage allocation.
+struct StorageRange {
+    owner: Buffer,
+    offset: i64,
+    size: i64,
+}
+
+impl StorageRange {
+    fn backing(&self, operation: &str) -> Result<std::cell::Ref<'_, dyn DriverResource>, Error> {
+        if self.owner.resource.0.dead.get() {
+            return Err(make_error(operation, ErrorKind::StaleHandle, "storage arena is destroyed"));
+        }
+        Ok(self.owner.resource.0.raw())
+    }
+}
+
+impl DriverResource for StorageRange {
+    fn token(&self) -> Token { self.owner.resource.0.token.clone() }
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn write(&self, offset: i64, bytes: &[u8]) -> Result<(), Error> {
+        self.backing("Backend.write_buffer")?.write(self.offset + offset, bytes)
+    }
+    fn read(&self, offset: i64, length: usize) -> Result<Vec<u8>, Error> {
+        self.backing("Backend.read_buffer")?.read(self.offset + offset, length)
+    }
+    fn read_into(&self, offset: i64, destination: &mut [u8], destination_offset: usize, length: usize) -> Result<(), Error> {
+        self.backing("Backend.read_buffer")?.read_into(self.offset + offset, destination, destination_offset, length)
+    }
+    fn destroy(&self) -> Result<(), Error> { Ok(()) }
+}
+
 #[derive(Clone)]
 pub struct Texture { resource: Resource, texture_descriptor: AdmittedTexture, wrapped: bool }
 #[derive(Clone)]
@@ -787,6 +818,52 @@ pub fn create_buffer(device: &Device, descriptor: BufferDescriptor, memory: Opti
     let raw = device.0.raw().create_buffer(&descriptor)?;
     device.0.children.set(device.0.children.get() + 1);
     Ok(Buffer { resource: make_resource(device, raw), buffer_descriptor: descriptor, memory })
+}
+
+pub fn is_storage_range(buffer: &Buffer) -> bool {
+    !buffer.resource.0.dead.get() && buffer.resource.0.raw().as_any().is::<StorageRange>()
+}
+
+/// Physical overlap between two compute views. Logical buffer IDs are distinct
+/// even for views that reuse the same bytes at disjoint points in a plan.
+pub fn storage_ranges_overlap(first: &Buffer, second: &Buffer) -> bool {
+    if first.resource.0.dead.get() || second.resource.0.dead.get() { return false; }
+    let raw_first = first.resource.0.raw();
+    let raw_second = second.resource.0.raw();
+    let (Some(a), Some(b)) = (
+        raw_first.as_any().downcast_ref::<StorageRange>(),
+        raw_second.as_any().downcast_ref::<StorageRange>(),
+    ) else { return false; };
+    Rc::ptr_eq(&a.owner.resource.0, &b.owner.resource.0)
+        && a.offset < b.offset + b.size && b.offset < a.offset + a.size
+}
+
+/// Make an independently identified compute binding for a region of a storage
+/// buffer. This creates a logical handle and keeps the original allocation as
+/// the backing store. It cannot be used as a render attachment or mapped view.
+pub fn storage_range(buffer: &Buffer, offset: i64, size: i64) -> Result<Buffer, Error> {
+    const OP: &str = "Backend.storage_range";
+    let device = &buffer.resource.0.device;
+    resource_check(OP, device, &buffer.resource)?;
+    if !buffer.buffer_descriptor.usage.contains(&BufferUsage::Storage)
+        || offset < 0 || offset % 256 != 0 || size <= 0 ||
+        offset.checked_add(size).is_none_or(|end| end > buffer.buffer_descriptor.size)
+        || buffer.resource.0.raw().as_any().is::<StorageRange>()
+    {
+        return Err(make_error(OP, ErrorKind::InvalidArgument, "invalid compute storage subrange"));
+    }
+    let storage = match buffer.memory {
+        Memory::Shared => StorageMode::Shared,
+        Memory::DeviceLocal => StorageMode::Private,
+        Memory::Memoryless => StorageMode::Memoryless,
+    };
+    let descriptor = crate::validation::admit_buffer(&device.0.capabilities, BufferProfile {
+        descriptor: BufferDescriptor { label: None, size, usage: vec![BufferUsage::Storage] },
+        storage, cpu_cache: CpuCacheMode::DefaultCache, kind: BufferKind::Ordinary,
+    })?;
+    let resource = make_resource(device, Box::new(StorageRange { owner: buffer.clone(), offset, size }));
+    device.0.children.set(device.0.children.get() + 1);
+    Ok(Buffer { resource, buffer_descriptor: descriptor, memory: buffer.memory })
 }
 
 /// A host-visible buffer for `host_ptr`: allocate once, write a range each frame, no staging copy. Never assumes
@@ -1792,7 +1869,11 @@ pub fn set_buffer(encoder: &ComputeEncoder, index: i64, buffer: &Buffer) -> Resu
     let device = commands_device(&encoder.0.commands);
     resource_check(OP, &device, &buffer.resource)?;
     if buffer.buffer_descriptor.size <= 0 { return Err(make_error(OP, ErrorKind::InvalidArgument, "buffer is empty")); }
-    encoder.0.raw().set_buffer(index, 0, &*buffer.resource.0.raw())
+    let raw = buffer.resource.0.raw();
+    if let Some(range) = raw.as_any().downcast_ref::<StorageRange>() {
+        return encoder.0.raw().set_buffer_range(index, range.offset, range.size, &*range.backing(OP)?);
+    }
+    encoder.0.raw().set_buffer(index, 0, &*raw)
 }
 /// Bind an aligned subrange of a scratch allocation. Kernels must bound their
 /// accesses to the slice on backends whose buffer bindings carry only an offset.
@@ -1806,7 +1887,11 @@ pub fn set_buffer_range(encoder: &ComputeEncoder, index: i64, buffer: &Buffer, o
     {
         return Err(make_error(OP, ErrorKind::InvalidArgument, "buffer range is empty, misaligned or out of bounds"));
     }
-    encoder.0.raw().set_buffer_range(index, offset, size, &*buffer.resource.0.raw())
+    let raw = buffer.resource.0.raw();
+    if let Some(range) = raw.as_any().downcast_ref::<StorageRange>() {
+        return encoder.0.raw().set_buffer_range(index, range.offset + offset, size, &*range.backing(OP)?);
+    }
+    encoder.0.raw().set_buffer_range(index, offset, size, &*raw)
 }
 pub fn set_bytes(encoder: &ComputeEncoder, index: i64, bytes: &[u8]) -> Result<(), Error> {
     const OP: &str = "Backend.set_bytes";
