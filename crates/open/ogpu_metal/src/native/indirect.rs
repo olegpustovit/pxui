@@ -200,12 +200,12 @@ impl ComputeRecordingBuilder {
         Ok(encoded)
     }
 
-    fn keep(&mut self, pipeline: &ComputePipeline, buffers: impl IntoIterator<Item = Buffer>) {
+    fn keep(&mut self, pipeline: &ComputePipeline, bindings: &[ComputeBinding], arguments: Option<&Buffer>) {
         self.icb.retain(RetainedResource::ComputePipeline(pipeline.clone()));
-        for buffer in buffers {
+        for buffer in bindings.iter().map(|binding| &binding.buffer).chain(arguments) {
             if !self.resources.iter().any(|kept| std::ptr::eq(kept.raw(), buffer.raw())) {
-                self.icb.retain_buffer(&buffer);
-                self.resources.push(buffer);
+                self.icb.retain_buffer(buffer);
+                self.resources.push(buffer.clone());
             }
         }
     }
@@ -233,7 +233,7 @@ impl ComputeRecordingBuilder {
         let encoded = self.encoded(OP, bindings)?;
         metal_sys::native::indirect::record_compute(self.icb.raw(), self.count as u64, pipeline.raw(), &encoded, threads, group)
             .map_err(|failure| sys_error(OP, failure))?;
-        self.keep(pipeline, bindings.iter().map(|binding| binding.buffer.clone()));
+        self.keep(pipeline, bindings, None);
         self.count += 1;
         Ok(())
     }
@@ -257,7 +257,7 @@ impl ComputeRecordingBuilder {
         self.steps.push(metal_sys::native::indirect::ReplayStep::Indirect {
             pipeline: pipeline.raw().clone(), bindings: encoded, arguments: arguments.raw().clone(), offset, group,
         });
-        self.keep(pipeline, bindings.iter().map(|binding| binding.buffer.clone()).chain([arguments.clone()]));
+        self.keep(pipeline, bindings, Some(arguments));
         Ok(())
     }
 
