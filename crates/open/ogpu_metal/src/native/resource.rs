@@ -792,6 +792,14 @@ impl Drop for ComputePipelineInner {
 pub struct ComputePipeline(Arc<ComputePipelineInner>);
 impl ComputePipeline {
     pub fn create(function: &crate::native::library::Function, options: &ogpu_core::shader::AdmittedComputeOptions) -> Result<Self, Error> {
+        Self::create_with_indirect(function, options, false)
+    }
+
+    pub fn create_for_recording(function: &crate::native::library::Function, options: &ogpu_core::shader::AdmittedComputeOptions) -> Result<Self, Error> {
+        Self::create_with_indirect(function, options, true)
+    }
+
+    fn create_with_indirect(function: &crate::native::library::Function, options: &ogpu_core::shader::AdmittedComputeOptions, indirect: bool) -> Result<Self, Error> {
         let operation = "Metal.Compute_pipeline.create";
         enter_main(operation)?;
         function.lifetime().ensure_live(operation)?;
@@ -799,7 +807,12 @@ impl ComputePipeline {
         let reflection = options.reflection();
         let device = function.device();
         device.ensure_live(operation)?;
-        let (raw, reflected) = metal_sys::native::pipeline::create_compute_pipeline(device.raw(), function.raw(), label, reflection).map_err(|failure| sys_error(operation, failure))?;
+        let create = if indirect {
+            metal_sys::native::pipeline::create_indirect_compute_pipeline
+        } else {
+            metal_sys::native::pipeline::create_compute_pipeline
+        };
+        let (raw, reflected) = create(device.raw(), function.raw(), label, reflection).map_err(|failure| sys_error(operation, failure))?;
         let max_total_threads = usize::try_from(metal_sys::registry::compute_pipeline_max_total_threads(&raw).map_err(|failure| sys_error(operation, failure))?).map_err(|_| error(operation, ErrorKind::InvalidState, "Metal returned an out-of-range thread limit"))?;
         let bindings = reflection.then(|| reflected.into_iter().map(crate::native::pipeline::map_binding).collect());
         device.attach_child(operation)?;
@@ -868,6 +881,14 @@ impl ComputeEncoder {
         self.0.command_buffer.retain_buffer(arguments);
         Ok(())
     }
+    pub fn execute_recording(&self, recording: &crate::native::indirect::ComputeRecording) -> Result<(), Error> {
+        let operation = "Metal.Compute_encoder.execute_recording";
+        self.0.lifetime.ensure_live(operation)?;
+        recording.execute(&self.0.raw)?;
+        self.0.command_buffer.retain_indirect(recording.icb());
+        Ok(())
+    }
+
     pub fn end_encoding(&self) -> Result<(), Error> {
         metal_sys::registry::compute_encoder_end(&self.0.raw).map_err(|failure| sys_error("Metal.Compute_encoder.end_encoding", failure))?;
         if !self.0.ended.swap(true, Ordering::AcqRel) {

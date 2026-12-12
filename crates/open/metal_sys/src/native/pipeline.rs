@@ -153,6 +153,18 @@ pub fn create_compute_pipeline(
     label: Option<&str>,
     reflection: bool,
 ) -> Result<(Handle, Vec<Binding>), Error> {
+    compute_pipeline(device, function, label, reflection, false)
+}
+
+pub fn create_indirect_compute_pipeline(
+    device: &Handle, function: &Handle, label: Option<&str>, reflection: bool,
+) -> Result<(Handle, Vec<Binding>), Error> {
+    compute_pipeline(device, function, label, reflection, true)
+}
+
+fn compute_pipeline(
+    device: &Handle, function: &Handle, label: Option<&str>, reflection: bool, indirect: bool,
+) -> Result<(Handle, Vec<Binding>), Error> {
     #[cfg(target_vendor = "apple")]
     {
         let label = label.map(CString::new).transpose().map_err(|_| Error::InvalidArgument("Metal labels must not contain NUL".into()))?;
@@ -164,7 +176,7 @@ pub fn create_compute_pipeline(
             rays_metal_compute_pipeline_create_descriptor(
                 device.as_native_ptr()?, function.as_native_ptr()?,
                 label.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
-                u8::from(reflection), &mut output, &mut bindings, &mut count, &mut message,
+                u8::from(reflection), u8::from(indirect), &mut output, &mut bindings, &mut count, &mut message,
             )
         };
         if status != 0 {
@@ -176,7 +188,7 @@ pub fn create_compute_pipeline(
         Ok((result.0?, result.1?))
     }
     #[cfg(not(target_vendor = "apple"))]
-    { let _ = (device, function, label, reflection); Err(Error::Unavailable) }
+    { let _ = (device, function, label, reflection, indirect); Err(Error::Unavailable) }
 }
 
 pub fn create_render_pipeline(compiler: &Handle, library: &Handle, profile: &ogpu_core::pipeline::AdmittedRenderPipeline) -> Result<(Handle, (Vec<Binding>, Vec<Binding>)), Error> {
@@ -339,7 +351,7 @@ pub fn copy_buffer_to_texture(
 unsafe extern "C" {
     fn rays_metal_compute_pipeline_create_descriptor(
         device: *mut NativeHandle, function: *mut NativeHandle, label: *const c_char,
-        reflection: u8, output: *mut *mut NativeHandle, bindings: *mut *mut RawBinding,
+        reflection: u8, indirect: u8, output: *mut *mut NativeHandle, bindings: *mut *mut RawBinding,
         binding_count: *mut usize, message: *mut *const c_char,
     ) -> i32;
     fn rays_metal_compiler_create(device: *mut NativeHandle, output: *mut *mut NativeHandle, message: *mut *const c_char) -> i32;

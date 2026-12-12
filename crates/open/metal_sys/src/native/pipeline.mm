@@ -201,7 +201,7 @@ static bool copy_bindings(NSArray<id<MTLBinding>> *source,
 
 extern "C" int32_t rays_metal_compute_pipeline_create_descriptor(
     MetalHandle *device_handle, MetalHandle *function_handle, const char *raw_label,
-    uint8_t wants_reflection, MetalHandle **output, RaysMetalPipelineBinding **bindings,
+    uint8_t wants_reflection, uint8_t indirect, MetalHandle **output, RaysMetalPipelineBinding **bindings,
     size_t *binding_count, const char **message) {
   if (message) *message = nullptr;
   if (output) *output = nullptr;
@@ -225,6 +225,10 @@ extern "C" int32_t rays_metal_compute_pipeline_create_descriptor(
         return rays_metal_set_error(message, "compute-pipeline label is not valid UTF-8");
       MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
       descriptor.computeFunction = function;
+      if (indirect) {
+        if (@available(macOS 11.0, *)) descriptor.supportIndirectCommandBuffers = YES;
+        else return rays_metal_set_unavailable(message, "indirect compute commands require macOS 11 or newer");
+      }
       if (label != nil) descriptor.label = label;
       MTLAutoreleasedComputePipelineReflection reflection = nil;
       NSError *error = nil;

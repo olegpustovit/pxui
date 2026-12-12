@@ -203,6 +203,57 @@ fn gpu_compute_pipeline() {
     device.destroy().unwrap_or_else(|failure| die(failure));
 }
 
+fn gpu_compute_recording_replays_with_updated_uniforms() {
+    use ogpu_metal::native::indirect::{ComputeBinding, ComputeRecordingBuilder};
+
+    let device = Device::system_default().unwrap();
+    let queue = CommandQueue::create(&device).unwrap();
+    let library = compile_library(&device, r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void scale(device uint *output [[buffer(0)]], constant uint &bias [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) { output[i] = output[i] * 2 + bias; }
+    "#, None).unwrap();
+    let function = find_function(&library, "scale").unwrap();
+    let options = ogpu_core::shader::admit_compute_options(None, false).unwrap();
+    let pipeline = ComputePipeline::create_for_recording(&function, &options).unwrap();
+    let values = shared(&device, 16);
+    values.write_bytes(0, &i32_bytes(&[0; 4])).unwrap();
+    let bias = shared(&device, 4);
+    let mut builder = ComputeRecordingBuilder::new(&device, 2, 2).unwrap();
+    let bindings = [
+        ComputeBinding { slot: 0, offset: 0, buffer: values.clone() },
+        ComputeBinding { slot: 1, offset: 0, buffer: bias.clone() },
+    ];
+    for _ in 0..2 {
+        builder.dispatch(&pipeline, &bindings, [4, 1, 1], [1, 1, 1]).unwrap();
+    }
+    let recording = builder.finish();
+    reject(ErrorKind::InvalidState, pipeline.destroy().err());
+
+    let mut expected = 0;
+    for value in [7, 11, 3] {
+        bias.write_bytes(0, &i32_bytes(&[value])).unwrap();
+        let command = CommandBuffer::create(&queue).unwrap();
+        let encoder = ComputeEncoder::create(&command).unwrap();
+        encoder.execute_recording(&recording).unwrap();
+        encoder.end_encoding().unwrap();
+        command.commit().unwrap();
+        command.wait_until_completed().unwrap();
+        command.destroy().unwrap();
+        expected = 4 * expected + 3 * value;
+        assert_eq!(values.read_bytes(0, 16).unwrap(), i32_bytes(&[expected; 4]));
+    }
+    drop(recording);
+    pipeline.destroy().unwrap();
+    values.destroy().unwrap();
+    bias.destroy().unwrap();
+    function.destroy().unwrap();
+    library.destroy().unwrap();
+    queue.destroy().unwrap();
+    device.destroy().unwrap();
+}
+
 fn gpu_compute_encoder() {
     let device = Device::system_default().unwrap_or_else(|failure| die(failure));
     let queue = CommandQueue::create(&device).unwrap_or_else(|failure| die(failure));
@@ -1425,6 +1476,7 @@ pub const CASES: &[(&str, fn())] = &[
         ("gpu_blit", gpu_blit),
         ("gpu_compute_pipeline", gpu_compute_pipeline),
         ("gpu_compute_encoder", gpu_compute_encoder),
+        ("gpu_compute_recording_replays_with_updated_uniforms", gpu_compute_recording_replays_with_updated_uniforms),
         ("gpu_render_encoder", gpu_render_encoder),
         ("gpu_resource_bounds", gpu_resource_bounds),
         ("gpu_sampler", gpu_sampler),

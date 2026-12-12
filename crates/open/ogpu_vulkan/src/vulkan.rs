@@ -122,6 +122,9 @@ pub fn dmabuf_import_sync_file(dmabuf: std::os::fd::BorrowedFd<'_>, fence: std::
 pub struct Queue(sys::Queue);
 impl Queue {
     pub fn begin(&self) -> Result<Commands, Error> { self.0.begin().map_err(|failure| error("commands_begin", failure)).map(Commands) }
+    pub fn begin_compute_recording(&self) -> Result<ComputeRecording, Error> {
+        self.0.begin_compute_recording().map(ComputeRecording).map_err(|failure| error("commands_begin_reusable", failure))
+    }
     pub fn adopt_commands(&self, command_buffer: *mut std::ffi::c_void, serial: u64, inside_pass: bool) -> Result<Commands, Error> { self.0.adopt_commands(command_buffer, serial, inside_pass).map_err(|failure| error("commands_adopt", failure)).map(Commands) }
     pub fn completed(&self) -> Result<u64, Error> { self.0.completed().map_err(|failure| error("queue_completed", failure)) }
     pub fn wait(&self, epoch: u64) -> Result<(), Error> { self.0.wait(epoch).map_err(|failure| error("queue_wait", failure)) }
@@ -131,6 +134,39 @@ impl Queue {
     pub fn total_seconds(&self) -> f64 { self.0.total_seconds() }
 }
 
+pub struct ComputeRecording(sys::ComputeRecording);
+impl ComputeRecording {
+    pub fn set_pipeline(&mut self, pipeline: &Pipeline) -> Result<(), Error> {
+        self.0.set_pipeline(&pipeline.0).map_err(|failure| error("set_pipeline", failure))
+    }
+    pub fn set_buffer(&mut self, index: u32, offset: u64, buffer: &Buffer) -> Result<(), Error> {
+        self.0.set_buffer(index, offset, &buffer.0).map_err(|failure| error("set_buffer", failure))
+    }
+    pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
+        self.0.set_buffer_range(index, offset, size, &buffer.0).map_err(|failure| error("set_buffer_range", failure))
+    }
+    pub fn set_bytes(&mut self, index: u32, bytes: &[u8]) -> Result<(), Error> {
+        self.0.set_bytes(index, bytes).map_err(|failure| error("set_bytes", failure))
+    }
+    pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        self.0.dispatch(x, y, z);
+    }
+    pub fn dispatch_indirect(&mut self, buffer: &Buffer, offset: u64) -> Result<(), Error> {
+        self.0.dispatch_indirect(&buffer.0, offset).map_err(|failure| error("dispatch_indirect", failure))
+    }
+    pub fn finish(self) -> RecordedCompute {
+        RecordedCompute(self.0.finish())
+    }
+}
+
+pub struct RecordedCompute(sys::RecordedCompute);
+impl RecordedCompute {
+    /// Submit the same recording again once its previous submission has retired.
+    pub fn submit(&self) -> Result<u64, Error> {
+        self.0.submit().map_err(|failure| error("commands_submit_reusable", failure))
+    }
+}
+
 pub struct Commands(sys::Commands);
 impl Commands {
     pub fn commit(self) -> Result<u64, Error> { self.0.commit().map_err(|failure| error("commands_commit", failure)) }
@@ -138,6 +174,9 @@ impl Commands {
     pub fn invalidate(&mut self) { self.0.invalidate() }
     pub fn write_texture(&mut self, texture: &Texture, bytes: &[u8], args: BlitDescriptor) -> Result<(), Error> { self.0.write_texture(&texture.0, bytes, args).map_err(|failure| error("texture_write", failure)) }
     pub fn set_pipeline(&mut self, pipeline: &Pipeline) -> Result<(), Error> { self.0.set_pipeline(&pipeline.0).map_err(|failure| error("set_pipeline", failure)) }
+    pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
+        self.0.set_buffer_range(index, offset, size, &buffer.0).map_err(|failure| error("set_buffer_range", failure))
+    }
     pub fn set_buffer(&mut self, index: u32, offset: u64, buffer: &Buffer) -> Result<(), Error> { self.0.set_buffer(index, offset, &buffer.0).map_err(|failure| error("set_buffer", failure)) }
     pub fn set_bytes(&mut self, index: u32, bytes: &[u8]) -> Result<(), Error> { self.0.set_bytes(index, bytes).map_err(|failure| error("set_bytes", failure)) }
     pub fn set_texture(&mut self, index: u32, texture: &Texture) -> Result<(), Error> { self.0.set_texture(index, &texture.0).map_err(|failure| error("set_texture", failure)) }

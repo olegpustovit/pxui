@@ -79,6 +79,138 @@ fn shader_bytes(name: &str) -> Vec<u8> {
     std::fs::read(Path::new(dir).join(format!("{name}.spv"))).unwrap_or_else(|failure| panic!("{name}.spv: {failure}"))
 }
 
+#[test]
+fn gpu_compute_recording_replays_with_updated_uniforms() {
+    use crate::vulkan as vk;
+    let device = vk::Device::create(true, true).unwrap();
+    let queue = device.queue().unwrap();
+    let module = device.shader(&shader_bytes("scale2")).unwrap();
+    let pipeline = vk::Pipeline::compute(&device, &module, "scale2", &[
+        vk::Binding { binding: 0, kind: 1 },
+        vk::Binding { binding: 1, kind: 0 },
+    ]).unwrap();
+    let values = device.buffer(512, vk::BufferKind::Shared).unwrap();
+    let mut bias = device.buffer(4, vk::BufferKind::Shared).unwrap();
+    values.zero().unwrap();
+    let mut commands = queue.begin_compute_recording().unwrap();
+    commands.set_pipeline(&pipeline).unwrap();
+    commands.set_buffer_range(0, 256, 8, &values).unwrap();
+    commands.set_buffer(1, 0, &bias).unwrap();
+    commands.dispatch(1, 1, 1);
+    let recording = commands.finish();
+    drop(pipeline);
+    drop(module);
+
+    let mut expected = 0u32;
+    for (index, update) in [7u32, 11, 3].into_iter().enumerate() {
+        bias.write(0, &update.to_le_bytes()).unwrap();
+        let epoch = recording.submit().unwrap();
+        assert_eq!(epoch, index as u64 + 1);
+        queue.wait(epoch).unwrap();
+        let mut bytes = [0; 8];
+        values.read(256, &mut bytes).unwrap();
+        expected = 2 * expected + update;
+        assert_eq!(bytes[..4], expected.to_le_bytes());
+        assert_eq!(bytes[4..], expected.to_le_bytes());
+    }
+    drop(recording);
+    drop((values, bias, queue));
+    device.release_check().unwrap();
+}
+
+#[test]
+fn gpu_compute_storage_range_keeps_neighbouring_storage() {
+    let Some(device) = open() else { return };
+    let queue = be::create_queue(&device).unwrap();
+    let shader = make_shader("storage-range", shader_bytes("scale2"), &[("scale2", Stage::Compute)], vec![]);
+    let library = be::create_library(&device, &shader).unwrap();
+    let pipeline = be::create_compute_pipeline_from(&library, "scale2", None, &[
+        compute_binding(0, BindingKind::StorageBuffer), compute_binding(1, BindingKind::UniformBuffer),
+    ]).unwrap();
+    let arena = make_buffer(&device, "compute arena", 512, &[BufferUsage::Storage, BufferUsage::CopyDst]);
+    let first = be::storage_range(&arena, 0, 8).unwrap();
+    let second = be::storage_range(&arena, 256, 8).unwrap();
+    assert_ne!(be::buffer_id(&first), be::buffer_id(&second));
+    assert_ne!(be::buffer_id(&arena), be::buffer_id(&second));
+    assert!(be::storage_range(&arena, 1, 8).is_err());
+    be::write_buffer(&first, 0, &[9; 8]).unwrap();
+    be::write_buffer(&second, 0, &[0; 8]).unwrap();
+    let commands = be::begin_commands(&queue).unwrap();
+    let encoder = be::compute_encoder(&commands).unwrap();
+    be::set_pipeline(&encoder, &pipeline).unwrap();
+    be::set_buffer(&encoder, 0, &second).unwrap();
+    be::set_bytes(&encoder, 1, &7u32.to_le_bytes()).unwrap();
+    be::dispatch_threads(&encoder, (2, 1, 1), (2, 1, 1)).unwrap();
+    be::end_compute(&encoder).unwrap();
+    let receipt = be::commit(&commands).unwrap();
+    be::complete_through(&queue, receipt.epoch).unwrap();
+    assert_eq!(be::read_buffer(&first, 0, 8).unwrap(), [9; 8]);
+    assert_eq!(be::read_buffer(&arena, 256, 8).unwrap(), [7, 0, 0, 0, 7, 0, 0, 0]);
+    be::destroy_buffer(&second).unwrap();
+    assert_eq!(be::read_buffer(&first, 0, 8).unwrap(), [9; 8]);
+    be::destroy_buffer(&arena).unwrap();
+    refused(be::read_buffer(&first, 0, 8).err(), ErrorKind::StaleHandle, "view could read a destroyed arena");
+    be::destroy_buffer(&first).unwrap();
+    be::destroy_pipeline(&pipeline).unwrap();
+    be::destroy_library(&library).unwrap();
+    be::destroy_queue(&queue).unwrap();
+    be::destroy_device(&device).unwrap();
+}
+
+#[test]
+fn gpu_portable_compute_replay_submits_without_rust_allocations() {
+    let Some(device) = open() else { return };
+    let queue = be::create_queue(&device).unwrap();
+    let shader = make_shader("reusable-replay", shader_bytes("scale2"), &[("scale2", Stage::Compute)], vec![]);
+    let library = be::create_library(&device, &shader).unwrap();
+    let pipeline = be::create_compute_pipeline_from(&library, "scale2", None, &[
+        compute_binding(0, BindingKind::StorageBuffer), compute_binding(1, BindingKind::UniformBuffer),
+    ]).unwrap();
+    let arena = make_buffer(&device, "recorded arena", 512, &[BufferUsage::Storage, BufferUsage::CopyDst]);
+    let values = be::storage_range(&arena, 256, 8).unwrap();
+    be::write_buffer(&values, 0, &[0; 8]).unwrap();
+    let bias = make_buffer(&device, "recorded uniform", 4, &[BufferUsage::Uniform, BufferUsage::CopyDst]);
+    let tape: Rc<[be::ComputeCommand]> = [
+        be::ComputeCommand::Pipeline(pipeline.clone()),
+        be::ComputeCommand::Buffer(0, values.clone()),
+        be::ComputeCommand::Buffer(1, bias.clone()),
+        be::ComputeCommand::Dispatch((2, 1, 1), (2, 1, 1)),
+    ].into();
+    let recording = be::record_compute(&queue, &tape).unwrap();
+
+    let mut expected = 0u32;
+    for (cycle, update) in [7u32, 11, 3].into_iter().enumerate() {
+        be::write_buffer(&bias, 0, &update.to_le_bytes()).unwrap();
+        let commands = be::begin_commands(&queue).unwrap();
+        let encoder = be::compute_encoder(&commands).unwrap();
+        be::defer_compute(&encoder, Some(tape.clone())).unwrap();
+        mem_sys::local_reset();
+        let allocations = mem_sys::local_alloc_count();
+        be::set_pipeline(&encoder, &pipeline).unwrap();
+        be::set_buffer(&encoder, 0, &values).unwrap();
+        be::set_buffer(&encoder, 1, &bias).unwrap();
+        be::dispatch_threads(&encoder, (2, 1, 1), (2, 1, 1)).unwrap();
+        assert!(Rc::ptr_eq(&be::take_deferred_compute(&encoder).unwrap(), &tape));
+        let receipt = be::submit_recorded_compute(&recording).unwrap();
+        assert_eq!(mem_sys::local_alloc_count() - allocations, 0);
+        be::abandon(&commands).unwrap();
+        assert_eq!(receipt.epoch, cycle as i64 + 1);
+        be::complete_through(&queue, receipt.epoch).unwrap();
+        expected = 2 * expected + update;
+        let values = be::read_buffer(&values, 0, 8).unwrap();
+        assert_eq!(values[..4], expected.to_le_bytes());
+        assert_eq!(values[4..], expected.to_le_bytes());
+    }
+    drop(recording);
+    be::destroy_buffer(&bias).unwrap();
+    be::destroy_buffer(&values).unwrap();
+    be::destroy_buffer(&arena).unwrap();
+    be::destroy_pipeline(&pipeline).unwrap();
+    be::destroy_library(&library).unwrap();
+    be::destroy_queue(&queue).unwrap();
+    be::destroy_device(&device).unwrap();
+}
+
 fn put_f32(bytes: &mut [u8], offset: usize, value: f64) {
     bytes[offset..offset + 4].copy_from_slice(&(value as f32).to_le_bytes());
 }
@@ -239,6 +371,14 @@ fn gpu_conformance_transfer_and_compute() {
     let bytes: Vec<u8> = (0..16).map(|i| ((i * 13) & 255) as u8).collect();
     be::write_buffer(&source, 0, &bytes).unwrap_or_else(|failure| die(failure));
     require(be::read_buffer(&source, 0, 16).unwrap_or_else(|failure| die(failure)) == bytes, "buffer round trip differs");
+    let mut readback = [0; 8];
+    mem_sys::local_reset();
+    let allocations = mem_sys::local_alloc_count();
+    be::read_buffer_into(&source, 4, &mut readback).unwrap();
+    assert_eq!(mem_sys::local_alloc_count() - allocations, 0);
+    assert_eq!(readback, bytes[4..12]);
+    refused(be::read_buffer_into(&source, 12, &mut readback).err(), ErrorKind::InvalidArgument, "out-of-range read accepted");
+
 
     // a mapped buffer: host view and device copy meet only at flush and invalidate; a view outlives
     // the buffer

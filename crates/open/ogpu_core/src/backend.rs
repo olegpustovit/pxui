@@ -233,6 +233,9 @@ pub struct Instance {
 pub trait DriverComputeEncoder {
     fn set_pipeline(&self, pipeline: &dyn DriverPipeline) -> Result<(), Error>;
     fn set_buffer(&self, index: i64, offset: i64, buffer: &dyn DriverResource) -> Result<(), Error>;
+    fn set_buffer_range(&self, index: i64, offset: i64, _size: i64, buffer: &dyn DriverResource) -> Result<(), Error> {
+        self.set_buffer(index, offset, buffer)
+    }
     fn set_bytes(&self, index: i64, admitted: crate::validation::AdmittedBytes, bytes: &[u8]) -> Result<(), Error>;
     fn set_texture(&self, index: i64, texture: &dyn DriverResource) -> Result<(), Error>;
     fn set_sampler(&self, _index: i64, _sampler: &dyn DriverSampler) -> Result<(), Error> {
@@ -404,12 +407,37 @@ pub trait DriverCommands {
     fn spent(&mut self) {}
 }
 
+/// Fully validated compute bindings passed to a native reusable recorder.
+pub enum DriverComputeCommand {
+    Pipeline(Rc<dyn DriverPipeline>),
+    Buffer {
+        slot: i64,
+        resource: Rc<dyn DriverResource>,
+        offset: i64,
+        size: i64,
+    },
+    Bytes(i64, Vec<u8>),
+    Dispatch((i64, i64, i64), (i64, i64, i64)),
+    Indirect {
+        arguments: Rc<dyn DriverResource>,
+        offset: i64,
+        group: (i64, i64, i64),
+    },
+}
+
+pub trait DriverComputeRecording {
+    fn submit(&self) -> Result<Receipt, Error>;
+}
+
 pub trait DriverQueue {
     /// Waits for `epoch`; the core guarantees it was submitted and is not yet complete.
     fn complete_through(&self, epoch: i64) -> Result<(), Error>;
     /// Whether `epoch` (submitted, not yet complete) has finished, completing it when so.
     fn poll_through(&self, epoch: i64) -> Result<bool, Error>;
     fn begin_commands(&self) -> Result<Box<dyn DriverCommands>, Error>;
+    fn record_compute(&self, _commands: &[DriverComputeCommand]) -> Result<Box<dyn DriverComputeRecording>, Error> {
+        Err(error::make("Backend.record_compute", ErrorKind::Unsupported, "reusable compute recording is unavailable"))
+    }
     fn adopt_commands(&self, _native: NativeCommands) -> Result<Box<dyn DriverCommands>, Error> {
         Err(error::make("Backend.adopt_commands", ErrorKind::Unsupported, "command adoption is unavailable"))
     }
@@ -542,6 +570,37 @@ struct ResourceInner {
 }
 #[derive(Clone)]
 pub struct Buffer { resource: Resource, buffer_descriptor: AdmittedBuffer, memory: Memory }
+/// Driver payload for a compute-only view into a storage allocation.
+struct StorageRange {
+    owner: Buffer,
+    offset: i64,
+    size: i64,
+}
+
+impl StorageRange {
+    fn backing(&self, operation: &str) -> Result<std::cell::Ref<'_, dyn DriverResource>, Error> {
+        if self.owner.resource.0.dead.get() {
+            return Err(make_error(operation, ErrorKind::StaleHandle, "storage arena is destroyed"));
+        }
+        Ok(self.owner.resource.0.raw())
+    }
+}
+
+impl DriverResource for StorageRange {
+    fn token(&self) -> Token { self.owner.resource.0.token.clone() }
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn write(&self, offset: i64, bytes: &[u8]) -> Result<(), Error> {
+        self.backing("Backend.write_buffer")?.write(self.offset + offset, bytes)
+    }
+    fn read(&self, offset: i64, length: usize) -> Result<Vec<u8>, Error> {
+        self.backing("Backend.read_buffer")?.read(self.offset + offset, length)
+    }
+    fn read_into(&self, offset: i64, destination: &mut [u8], destination_offset: usize, length: usize) -> Result<(), Error> {
+        self.backing("Backend.read_buffer")?.read_into(self.offset + offset, destination, destination_offset, length)
+    }
+    fn destroy(&self) -> Result<(), Error> { Ok(()) }
+}
+
 #[derive(Clone)]
 pub struct Texture { resource: Resource, texture_descriptor: AdmittedTexture, wrapped: bool }
 #[derive(Clone)]
@@ -788,6 +847,52 @@ pub fn create_buffer(device: &Device, descriptor: BufferDescriptor, memory: Opti
     let raw = device.0.raw().create_buffer(&descriptor)?;
     device.0.children.set(device.0.children.get() + 1);
     Ok(Buffer { resource: make_resource(device, raw), buffer_descriptor: descriptor, memory })
+}
+
+pub fn is_storage_range(buffer: &Buffer) -> bool {
+    !buffer.resource.0.dead.get() && buffer.resource.0.raw().as_any().is::<StorageRange>()
+}
+
+/// Physical overlap between two compute views. Logical buffer IDs are distinct
+/// even for views that reuse the same bytes at disjoint points in a plan.
+pub fn storage_ranges_overlap(first: &Buffer, second: &Buffer) -> bool {
+    if first.resource.0.dead.get() || second.resource.0.dead.get() { return false; }
+    let raw_first = first.resource.0.raw();
+    let raw_second = second.resource.0.raw();
+    let (Some(a), Some(b)) = (
+        raw_first.as_any().downcast_ref::<StorageRange>(),
+        raw_second.as_any().downcast_ref::<StorageRange>(),
+    ) else { return false; };
+    Rc::ptr_eq(&a.owner.resource.0, &b.owner.resource.0)
+        && a.offset < b.offset + b.size && b.offset < a.offset + a.size
+}
+
+/// Make an independently identified compute binding for a region of a storage
+/// buffer. This creates a logical handle and keeps the original allocation as
+/// the backing store. It cannot be used as a render attachment or mapped view.
+pub fn storage_range(buffer: &Buffer, offset: i64, size: i64) -> Result<Buffer, Error> {
+    const OP: &str = "Backend.storage_range";
+    let device = &buffer.resource.0.device;
+    resource_check(OP, device, &buffer.resource)?;
+    if !buffer.buffer_descriptor.usage.contains(&BufferUsage::Storage)
+        || offset < 0 || offset % 256 != 0 || size <= 0 ||
+        offset.checked_add(size).is_none_or(|end| end > buffer.buffer_descriptor.size)
+        || buffer.resource.0.raw().as_any().is::<StorageRange>()
+    {
+        return Err(make_error(OP, ErrorKind::InvalidArgument, "invalid compute storage subrange"));
+    }
+    let storage = match buffer.memory {
+        Memory::Shared => StorageMode::Shared,
+        Memory::DeviceLocal => StorageMode::Private,
+        Memory::Memoryless => StorageMode::Memoryless,
+    };
+    let descriptor = crate::validation::admit_buffer(&device.0.capabilities, BufferProfile {
+        descriptor: BufferDescriptor { label: None, size, usage: vec![BufferUsage::Storage] },
+        storage, cpu_cache: CpuCacheMode::DefaultCache, kind: BufferKind::Ordinary,
+    })?;
+    let resource = make_resource(device, Box::new(StorageRange { owner: buffer.clone(), offset, size }));
+    device.0.children.set(device.0.children.get() + 1);
+    Ok(Buffer { resource, buffer_descriptor: descriptor, memory: buffer.memory })
 }
 
 /// A host-visible buffer for `host_ptr`: allocate once, write a range each frame, no staging copy. Never assumes
@@ -1094,6 +1199,15 @@ pub fn read_buffer(buffer: &Buffer, offset: i64, length: i64) -> Result<Vec<u8>,
     buffer_range(OP, buffer, offset, length)?;
     buffer.resource.0.raw().read(offset, length)
 }
+/// Read into caller-owned storage, with the same admission as read_buffer.
+pub fn read_buffer_into(buffer: &Buffer, offset: i64, bytes: &mut [u8]) -> Result<(), Error> {
+    const OP: &str = "Backend.read_buffer_into";
+    if buffer.resource.0.dead.get() { return Err(make_error(OP, ErrorKind::StaleHandle, "buffer is destroyed")); }
+    if buffer.memory == Memory::DeviceLocal { return Err(make_error(OP, ErrorKind::Unsupported, "device-local buffers are not host readable")); }
+    buffer_range(OP, buffer, offset, bytes.len())?;
+    buffer.resource.0.raw().read_into(offset, bytes, 0, bytes.len())
+}
+
 /// A wrapped app texture is only sampled: its image is the app's to read, write, copy or present.
 fn not_wrapped(operation: &str, texture: &Texture) -> Result<(), Error> {
     if texture.wrapped { Err(make_error(operation, ErrorKind::Unsupported, "a wrapped app texture is only sampled")) } else { Ok(()) }
@@ -1678,6 +1792,105 @@ fn recording(operation: &str, commands: &Commands) -> Result<(), Error> {
     }
 }
 fn commands_device(commands: &Commands) -> Device { commands.0.queue.0.borrow().device.clone() }
+/// Commands that may be encoded once and dispatched repeatedly on a queue.
+#[derive(Clone)]
+pub enum ComputeCommand {
+    Pipeline(Pipeline),
+    Buffer(i64, Buffer),
+    Bytes(i64, Vec<u8>),
+    Dispatch((i64, i64, i64), (i64, i64, i64)),
+    Indirect(Buffer, i64, (i64, i64, i64)),
+}
+
+/// Physical binding sequence identity. Buffers and pipelines stay alive in both
+/// vectors, so a dropped handle's ID cannot accidentally produce a cache hit.
+pub fn same_compute_commands(first: &[ComputeCommand], second: &[ComputeCommand]) -> bool {
+    first.len() == second.len() && first.iter().zip(second).all(|(a, b)| match (a, b) {
+        (ComputeCommand::Pipeline(a), ComputeCommand::Pipeline(b)) => Rc::ptr_eq(&a.0, &b.0),
+        (ComputeCommand::Buffer(i, a), ComputeCommand::Buffer(j, b)) => i == j && Rc::ptr_eq(&a.resource.0, &b.resource.0),
+        (ComputeCommand::Bytes(i, a), ComputeCommand::Bytes(j, b)) => i == j && a == b,
+        (ComputeCommand::Dispatch(a, ga), ComputeCommand::Dispatch(b, gb)) => a == b && ga == gb,
+        (ComputeCommand::Indirect(a, at, ga), ComputeCommand::Indirect(b, bt, gb)) =>
+            Rc::ptr_eq(&a.resource.0, &b.resource.0) && at == bt && ga == gb,
+        _ => false,
+    })
+}
+
+pub struct RecordedCompute {
+    driver: Box<dyn DriverComputeRecording>,
+    queue: Queue,
+}
+
+pub fn record_compute(queue: &Queue, commands: &[ComputeCommand]) -> Result<RecordedCompute, Error> {
+    const OP: &str = "Backend.record_compute";
+    let q = queue.0.borrow();
+    live(OP, &q.device)?;
+    if q.dead { return Err(make_error(OP, ErrorKind::StaleHandle, "queue is destroyed")); }
+    let mut native = Vec::with_capacity(commands.len());
+    let mut maximum = None;
+    let validate_group = |maximum: Option<i64>, group: (i64, i64, i64)| -> Result<(), Error> {
+        let Some(maximum) = maximum else { return Err(make_error(OP, ErrorKind::InvalidState, "no compute pipeline is set")); };
+        if !positive3(group) || group.0.checked_mul(group.1).and_then(|count| count.checked_mul(group.2)).is_none_or(|count| count > maximum) {
+            return Err(make_error(OP, ErrorKind::InvalidArgument, "invalid compute threadgroup"));
+        }
+        Ok(())
+    };
+    for command in commands {
+        native.push(match command {
+            ComputeCommand::Pipeline(pipeline) => {
+                if pipeline.0.dead.get() { return Err(make_error(OP, ErrorKind::StaleHandle, "pipeline is destroyed")); }
+                if !Rc::ptr_eq(&pipeline.0.device.0, &q.device.0) { return Err(make_error(OP, ErrorKind::CrossDevice, "pipeline belongs to another device")); }
+                if pipeline.0.shape != PipelineShape::Compute {
+                    return Err(make_error(OP, ErrorKind::InvalidArgument, "reusable compute requires a compute pipeline"));
+                }
+                maximum = Some(pipeline.0.max_threads);
+                DriverComputeCommand::Pipeline(pipeline.0.driver.borrow().as_ref().expect("live compute pipeline").clone())
+            }
+            ComputeCommand::Buffer(slot, buffer) => {
+                check_slot(OP, *slot)?;
+                resource_check(OP, &q.device, &buffer.resource)?;
+                let raw = buffer.resource.0.raw();
+                let (resource, offset, size) = match raw.as_any().downcast_ref::<StorageRange>() {
+                    Some(range) => {
+                        resource_check(OP, &q.device, &range.owner.resource)?;
+                        (range.owner.resource.0.shared(), range.offset, range.size)
+                    }
+                    None => (buffer.resource.0.shared(), 0, buffer.buffer_descriptor.size),
+                };
+                DriverComputeCommand::Buffer { slot: *slot, resource, offset, size }
+            }
+            ComputeCommand::Bytes(slot, bytes) => {
+                check_slot(OP, *slot)?;
+                crate::validation::admit_bytes(OP, bytes)?;
+                DriverComputeCommand::Bytes(*slot, bytes.clone())
+            }
+            ComputeCommand::Dispatch(threads, group) => {
+                validate_group(maximum, *group)?;
+                if !positive3(*threads) { return Err(make_error(OP, ErrorKind::InvalidArgument, "dispatch dimensions must be positive")); }
+                DriverComputeCommand::Dispatch(*threads, *group)
+            }
+            ComputeCommand::Indirect(arguments, offset, group) => {
+                validate_group(maximum, *group)?;
+                resource_check(OP, &q.device, &arguments.resource)?;
+                if is_storage_range(arguments) || *offset < 0 || *offset % 4 != 0 || *offset > arguments.buffer_descriptor.size - 12 {
+                    return Err(make_error(OP, ErrorKind::InvalidArgument, "indirect arguments range is invalid"));
+                }
+                DriverComputeCommand::Indirect { arguments: arguments.resource.0.shared(), offset: *offset, group: *group }
+            }
+        });
+    }
+    let driver = q.raw().record_compute(&native)?;
+    Ok(RecordedCompute { driver, queue: queue.clone() })
+}
+
+pub fn submit_recorded_compute(recording: &RecordedCompute) -> Result<Receipt, Error> {
+    admit("Backend.submit_recorded_compute", &recording.queue)?;
+    let receipt = recording.driver.submit()?;
+    SUBMITS.with(|n| n.set(n.get() + 1));
+    recording.queue.0.borrow_mut().submitted = receipt.epoch;
+    Ok(receipt)
+}
+
 pub fn begin_commands(queue: &Queue) -> Result<Commands, Error> {
     const OP: &str = "Backend.begin_commands";
     let q = queue.0.borrow();
@@ -1769,6 +1982,94 @@ pub fn compute_encoder(commands: &Commands) -> Result<ComputeEncoder, Error> {
     *commands.0.encoder.borrow_mut() = Some(ActiveEncoder::Compute(Rc::downgrade(&encoder.0)));
     Ok(encoder)
 }
+// The regular encoder stays the same size. Deferred command storage belongs
+// to the owner thread and only exists while a capture is open.
+const DEFERRED: i64 = 1 << 62;
+struct ComputeTape {
+    expected: Option<Rc<[ComputeCommand]>>,
+    matched: usize,
+    commands: Vec<ComputeCommand>,
+}
+
+thread_local! {
+    static COMPUTE_TAPES: RefCell<std::collections::HashMap<usize, ComputeTape>> = Default::default();
+}
+
+impl ComputeInner {
+    fn address(&self) -> usize { self as *const Self as usize }
+    fn is_deferred(&self) -> bool { self.max_threads.get() >= DEFERRED - 1 }
+    fn thread_limit(&self) -> i64 {
+        self.max_threads.get() - if self.is_deferred() { DEFERRED } else { 0 }
+    }
+    fn defer(&self, matches: &dyn Fn(&ComputeCommand) -> bool, command: &mut dyn FnMut() -> ComputeCommand) {
+        COMPUTE_TAPES.with(|tapes| {
+            let mut tapes = tapes.borrow_mut();
+            let tape = tapes.get_mut(&self.address()).expect("open compute tape");
+            if let Some(expected) = &tape.expected {
+                if expected.get(tape.matched).is_some_and(matches) {
+                    tape.matched += 1;
+                    return;
+                }
+                tape.commands.extend_from_slice(&expected[..tape.matched]);
+                tape.expected = None;
+            }
+            tape.commands.push(command());
+        });
+    }
+}
+
+impl Drop for ComputeInner {
+    fn drop(&mut self) {
+        if self.is_deferred() {
+            let _ = COMPUTE_TAPES.try_with(|tapes| tapes.borrow_mut().remove(&self.address()));
+        }
+    }
+}
+
+/// Collect compute operations for a driver recording. An unsupported
+/// operation flushes this list into the ordinary encoder and disables capture.
+pub fn defer_compute(encoder: &ComputeEncoder, expected: Option<Rc<[ComputeCommand]>>) -> Result<(), Error> {
+    const OP: &str = "Backend.defer_compute";
+    open_compute(OP, encoder)?;
+    if encoder.0.max_threads.get() != -1 {
+        return Err(make_error(OP, ErrorKind::InvalidState, "deferred compute requires a fresh encoder"));
+    }
+    COMPUTE_TAPES.with(|tapes| tapes.borrow_mut().insert(encoder.0.address(), ComputeTape { expected, matched: 0, commands: Vec::new() }));
+    encoder.0.max_threads.set(DEFERRED - 1);
+    Ok(())
+}
+
+pub fn take_deferred_compute(encoder: &ComputeEncoder) -> Option<Rc<[ComputeCommand]>> {
+    if !encoder.0.is_deferred() { return None; }
+    encoder.0.max_threads.set(encoder.0.thread_limit());
+    let tape = COMPUTE_TAPES.with(|tapes| tapes.borrow_mut().remove(&encoder.0.address()))?;
+    Some(match tape.expected {
+        Some(expected) if tape.matched == expected.len() => expected,
+        Some(expected) => expected[..tape.matched].into(),
+        None => tape.commands.into(),
+    })
+}
+
+pub fn encode_compute_commands(encoder: &ComputeEncoder, commands: &[ComputeCommand]) -> Result<(), Error> {
+    for command in commands {
+        match command {
+            ComputeCommand::Pipeline(pipeline) => set_pipeline(encoder, pipeline)?,
+            ComputeCommand::Buffer(slot, buffer) => set_buffer(encoder, *slot, buffer)?,
+            ComputeCommand::Bytes(slot, bytes) => set_bytes(encoder, *slot, bytes)?,
+            ComputeCommand::Dispatch(threads, group) => dispatch_threads(encoder, *threads, *group)?,
+            ComputeCommand::Indirect(arguments, offset, group) => dispatch_threadgroups_indirect(encoder, arguments, *offset, *group)?,
+        }
+    }
+    Ok(())
+}
+
+fn flush_deferred_compute(encoder: &ComputeEncoder) -> Result<(), Error> {
+    if let Some(commands) = take_deferred_compute(encoder) {
+        encode_compute_commands(encoder, &commands)?;
+    }
+    Ok(())
+}
+
 fn open_compute(operation: &str, encoder: &ComputeEncoder) -> Result<(), Error> {
     // -1 is unbound; end/abandon use MIN. Nonnegative values are native pipeline limits.
     if encoder.0.max_threads.get() >= -1 { Ok(()) } else { Err(make_error(operation, ErrorKind::InvalidState, "compute encoder is ended")) }
@@ -1782,8 +2083,15 @@ pub fn set_pipeline(encoder: &ComputeEncoder, pipeline: &Pipeline) -> Result<(),
     if pipeline.0.shape != PipelineShape::Compute {
         return Err(make_error(OP, ErrorKind::InvalidArgument, "render pipelines cannot be set on a compute encoder"));
     }
-    encoder.0.raw().set_pipeline(&*pipeline.0.driver())?;
-    encoder.0.max_threads.set(pipeline.0.max_threads);
+    if encoder.0.is_deferred() {
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Pipeline(old) if Rc::ptr_eq(&old.0, &pipeline.0)),
+            &mut || ComputeCommand::Pipeline(pipeline.clone()),
+        );
+    } else {
+        encoder.0.raw().set_pipeline(&*pipeline.0.driver())?;
+    }
+    encoder.0.max_threads.set(pipeline.0.max_threads + if encoder.0.is_deferred() { DEFERRED } else { 0 });
     Ok(())
 }
 pub fn set_buffer(encoder: &ComputeEncoder, index: i64, buffer: &Buffer) -> Result<(), Error> {
@@ -1793,13 +2101,50 @@ pub fn set_buffer(encoder: &ComputeEncoder, index: i64, buffer: &Buffer) -> Resu
     let device = commands_device(&encoder.0.commands);
     resource_check(OP, &device, &buffer.resource)?;
     if buffer.buffer_descriptor.size <= 0 { return Err(make_error(OP, ErrorKind::InvalidArgument, "buffer is empty")); }
-    encoder.0.raw().set_buffer(index, 0, &*buffer.resource.0.raw())
+    if encoder.0.is_deferred() {
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Buffer(slot, old) if *slot == index && Rc::ptr_eq(&old.resource.0, &buffer.resource.0)),
+            &mut || ComputeCommand::Buffer(index, buffer.clone()),
+        );
+        return Ok(());
+    }
+    let raw = buffer.resource.0.raw();
+    if let Some(range) = raw.as_any().downcast_ref::<StorageRange>() {
+        return encoder.0.raw().set_buffer_range(index, range.offset, range.size, &*range.backing(OP)?);
+    }
+    encoder.0.raw().set_buffer(index, 0, &*raw)
+}
+/// Bind an aligned subrange of a scratch allocation. Kernels must bound their
+/// accesses to the slice on backends whose buffer bindings carry only an offset.
+pub fn set_buffer_range(encoder: &ComputeEncoder, index: i64, buffer: &Buffer, offset: i64, size: i64) -> Result<(), Error> {
+    const OP: &str = "Backend.set_buffer_range";
+    open_compute(OP, encoder)?;
+    check_slot(OP, index)?;
+    resource_check(OP, &commands_device(&encoder.0.commands), &buffer.resource)?;
+    if offset < 0 || offset % 256 != 0 || size <= 0 ||
+        offset.checked_add(size).is_none_or(|end| end > buffer.buffer_descriptor.size)
+    {
+        return Err(make_error(OP, ErrorKind::InvalidArgument, "buffer range is empty, misaligned or out of bounds"));
+    }
+    flush_deferred_compute(encoder)?;
+    let raw = buffer.resource.0.raw();
+    if let Some(range) = raw.as_any().downcast_ref::<StorageRange>() {
+        return encoder.0.raw().set_buffer_range(index, range.offset + offset, size, &*range.backing(OP)?);
+    }
+    encoder.0.raw().set_buffer_range(index, offset, size, &*raw)
 }
 pub fn set_bytes(encoder: &ComputeEncoder, index: i64, bytes: &[u8]) -> Result<(), Error> {
     const OP: &str = "Backend.set_bytes";
     open_compute(OP, encoder)?;
     check_slot(OP, index)?;
     let admitted=crate::validation::admit_bytes(OP,bytes)?;
+    if encoder.0.is_deferred() {
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Bytes(slot, old) if *slot == index && old == bytes),
+            &mut || ComputeCommand::Bytes(index, bytes.to_vec()),
+        );
+        return Ok(());
+    }
     encoder.0.raw().set_bytes(index, admitted, bytes)
 }
 pub fn set_texture(encoder: &ComputeEncoder, index: i64, texture: &Texture) -> Result<(), Error> {
@@ -1810,6 +2155,7 @@ pub fn set_texture(encoder: &ComputeEncoder, index: i64, texture: &Texture) -> R
     if !texture.texture_descriptor.usage.iter().any(|usage| matches!(usage, TextureUsage::TextureBinding | TextureUsage::StorageBinding)) {
         return Err(make_error(OP, ErrorKind::InvalidArgument, "texture lacks shader binding usage"));
     }
+    flush_deferred_compute(encoder)?;
     encoder.0.raw().set_texture(index, &*texture.resource.0.raw())
 }
 pub fn set_compute_sampler(encoder: &ComputeEncoder, index: i64, sampler: &Sampler) -> Result<(), Error> {
@@ -1828,11 +2174,12 @@ pub fn set_accel(encoder: &ComputeEncoder, index: i64, accel: &Accel) -> Result<
     check_slot(OP, index)?;
     accel_check(OP, &commands_device(&encoder.0.commands), accel)?;
     if !is_built(accel) { return Err(make_error(OP, ErrorKind::InvalidState, "acceleration structure has no encoded build")); }
+    flush_deferred_compute(encoder)?;
     encoder.0.raw().set_accel(index, &*accel.0.raw())
 }
 fn positive3(value: (i64, i64, i64)) -> bool { value.0 > 0 && value.1 > 0 && value.2 > 0 }
 fn threadgroup(operation: &str, encoder: &ComputeEncoder, dimensions: (i64, i64, i64)) -> Result<(), Error> {
-    let maximum = encoder.0.max_threads.get();
+    let maximum = encoder.0.thread_limit();
     if maximum < 0 { return Err(make_error(operation, ErrorKind::InvalidState, "no compute pipeline is set")); }
     if !positive3(dimensions) {
         return Err(make_error(operation, ErrorKind::InvalidArgument, "threadgroup dimensions must be positive"));
@@ -1847,6 +2194,7 @@ fn threadgroup(operation: &str, encoder: &ComputeEncoder, dimensions: (i64, i64,
 pub fn profile_next_dispatch(encoder: &ComputeEncoder, tag: u64) -> Result<(), Error> {
     const OP: &str = "Backend.profile_next_dispatch";
     open_compute(OP, encoder)?;
+    flush_deferred_compute(encoder)?;
     if !encoder.0.raw().profile_next_dispatch(tag) {
         return Err(make_error(OP, ErrorKind::InvalidState, "dispatch timestamp unavailable"));
     }
@@ -1857,6 +2205,13 @@ pub fn dispatch_threads(encoder: &ComputeEncoder, threads: (i64, i64, i64), grou
     open_compute(OP, encoder)?;
     threadgroup(OP, encoder, group)?;
     if !positive3(threads) { return Err(make_error(OP, ErrorKind::InvalidArgument, "dispatch dimensions must be positive")); }
+    if encoder.0.is_deferred() {
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Dispatch(old, old_group) if *old == threads && *old_group == group),
+            &mut || ComputeCommand::Dispatch(threads, group),
+        );
+        return Ok(());
+    }
     encoder.0.raw().dispatch_threads(threads, group)
 }
 pub fn dispatch_threadgroups_indirect(
@@ -1869,11 +2224,20 @@ pub fn dispatch_threadgroups_indirect(
     if offset < 0 || offset % 4 != 0 || offset > arguments.buffer_descriptor.size - 12 {
         return Err(make_error(OP, ErrorKind::InvalidArgument, "indirect arguments range is invalid"));
     }
+    if encoder.0.is_deferred() {
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Indirect(old, old_offset, old_group)
+                if Rc::ptr_eq(&old.resource.0, &arguments.resource.0) && *old_offset == offset && *old_group == group),
+            &mut || ComputeCommand::Indirect(arguments.clone(), offset, group),
+        );
+        return Ok(());
+    }
     encoder.0.raw().dispatch_indirect(&*arguments.resource.0.raw(), offset, group)
 }
 pub fn end_compute(encoder: &ComputeEncoder) -> Result<(), Error> {
     const OP: &str = "Backend.end_compute";
     open_compute(OP, encoder)?;
+    flush_deferred_compute(encoder)?;
     encoder.0.raw().end_compute()?;
     encoder.0.max_threads.set(i64::MIN);
     encoder.0.raw.borrow_mut().take();
@@ -2041,7 +2405,7 @@ pub fn abandon(commands: &Commands) -> Result<(), Error> {
             commands.0.state.set(CommandsState::Abandoned);
             if let Some(encoder) = commands.0.encoder.borrow_mut().take() {
                 match encoder {
-                    ActiveEncoder::Compute(encoder) => if let Some(encoder) = encoder.upgrade() { encoder.max_threads.set(i64::MIN); encoder.raw.borrow_mut().take(); },
+                    ActiveEncoder::Compute(encoder) => if let Some(encoder) = encoder.upgrade() { let _ = take_deferred_compute(&ComputeEncoder(encoder.clone())); encoder.max_threads.set(i64::MIN); encoder.raw.borrow_mut().take(); },
                     ActiveEncoder::Accel(encoder) => if let Some(encoder) = encoder.upgrade() { encoder.open.set(false); encoder.raw.borrow_mut().take(); },
                     ActiveEncoder::Blit(encoder) => if let Some(encoder) = encoder.upgrade() { encoder.open.set(false); encoder.raw.borrow_mut().take(); },
                     ActiveEncoder::Render(encoder) => if let Some(encoder) = encoder.upgrade() { encoder.open.set(false); encoder.raw.borrow_mut().take(); },
@@ -2073,6 +2437,7 @@ pub fn gpu_timing(queue: &Queue) -> GpuTiming {
 pub fn compute_use_accels(encoder: &ComputeEncoder, accels: &[Accel]) -> Result<(), Error> {
     const OP: &str = "Backend.compute_use_accels";
     open_compute(OP, encoder)?;
+    flush_deferred_compute(encoder)?;
     let device = commands_device(&encoder.0.commands);
     let mut shared = Vec::with_capacity(accels.len());
     for accel in accels {
