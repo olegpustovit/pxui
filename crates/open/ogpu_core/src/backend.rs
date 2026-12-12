@@ -1780,6 +1780,7 @@ fn recording(operation: &str, commands: &Commands) -> Result<(), Error> {
 }
 fn commands_device(commands: &Commands) -> Device { commands.0.queue.0.borrow().device.clone() }
 /// Commands that may be encoded once and dispatched repeatedly on a queue.
+#[derive(Clone)]
 pub enum ComputeCommand {
     Pipeline(Pipeline),
     Buffer(i64, Buffer),
