@@ -220,7 +220,7 @@ fn gpu_compute_recording_replays_with_updated_uniforms() {
     let values = shared(&device, 16);
     values.write_bytes(0, &i32_bytes(&[0; 4])).unwrap();
     let bias = shared(&device, 4);
-    let mut builder = ComputeRecordingBuilder::new(&device, 2, 2).unwrap();
+    let mut builder = ComputeRecordingBuilder::new(&device, 4, 2).unwrap();
     let bindings = [
         ComputeBinding { slot: 0, offset: 0, buffer: values.clone() },
         ComputeBinding { slot: 1, offset: 0, buffer: bias.clone() },
@@ -228,26 +228,30 @@ fn gpu_compute_recording_replays_with_updated_uniforms() {
     for _ in 0..2 {
         builder.dispatch(&pipeline, &bindings, [4, 1, 1], [1, 1, 1]).unwrap();
     }
-    let recording = builder.finish();
+    // An indirect dispatch replays between the recorded commands, in order.
+    let arguments = shared(&device, 12);
+    arguments.write_bytes(0, &i32_bytes(&[4, 1, 1])).unwrap();
+    builder.dispatch_indirect(&pipeline, &bindings, &arguments, 0, [1, 1, 1]).unwrap();
+    builder.dispatch(&pipeline, &bindings, [4, 1, 1], [1, 1, 1]).unwrap();
+    let recording = builder.finish().unwrap();
     reject(ErrorKind::InvalidState, pipeline.destroy().err());
 
     let mut expected = 0;
     for value in [7, 11, 3] {
         bias.write_bytes(0, &i32_bytes(&[value])).unwrap();
         let command = CommandBuffer::create(&queue).unwrap();
-        let encoder = ComputeEncoder::create(&command).unwrap();
-        encoder.execute_recording(&recording).unwrap();
-        encoder.end_encoding().unwrap();
+        command.replay_compute(&recording).unwrap();
         command.commit().unwrap();
         command.wait_until_completed().unwrap();
         command.destroy().unwrap();
-        expected = 4 * expected + 3 * value;
+        expected = 16 * expected + 15 * value;
         assert_eq!(values.read_bytes(0, 16).unwrap(), i32_bytes(&[expected; 4]));
     }
     drop(recording);
     pipeline.destroy().unwrap();
     values.destroy().unwrap();
     bias.destroy().unwrap();
+    arguments.destroy().unwrap();
     function.destroy().unwrap();
     library.destroy().unwrap();
     queue.destroy().unwrap();

@@ -140,7 +140,8 @@ pub fn create_compute_from_library(device: &Device, library_value: &Library, adm
     let op = "Ogpu_metal.Pipeline.create_compute_from_library";
     let native = library_value.metal();
     let function = native::Function::create(native, admitted)?;
-    let pipeline_value = match native::ComputePipeline::create(&function, &admitted.pipeline_options(true)) {
+    // Recordable: `record_compute` puts these in indirect command buffers.
+    let pipeline_value = match native::ComputePipeline::create_for_recording(&function, &admitted.pipeline_options(true)) {
         Ok(p) => p,
         Err(e) => {
             let _ = function.destroy();

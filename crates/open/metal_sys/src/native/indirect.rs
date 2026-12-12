@@ -1,6 +1,4 @@
-use super::{Error, Handle};
-#[cfg(target_vendor = "apple")]
-use super::NativeHandle;
+use super::{Error, Handle, NativeHandle};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -121,13 +119,13 @@ pub fn execute_icb_range(encoder: &Handle, icb: &Handle, location: u64, length: 
     { let _ = (encoder, icb, location, length); Err(Error::Unavailable) }
 }
 
+#[derive(Clone)]
 pub struct ComputeBufferBinding {
     pub buffer: Handle,
     pub slot: u64,
     pub offset: u64,
 }
 
-#[cfg(target_vendor = "apple")]
 #[repr(C)]
 struct NativeComputeBufferBinding {
     buffer: *mut NativeHandle,
@@ -141,12 +139,7 @@ pub fn record_compute(
 ) -> Result<(), Error> {
     #[cfg(target_vendor = "apple")]
     {
-        let mut native = Vec::with_capacity(bindings.len());
-        for binding in bindings {
-            native.push(NativeComputeBufferBinding {
-                buffer: binding.buffer.as_native_ptr()?, slot: binding.slot, offset: binding.offset,
-            });
-        }
+        let native = native_bindings(bindings)?;
         let mut message = std::ptr::null();
         let status = unsafe {
             rays_metal_icb_record_compute(
@@ -160,26 +153,82 @@ pub fn record_compute(
     { let _ = (icb, index, pipeline, bindings, threads, group); Err(Error::Unavailable) }
 }
 
-pub fn execute_compute(encoder: &Handle, icb: &Handle, count: u64) -> Result<(), Error> {
-    #[cfg(target_vendor = "apple")]
-    {
-        let mut message = std::ptr::null();
-        let status = unsafe { rays_metal_compute_execute_icb(encoder.as_native_ptr()?, icb.as_native_ptr()?, count, &mut message) };
-        if status == 0 { Ok(()) } else { Err(unsafe { Error::from_native(status, message) }) }
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    { let _ = (encoder, icb, count); Err(Error::Unavailable) }
+fn native_bindings(bindings: &[ComputeBufferBinding]) -> Result<Vec<NativeComputeBufferBinding>, Error> {
+    bindings.iter().map(|binding| Ok(NativeComputeBufferBinding { buffer: binding.buffer.as_native_ptr()?, slot: binding.slot, offset: binding.offset })).collect()
 }
 
-pub fn use_compute_buffer(encoder: &Handle, buffer: &Handle) -> Result<(), Error> {
-    #[cfg(target_vendor = "apple")]
-    {
-        let mut message = std::ptr::null();
-        let status = unsafe { rays_metal_compute_use_icb_buffer(encoder.as_native_ptr()?, buffer.as_native_ptr()?, &mut message) };
-        if status == 0 { Ok(()) } else { Err(unsafe { Error::from_native(status, message) }) }
+/// One step of a compute replay: a range of the recording's indirect command buffer, or an indirect
+/// dispatch encoded directly (indirect compute commands cannot read their size from a buffer).
+pub enum ReplayStep {
+    Commands { first: u64, count: u64 },
+    Indirect { pipeline: Handle, bindings: Vec<ComputeBufferBinding>, arguments: Handle, offset: u64, group: [u64; 3] },
+}
+
+#[repr(C)]
+struct NativeReplayStep {
+    first: u64,
+    count: u64,
+    /// Null for a command range.
+    pipeline: *mut NativeHandle,
+    arguments: *mut NativeHandle,
+    offset: u64,
+    group: [u64; 3],
+    binding_first: usize,
+    binding_count: usize,
+}
+
+/// A compute pass resolved to native pointers once, so each replay is one allocation-free native call.
+pub struct ComputeReplay {
+    icb: Option<Handle>,
+    /// Owns every object the pointers below name.
+    _handles: Vec<Handle>,
+    resources: Vec<*mut NativeHandle>,
+    bindings: Vec<NativeComputeBufferBinding>,
+    steps: Vec<NativeReplayStep>,
+}
+
+impl ComputeReplay {
+    /// `resources` are every buffer the indirect command buffer's commands read or write.
+    pub fn new(icb: Option<&Handle>, resources: &[Handle], steps: Vec<ReplayStep>) -> Result<Self, Error> {
+        let mut replay = Self { icb: icb.cloned(), _handles: resources.to_vec(), resources: Vec::with_capacity(resources.len()), bindings: Vec::new(), steps: Vec::with_capacity(steps.len()) };
+        for resource in resources { replay.resources.push(resource.as_native_ptr()?); }
+        for step in steps {
+            replay.steps.push(match step {
+                ReplayStep::Commands { first, count } => NativeReplayStep {
+                    first, count, pipeline: std::ptr::null_mut(), arguments: std::ptr::null_mut(), offset: 0, group: [0; 3], binding_first: 0, binding_count: 0,
+                },
+                ReplayStep::Indirect { pipeline, bindings, arguments, offset, group } => {
+                    let binding_first = replay.bindings.len();
+                    replay.bindings.extend(native_bindings(&bindings)?);
+                    let step = NativeReplayStep {
+                        first: 0, count: 0, pipeline: pipeline.as_native_ptr()?, arguments: arguments.as_native_ptr()?, offset, group, binding_first, binding_count: bindings.len(),
+                    };
+                    replay._handles.extend([pipeline, arguments]);
+                    replay._handles.extend(bindings.into_iter().map(|binding| binding.buffer));
+                    step
+                }
+            });
+        }
+        Ok(replay)
     }
-    #[cfg(not(target_vendor = "apple"))]
-    { let _ = (encoder, buffer); Err(Error::Unavailable) }
+
+    /// Encodes the replay in one compute encoder of `command_buffer`.
+    pub fn encode(&self, command_buffer: &Handle) -> Result<(), Error> {
+        #[cfg(target_vendor = "apple")]
+        {
+            let icb = match &self.icb { Some(icb) => icb.as_native_ptr()?, None => std::ptr::null_mut() };
+            let mut message = std::ptr::null();
+            let status = unsafe {
+                rays_metal_compute_replay(
+                    command_buffer.as_native_ptr()?, icb, self.resources.as_ptr(), self.resources.len(),
+                    self.bindings.as_ptr(), self.steps.as_ptr(), self.steps.len(), &mut message,
+                )
+            };
+            if status == 0 { Ok(()) } else { Err(unsafe { Error::from_native(status, message) }) }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        { let _ = command_buffer; Err(Error::Unavailable) }
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -189,10 +238,9 @@ unsafe extern "C" {
         bindings: *const NativeComputeBufferBinding, count: usize, threads: *const u64,
         group: *const u64, message: *mut *const std::ffi::c_char,
     ) -> i32;
-    fn rays_metal_compute_execute_icb(
-        encoder: *mut NativeHandle, icb: *mut NativeHandle, count: u64, message: *mut *const std::ffi::c_char,
-    ) -> i32;
-    fn rays_metal_compute_use_icb_buffer(
-        encoder: *mut NativeHandle, buffer: *mut NativeHandle, message: *mut *const std::ffi::c_char,
+    fn rays_metal_compute_replay(
+        command_buffer: *mut NativeHandle, icb: *mut NativeHandle, resources: *const *mut NativeHandle, resource_count: usize,
+        bindings: *const NativeComputeBufferBinding, steps: *const NativeReplayStep, step_count: usize,
+        message: *mut *const std::ffi::c_char,
     ) -> i32;
 }
