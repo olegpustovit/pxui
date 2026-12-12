@@ -1972,8 +1972,14 @@ pub fn compute_encoder(commands: &Commands) -> Result<ComputeEncoder, Error> {
 // The regular encoder stays the same size. Deferred command storage belongs
 // to the owner thread and only exists while a capture is open.
 const DEFERRED: i64 = 1 << 62;
+struct ComputeTape {
+    expected: Option<Rc<[ComputeCommand]>>,
+    matched: usize,
+    commands: Vec<ComputeCommand>,
+}
+
 thread_local! {
-    static COMPUTE_TAPES: RefCell<std::collections::HashMap<usize, Vec<ComputeCommand>>> = Default::default();
+    static COMPUTE_TAPES: RefCell<std::collections::HashMap<usize, ComputeTape>> = Default::default();
 }
 
 impl ComputeInner {
@@ -1982,8 +1988,20 @@ impl ComputeInner {
     fn thread_limit(&self) -> i64 {
         self.max_threads.get() - if self.is_deferred() { DEFERRED } else { 0 }
     }
-    fn defer(&self, command: ComputeCommand) {
-        COMPUTE_TAPES.with(|tapes| tapes.borrow_mut().get_mut(&self.address()).expect("open compute tape").push(command));
+    fn defer(&self, matches: &dyn Fn(&ComputeCommand) -> bool, command: &mut dyn FnMut() -> ComputeCommand) {
+        COMPUTE_TAPES.with(|tapes| {
+            let mut tapes = tapes.borrow_mut();
+            let tape = tapes.get_mut(&self.address()).expect("open compute tape");
+            if let Some(expected) = &tape.expected {
+                if expected.get(tape.matched).is_some_and(matches) {
+                    tape.matched += 1;
+                    return;
+                }
+                tape.commands.extend_from_slice(&expected[..tape.matched]);
+                tape.expected = None;
+            }
+            tape.commands.push(command());
+        });
     }
 }
 
@@ -1997,21 +2015,26 @@ impl Drop for ComputeInner {
 
 /// Collect compute operations for a driver recording. An unsupported
 /// operation flushes this list into the ordinary encoder and disables capture.
-pub fn defer_compute(encoder: &ComputeEncoder) -> Result<(), Error> {
+pub fn defer_compute(encoder: &ComputeEncoder, expected: Option<Rc<[ComputeCommand]>>) -> Result<(), Error> {
     const OP: &str = "Backend.defer_compute";
     open_compute(OP, encoder)?;
     if encoder.0.max_threads.get() != -1 {
         return Err(make_error(OP, ErrorKind::InvalidState, "deferred compute requires a fresh encoder"));
     }
-    COMPUTE_TAPES.with(|tapes| tapes.borrow_mut().insert(encoder.0.address(), Vec::new()));
+    COMPUTE_TAPES.with(|tapes| tapes.borrow_mut().insert(encoder.0.address(), ComputeTape { expected, matched: 0, commands: Vec::new() }));
     encoder.0.max_threads.set(DEFERRED - 1);
     Ok(())
 }
 
-pub fn take_deferred_compute(encoder: &ComputeEncoder) -> Option<Vec<ComputeCommand>> {
+pub fn take_deferred_compute(encoder: &ComputeEncoder) -> Option<Rc<[ComputeCommand]>> {
     if !encoder.0.is_deferred() { return None; }
     encoder.0.max_threads.set(encoder.0.thread_limit());
-    COMPUTE_TAPES.with(|tapes| tapes.borrow_mut().remove(&encoder.0.address()))
+    let tape = COMPUTE_TAPES.with(|tapes| tapes.borrow_mut().remove(&encoder.0.address()))?;
+    Some(match tape.expected {
+        Some(expected) if tape.matched == expected.len() => expected,
+        Some(expected) => expected[..tape.matched].into(),
+        None => tape.commands.into(),
+    })
 }
 
 pub fn encode_compute_commands(encoder: &ComputeEncoder, commands: &[ComputeCommand]) -> Result<(), Error> {
@@ -2048,7 +2071,10 @@ pub fn set_pipeline(encoder: &ComputeEncoder, pipeline: &Pipeline) -> Result<(),
         return Err(make_error(OP, ErrorKind::InvalidArgument, "render pipelines cannot be set on a compute encoder"));
     }
     if encoder.0.is_deferred() {
-        encoder.0.defer(ComputeCommand::Pipeline(pipeline.clone()));
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Pipeline(old) if Rc::ptr_eq(&old.0, &pipeline.0)),
+            &mut || ComputeCommand::Pipeline(pipeline.clone()),
+        );
     } else {
         encoder.0.raw().set_pipeline(&*pipeline.0.driver())?;
     }
@@ -2063,7 +2089,10 @@ pub fn set_buffer(encoder: &ComputeEncoder, index: i64, buffer: &Buffer) -> Resu
     resource_check(OP, &device, &buffer.resource)?;
     if buffer.buffer_descriptor.size <= 0 { return Err(make_error(OP, ErrorKind::InvalidArgument, "buffer is empty")); }
     if encoder.0.is_deferred() {
-        encoder.0.defer(ComputeCommand::Buffer(index, buffer.clone()));
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Buffer(slot, old) if *slot == index && Rc::ptr_eq(&old.resource.0, &buffer.resource.0)),
+            &mut || ComputeCommand::Buffer(index, buffer.clone()),
+        );
         return Ok(());
     }
     let raw = buffer.resource.0.raw();
@@ -2097,7 +2126,10 @@ pub fn set_bytes(encoder: &ComputeEncoder, index: i64, bytes: &[u8]) -> Result<(
     check_slot(OP, index)?;
     let admitted=crate::validation::admit_bytes(OP,bytes)?;
     if encoder.0.is_deferred() {
-        encoder.0.defer(ComputeCommand::Bytes(index, bytes.to_vec()));
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Bytes(slot, old) if *slot == index && old == bytes),
+            &mut || ComputeCommand::Bytes(index, bytes.to_vec()),
+        );
         return Ok(());
     }
     encoder.0.raw().set_bytes(index, admitted, bytes)
@@ -2151,7 +2183,10 @@ pub fn dispatch_threads(encoder: &ComputeEncoder, threads: (i64, i64, i64), grou
     threadgroup(OP, encoder, group)?;
     if !positive3(threads) { return Err(make_error(OP, ErrorKind::InvalidArgument, "dispatch dimensions must be positive")); }
     if encoder.0.is_deferred() {
-        encoder.0.defer(ComputeCommand::Dispatch(threads, group));
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Dispatch(old, old_group) if *old == threads && *old_group == group),
+            &mut || ComputeCommand::Dispatch(threads, group),
+        );
         return Ok(());
     }
     encoder.0.raw().dispatch_threads(threads, group)
@@ -2167,7 +2202,11 @@ pub fn dispatch_threadgroups_indirect(
         return Err(make_error(OP, ErrorKind::InvalidArgument, "indirect arguments range is invalid"));
     }
     if encoder.0.is_deferred() {
-        encoder.0.defer(ComputeCommand::Indirect(arguments.clone(), offset, group));
+        encoder.0.defer(
+            &|command| matches!(command, ComputeCommand::Indirect(old, old_offset, old_group)
+                if Rc::ptr_eq(&old.resource.0, &arguments.resource.0) && *old_offset == offset && *old_group == group),
+            &mut || ComputeCommand::Indirect(arguments.clone(), offset, group),
+        );
         return Ok(());
     }
     encoder.0.raw().dispatch_indirect(&*arguments.resource.0.raw(), offset, group)

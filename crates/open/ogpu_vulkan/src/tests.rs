@@ -170,20 +170,30 @@ fn gpu_portable_compute_replay_submits_without_rust_allocations() {
     let values = be::storage_range(&arena, 256, 8).unwrap();
     be::write_buffer(&values, 0, &[0; 8]).unwrap();
     let bias = make_buffer(&device, "recorded uniform", 4, &[BufferUsage::Uniform, BufferUsage::CopyDst]);
-    let recording = be::record_compute(&queue, &[
+    let tape: Rc<[be::ComputeCommand]> = [
         be::ComputeCommand::Pipeline(pipeline.clone()),
         be::ComputeCommand::Buffer(0, values.clone()),
         be::ComputeCommand::Buffer(1, bias.clone()),
         be::ComputeCommand::Dispatch((2, 1, 1), (2, 1, 1)),
-    ]).unwrap();
+    ].into();
+    let recording = be::record_compute(&queue, &tape).unwrap();
 
     let mut expected = 0u32;
     for (cycle, update) in [7u32, 11, 3].into_iter().enumerate() {
         be::write_buffer(&bias, 0, &update.to_le_bytes()).unwrap();
+        let commands = be::begin_commands(&queue).unwrap();
+        let encoder = be::compute_encoder(&commands).unwrap();
+        be::defer_compute(&encoder, Some(tape.clone())).unwrap();
         mem_sys::local_reset();
         let allocations = mem_sys::local_alloc_count();
+        be::set_pipeline(&encoder, &pipeline).unwrap();
+        be::set_buffer(&encoder, 0, &values).unwrap();
+        be::set_buffer(&encoder, 1, &bias).unwrap();
+        be::dispatch_threads(&encoder, (2, 1, 1), (2, 1, 1)).unwrap();
+        assert!(Rc::ptr_eq(&be::take_deferred_compute(&encoder).unwrap(), &tape));
         let receipt = be::submit_recorded_compute(&recording).unwrap();
         assert_eq!(mem_sys::local_alloc_count() - allocations, 0);
+        be::abandon(&commands).unwrap();
         assert_eq!(receipt.epoch, cycle as i64 + 1);
         be::complete_through(&queue, receipt.epoch).unwrap();
         expected = 2 * expected + update;
