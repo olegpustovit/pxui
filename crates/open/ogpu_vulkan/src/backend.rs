@@ -16,7 +16,7 @@ fn omax(x: f64, y: f64) -> f64 {
 use ogpu_core::{
     backend::{
         DepthState, Driver, DriverAccel, DriverAccelDescriptor, DriverAccelEncoder, DriverAcquire, DriverArgument,
-        DriverBatchDraw, DriverBlitEncoder, DriverCommands, DriverComputeEncoder, DriverDevice, DriverFrame,
+        DriverBatchDraw, DriverBlitEncoder, DriverCommands, DriverComputeCommand, DriverComputeEncoder, DriverComputeRecording, DriverDevice, DriverFrame,
         DriverIcb, DriverLibrary, DriverMapped, DriverMapping, DriverPipeline, DriverQueue,
         DriverRenderEncoder, DriverRenderTarget, DriverResource, DriverSampler, DriverSurface,
         InstanceKind, NativeCommands, NativeDevice, NativePass, NativeTexture, NATIVE_VULKAN, Receipt, RenderPipelineOptions, ShaderStage, Token, Warm, Winding,
@@ -1166,10 +1166,9 @@ impl DriverComputeEncoder for ComputePass {
         }).is_ok() && profiled
     }
     fn dispatch_threads(&self, (x, y, z): (i64, i64, i64), _threadgroup: (i64, i64, i64)) -> Result<(), Error> {
-        let (gx, gy, gz) = self.local.get();
-        let groups = |threads: i64, group: i64| ((threads + group - 1) / group).max(0) as u32;
+        let (x, y, z) = compute_groups((x, y, z), self.local.get());
         self.cmds.run(QUEUE_OP, &mut |c| {
-            c.dispatch(groups(x, gx), groups(y, gy), groups(z, gz));
+            c.dispatch(x, y, z);
             Ok(())
         })
     }
@@ -1646,6 +1645,24 @@ struct NativeQueue {
     state: Rc<QueueState>,
 }
 
+struct NativeComputeRecording {
+    commands: vk::RecordedCompute,
+    queue: Rc<QueueState>,
+}
+
+impl DriverComputeRecording for NativeComputeRecording {
+    fn submit(&self) -> Result<Receipt, Error> {
+        let epoch = self.commands.submit().map_err(|failure| of_vk(QUEUE_OP, failure))? as i64;
+        self.queue.submitted.set(epoch);
+        Ok(Receipt { epoch })
+    }
+}
+
+fn compute_groups(threads: (i64, i64, i64), local: (i64, i64, i64)) -> (u32, u32, u32) {
+    let groups = |threads: i64, group: i64| ((threads + group - 1) / group).max(0) as u32;
+    (groups(threads.0, local.0), groups(threads.1, local.1), groups(threads.2, local.2))
+}
+
 impl DriverQueue for NativeQueue {
     fn complete_through(&self, epoch: i64) -> Result<(), Error> {
         self.state.native(QUEUE_OP)?.wait(epoch as u64).map_err(|failure| of_vk(QUEUE_OP, failure))
@@ -1660,6 +1677,36 @@ impl DriverQueue for NativeQueue {
     }
     fn begin_commands(&self) -> Result<Box<dyn DriverCommands>, Error> {
         begin_commands(&self.dev, &self.state)
+    }
+    fn record_compute(&self, commands: &[DriverComputeCommand]) -> Result<Box<dyn DriverComputeRecording>, Error> {
+        let queue = self.state.native(QUEUE_OP)?;
+        let mut recording = queue.begin_compute_recording().map_err(|failure| of_vk(QUEUE_OP, failure))?;
+        let mut local = (1, 1, 1);
+        for command in commands {
+            let result = match command {
+                DriverComputeCommand::Pipeline(pipeline) => {
+                    let entry = pipeline_entry(QUEUE_OP, &**pipeline)?;
+                    local = entry.local;
+                    recording.set_pipeline(&entry.pipeline)
+                }
+                DriverComputeCommand::Buffer { slot, resource, offset, size } => {
+                    let entry = buffer_entry(QUEUE_OP, &**resource)?;
+                    recording.set_buffer_range(*slot as u32, *offset as u64, *size as u64, &entry.buffer.borrow())
+                }
+                DriverComputeCommand::Bytes(slot, bytes) => recording.set_bytes(*slot as u32, bytes),
+                DriverComputeCommand::Dispatch(threads, _) => {
+                    let (x, y, z) = compute_groups(*threads, local);
+                    recording.dispatch(x, y, z);
+                    Ok(())
+                }
+                DriverComputeCommand::Indirect { arguments, offset, .. } => {
+                    let entry = buffer_entry(QUEUE_OP, &**arguments)?;
+                    recording.dispatch_indirect(&entry.buffer.borrow(), *offset as u64)
+                }
+            };
+            result.map_err(|failure| of_vk(QUEUE_OP, failure))?;
+        }
+        Ok(Box::new(NativeComputeRecording { commands: recording.finish(), queue: self.state.clone() }))
     }
     fn adopt_commands(&self, native: NativeCommands) -> Result<Box<dyn DriverCommands>, Error> {
         if native.vk_command_buffer.is_null() || native.frame_serial == 0 {

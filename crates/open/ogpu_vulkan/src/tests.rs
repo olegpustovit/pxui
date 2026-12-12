@@ -157,6 +157,50 @@ fn gpu_compute_storage_range_keeps_neighbouring_storage() {
     be::destroy_device(&device).unwrap();
 }
 
+#[test]
+fn gpu_portable_compute_replay_submits_without_rust_allocations() {
+    let Some(device) = open() else { return };
+    let queue = be::create_queue(&device).unwrap();
+    let shader = make_shader("reusable-replay", shader_bytes("scale2"), &[("scale2", Stage::Compute)], vec![]);
+    let library = be::create_library(&device, &shader).unwrap();
+    let pipeline = be::create_compute_pipeline_from(&library, "scale2", None, &[
+        compute_binding(0, BindingKind::StorageBuffer), compute_binding(1, BindingKind::UniformBuffer),
+    ]).unwrap();
+    let arena = make_buffer(&device, "recorded arena", 512, &[BufferUsage::Storage, BufferUsage::CopyDst]);
+    let values = be::storage_range(&arena, 256, 8).unwrap();
+    be::write_buffer(&values, 0, &[0; 8]).unwrap();
+    let bias = make_buffer(&device, "recorded uniform", 4, &[BufferUsage::Uniform, BufferUsage::CopyDst]);
+    let recording = be::record_compute(&queue, &[
+        be::ComputeCommand::Pipeline(pipeline.clone()),
+        be::ComputeCommand::Buffer(0, values.clone()),
+        be::ComputeCommand::Buffer(1, bias.clone()),
+        be::ComputeCommand::Dispatch((2, 1, 1), (2, 1, 1)),
+    ]).unwrap();
+
+    let mut expected = 0u32;
+    for (cycle, update) in [7u32, 11, 3].into_iter().enumerate() {
+        be::write_buffer(&bias, 0, &update.to_le_bytes()).unwrap();
+        mem_sys::local_reset();
+        let allocations = mem_sys::local_alloc_count();
+        let receipt = be::submit_recorded_compute(&recording).unwrap();
+        assert_eq!(mem_sys::local_alloc_count() - allocations, 0);
+        assert_eq!(receipt.epoch, cycle as i64 + 1);
+        be::complete_through(&queue, receipt.epoch).unwrap();
+        expected = 2 * expected + update;
+        let values = be::read_buffer(&values, 0, 8).unwrap();
+        assert_eq!(values[..4], expected.to_le_bytes());
+        assert_eq!(values[4..], expected.to_le_bytes());
+    }
+    drop(recording);
+    be::destroy_buffer(&bias).unwrap();
+    be::destroy_buffer(&values).unwrap();
+    be::destroy_buffer(&arena).unwrap();
+    be::destroy_pipeline(&pipeline).unwrap();
+    be::destroy_library(&library).unwrap();
+    be::destroy_queue(&queue).unwrap();
+    be::destroy_device(&device).unwrap();
+}
+
 fn put_f32(bytes: &mut [u8], offset: usize, value: f64) {
     bytes[offset..offset + 4].copy_from_slice(&(value as f32).to_le_bytes());
 }

@@ -403,12 +403,37 @@ pub trait DriverCommands {
     fn spent(&mut self) {}
 }
 
+/// Fully validated compute bindings passed to a native reusable recorder.
+pub enum DriverComputeCommand {
+    Pipeline(Rc<dyn DriverPipeline>),
+    Buffer {
+        slot: i64,
+        resource: Rc<dyn DriverResource>,
+        offset: i64,
+        size: i64,
+    },
+    Bytes(i64, Vec<u8>),
+    Dispatch((i64, i64, i64), (i64, i64, i64)),
+    Indirect {
+        arguments: Rc<dyn DriverResource>,
+        offset: i64,
+        group: (i64, i64, i64),
+    },
+}
+
+pub trait DriverComputeRecording {
+    fn submit(&self) -> Result<Receipt, Error>;
+}
+
 pub trait DriverQueue {
     /// Waits for `epoch`; the core guarantees it was submitted and is not yet complete.
     fn complete_through(&self, epoch: i64) -> Result<(), Error>;
     /// Whether `epoch` (submitted, not yet complete) has finished, completing it when so.
     fn poll_through(&self, epoch: i64) -> Result<bool, Error>;
     fn begin_commands(&self) -> Result<Box<dyn DriverCommands>, Error>;
+    fn record_compute(&self, _commands: &[DriverComputeCommand]) -> Result<Box<dyn DriverComputeRecording>, Error> {
+        Err(error::make("Backend.record_compute", ErrorKind::Unsupported, "reusable compute recording is unavailable"))
+    }
     fn adopt_commands(&self, _native: NativeCommands) -> Result<Box<dyn DriverCommands>, Error> {
         Err(error::make("Backend.adopt_commands", ErrorKind::Unsupported, "command adoption is unavailable"))
     }
@@ -1754,6 +1779,90 @@ fn recording(operation: &str, commands: &Commands) -> Result<(), Error> {
     }
 }
 fn commands_device(commands: &Commands) -> Device { commands.0.queue.0.borrow().device.clone() }
+/// Commands that may be encoded once and dispatched repeatedly on a queue.
+pub enum ComputeCommand {
+    Pipeline(Pipeline),
+    Buffer(i64, Buffer),
+    Bytes(i64, Vec<u8>),
+    Dispatch((i64, i64, i64), (i64, i64, i64)),
+    Indirect(Buffer, i64, (i64, i64, i64)),
+}
+
+pub struct RecordedCompute {
+    driver: Box<dyn DriverComputeRecording>,
+    queue: Queue,
+}
+
+pub fn record_compute(queue: &Queue, commands: &[ComputeCommand]) -> Result<RecordedCompute, Error> {
+    const OP: &str = "Backend.record_compute";
+    let q = queue.0.borrow();
+    live(OP, &q.device)?;
+    if q.dead { return Err(make_error(OP, ErrorKind::StaleHandle, "queue is destroyed")); }
+    let mut native = Vec::with_capacity(commands.len());
+    let mut maximum = None;
+    let validate_group = |maximum: Option<i64>, group: (i64, i64, i64)| -> Result<(), Error> {
+        let Some(maximum) = maximum else { return Err(make_error(OP, ErrorKind::InvalidState, "no compute pipeline is set")); };
+        if !positive3(group) || group.0.checked_mul(group.1).and_then(|count| count.checked_mul(group.2)).is_none_or(|count| count > maximum) {
+            return Err(make_error(OP, ErrorKind::InvalidArgument, "invalid compute threadgroup"));
+        }
+        Ok(())
+    };
+    for command in commands {
+        native.push(match command {
+            ComputeCommand::Pipeline(pipeline) => {
+                if pipeline.0.dead.get() { return Err(make_error(OP, ErrorKind::StaleHandle, "pipeline is destroyed")); }
+                if !Rc::ptr_eq(&pipeline.0.device.0, &q.device.0) { return Err(make_error(OP, ErrorKind::CrossDevice, "pipeline belongs to another device")); }
+                if pipeline.0.shape != PipelineShape::Compute {
+                    return Err(make_error(OP, ErrorKind::InvalidArgument, "reusable compute requires a compute pipeline"));
+                }
+                maximum = Some(pipeline.0.max_threads);
+                DriverComputeCommand::Pipeline(pipeline.0.driver.borrow().as_ref().expect("live compute pipeline").clone())
+            }
+            ComputeCommand::Buffer(slot, buffer) => {
+                check_slot(OP, *slot)?;
+                resource_check(OP, &q.device, &buffer.resource)?;
+                let raw = buffer.resource.0.raw();
+                let (resource, offset, size) = match raw.as_any().downcast_ref::<StorageRange>() {
+                    Some(range) => {
+                        resource_check(OP, &q.device, &range.owner.resource)?;
+                        (range.owner.resource.0.shared(), range.offset, range.size)
+                    }
+                    None => (buffer.resource.0.shared(), 0, buffer.buffer_descriptor.size),
+                };
+                DriverComputeCommand::Buffer { slot: *slot, resource, offset, size }
+            }
+            ComputeCommand::Bytes(slot, bytes) => {
+                check_slot(OP, *slot)?;
+                crate::validation::admit_bytes(OP, bytes)?;
+                DriverComputeCommand::Bytes(*slot, bytes.clone())
+            }
+            ComputeCommand::Dispatch(threads, group) => {
+                validate_group(maximum, *group)?;
+                if !positive3(*threads) { return Err(make_error(OP, ErrorKind::InvalidArgument, "dispatch dimensions must be positive")); }
+                DriverComputeCommand::Dispatch(*threads, *group)
+            }
+            ComputeCommand::Indirect(arguments, offset, group) => {
+                validate_group(maximum, *group)?;
+                resource_check(OP, &q.device, &arguments.resource)?;
+                if is_storage_range(arguments) || *offset < 0 || *offset % 4 != 0 || *offset > arguments.buffer_descriptor.size - 12 {
+                    return Err(make_error(OP, ErrorKind::InvalidArgument, "indirect arguments range is invalid"));
+                }
+                DriverComputeCommand::Indirect { arguments: arguments.resource.0.shared(), offset: *offset, group: *group }
+            }
+        });
+    }
+    let driver = q.raw().record_compute(&native)?;
+    Ok(RecordedCompute { driver, queue: queue.clone() })
+}
+
+pub fn submit_recorded_compute(recording: &RecordedCompute) -> Result<Receipt, Error> {
+    admit("Backend.submit_recorded_compute", &recording.queue)?;
+    let receipt = recording.driver.submit()?;
+    SUBMITS.with(|n| n.set(n.get() + 1));
+    recording.queue.0.borrow_mut().submitted = receipt.epoch;
+    Ok(receipt)
+}
+
 pub fn begin_commands(queue: &Queue) -> Result<Commands, Error> {
     const OP: &str = "Backend.begin_commands";
     let q = queue.0.borrow();
