@@ -19,7 +19,7 @@ use crate::{
 use ogpu_core::{
     backend::{
         AccelSizes, Driver, DriverAccel, DriverAccelDescriptor, DriverAccelEncoder, DriverAcquire, DriverArgument,
-        DriverBlitEncoder, DriverCommands, DriverComputeEncoder, DriverDevice, DriverFrame, DriverIcb,
+        DriverBlitEncoder, DriverCommands, DriverComputeCommand, DriverComputeEncoder, DriverComputeRecording, DriverDevice, DriverFrame, DriverIcb,
         DriverLibrary, DriverMapped, DriverMapping, DriverPipeline, DriverQueue, DriverRenderEncoder, DriverRenderTarget,
         DriverResource, DriverSampler, DriverSurface, InstanceKind, OwnedReadback, Receipt,
         RenderPipelineOptions, ShaderStage, Token,
@@ -710,6 +710,110 @@ fn begin_commands(dev: &Rc<Dev>, queue: &Queue, active: &Rc<Vec<PendingPresentat
     }))
 }
 
+/// What a compute recording keeps alive. Field order: the indirect command buffer lets go of its native
+/// objects before the wrappers below release them.
+pub struct RecordingParts {
+    native: native::indirect::ComputeRecording,
+    _constants: Option<native::Buffer>,
+    _buffers: Vec<Buffer>,
+    _pipelines: Vec<Pipeline>,
+}
+
+/// A compute pass recorded once into an indirect command buffer and submitted again each frame.
+struct MetalComputeRecording {
+    parts: Rc<RecordingParts>,
+    queue: Queue,
+    /// Hands `parts` to each submission; keeps its capacity, so a replay allocates nothing.
+    retained: RefCell<Vec<queue::Retained>>,
+}
+
+impl DriverComputeRecording for MetalComputeRecording {
+    fn submit(&self) -> Result<Receipt, Error> {
+        let command = self.queue.obtain_command_buffer()?;
+        if let Err(failure) = command.replay_compute(&self.parts.native) {
+            let _ = command.destroy();
+            return Err(failure);
+        }
+        let mut retained = self.retained.borrow_mut();
+        retained.push(queue::Retained::Recording(self.parts.clone()));
+        match self.queue.submit_native(&command, &mut retained) {
+            Ok(receipt) => Ok(Receipt { epoch: receipt.epoch }),
+            Err(failure) => {
+                retained.clear();
+                let _ = command.destroy();
+                Err(failure)
+            }
+        }
+    }
+}
+
+fn record_compute(dev: &Dev, queue: &Queue, commands: &[DriverComputeCommand]) -> Result<Box<dyn DriverComputeRecording>, Error> {
+    const OP: &str = "Ogpu_metal.Backend.record_compute";
+    use native::indirect::{ComputeBinding, ComputeRecordingBuilder};
+    let size = |t: &(i64, i64, i64)| [t.0 as u64, t.1 as u64, t.2 as u64];
+    // Indirect compute commands bind buffers only: constants go into one shared buffer, 256-byte aligned.
+    let (mut slots, mut dispatches, mut constants) = (0, 0, 0u64);
+    for command in commands {
+        match command {
+            DriverComputeCommand::Buffer { slot, .. } => slots = slots.max(*slot as usize + 1),
+            DriverComputeCommand::Bytes(slot, bytes) => {
+                slots = slots.max(*slot as usize + 1);
+                constants += (bytes.len() as u64).next_multiple_of(256);
+            }
+            DriverComputeCommand::Dispatch(..) => dispatches += 1,
+            DriverComputeCommand::Pipeline(_) | DriverComputeCommand::Indirect { .. } => {}
+        }
+    }
+    if slots > 31 { return Err(fail(OP, ErrorKind::Unsupported, "indirect compute commands bind at most 31 buffers")); }
+    let constant_buffer = if constants == 0 { None } else {
+        let profile = buffer::Memory::Shared.profile(ogpu_core::types::BufferDescriptor {
+            label: Some("ogpu-metal-recorded-constants".to_owned()), size: constants as i64, usage: vec![ogpu_core::types::BufferUsage::Storage],
+        });
+        Some(native::Buffer::create(dev.device.metal(), &ogpu_core::validation::admit_buffer(&dev.device.capabilities(), profile)?)?)
+    };
+    let mut builder = ComputeRecordingBuilder::new(dev.device.metal(), dispatches.max(1), slots.max(1))?;
+    let mut bound: Vec<Option<(native::Buffer, u64)>> = vec![None; slots];
+    let bindings = |bound: &[Option<(native::Buffer, u64)>]| -> Vec<ComputeBinding> {
+        bound.iter().enumerate().filter_map(|(slot, binding)| {
+            binding.as_ref().map(|(buffer, offset)| ComputeBinding { slot, offset: *offset, buffer: buffer.clone() })
+        }).collect()
+    };
+    let (mut pipeline, mut written) = (None, 0u64);
+    let (mut buffers, mut pipelines) = (Vec::new(), Vec::new());
+    let incomplete = || fail(OP, ErrorKind::InvalidArgument, "compute recording names a resource of another driver");
+    for command in commands {
+        match command {
+            DriverComputeCommand::Pipeline(driver) => {
+                let value = metal_pipeline(&**driver).ok_or_else(incomplete)?;
+                let Native::Compute(compute) = value.native() else { return Err(incomplete()) };
+                pipeline = Some(compute.clone());
+                pipelines.push(value.clone());
+            }
+            DriverComputeCommand::Buffer { slot, resource, offset, .. } => {
+                let value = metal_buffer(&**resource).ok_or_else(incomplete)?;
+                bound[*slot as usize] = Some((value.metal().clone(), *offset as u64));
+                buffers.push(value.clone());
+            }
+            DriverComputeCommand::Bytes(slot, bytes) => {
+                let constants = constant_buffer.as_ref().expect("constants were counted");
+                constants.write_bytes(written, bytes)?;
+                bound[*slot as usize] = Some((constants.clone(), written));
+                written += (bytes.len() as u64).next_multiple_of(256);
+            }
+            DriverComputeCommand::Dispatch(threads, group) => {
+                builder.dispatch(pipeline.as_ref().ok_or_else(incomplete)?, &bindings(&bound), size(threads), size(group))?;
+            }
+            DriverComputeCommand::Indirect { arguments, offset, group } => {
+                let value = metal_buffer(&**arguments).ok_or_else(incomplete)?;
+                builder.dispatch_indirect(pipeline.as_ref().ok_or_else(incomplete)?, &bindings(&bound), value.metal(), *offset as u64, size(group))?;
+                buffers.push(value.clone());
+            }
+        }
+    }
+    let parts = RecordingParts { native: builder.finish()?, _constants: constant_buffer, _buffers: buffers, _pipelines: pipelines };
+    Ok(Box::new(MetalComputeRecording { parts: Rc::new(parts), queue: queue.clone(), retained: RefCell::new(Vec::with_capacity(1)) }))
+}
+
 struct MetalQueue {
     dev: Rc<Dev>,
     queue: Queue,
@@ -732,6 +836,9 @@ impl DriverQueue for MetalQueue {
     }
     fn begin_commands(&self) -> Result<Box<dyn DriverCommands>, Error> {
         begin_commands(&self.dev, &self.queue, &self.active)
+    }
+    fn record_compute(&self, commands: &[DriverComputeCommand]) -> Result<Box<dyn DriverComputeRecording>, Error> {
+        record_compute(&self.dev, &self.queue, commands)
     }
     fn adopt_commands(&self, native: ogpu_core::backend::NativeCommands) -> Result<Box<dyn DriverCommands>, Error> {
         if native.size < std::mem::size_of::<ogpu_core::backend::NativeCommands>() as u32 || native.mtl_command_buffer.is_null() {

@@ -13,6 +13,26 @@ pub fn thread_cpu_time_ns() -> std::io::Result<u64> {
     }
 }
 
+#[cfg(windows)]
+pub fn thread_cpu_time_ns() -> std::io::Result<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn GetThreadTimes(thread: isize, created: *mut [u32; 2], exited: *mut [u32; 2],
+            kernel: *mut [u32; 2], user: *mut [u32; 2]) -> i32;
+    }
+    let (mut created, mut exited, mut kernel, mut user) = ([0; 2], [0; 2], [0; 2], [0; 2]);
+    // FILETIME is two aligned DWORDs in low-to-high order, in units of 100 ns.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |[low, high]: [u32; 2]| (u64::from(high) << 32) | u64::from(low);
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok((ticks(kernel) + ticks(user)) * 100) }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+pub fn thread_cpu_time_ns() -> std::io::Result<u64> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Thread CPU clock is unavailable"))
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn ui_thread_priority() -> std::io::Result<()> {
     unsafe extern "C" {

@@ -163,7 +163,10 @@ pub struct ComputeRecordingBuilder {
     icb: IndirectCommandBuffer,
     slots: usize,
     count: usize,
+    /// First command of the range not yet in `steps`.
+    pending: usize,
     resources: Vec<Buffer>,
+    steps: Vec<metal_sys::native::indirect::ReplayStep>,
 }
 
 impl ComputeRecordingBuilder {
@@ -178,7 +181,40 @@ impl ComputeRecordingBuilder {
         descriptor.inherit_triangle_fill_mode = false;
         let profile = ogpu_core::validation::admit_icb(capacity, descriptor)?;
         let icb = IndirectCommandBuffer::create(device, &profile)?;
-        Ok(Self { icb, slots, count: 0, resources: Vec::new() })
+        Ok(Self { icb, slots, count: 0, pending: 0, resources: Vec::new(), steps: Vec::new() })
+    }
+
+    fn encoded(&mut self, operation: &str, bindings: &[ComputeBinding]) -> Result<Vec<metal_sys::native::indirect::ComputeBufferBinding>, Error> {
+        let mut encoded = Vec::with_capacity(bindings.len());
+        let mut slots = 0u32;
+        for binding in bindings {
+            binding.buffer.lifetime().ensure_live(operation)?;
+            if binding.slot >= self.slots || binding.offset >= binding.buffer.length() || slots & (1 << binding.slot) != 0 {
+                return Err(error(operation, ErrorKind::InvalidArgument, "invalid or repeated compute recording buffer binding"));
+            }
+            slots |= 1 << binding.slot;
+            encoded.push(metal_sys::native::indirect::ComputeBufferBinding {
+                buffer: binding.buffer.raw().clone(), slot: binding.slot as u64, offset: binding.offset,
+            });
+        }
+        Ok(encoded)
+    }
+
+    fn keep(&mut self, pipeline: &ComputePipeline, bindings: &[ComputeBinding], arguments: Option<&Buffer>) {
+        self.icb.retain(RetainedResource::ComputePipeline(pipeline.clone()));
+        for buffer in bindings.iter().map(|binding| &binding.buffer).chain(arguments) {
+            if !self.resources.iter().any(|kept| std::ptr::eq(kept.raw(), buffer.raw())) {
+                self.icb.retain_buffer(buffer);
+                self.resources.push(buffer.clone());
+            }
+        }
+    }
+
+    fn close_range(&mut self) {
+        if self.count > self.pending {
+            self.steps.push(metal_sys::native::indirect::ReplayStep::Commands { first: self.pending as u64, count: (self.count - self.pending) as u64 });
+            self.pending = self.count;
+        }
     }
 
     pub fn dispatch(
@@ -194,53 +230,52 @@ impl ComputeRecordingBuilder {
         {
             return Err(error(OP, ErrorKind::InvalidArgument, "invalid compute recording dispatch dimensions or capacity"));
         }
-        let mut encoded = Vec::with_capacity(bindings.len());
-        let mut slots = 0u32;
-        for binding in bindings {
-            binding.buffer.lifetime().ensure_live(OP)?;
-            if binding.slot >= self.slots || binding.offset >= binding.buffer.length() || slots & (1 << binding.slot) != 0 {
-                return Err(error(OP, ErrorKind::InvalidArgument, "invalid or repeated compute recording buffer binding"));
-            }
-            slots |= 1 << binding.slot;
-            encoded.push(metal_sys::native::indirect::ComputeBufferBinding {
-                buffer: binding.buffer.raw().clone(), slot: binding.slot as u64, offset: binding.offset,
-            });
-        }
+        let encoded = self.encoded(OP, bindings)?;
         metal_sys::native::indirect::record_compute(self.icb.raw(), self.count as u64, pipeline.raw(), &encoded, threads, group)
             .map_err(|failure| sys_error(OP, failure))?;
-        self.icb.retain(RetainedResource::ComputePipeline(pipeline.clone()));
-        for binding in bindings {
-            if !self.resources.iter().any(|buffer| std::ptr::eq(buffer.raw(), binding.buffer.raw())) {
-                self.icb.retain_buffer(&binding.buffer);
-                self.resources.push(binding.buffer.clone());
-            }
-        }
+        self.keep(pipeline, bindings, None);
         self.count += 1;
         Ok(())
     }
 
-    pub fn finish(self) -> ComputeRecording {
-        ComputeRecording { icb: self.icb, count: self.count, resources: self.resources }
+    /// A dispatch whose threadgroup counts the GPU reads from `arguments` at `offset`, replayed in order between the recorded ranges.
+    pub fn dispatch_indirect(
+        &mut self, pipeline: &ComputePipeline, bindings: &[ComputeBinding], arguments: &Buffer, offset: u64, group: [u64; 3],
+    ) -> Result<(), Error> {
+        const OP: &str = "Metal.Compute_recording.dispatch_indirect";
+        enter_main(OP)?;
+        pipeline.lifetime().ensure_live(OP)?;
+        arguments.lifetime().ensure_live(OP)?;
+        let group_size = group.iter().try_fold(1u64, |a, b| a.checked_mul(*b));
+        if group_size.is_none_or(|size| size == 0 || size > pipeline.max_total_threads() as u64)
+            || offset % 4 != 0 || offset.checked_add(12).is_none_or(|end| end > arguments.length())
+        {
+            return Err(error(OP, ErrorKind::InvalidArgument, "invalid compute recording indirect dispatch"));
+        }
+        let encoded = self.encoded(OP, bindings)?;
+        self.close_range();
+        self.steps.push(metal_sys::native::indirect::ReplayStep::Indirect {
+            pipeline: pipeline.raw().clone(), bindings: encoded, arguments: arguments.raw().clone(), offset, group,
+        });
+        self.keep(pipeline, bindings, Some(arguments));
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<ComputeRecording, Error> {
+        self.close_range();
+        let raw = self.resources.iter().map(|buffer| buffer.raw().clone()).collect::<Vec<_>>();
+        let replay = metal_sys::native::indirect::ComputeReplay::new(Some(self.icb.raw()), &raw, self.steps)
+            .map_err(|failure| sys_error("Metal.Compute_recording.finish", failure))?;
+        Ok(ComputeRecording { icb: self.icb, replay })
     }
 }
 
 pub struct ComputeRecording {
     icb: IndirectCommandBuffer,
-    count: usize,
-    resources: Vec<Buffer>,
+    replay: metal_sys::native::indirect::ComputeReplay,
 }
 
 impl ComputeRecording {
     pub(crate) fn icb(&self) -> &IndirectCommandBuffer { &self.icb }
-
-    pub(crate) fn execute(&self, encoder: &metal_sys::Handle) -> Result<(), Error> {
-        const OP: &str = "Metal.Compute_recording.execute";
-        if self.count == 0 { return Ok(()); }
-        for buffer in &self.resources {
-            metal_sys::native::indirect::use_compute_buffer(encoder, buffer.raw())
-                .map_err(|failure| sys_error(OP, failure))?;
-        }
-        metal_sys::native::indirect::execute_compute(encoder, self.icb.raw(), self.count as u64)
-            .map_err(|failure| sys_error(OP, failure))
-    }
+    pub(crate) fn replay(&self) -> &metal_sys::native::indirect::ComputeReplay { &self.replay }
 }

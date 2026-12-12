@@ -16,6 +16,7 @@ pub enum Retained {
     Sampler(crate::sampler::Sampler),
     Pipeline(crate::pipeline::Pipeline),
     Accel(crate::acceleration::Acceleration),
+    Recording(Rc<crate::backend::RecordingParts>),
 }
 
 struct Pending {

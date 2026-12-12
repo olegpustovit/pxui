@@ -772,6 +772,16 @@ impl CommandBuffer {
     pub(crate) fn retain_depth_stencil(&self, state: &crate::native::descriptors::DepthStencil) { self.retain(RetainedResource::DepthStencil(state.clone())); }
     pub(crate) fn retain_acceleration(&self, structure: &crate::native::acceleration::AccelerationStructure) { self.retain(RetainedResource::AccelerationStructure(structure.clone())); }
     pub(crate) fn retain_indirect(&self, buffer: &crate::native::indirect::IndirectCommandBuffer) { self.retain(RetainedResource::IndirectCommandBuffer(buffer.clone())); }
+    /// Encodes `recording` in its own compute encoder; allocation-free once the retained list has room.
+    pub fn replay_compute(&self, recording: &crate::native::indirect::ComputeRecording) -> Result<(), Error> {
+        const OP: &str = "Metal.Command_buffer.replay_compute";
+        enter_main(OP)?;
+        self.0.lifetime.ensure_live(OP)?;
+        self.end_texture_uploads();
+        recording.replay().encode(&self.0.raw).map_err(|failure| sys_error(OP, failure))?;
+        self.retain_indirect(recording.icb());
+        Ok(())
+    }
 }
 
 struct ComputePipelineInner {
@@ -879,13 +889,6 @@ impl ComputeEncoder {
         let size = metal_sys::registry::record::MtlSizeInt { width: threadgroup.0, height: threadgroup.1, depth: threadgroup.2 };
         metal_sys::registry::compute_encoder_dispatch_indirect(&self.0.raw, arguments.raw(), offset, size).map_err(|failure| sys_error("Metal.Compute_encoder.dispatch_threadgroups_indirect", failure))?;
         self.0.command_buffer.retain_buffer(arguments);
-        Ok(())
-    }
-    pub fn execute_recording(&self, recording: &crate::native::indirect::ComputeRecording) -> Result<(), Error> {
-        let operation = "Metal.Compute_encoder.execute_recording";
-        self.0.lifetime.ensure_live(operation)?;
-        recording.execute(&self.0.raw)?;
-        self.0.command_buffer.retain_indirect(recording.icb());
         Ok(())
     }
 
