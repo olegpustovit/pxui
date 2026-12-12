@@ -106,6 +106,7 @@ struct Command {
   VkDeviceSize index_offset{};
   bool rendering{};
   bool borrowed{};
+  bool reusable{}, sealed{}, pending{};
   uint32_t target_width{}, target_height{};
   uint64_t external_mark{};
 };
@@ -544,7 +545,7 @@ void external_barriers(Command *c, bool acquire) {
   }
   flush();
 }
-Command *cmd_take(Queue *q) {
+Command *cmd_take(Queue *q, bool reusable = false) {
   Device *d = q->device; Command *c = q->free_list;
   if (c) { q->free_list = c->next; c->next = nullptr; vkResetCommandBuffer(c->cb, 0); }
   else {
@@ -556,13 +557,21 @@ Command *cmd_take(Queue *q) {
     if (vkCreateQueryPool(d->device, &qi, nullptr, &c->timestamps) != VK_SUCCESS) { vkFreeCommandBuffers(d->device, q->pool, 1, &c->cb); q->commands = c->all; delete c; return nullptr; }
   }
   c->dispatch_tags.clear(); c->pending_tag = 0;
+  c->reusable = reusable; c->sealed = c->pending = false;
   memset(c->slots, 0, sizeof c->slots); c->pipeline = nullptr; c->dirty = c->dispatched = false; c->rendering = false; c->index_buffer = VK_NULL_HANDLE;
   VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
-  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = reusable ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   if (q->secondary) bi.pInheritanceInfo = &inherit;
   if (vkBeginCommandBuffer(c->cb, &bi) != VK_SUCCESS) return nullptr;
   vkCmdResetQueryPool(c->cb, c->timestamps, 0, 2); vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, c->timestamps, 0);
-  { std::lock_guard<std::recursive_mutex> lock(d->qlock); c->external_mark = d->external_serial; } external_barriers(c, true); return c;
+  if (reusable) {
+    // All recordings using the shared scratch arena run on this queue.
+    full_barrier(c->cb);
+  } else {
+    { std::lock_guard<std::recursive_mutex> lock(d->qlock); c->external_mark = d->external_serial; }
+    external_barriers(c, true);
+  }
+  return c;
 }
 void cmd_recycle(Command *c) {
   Queue *q = c->queue; chunks_release(q->device, c->chunks); c->chunks = nullptr;
@@ -644,15 +653,32 @@ void reap(Queue *q) {
         }
       }
     }
-    cmd_recycle(c);
+    c->pending = false;
+    if (c->reusable) {
+      if (c->attached_upload) { cmd_recycle(c->attached_upload); c->attached_upload = nullptr; }
+    } else cmd_recycle(c);
   }
 }
 int64_t commit_cmd(Command *c, VkSemaphore wait, VkSemaphore signal) {
   if (c->borrowed || c->queue->device->borrowed_device) return RV_BORROWED;
-  Queue *q = c->queue; Device *d = q->device; full_barrier(c->cb); vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, c->timestamps, 1);
-  external_barriers(c, false); VkResult r = vkEndCommandBuffer(c->cb); if (r != VK_SUCCESS) return r; uint64_t epoch = q->next_epoch;
+  Queue *q = c->queue;
+  Device *d = q->device;
+  if (c->reusable && c->pending) {
+    reap(q);
+    if (c->pending) return VK_NOT_READY;
+  }
+  VkResult r;
+  if (!c->sealed) {
+    full_barrier(c->cb);
+    vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, c->timestamps, 1);
+    if (!c->reusable) external_barriers(c, false);
+    r = vkEndCommandBuffer(c->cb);
+    if (r != VK_SUCCESS) return r;
+    c->sealed = true;
+  }
+  uint64_t epoch = q->next_epoch;
   { std::lock_guard<std::recursive_mutex> lock(d->qlock); r = submit_locked(d, q, c, epoch, wait, signal, &c->tick); }
-  if (r != VK_SUCCESS) return r; q->next_epoch = epoch + 1; c->epoch = epoch; c->next = nullptr;
+  if (r != VK_SUCCESS) return r; q->next_epoch = epoch + 1; c->epoch = epoch; c->next = nullptr; c->pending = true;
   if (q->flight_tail) q->flight_tail->next = c; else q->flight_head = c; q->flight_tail = c; return static_cast<int64_t>(epoch);
 }
 VkResult transfer_copy(Device *d, VkBuffer src, VkDeviceSize so, VkBuffer dst, VkDeviceSize doff, VkDeviceSize size) {
@@ -792,9 +818,13 @@ bool rv_queue_pop_dispatch_timing(void *queue, uint64_t *tag, uint64_t *epoch, d
 }
 double rv_queue_total_seconds(void *queue) { return static_cast<Queue *>(queue)->total_seconds; }
 void rv_queue_destroy(void *queue) { auto *q = static_cast<Queue *>(queue); if (!q->device->borrowed_device) vkQueueWaitIdle(q->device->main_queue); reap(q); queue_free(q); }
-int32_t rv_commands_begin(void *queue, void **out) {
+int32_t rv_commands_begin(void *queue, bool reusable, void **out) {
   auto *q = static_cast<Queue *>(queue); drain_garbage(q->device); reap_uploads(q->device);
-  Command *c = cmd_take(q); if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY; *out = c; return VK_SUCCESS;
+  if (reusable && q->device->borrowed_device) return RV_BORROWED;
+  Command *c = cmd_take(q, reusable);
+  if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  *out = c;
+  return VK_SUCCESS;
 }
 void recycle_upload_now(Device *, void *payload) { cmd_recycle(static_cast<Command *>(payload)); }
 void release_chunks_now(Device *d, void *payload) { chunks_release(d, static_cast<Chunk *>(payload)); }
@@ -826,7 +856,16 @@ void rv_commands_abandon(void *commands) {
   // The app's buffer is the app's to end; staging this copy wrote for it lives until the frame retires.
   // Staged writes recorded outside a pass end with one barrier before the app's next commands read them.
   if (c->borrowed) { { std::lock_guard<std::recursive_mutex> lock(c->queue->device->qlock); if (c->queue->device->adopted_open == c) c->queue->device->adopted_open = nullptr; } if (c->chunks) { if (!c->rendering) full_barrier(c->cb); defer(c->queue->device, release_chunks_now, c->chunks); } delete c; return; }
-  if (c->rendering) vkCmdEndRendering(c->cb); vkEndCommandBuffer(c->cb); cmd_recycle(c);
+  if (c->pending) {
+    // The flight list owns it until retirement. Dropping the recording never waits.
+    c->reusable = false;
+    return;
+  }
+  if (!c->sealed) {
+    if (c->rendering) vkCmdEndRendering(c->cb);
+    vkEndCommandBuffer(c->cb);
+  }
+  cmd_recycle(c);
 }
 static int32_t create_buffer(void *device, uint64_t size, int32_t kind, VkDeviceSize alignment, void **out) {
   auto *d = static_cast<Device *>(device); auto *b = new (std::nothrow) Buffer{}; if (!b) return VK_ERROR_OUT_OF_HOST_MEMORY;

@@ -226,7 +226,7 @@ unsafe extern "C" {
     fn rv_queue_duration(queue: *mut c_void, epoch: u64) -> f64;
     fn rv_queue_total_seconds(queue: *mut c_void) -> f64;
     fn rv_queue_destroy(queue: *mut c_void);
-    fn rv_commands_begin(queue: *mut c_void, out: *mut *mut c_void) -> i32;
+    fn rv_commands_begin(queue: *mut c_void, reusable: bool, out: *mut *mut c_void) -> i32;
     fn rv_commands_adopt(queue: *mut c_void, command_buffer: *mut c_void, serial: u64, inside_pass: bool, out: *mut *mut c_void) -> i32;
     fn rv_cmd_invalidate(commands: *mut c_void);
     fn rv_cmd_write_texture(commands: *mut c_void, texture: *mut c_void, bytes: *const c_void, args: *const NativeBlit) -> i32;
@@ -440,7 +440,18 @@ struct QueueInner { raw:NonNull<c_void>,device:Arc<DeviceInner>,_not_sync:Phanto
 impl Drop for QueueInner{fn drop(&mut self){unsafe{rv_queue_destroy(self.raw.as_ptr())}}}
 pub struct Queue{inner:Arc<QueueInner>}
 impl Queue{
-    pub fn begin(&self)->Result<Commands,Error>{let mut raw=std::ptr::null_mut();Error::status(unsafe{rv_commands_begin(self.inner.raw.as_ptr(),&mut raw)})?;
+    pub fn begin(&self) -> Result<Commands, Error> {
+        self.begin_native(false)
+    }
+
+    /// Begin a compute-only recording for repeated submission on this queue.
+    pub fn begin_compute_recording(&self) -> Result<ComputeRecording, Error> {
+        let mut commands = self.begin_native(true)?;
+        commands.compute_begin();
+        Ok(ComputeRecording { commands, buffers: Vec::new(), pipelines: Vec::new() })
+    }
+
+    fn begin_native(&self,reusable:bool)->Result<Commands,Error>{let mut raw=std::ptr::null_mut();Error::status(unsafe{rv_commands_begin(self.inner.raw.as_ptr(),reusable,&mut raw)})?;
         Ok(Commands{raw:nonnull(raw)?,queue:self.inner.clone(),active:true,borrowed:false,instance_sources:Vec::new(),_not_send:PhantomData})}
     /// Record into the app's command buffer of frame `serial`; outside a pass, pending uploads run first in it.
     pub fn adopt_commands(&self, command_buffer:*mut c_void, serial:u64, inside_pass:bool)->Result<Commands,Error>{let mut raw=std::ptr::null_mut();Error::status(unsafe{rv_commands_adopt(self.inner.raw.as_ptr(),command_buffer,serial,inside_pass,&mut raw)})?;
@@ -461,9 +472,81 @@ impl Queue{
     pub fn total_seconds(&self)->f64{unsafe{rv_queue_total_seconds(self.inner.raw.as_ptr())}}
 }
 
+/// Owns the Vulkan resources bound during recording. Drop retires an in-flight
+/// recording through the queue, just as a one-shot command buffer retires.
+pub struct ComputeRecording {
+    commands: Commands,
+    buffers: Vec<Buffer>,
+    pipelines: Vec<Pipeline>,
+}
+
+impl ComputeRecording {
+    pub fn set_pipeline(&mut self, pipeline: &Pipeline) -> Result<(), Error> {
+        self.commands.set_pipeline(pipeline)?;
+        if !self.pipelines.iter().any(|bound| Arc::ptr_eq(&bound.inner, &pipeline.inner)) {
+            self.pipelines.push(pipeline.clone());
+        }
+        Ok(())
+    }
+
+    pub fn set_buffer(&mut self, index: u32, offset: u64, buffer: &Buffer) -> Result<(), Error> {
+        self.commands.set_buffer(index, offset, buffer)?;
+        self.retain_buffer(buffer);
+        Ok(())
+    }
+
+    pub fn set_bytes(&mut self, index: u32, bytes: &[u8]) -> Result<(), Error> {
+        self.commands.set_bytes(index, bytes)
+    }
+
+    pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        self.commands.dispatch(x, y, z);
+    }
+
+    pub fn dispatch_indirect(&mut self, buffer: &Buffer, offset: u64) -> Result<(), Error> {
+        self.commands.dispatch_indirect(buffer, offset)?;
+        self.retain_buffer(buffer);
+        Ok(())
+    }
+
+    fn retain_buffer(&mut self, buffer: &Buffer) {
+        if !self.buffers.iter().any(|bound| Arc::ptr_eq(&bound.inner, &buffer.inner)) {
+            self.buffers.push(buffer.clone());
+        }
+    }
+
+    pub fn finish(mut self) -> RecordedCompute {
+        self.commands.encoder_end();
+        RecordedCompute(self)
+    }
+}
+
+/// A finished compute recording can be submitted again after its last epoch
+/// completes. A still-pending submission returns Vulkan's `VK_NOT_READY`.
+pub struct RecordedCompute(ComputeRecording);
+
+impl RecordedCompute {
+    pub fn submit(&self) -> Result<u64, Error> {
+        self.0.commands.submit()
+    }
+}
+
 pub struct Commands{raw:NonNull<c_void>,queue:Arc<QueueInner>,active:bool,borrowed:bool,instance_sources:Vec<Arc<BufferInner>>,_not_send:PhantomData<Rc<()>>}
 impl Commands{
-    pub fn commit(mut self)->Result<u64,Error>{if self.borrowed{return Err(Error::InvalidInput("borrowed command buffers cannot be submitted"));}let mut epoch=0;let r=unsafe{rv_commands_commit(self.raw.as_ptr(),&mut epoch)};self.active=false;Error::status(r)?;Ok(epoch)}
+    pub fn commit(mut self) -> Result<u64, Error> {
+        let epoch = self.submit()?;
+        self.active = false;
+        Ok(epoch)
+    }
+
+    fn submit(&self) -> Result<u64, Error> {
+        if self.borrowed {
+            return Err(Error::InvalidInput("borrowed command buffers cannot be submitted"));
+        }
+        let mut epoch = 0;
+        Error::status(unsafe { rv_commands_commit(self.raw.as_ptr(), &mut epoch) })?;
+        Ok(epoch)
+    }
     pub fn native(&self)->*mut c_void{unsafe{rv_commands_native(self.raw.as_ptr())}}
     /// Forget cached pipeline, descriptor, index and dynamic state: another OGPU copy recorded into this pass.
     pub fn invalidate(&mut self){unsafe{rv_cmd_invalidate(self.raw.as_ptr())}}
@@ -472,7 +555,7 @@ impl Commands{
         same(&self.queue.device,&texture.device)?;let n=texture.write_layout(bytes,args)?;
         Error::status(unsafe{rv_cmd_write_texture(self.raw.as_ptr(),texture.raw.as_ptr(),bytes.as_ptr().cast(),&n)})
     }
-    pub fn set_pipeline(&mut self,pipeline:&Pipeline)->Result<(),Error>{same(&self.queue.device,&pipeline.device)?;unsafe{rv_cmd_set_pipeline(self.raw.as_ptr(),pipeline.raw.as_ptr())};Ok(())}
+    pub fn set_pipeline(&mut self,pipeline:&Pipeline)->Result<(),Error>{same(&self.queue.device,&pipeline.inner.device)?;unsafe{rv_cmd_set_pipeline(self.raw.as_ptr(),pipeline.inner.raw.as_ptr())};Ok(())}
     pub fn set_buffer(&mut self,index:u32,offset:u64,buffer:&Buffer)->Result<(),Error>{same(&self.queue.device,&buffer.device)?;if offset>buffer.size{return Err(Error::InvalidInput("buffer offset exceeds size"));}Error::status(unsafe{rv_cmd_set_buffer(self.raw.as_ptr(),index as i32,offset,buffer.raw.as_ptr())})}
     pub fn set_bytes(&mut self,index:u32,bytes:&[u8])->Result<(),Error>{Error::status(unsafe{rv_cmd_set_bytes(self.raw.as_ptr(),index as i32,bytes.as_ptr().cast(),bytes.len() as u64)})}
     pub fn set_texture(&mut self,index:u32,texture:&Texture)->Result<(),Error>{same(&self.queue.device,&texture.device)?;Error::status(unsafe{rv_cmd_set_texture(self.raw.as_ptr(),index as i32,texture.raw.as_ptr())})}
@@ -645,7 +728,14 @@ impl Drop for ZeroedView { fn drop(&mut self){if let Some(layout)=self.layout{un
 pub struct ShaderModule{raw:NonNull<c_void>,device:Arc<DeviceInner>}
 impl Drop for ShaderModule{fn drop(&mut self){unsafe{rv_shader_destroy(self.device.raw.as_ptr(),self.raw.as_ptr())}}}
 
-pub struct Pipeline{raw:NonNull<c_void>,device:Arc<DeviceInner>}
+#[derive(Clone)]
+pub struct Pipeline {
+    inner: Arc<PipelineInner>,
+}
+struct PipelineInner {
+    raw: NonNull<c_void>,
+    device: Arc<DeviceInner>,
+}
 impl Pipeline{
     pub fn compute(device:&Device,module:&ShaderModule,entry:&str,bindings:&[Binding])->Result<Self,Error>{
         same(&device.inner,&module.device)?;
@@ -656,7 +746,7 @@ impl Pipeline{
         let result=unsafe{rv_compute_pipeline_create(device.raw(),module.raw.as_ptr(),entry.as_ptr(),bindings.as_ptr(),bindings.len() as u32,&mut raw)};
         drop(cache);
         Error::status(result)?;
-        Ok(Self{raw:nonnull(raw)?,device:device.inner.clone()})
+        Ok(Self { inner: Arc::new(PipelineInner { raw: nonnull(raw)?, device: device.inner.clone() }) })
     }
     pub fn render(device:&Device,vertex:&ShaderModule,fragment:Option<&ShaderModule>,bindings:&[Binding],descriptor:PipelineDescriptor)->Result<Self,Error>{
         same(&device.inner,&vertex.device)?;if let Some(f)=fragment{same(&device.inner,&f.device)?;}
@@ -667,10 +757,10 @@ impl Pipeline{
         let result=unsafe{rv_render_pipeline_create(device.raw(),vertex.raw.as_ptr(),fragment.map_or(std::ptr::null_mut(),|f|f.raw.as_ptr()),bindings.as_ptr(),bindings.len() as u32,&d,&mut raw)};
         drop(cache);
         Error::status(result)?;
-        Ok(Self{raw:nonnull(raw)?,device:device.inner.clone()})
+        Ok(Self { inner: Arc::new(PipelineInner { raw: nonnull(raw)?, device: device.inner.clone() }) })
     }
 }
-impl Drop for Pipeline{fn drop(&mut self){unsafe{rv_pipeline_destroy(self.raw.as_ptr())}}}
+impl Drop for PipelineInner{fn drop(&mut self){unsafe{rv_pipeline_destroy(self.raw.as_ptr())}}}
 
 #[derive(Clone)]
 pub struct Texture {

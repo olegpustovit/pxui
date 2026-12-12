@@ -79,6 +79,45 @@ fn shader_bytes(name: &str) -> Vec<u8> {
     std::fs::read(Path::new(dir).join(format!("{name}.spv"))).unwrap_or_else(|failure| panic!("{name}.spv: {failure}"))
 }
 
+#[test]
+fn gpu_compute_recording_replays_with_updated_uniforms() {
+    use crate::vulkan as vk;
+    let device = vk::Device::create(true, true).unwrap();
+    let queue = device.queue().unwrap();
+    let module = device.shader(&shader_bytes("scale2")).unwrap();
+    let pipeline = vk::Pipeline::compute(&device, &module, "scale2", &[
+        vk::Binding { binding: 0, kind: 1 },
+        vk::Binding { binding: 1, kind: 0 },
+    ]).unwrap();
+    let values = device.buffer(8, vk::BufferKind::Shared).unwrap();
+    let mut bias = device.buffer(4, vk::BufferKind::Shared).unwrap();
+    values.zero().unwrap();
+    let mut commands = queue.begin_compute_recording().unwrap();
+    commands.set_pipeline(&pipeline).unwrap();
+    commands.set_buffer(0, 0, &values).unwrap();
+    commands.set_buffer(1, 0, &bias).unwrap();
+    commands.dispatch(1, 1, 1);
+    let recording = commands.finish();
+    drop(pipeline);
+    drop(module);
+
+    let mut expected = 0u32;
+    for (index, update) in [7u32, 11, 3].into_iter().enumerate() {
+        bias.write(0, &update.to_le_bytes()).unwrap();
+        let epoch = recording.submit().unwrap();
+        assert_eq!(epoch, index as u64 + 1);
+        queue.wait(epoch).unwrap();
+        let mut bytes = [0; 8];
+        values.read(0, &mut bytes).unwrap();
+        expected = 2 * expected + update;
+        assert_eq!(bytes[..4], expected.to_le_bytes());
+        assert_eq!(bytes[4..], expected.to_le_bytes());
+    }
+    drop(recording);
+    drop((values, bias, queue));
+    device.release_check().unwrap();
+}
+
 fn put_f32(bytes: &mut [u8], offset: usize, value: f64) {
     bytes[offset..offset + 4].copy_from_slice(&(value as f32).to_le_bytes());
 }
