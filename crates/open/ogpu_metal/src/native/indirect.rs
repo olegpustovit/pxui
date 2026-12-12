@@ -2,16 +2,16 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::native::resource::{error, sys_error, enter_main, Buffer, Device, Error, ErrorKind, Lifetime};
+use crate::native::resource::{error, sys_error, enter_main, Buffer, ComputePipeline, Device, Error, ErrorKind, Lifetime};
 use crate::native::pipeline::RenderPipeline;
 use metal_sys;
 
 pub use ogpu_core::validation::{IcbCommandType as CommandType, IcbDescriptor as Descriptor, AdmittedIcb};
 
 struct Retained(RetainedResource);
-enum RetainedResource { Buffer(Buffer), Pipeline(RenderPipeline) }
+enum RetainedResource { Buffer(Buffer), Pipeline(RenderPipeline), ComputePipeline(ComputePipeline) }
 impl RetainedResource {
-    fn lifetime(&self) -> &Lifetime { match self { Self::Buffer(value) => value.lifetime(), Self::Pipeline(value) => value.lifetime() } }
+    fn lifetime(&self) -> &Lifetime { match self { Self::Buffer(value) => value.lifetime(), Self::Pipeline(value) => value.lifetime(), Self::ComputePipeline(value) => value.lifetime() } }
 }
 impl Drop for Retained {
     fn drop(&mut self) { self.0.lifetime().detach(); }
@@ -149,5 +149,98 @@ impl RenderCommand {
     pub fn destroy(&self) -> Result<(), Error> {
         if self.0.parent_attached.swap(false, Ordering::AcqRel) { self.0.parent.lifetime().detach(); }
         Ok(())
+    }
+}
+
+
+pub struct ComputeBinding {
+    pub slot: usize,
+    pub offset: u64,
+    pub buffer: Buffer,
+}
+
+pub struct ComputeRecordingBuilder {
+    icb: IndirectCommandBuffer,
+    slots: usize,
+    count: usize,
+    resources: Vec<Buffer>,
+}
+
+impl ComputeRecordingBuilder {
+    pub fn new(device: &Device, capacity: usize, slots: usize) -> Result<Self, Error> {
+        let mut descriptor = Descriptor::new(vec![CommandType::IndirectConcurrentDispatchThreads]);
+        descriptor.max_kernel_buffer_bind_count = slots;
+        descriptor.inherit_depth_stencil_state = false;
+        descriptor.inherit_depth_bias = false;
+        descriptor.inherit_depth_clip_mode = false;
+        descriptor.inherit_cull_mode = false;
+        descriptor.inherit_front_facing_winding = false;
+        descriptor.inherit_triangle_fill_mode = false;
+        let profile = ogpu_core::validation::admit_icb(capacity, descriptor)?;
+        let icb = IndirectCommandBuffer::create(device, &profile)?;
+        Ok(Self { icb, slots, count: 0, resources: Vec::new() })
+    }
+
+    pub fn dispatch(
+        &mut self, pipeline: &ComputePipeline, bindings: &[ComputeBinding],
+        threads: [u64; 3], group: [u64; 3],
+    ) -> Result<(), Error> {
+        const OP: &str = "Metal.Compute_recording.dispatch";
+        enter_main(OP)?;
+        pipeline.lifetime().ensure_live(OP)?;
+        let group_size = group.iter().try_fold(1u64, |a, b| a.checked_mul(*b));
+        if self.count >= self.icb.0.max_command_count || threads.contains(&0)
+            || group_size.is_none_or(|size| size == 0 || size > pipeline.max_total_threads() as u64)
+        {
+            return Err(error(OP, ErrorKind::InvalidArgument, "invalid compute recording dispatch dimensions or capacity"));
+        }
+        let mut encoded = Vec::with_capacity(bindings.len());
+        let mut slots = 0u32;
+        for binding in bindings {
+            binding.buffer.lifetime().ensure_live(OP)?;
+            if binding.slot >= self.slots || binding.offset >= binding.buffer.length() || slots & (1 << binding.slot) != 0 {
+                return Err(error(OP, ErrorKind::InvalidArgument, "invalid or repeated compute recording buffer binding"));
+            }
+            slots |= 1 << binding.slot;
+            encoded.push(metal_sys::native::indirect::ComputeBufferBinding {
+                buffer: binding.buffer.raw().clone(), slot: binding.slot as u64, offset: binding.offset,
+            });
+        }
+        metal_sys::native::indirect::record_compute(self.icb.raw(), self.count as u64, pipeline.raw(), &encoded, threads, group)
+            .map_err(|failure| sys_error(OP, failure))?;
+        self.icb.retain(RetainedResource::ComputePipeline(pipeline.clone()));
+        for binding in bindings {
+            if !self.resources.iter().any(|buffer| std::ptr::eq(buffer.raw(), binding.buffer.raw())) {
+                self.icb.retain_buffer(&binding.buffer);
+                self.resources.push(binding.buffer.clone());
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> ComputeRecording {
+        ComputeRecording { icb: self.icb, count: self.count, resources: self.resources }
+    }
+}
+
+pub struct ComputeRecording {
+    icb: IndirectCommandBuffer,
+    count: usize,
+    resources: Vec<Buffer>,
+}
+
+impl ComputeRecording {
+    pub(crate) fn icb(&self) -> &IndirectCommandBuffer { &self.icb }
+
+    pub(crate) fn execute(&self, encoder: &metal_sys::Handle) -> Result<(), Error> {
+        const OP: &str = "Metal.Compute_recording.execute";
+        if self.count == 0 { return Ok(()); }
+        for buffer in &self.resources {
+            metal_sys::native::indirect::use_compute_buffer(encoder, buffer.raw())
+                .map_err(|failure| sys_error(OP, failure))?;
+        }
+        metal_sys::native::indirect::execute_compute(encoder, self.icb.raw(), self.count as u64)
+            .map_err(|failure| sys_error(OP, failure))
     }
 }

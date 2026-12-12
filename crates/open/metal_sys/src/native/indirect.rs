@@ -120,3 +120,79 @@ pub fn execute_icb_range(encoder: &Handle, icb: &Handle, location: u64, length: 
     #[cfg(not(target_vendor = "apple"))]
     { let _ = (encoder, icb, location, length); Err(Error::Unavailable) }
 }
+
+pub struct ComputeBufferBinding {
+    pub buffer: Handle,
+    pub slot: u64,
+    pub offset: u64,
+}
+
+#[cfg(target_vendor = "apple")]
+#[repr(C)]
+struct NativeComputeBufferBinding {
+    buffer: *mut NativeHandle,
+    slot: u64,
+    offset: u64,
+}
+
+pub fn record_compute(
+    icb: &Handle, index: u64, pipeline: &Handle, bindings: &[ComputeBufferBinding],
+    threads: [u64; 3], group: [u64; 3],
+) -> Result<(), Error> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut native = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            native.push(NativeComputeBufferBinding {
+                buffer: binding.buffer.as_native_ptr()?, slot: binding.slot, offset: binding.offset,
+            });
+        }
+        let mut message = std::ptr::null();
+        let status = unsafe {
+            rays_metal_icb_record_compute(
+                icb.as_native_ptr()?, index, pipeline.as_native_ptr()?, native.as_ptr(), native.len(),
+                threads.as_ptr(), group.as_ptr(), &mut message,
+            )
+        };
+        if status == 0 { Ok(()) } else { Err(unsafe { Error::from_native(status, message) }) }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    { let _ = (icb, index, pipeline, bindings, threads, group); Err(Error::Unavailable) }
+}
+
+pub fn execute_compute(encoder: &Handle, icb: &Handle, count: u64) -> Result<(), Error> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut message = std::ptr::null();
+        let status = unsafe { rays_metal_compute_execute_icb(encoder.as_native_ptr()?, icb.as_native_ptr()?, count, &mut message) };
+        if status == 0 { Ok(()) } else { Err(unsafe { Error::from_native(status, message) }) }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    { let _ = (encoder, icb, count); Err(Error::Unavailable) }
+}
+
+pub fn use_compute_buffer(encoder: &Handle, buffer: &Handle) -> Result<(), Error> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut message = std::ptr::null();
+        let status = unsafe { rays_metal_compute_use_icb_buffer(encoder.as_native_ptr()?, buffer.as_native_ptr()?, &mut message) };
+        if status == 0 { Ok(()) } else { Err(unsafe { Error::from_native(status, message) }) }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    { let _ = (encoder, buffer); Err(Error::Unavailable) }
+}
+
+#[cfg(target_vendor = "apple")]
+unsafe extern "C" {
+    fn rays_metal_icb_record_compute(
+        icb: *mut NativeHandle, index: u64, pipeline: *mut NativeHandle,
+        bindings: *const NativeComputeBufferBinding, count: usize, threads: *const u64,
+        group: *const u64, message: *mut *const std::ffi::c_char,
+    ) -> i32;
+    fn rays_metal_compute_execute_icb(
+        encoder: *mut NativeHandle, icb: *mut NativeHandle, count: u64, message: *mut *const std::ffi::c_char,
+    ) -> i32;
+    fn rays_metal_compute_use_icb_buffer(
+        encoder: *mut NativeHandle, buffer: *mut NativeHandle, message: *mut *const std::ffi::c_char,
+    ) -> i32;
+}

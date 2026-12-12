@@ -129,3 +129,67 @@ extern "C" int32_t rays_metal_render_encoder_execute_icb_range(MetalHandle *enco
     return 0;
   }} @catch (NSException *exception) { return rays_metal_set_error(message, exception.reason.UTF8String); }
 }
+
+struct RaysComputeBufferBinding {
+    MetalHandle *buffer;
+    uint64_t slot, offset;
+};
+
+extern "C" int32_t rays_metal_icb_record_compute(
+    MetalHandle *icb_handle, uint64_t index, MetalHandle *pipeline_handle,
+    const RaysComputeBufferBinding *bindings, size_t count,
+    const uint64_t *threads, const uint64_t *group, const char **message) {
+    if (@available(macOS 11.0, *)) {
+        @try { @autoreleasepool {
+            id<MTLIndirectCommandBuffer> icb = (__bridge id<MTLIndirectCommandBuffer>)rays_metal_handle_object(icb_handle, KIND_INDIRECT_COMMAND_BUFFER);
+            id<MTLComputePipelineState> pipeline = (__bridge id<MTLComputePipelineState>)rays_metal_handle_object(pipeline_handle, KIND_COMPUTE_PIPELINE);
+            if (!icb || index >= icb.size || !pipeline ||
+                pipeline.device.registryID != icb.device.registryID ||
+                !pipeline.supportIndirectCommandBuffers ||
+                !(rays_metal_icb_command_types(icb_handle) & MTLIndirectCommandTypeConcurrentDispatchThreads))
+                return rays_metal_set_invalid_argument(message, "invalid indirect compute command or pipeline");
+            id<MTLIndirectComputeCommand> command = [icb indirectComputeCommandAtIndex:index];
+            [command reset];
+            [command setComputePipelineState:pipeline];
+            for (size_t i = 0; i < count; ++i) {
+                const auto &binding = bindings[i];
+                id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)rays_metal_handle_object(binding.buffer, KIND_BUFFER);
+                if (!buffer || buffer.device.registryID != icb.device.registryID || binding.offset >= buffer.length)
+                    return rays_metal_set_invalid_argument(message, "invalid indirect compute buffer binding");
+                [command setKernelBuffer:buffer offset:binding.offset atIndex:binding.slot];
+            }
+            if (index != 0) [command setBarrier];
+            [command concurrentDispatchThreads:MTLSizeMake(threads[0], threads[1], threads[2])
+                          threadsPerThreadgroup:MTLSizeMake(group[0], group[1], group[2])];
+            return 0;
+        }} @catch (NSException *exception) { return rays_metal_set_error(message, exception.reason.UTF8String); }
+    }
+    return rays_metal_set_unavailable(message, "indirect compute commands require macOS 11 or newer");
+}
+
+extern "C" int32_t rays_metal_compute_execute_icb(
+    MetalHandle *encoder_handle, MetalHandle *icb_handle, uint64_t count, const char **message) {
+    if (@available(macOS 11.0, *)) {
+        @try { @autoreleasepool {
+            id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)rays_metal_handle_object(encoder_handle, KIND_COMPUTE_ENCODER);
+            id<MTLIndirectCommandBuffer> icb = (__bridge id<MTLIndirectCommandBuffer>)rays_metal_handle_object(icb_handle, KIND_INDIRECT_COMMAND_BUFFER);
+            if (!encoder || !icb || count > icb.size || encoder.device.registryID != icb.device.registryID)
+                return rays_metal_set_invalid_argument(message, "invalid indirect compute execution range");
+            [encoder executeCommandsInBuffer:icb withRange:NSMakeRange(0, count)];
+            return 0;
+        }} @catch (NSException *exception) { return rays_metal_set_error(message, exception.reason.UTF8String); }
+    }
+    return rays_metal_set_unavailable(message, "indirect compute commands require macOS 11 or newer");
+}
+
+extern "C" int32_t rays_metal_compute_use_icb_buffer(
+    MetalHandle *encoder_handle, MetalHandle *buffer_handle, const char **message) {
+    @try { @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder = (__bridge id<MTLComputeCommandEncoder>)rays_metal_handle_object(encoder_handle, KIND_COMPUTE_ENCODER);
+        id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)rays_metal_handle_object(buffer_handle, KIND_BUFFER);
+        if (!encoder || !buffer || encoder.device.registryID != buffer.device.registryID)
+            return rays_metal_set_invalid_argument(message, "invalid indirect compute resource");
+        [encoder useResource:buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        return 0;
+    }} @catch (NSException *exception) { return rays_metal_set_error(message, exception.reason.UTF8String); }
+}
