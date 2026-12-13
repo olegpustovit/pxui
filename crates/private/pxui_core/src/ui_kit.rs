@@ -717,6 +717,12 @@ impl Ui {
     fn sheet(&mut self, opts: &PanelOpts, kind: Sheet, label: &str, name: Option<&str>, role: Option<(Role, u32)>, style: (Presentation, DismissOpts), f: &mut dyn FnMut(&mut Ui)) -> UiBox {
         let (present, dismiss) = style;
         let (node, previous) = self.panel_enter(opts, label);
+        if matches!(kind, Sheet::Popup) && role.is_some_and(|(role, _)| role == Role::Menu) {
+            // Menus have already been sized to the available content, which can be smaller than a panel's minimum.
+            let menu = self.node_mut(&node);
+            menu.w = Size::Px(opts.width);
+            menu.max_h = opts.max_height.unwrap_or(f32::INFINITY);
+        }
         if let Some(name) = name { self.a11y_name(&node, name); }
         if let Some((role, states)) = role { self.set_role(&node, role, states); }
         if present != Presentation::Centered {

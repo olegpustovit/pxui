@@ -23,13 +23,14 @@ impl Ui {
         self.menu_bar_key(key.into(), menus, bar)
     }
 
-    /// Shows a floating menu of `items` at `at` (window points, moved inside the window) and reports what happened to it this frame.
+    /// Shows a floating menu of `items` at `at` (window points) and reports what happened to it this frame.
     ///
     /// Call it every frame the menu is open and stop when `dismissed` or `chosen` comes back: a `chosen` index is the row clicked (or
     /// Enter on the focused row) and the menu has closed itself, `chosen_id` that row's `MenuItem::id`; Escape, focus loss or a press
     /// outside set `dismissed`. A disabled row is never chosen and empty text is a separator. Build it before the content it shields; it
-    /// floats at the root, moved inside the view (`at` needs no clamping). The menu is as wide as its longest row (`Menu::w_px` is the
-    /// least). Rows with a submenu open it beside the menu; its rows are numbered after the menu's own. Rows are drawn by the registered
+    /// floats at the root inside `Ui::content_rect`, and a menu taller than those bounds scrolls. Its width follows its longest row and
+    /// `Menu::w_px`, up to the content width. Rows with a submenu open it beside the menu; its rows are numbered after the menu's own.
+    /// Rows are drawn by the registered
     /// `menu_row` body; a `MenuItem::selected` row reads as the current choice. The sheet is built by the registered `popup` body, which
     /// may give it a role of its own (else it is a Menu); it is named `Menu::name` (none without), has `Menu::padding` above its first row
     /// and below its last, and past `Menu::max_rows` or `Menu::max_h` (the smaller) it scrolls itself.
@@ -479,5 +480,24 @@ mod tests {
         let sheet = ui.a11y_nodes().iter().find(|n| n.is_role(Role::Menu)).map(|n| n.rect).expect("sheet");
         let crate::ViewSize { width: w, height: h } = ui.view_size();
         assert!(sheet.x >= 0.0 && sheet.y >= 0.0 && sheet.x + sheet.w <= w && sheet.y + sheet.h <= h, "{sheet:?} inside {w} x {h}");
+    }
+
+    #[test]
+    fn a_long_menu_refits_when_the_keyboard_changes_and_hides() {
+        use crate::{Environment, Keyboard, Rect};
+
+        const LONG: [MenuItem; 20] = [MenuItem::new("Row"); 20];
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).expect("library");
+        ui.set_a11y(true);
+        for (tick, bottom) in [478.0, 360.0, 520.0, 606.0].into_iter().enumerate() {
+            let frame = FrameIn::new(220.0, 640.0)
+                .time(tick as f64)
+                .environment(Environment::new([40.0, 30.0, 34.0, 30.0]))
+                .keyboard(Keyboard::new(Rect::new(0.0, bottom, 220.0, 640.0 - bottom), Keyboard::VALID));
+            ui.frame(&frame, &mut |ui| {
+                ui.menu("menu", crate::Point::new(210.0, 630.0), &LONG, &Menu::DEFAULT.row_h(36.0));
+            }).unwrap();
+            assert_eq!(testing::find(&ui, Role::Menu, ""), Some(Rect::new(30.0, 40.0, 160.0, bottom - 40.0)));
+        }
     }
 }
