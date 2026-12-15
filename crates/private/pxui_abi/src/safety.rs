@@ -1538,6 +1538,7 @@ mod sized_records {
     use super::*;
     use pxui_types::{FrameIn, ffi::*};
 
+    #[cfg(unix)]
     unsafe extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
         fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
@@ -1545,16 +1546,38 @@ mod sized_records {
     const PAGE: usize = 1 << 14; // a multiple of the page size of every supported target
     #[cfg(target_os = "macos")]
     const ANON_PRIVATE: i32 = 0x1002;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     const ANON_PRIVATE: i32 = 0x22;
     const REFUSED: i32 = PXUI_ERR_ARGUMENT;
 
-    /// `len` bytes of `bytes` placed so they end where the guard page starts (less the gap `align` needs), with `claimed` as the leading size word.
-    fn edge(bytes: &[u8], len: usize, align: usize, claimed: u32) -> *mut u8 {
+    #[cfg(unix)]
+    fn guarded_memory() -> *mut u8 {
         let map = unsafe { mmap(core::ptr::null_mut(), 2 * PAGE, 3, ANON_PRIVATE, -1, 0) };
         assert_ne!(map as isize, -1);
         assert_eq!(unsafe { mprotect(map.cast::<u8>().add(PAGE).cast(), PAGE, 0) }, 0);
-        let at = unsafe { map.cast::<u8>().add((PAGE - len) & !(align - 1)) };
+        map.cast()
+    }
+
+    #[cfg(windows)]
+    fn guarded_memory() -> *mut u8 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(address: *mut c_void, size: usize, mode: u32, protection: u32) -> *mut c_void;
+        }
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READWRITE: u32 = 0x04;
+        // Keep the second part of the reservation inaccessible, like the Unix guard page.
+        let map = unsafe { VirtualAlloc(core::ptr::null_mut(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!map.is_null());
+        assert_eq!(unsafe { VirtualAlloc(map, PAGE, MEM_COMMIT, PAGE_READWRITE) }, map);
+        map.cast()
+    }
+
+    /// `len` bytes of `bytes` placed so they end where the guard page starts (less the gap `align` needs), with `claimed` as the leading size word.
+    fn edge(bytes: &[u8], len: usize, align: usize, claimed: u32) -> *mut u8 {
+        let at = unsafe { guarded_memory().add((PAGE - len) & !(align - 1)) };
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at, len); at.cast::<u32>().write_unaligned(claimed); }
         at
     }
