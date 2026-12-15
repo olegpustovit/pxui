@@ -78,14 +78,55 @@ bool pxui_image_decode(const void *data, size_t length, const char *kind,
   return copy_rgba(surface, "decoded image", width, height, pixels);
 }
 
-bool pxui_image_save_jpeg(const char *path, uint8_t *rgba, int width, int height, int quality)
+typedef bool (*PxuiImageWrite)(void *, const void *, size_t);
+typedef Sint64 (*PxuiImageSeek)(void *, Sint64, int);
+
+typedef struct {
+  void *context;
+  PxuiImageWrite write;
+  PxuiImageSeek seek;
+  bool failed;
+  size_t written;
+} PxuiJpegOutput;
+
+static size_t SDLCALL jpeg_write(void *userdata, const void *bytes, size_t length, SDL_IOStatus *status)
+{
+  PxuiJpegOutput *output = userdata;
+  if (!output->failed && output->write(output->context, bytes, length)) {
+    output->written += length;
+    return length;
+  }
+  output->failed = true;
+  *status = SDL_IO_STATUS_ERROR;
+  return 0;
+}
+
+static Sint64 SDLCALL jpeg_seek(void *userdata, Sint64 offset, SDL_IOWhence whence)
+{
+  PxuiJpegOutput *output = userdata;
+  Sint64 position = output->seek(output->context, offset, whence);
+  if (position < 0) output->failed = true;
+  return position;
+}
+
+bool pxui_image_encode_jpeg(uint8_t *rgba, int width, int height, int quality,
+                            void *context, PxuiImageWrite write, PxuiImageSeek seek)
 {
   if (width <= 0 || height <= 0 || width > INT_MAX / 4) {
     return SDL_SetError("Invalid JPEG image dimensions");
   }
   SDL_Surface *surface = SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_RGBA32, rgba, width * 4);
   if (surface == NULL) return false;
-  bool saved = IMG_SaveJPG(surface, path, quality);
+  PxuiJpegOutput output = { context, write, seek, false, 0 };
+  SDL_IOStreamInterface interface;
+  SDL_INIT_INTERFACE(&interface);
+  interface.write = jpeg_write;
+  interface.seek = jpeg_seek;
+  SDL_IOStream *stream = SDL_OpenIO(&interface, &output);
+  bool saved = stream != NULL && IMG_SaveJPG_IO(surface, stream, true, quality);
   SDL_DestroySurface(surface);
+  // SDL_image's libjpeg and tinyjpeg destinations can ignore a short write.
+  if (output.failed) return SDL_SetError("JPEG output write or seek failed");
+  if (saved && output.written == 0) return SDL_SetError("JPEG encoder wrote no data");
   return saved;
 }

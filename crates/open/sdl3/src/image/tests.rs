@@ -193,3 +193,23 @@ fn jpeg_quality_round_trip() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn jpeg_8k_round_trip() {
+    claim_main();
+    let path = std::env::temp_dir().join(format!("pxui-jpeg-8k-{}.jpg", std::process::id()));
+    let name = path.to_str().unwrap();
+    let (width, height) = (7680, 4320);
+    let rgba = [100, 145, 210, 255];
+    let mut image = Rgba { width, height, pixels: rgba.repeat((width * height) as usize) };
+    super::save_jpeg(name, &mut image, 95).unwrap();
+    drop(image);
+    let decoded = checked_rgba(get_image(load_file(name)), width, height);
+    let count = decoded.pixels.len() / 4;
+    for pixel in [0, count / 2, count - 1] {
+        for (&value, expected) in decoded.pixels[pixel * 4..pixel * 4 + 4].iter().zip(rgba) {
+            assert!(value.abs_diff(expected) <= 3, "8K JPEG channel changed from {expected} to {value}");
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
