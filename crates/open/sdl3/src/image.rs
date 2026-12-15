@@ -6,6 +6,7 @@ use sdl3_sys::image as sys;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
     DecoderError,
+    EncoderError,
     WrongDomain,
     InvalidArgument,
     IncompatibleVersion,
@@ -247,7 +248,7 @@ fn enter_main(operation: &'static str) -> std::result::Result<(), Error> {
         return Err(error(
             operation,
             ErrorKind::WrongDomain,
-            "SDL3_image decoding must run on the initial thread and SDL main thread",
+            "SDL3_image operations must run on the initial thread and SDL main thread",
         ));
     }
     check_version(true)?;
@@ -262,6 +263,21 @@ pub fn load_file(path: &str) -> std::result::Result<Rgba, Error> {
     enter_main(operation)?;
     let bytes = read_file(operation, path)?;
     decode(operation, kind_of_path(path), &bytes)
+}
+
+/// Write RGBA8 pixels as JPEG on SDL's main thread. The alpha channel is discarded.
+pub fn save_jpeg(path: &str, rgba: &mut Rgba, quality: i32) -> std::result::Result<(), Error> {
+    let operation = "SDL3_image.save_jpeg";
+    let (width, height) = (rgba.width, rgba.height);
+    if width <= 0 || height <= 0 {
+        return Err(error(operation, ErrorKind::InvalidArgument, "Invalid JPEG image dimensions"));
+    }
+    if path.contains('\0') || !(1..=100).contains(&quality) {
+        return Err(error(operation, ErrorKind::InvalidArgument, "Invalid JPEG path or quality"));
+    }
+    enter_main(operation)?;
+    sys::save_jpeg(path, &mut rgba.pixels, width, height, quality)
+        .map_err(|message| error(operation, ErrorKind::EncoderError, &message))
 }
 
 #[cfg(test)]

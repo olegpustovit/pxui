@@ -177,3 +177,19 @@ fn claim_main() {
 pub(crate) fn is_main() -> bool {
     MAIN.get() == Some(&std::thread::current().id())
 }
+
+#[test]
+fn jpeg_quality_round_trip() {
+    claim_main();
+    let path = std::env::temp_dir().join(format!("pxui-jpeg-{}.jpg", std::process::id()));
+    let name = path.to_str().unwrap();
+    let mut image = Rgba { width: 16, height: 16, pixels: [100, 145, 210, 255].repeat(16 * 16) };
+    super::save_jpeg(name, &mut image, 95).unwrap();
+    let raw = std::fs::read(&path).unwrap();
+    assert_eq!(&raw[..2], &[0xff, 0xd8]);
+    let decoded = checked_rgba(get_image(load_file(name)), 16, 16);
+    for (a, b) in decoded.pixels.iter().zip(&image.pixels) {
+        assert!(a.abs_diff(*b) <= 3, "a flat JPEG channel changed from {b} to {a}");
+    }
+    std::fs::remove_file(path).unwrap();
+}

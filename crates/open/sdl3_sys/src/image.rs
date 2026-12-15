@@ -7,6 +7,9 @@ mod ffi {
         pub fn pxui_img_free(pointer: *mut c_void);
         pub fn pxui_image_version() -> c_int;
         pub fn pxui_image_compiled_version() -> c_int;
+        pub fn pxui_image_save_jpeg(
+            path: *const c_char, rgba: *mut u8, width: c_int, height: c_int, quality: c_int,
+        ) -> bool;
         pub fn pxui_image_decode(
             data: *const c_void, length: usize, kind: *const c_char,
             width: *mut c_int, height: *mut c_int, pixels: *mut *mut u8,
@@ -63,4 +66,18 @@ pub fn decode(bytes: &[u8], kind: Option<&str>) -> Result<(i32, i32, Vec<u8>), S
     // SAFETY: the buffer was allocated with SDL_malloc by the bridge.
     unsafe { ffi::pxui_img_free(pixels.cast()) };
     Ok((width, height, copy))
+}
+
+/// Encode tightly packed RGBA8 as JPEG. SDL consumes the pixels during the call.
+pub fn save_jpeg(path: &str, rgba: &mut [u8], width: i32, height: i32, quality: i32) -> Result<(), String> {
+    let path = CString::new(path).map_err(|_| "image path contains a NUL byte".to_owned())?;
+    let extent = usize::try_from(width).ok().zip(usize::try_from(height).ok());
+    if extent.and_then(|(w,h)| w.checked_mul(h)).and_then(|pixels| pixels.checked_mul(4)) != Some(rgba.len())
+        || width <= 0 || height <= 0 || !(1..=100).contains(&quality) {
+        return Err("Invalid JPEG dimensions, pixel count or quality".into());
+    }
+    // SAFETY: path is NUL terminated, rgba has width * height * 4 writable bytes,
+    // and SDL destroys the borrowed surface before the call returns.
+    let saved = unsafe { ffi::pxui_image_save_jpeg(path.as_ptr(), rgba.as_mut_ptr(), width, height, quality) };
+    if saved { Ok(()) } else { Err(last_error("JPEG encode failed")) }
 }

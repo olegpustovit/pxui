@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -75,4 +76,16 @@ bool pxui_image_decode(const void *data, size_t length, const char *kind,
   if (stream == NULL) return false;
   surface = kind != NULL ? IMG_LoadTyped_IO(stream, true, kind) : IMG_Load_IO(stream, true);
   return copy_rgba(surface, "decoded image", width, height, pixels);
+}
+
+bool pxui_image_save_jpeg(const char *path, uint8_t *rgba, int width, int height, int quality)
+{
+  if (width <= 0 || height <= 0 || width > INT_MAX / 4) {
+    return SDL_SetError("Invalid JPEG image dimensions");
+  }
+  SDL_Surface *surface = SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_RGBA32, rgba, width * 4);
+  if (surface == NULL) return false;
+  bool saved = IMG_SaveJPG(surface, path, quality);
+  SDL_DestroySurface(surface);
+  return saved;
 }
