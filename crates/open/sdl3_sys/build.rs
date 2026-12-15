@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -52,6 +53,54 @@ fn run_pkg_config(pkg: &str, lib: &str, argument: &str) -> String {
 
 fn words(value: &str) -> Vec<&str> {
     value.split_whitespace().collect()
+}
+
+fn emit_sdl_link_flags(pkg: &str, library: &str, out: &std::path::Path) {
+    let flags = run_pkg_config(pkg, library, "--libs");
+    if env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-gnu") {
+        let archive = format!("lib{library}.dll.a");
+        let source = flags.split_whitespace().filter_map(|flag| flag.strip_prefix("-L"))
+            .map(|dir| PathBuf::from(dir).join(&archive)).find(|path| path.is_file());
+        if let Some(source) = source {
+            // MSYS2 import archives contain COFF objects with prebuilt import
+            // tables. LLD can delay imports only when it builds those tables
+            // itself. Preserve the same exports in a short COFF archive.
+            println!("cargo:rerun-if-changed={}", source.display());
+            let bytes = fs::read(&source).expect("read SDL import archive");
+            let entries = gnu_archive_symbols(&bytes);
+            let definition = out.join(format!("{library}.def"));
+            let mut exports = format!("LIBRARY {library}.dll\nEXPORTS\n");
+            for entry in &entries {
+                if let Some(name) = entry.strip_prefix("__imp_") {
+                    let data = if entries.contains(name) { "" } else { " DATA" };
+                    exports.push_str(&format!("{name}{data}\n"));
+                }
+            }
+            fs::write(&definition, exports).expect("write SDL export definition");
+            let rustc = env::var_os("RUSTC").expect("Cargo sets RUSTC");
+            let target = Command::new(rustc).args(["--print", "target-libdir", "--target", "x86_64-pc-windows-gnu"])
+                .output().expect("query Windows toolchain");
+            assert!(target.status.success(), "rustc could not locate its Windows toolchain");
+            let target = String::from_utf8(target.stdout).expect("UTF-8 toolchain directory");
+            let rust_lld = PathBuf::from(target.trim()).join("../bin").join(format!("rust-lld{}", env::consts::EXE_SUFFIX));
+            let status = Command::new(rust_lld).args(["-flavor", "link", "/lib", "/machine:x64"])
+                .arg(format!("/def:{}", definition.display())).arg(format!("/out:{}", out.join(archive).display()))
+                .status().expect("generate short SDL import archive");
+            assert!(status.success(), "could not produce short COFF imports for {library}");
+            println!("cargo:rustc-link-search=native={}", out.display());
+        }
+    }
+    emit_link_flags(&flags);
+}
+
+fn gnu_archive_symbols(bytes: &[u8]) -> BTreeSet<&str> {
+    assert!(bytes.starts_with(b"!<arch>\n/ "), "missing GNU archive symbol directory");
+    let size: usize = std::str::from_utf8(&bytes[56..66]).expect("archive size").trim().parse().expect("numeric archive size");
+    let table = &bytes[68..68 + size];
+    let count = u32::from_be_bytes(table[..4].try_into().unwrap()) as usize;
+    table[4 + 4 * count..].split(|byte| *byte == 0)
+        .map(|name| std::str::from_utf8(name).expect("UTF-8 archive symbol"))
+        .collect()
 }
 
 fn apply_cflags(c: &mut cc::Build, cflags: &str) {
@@ -126,7 +175,7 @@ fn satellite(root: &std::path::Path, out: &std::path::Path, lock: &str, key: &st
     c.file(root.join(&source)).include(&dir).std("c11").warnings(true).flag_if_supported("-Werror");
     apply_cflags(&mut c, &run_pkg_config(pkg, lib, "--cflags"));
     c.compile(&format!("pxui_{key}_sys"));
-    emit_link_flags(&run_pkg_config(pkg, lib, "--libs"));
+    emit_sdl_link_flags(pkg, lib, out);
 }
 
 fn main() {
@@ -222,7 +271,7 @@ fn main() {
     }
     c.compile("pxui_sdl3_sys");
 
-    emit_link_flags(&run_pkg_config("sdl3", "SDL3", "--libs"));
+    emit_sdl_link_flags("sdl3", "SDL3", &out);
     for (key, pkg, lib) in [("sdl3_image", "sdl3-image", "SDL3_image"), ("sdl3_mixer", "sdl3-mixer", "SDL3_mixer")] {
         if env::var_os(format!("CARGO_FEATURE_{}", key.trim_start_matches("sdl3_").to_uppercase())).is_some() {
             satellite(&root, &out, &lock, key, pkg, lib);

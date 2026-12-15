@@ -127,6 +127,8 @@ fn cocoa_layer_ownership_and_trackpad_phases() {
 
 #[cfg(target_os = "windows")]
 fn windows_sys_layer_token_dies_before_parent_hwnd() {
+    assert!(sdl3::thread::is_initial_domain());
+    assert!(!std::thread::spawn(sdl3::thread::is_initial_domain).join().unwrap());
     sdl3::hint::set(sdl3::hint::VIDEO_DRIVER, "windows").unwrap();
     sdl3::init::init(&[sdl3::init::Subsystem::Video, sdl3::init::Subsystem::Events]).unwrap();
     let mut window = sdl3_sys::Window::create(

@@ -205,24 +205,34 @@ void pxui_sdl3_release_layer(void *layer) { CFRelease(layer); }
 #else
 static SDL_ThreadID initial_thread;
 
+static SDL_ThreadID current_thread_id(void)
+{
+#ifdef _WIN32
+  /* The executable can record its owner thread before loading the SDL DLL. */
+  return (SDL_ThreadID)GetCurrentThreadId();
+#else
+  return SDL_GetCurrentThreadID();
+#endif
+}
+
 #if defined(_MSC_VER)
 static void __cdecl pxui_sdl3_record_initial_thread(void)
 {
-  initial_thread = SDL_GetCurrentThreadID();
+  initial_thread = current_thread_id();
 }
 #pragma section(".CRT$XCU", read)
 __declspec(allocate(".CRT$XCU")) static void (__cdecl *pxui_sdl3_initializer)(void) = pxui_sdl3_record_initial_thread;
 #elif defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor)) static void pxui_sdl3_record_initial_thread(void)
 {
-  initial_thread = SDL_GetCurrentThreadID();
+  initial_thread = current_thread_id();
 }
 #endif
 
 bool pxui_sdl3_is_main_thread(void)
 {
-  if (initial_thread == 0) initial_thread = SDL_GetCurrentThreadID();
-  return SDL_GetCurrentThreadID() == initial_thread;
+  if (initial_thread == 0) initial_thread = current_thread_id();
+  return current_thread_id() == initial_thread;
 }
 
 void pxui_sdl3_retain_layer(void *layer) { (void)layer; }
