@@ -37,6 +37,7 @@ pub use sdl3::ax;
 pub use sdl3::pacing::test_order_front;
 
 pub mod translate;
+pub mod gesture;
 mod drops;
 mod router;
 pub mod app;
@@ -155,6 +156,9 @@ pub struct Window {
     polled: Vec<sdl3::Event>,
     drops: drops::Drops,
     dialog_selections: Vec<(i64, Vec<FileSelection>)>,
+    /// the AppKit sample source behind `gestures`, opened by its first call
+    #[cfg(target_os = "macos")]
+    gesture_source: Option<pointing::Pointing>,
 }
 
 fn fail(failure: sdl3::Error) -> Error {
@@ -300,6 +304,8 @@ impl Window {
                 polled: Vec::with_capacity(256),
                 drops: drops::Drops::default(),
                 dialog_selections: Vec::with_capacity(8),
+                #[cfg(target_os = "macos")]
+                gesture_source: None,
             })
         };
         let created = build();
@@ -354,6 +360,37 @@ impl Window {
             self.record(error);
         }
         open
+    }
+
+    /// Appends the native gestures that arrived since the last call (see `gesture`): pinch with phases and
+    /// its anchor point, rotation, smart zoom, swipe, pressure and click counts, in arrival order with
+    /// positions in logical points. Call it after `pump`, every frame the app handles input. The first
+    /// call starts observing the window; nothing is delivered for events before it. Off macOS, and for a
+    /// destroyed window, it appends nothing. Never allocates once `out` has room: the native queue holds
+    /// 512 samples and drops the oldest past that.
+    pub fn gestures(&mut self, out: &mut Vec<gesture::Gesture>) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.dead { return; }
+            if self.gesture_source.is_none() {
+                self.gesture_source = self.view.layer().ok().and_then(|token| pointing::Pointing::open(&token));
+            }
+            let unit = self.unit;
+            if let Some(source) = self.gesture_source.as_mut() {
+                while let Some(sample) = source.take() {
+                    if let Some(gesture) = gesture::of(&sample, unit) { out.push(gesture); }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = out;
+    }
+
+    /// The native source behind `gestures`, once a call has opened it: tests feed it synthetic AppKit events.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn gesture_source(&mut self) -> Option<&mut pointing::Pointing> {
+        self.gesture_source.as_mut()
     }
 
     fn record(&mut self, failure: Error) {
@@ -666,6 +703,8 @@ impl Window {
         router::unregister(self.id);
         #[cfg(target_os = "macos")]
         drop(self.pacing.take());
+        #[cfg(target_os = "macos")]
+        drop(self.gesture_source.take());
         self.dialog_selections.clear();
         let mut failure: Option<Error> = None;
         let mut record = |result: Result<(), sdl3::Error>| {

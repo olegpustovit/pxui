@@ -121,6 +121,43 @@ fn window_visibility() {
     println!("pxui_sdl visibility: hidden/show flags passed");
 }
 
+#[cfg(target_os = "macos")]
+fn window_native_gestures_are_typed_and_allocate_nothing() {
+    use pxui_sdl::gesture::{Gesture, Phase};
+    let mut window = Window::open_with("gestures", 320, 240, false, true, true).unwrap();
+    let mut gestures = Vec::with_capacity(64);
+    window.gestures(&mut gestures);
+    assert!(window.gesture_source().is_some(), "a Cocoa window has a native gesture source");
+    gestures.clear();
+    for round in 0..50 {
+        mem_sys::local_reset();
+        let source = window.gesture_source().unwrap();
+        // window-server gesture subtypes: 8 magnify, 5 rotate, 22 smart magnify, 16 swipe; phases 1 began, 2 changed, 4 ended
+        assert!(source.test_gesture(8, 0.0, 1, (100.0, 50.0)));
+        assert!(source.test_gesture(8, 0.5, 2, (100.0, 50.0)));
+        assert!(source.test_gesture(8, 0.0, 4, (100.0, 50.0)));
+        assert!(source.test_gesture(5, -3.0, 2, (20.0, 30.0)));
+        assert!(source.test_gesture(22, 0.0, 0, (7.0, 9.0)));
+        assert!(source.test_gesture(16, 0.0, 0, (1.0, 1.0)));
+        gestures.clear();
+        window.gestures(&mut gestures);
+        assert_eq!(gestures.len(), 6, "{gestures:?}");
+        assert_eq!(gestures[0], Gesture::Magnify { at: (100.0, 50.0), scale: 1.0, phase: Phase::Began });
+        assert!(matches!(gestures[1], Gesture::Magnify { at, scale, phase: Phase::Changed } if at == (100.0, 50.0) && (scale - 1.5).abs() < 1e-9), "{:?}", gestures[1]);
+        assert_eq!(gestures[2], Gesture::Magnify { at: (100.0, 50.0), scale: 1.0, phase: Phase::Ended });
+        assert!(matches!(gestures[3], Gesture::Rotate { at, degrees, phase: Phase::Changed } if at == (20.0, 30.0) && (degrees + 3.0).abs() < 1e-6), "{:?}", gestures[3]);
+        assert_eq!(gestures[4], Gesture::SmartMagnify { at: (7.0, 9.0) });
+        assert!(matches!(gestures[5], Gesture::Swipe { at: (1.0, 1.0), .. }), "{:?}", gestures[5]);
+        if round >= 2 {
+            assert_eq!(mem_sys::local_alloc_count(), 0, "reading native gestures allocated after warming");
+        }
+    }
+    window.destroy().unwrap();
+    gestures.clear();
+    window.gestures(&mut gestures);
+    assert!(gestures.is_empty(), "a destroyed window has no gestures");
+}
+
 fn window_numeric_input_zero_alloc() {
     let mut window = Window::open_with("input allocations", 32, 24, false, true, true).unwrap();
     assert!(sdl3_sys::test_util::touch_mouse_emulation_disabled());
@@ -559,6 +596,8 @@ fn main() {
         ("window_completed_drop_spans_pumps_and_cancel_reuses_buffers", window_completed_drop_spans_pumps_and_cancel_reuses_buffers),
         ("window_visibility", window_visibility),
         ("window_numeric_input_zero_alloc", window_numeric_input_zero_alloc),
+        #[cfg(target_os = "macos")]
+        ("window_native_gestures_are_typed_and_allocate_nothing", window_native_gestures_are_typed_and_allocate_nothing),
         ("two_windows_take_only_their_own_events", two_windows_take_only_their_own_events),
         ("window_dialog_capabilities_are_taken_once_and_expire_on_the_next_pump", window_dialog_capabilities_are_taken_once_and_expire_on_the_next_pump),
         #[cfg(target_os = "macos")]
