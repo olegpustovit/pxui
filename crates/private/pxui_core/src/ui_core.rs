@@ -3549,8 +3549,11 @@ impl Ui {
                             value.scroll_x += *horizontal as f32;
                             value.scroll_y_steps += *vertical as f32;
                             if !phased {
+                                // An event's x is positive to the right (the view moves right, so the offset grows) and its y
+                                // positive away from the user (the offset shrinks): both are stored as the offset's decrease,
+                                // which is what `pull` subtracts.
                                 value.scroll_wheel += *vertical as f32;
-                                value.scroll_wheel_x += *horizontal as f32;
+                                value.scroll_wheel_x -= *horizontal as f32;
                             }
                         }
                     }
@@ -3573,7 +3576,8 @@ impl Ui {
                             self.gesture_velocity = (0.0, 0.0);
                         }
                         let dt = time - self.gesture_time;
-                        self.gesture_velocity = if dt > 0.0 { (-vertical / dt, -horizontal / dt) } else { (0.0, 0.0) };
+                        // the offset's velocity: the fingers' y shrinks it, their x grows it (see `Event::Scrolled` above)
+                        self.gesture_velocity = if dt > 0.0 { (-vertical / dt, horizontal / dt) } else { (0.0, 0.0) };
                         self.gesture_time = *time;
                         if self.gesture_key != 0 {
                             let key = self.gesture_key;
@@ -3585,7 +3589,7 @@ impl Ui {
                                 value.scroll_finger = false;
                             }
                             value.scroll_drag += *vertical as f32;
-                            value.scroll_drag_x += *horizontal as f32;
+                            value.scroll_drag_x -= *horizontal as f32;
                         }
                     }
                     // a trackpad pinch goes where the wheel goes

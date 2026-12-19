@@ -423,7 +423,7 @@ fn widgets_scroll_view() {
     let p = centre(&n);
     ui.frame(&at(1.0, vec![move_to(p)]), &mut |ui| all(ui, &mut s));
     for t in 0..20 {
-        ui.frame(&at(1.1 + t as f64 * 0.05, vec![Event::Scrolled((-3.0, -3.0))]), &mut |ui| all(ui, &mut s));
+        ui.frame(&at(1.1 + t as f64 * 0.05, vec![Event::Scrolled((3.0, -3.0))]), &mut |ui| all(ui, &mut s));
     }
     for t in 0..40 {
         ui.frame(&at(2.5 + t as f64 * 0.05, vec![]), &mut |ui| all(ui, &mut s));
@@ -459,7 +459,7 @@ fn widgets_scroll_view_rtl() {
     let p = ((v.x + 50.0) as i64, (v.y + 20.0) as i64);
     ui.frame(&at(1.0, vec![move_to(p)]), &mut build);
     for t in 0..10 {
-        ui.frame(&at(1.1 + t as f64 * 0.05, vec![Event::Scrolled((3.0, 0.0))]), &mut build);
+        ui.frame(&at(1.1 + t as f64 * 0.05, vec![Event::Scrolled((-3.0, 0.0))]), &mut build);
     }
     let h = view.get().unwrap();
     let moved = ui.rect(&row.get().unwrap());

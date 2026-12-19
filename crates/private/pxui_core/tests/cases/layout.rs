@@ -356,7 +356,7 @@ pub fn layout_scroll_sticky() {
         vec![p, head, body]
     };
     lay(&mut ui, 0.0, vec![Event::PointerMoved((50.0, 50.0))], &mut build);
-    let r = lay(&mut ui, 0.1, vec![Event::Scrolled((-3.0, -4.0))], &mut build);
+    let r = lay(&mut ui, 0.1, vec![Event::Scrolled((3.0, -4.0))], &mut build);
     eq(r[2], -30.0, 20.0 - 40.0, 300.0, 300.0, "content scrolled on both axes");
     eq(r[1], -30.0, 0.0, 300.0, 20.0, "the sticky header stays at the top, scrolled sideways");
     ui.destroy();
@@ -399,7 +399,8 @@ pub fn layout_overlay_scrollers_hide_at_rest() {
 /// edge, as down does; right to left the fingers move the content as they move.
 pub fn layout_scroll_x_elastic() {
     use input::ScrollPhase::*;
-    let pad = |delta: f64, phase, time: f64| Event::TrackpadScrolled { delta: (delta, 0.0), phase, time };
+    // `delta` is how far the fingers travel to the right; the event's x is positive when the view scrolls right, so it is the negative
+    let pad = |delta: f64, phase, time: f64| Event::TrackpadScrolled { delta: (-delta, 0.0), phase, time };
     for rtl in [false, true] {
         let mut ui = new_ui(None);
         if rtl {
@@ -447,6 +448,36 @@ pub fn layout_scroll_x_elastic() {
         check(start(r[0]) == -200.0, &format!("rtl {rtl}: rests at the far edge, at {}", start(r[0])));
         ui.destroy();
     }
+}
+
+/// A sideways scroll event is positive to the right, as SDL's wheel, the macOS host's negated `scrollingDeltaX` and Wayland's axis
+/// report it: the view moves right, so the content moves left. Fingers travelling right on a trackpad arrive negative and the content
+/// follows them, as AppKit's own scroll view moves it for a positive `scrollingDeltaX`. The vertical axis is unchanged: positive is
+/// away from the user and the content moves down.
+pub fn layout_scroll_x_sign() {
+    use input::ScrollPhase::*;
+    let mut ui = new_ui(None);
+    let mut build = |ui: &mut Ui| {
+        let p = ui.node("p".into(), px(100.0, 100.0).flags(Flags::SCROLL | Flags::SCROLL_X | Flags::CLIP).scroll_step(10.0).at(0.0, 0.0));
+        let saved = ui.enter(&p);
+        let body = ui.node("body".into(), px(300.0, 300.0));
+        ui.leave(saved);
+        vec![body]
+    };
+    lay(&mut ui, 0.0, vec![Event::PointerMoved((50.0, 50.0))], &mut build);
+    let r = lay(&mut ui, 0.1, vec![Event::Scrolled((2.0, -2.0))], &mut build);
+    eq(r[0], -20.0, -20.0, 300.0, 300.0, "two wheel steps right and toward the user: the content moves left and up");
+    let r = lay(&mut ui, 0.2, vec![Event::Scrolled((-1.0, 1.0))], &mut build);
+    eq(r[0], -10.0, -10.0, 300.0, 300.0, "one step back on both axes");
+    let pad = |x: f64, y: f64, phase, time: f64| Event::TrackpadScrolled { delta: (x, y), phase, time };
+    lay(&mut ui, 0.3, vec![pad(0.0, 0.0, Touched, 0.3)], &mut build);
+    // the fingers travel 6 points right and 4 down: AppKit's scrollingDelta is (6, 4), the host sends (-6, 4)
+    let r = lay(&mut ui, 0.32, vec![pad(-6.0, 4.0, Moved, 0.32)], &mut build);
+    eq(r[0], -4.0, -6.0, 300.0, 300.0, "the content follows the fingers right and down");
+    lay(&mut ui, 1.0, vec![pad(0.0, 0.0, Lifted, 1.0)], &mut build);
+    let r = lay(&mut ui, 1.1, vec![], &mut build);
+    eq(r[0], -4.0, -6.0, 300.0, 300.0, "fingers that rested before lifting leave it there");
+    ui.destroy();
 }
 
 /// A `Fit` column holding a wrapping `Grow` row hugs all its lines from the first frame (the row's
@@ -661,7 +692,7 @@ pub fn layout_grid_list() {
         ui.frame(&at(0.0, vec![Event::PointerMoved((100.0, 100.0))]), &mut build);
         // to line 1,000 (the wheel steps a line)
         let lines = if sideways { 100_000.0 / 12.0 } else { 100_000.0 / 10.0 };
-        let step = if sideways { Event::Scrolled((-1000.0 * if rtl { -1.0 } else { 1.0 }, 0.0)) } else { Event::Scrolled((0.0, -1000.0)) };
+        let step = if sideways { Event::Scrolled((1000.0 * if rtl { -1.0 } else { 1.0 }, 0.0)) } else { Event::Scrolled((0.0, -1000.0)) };
         ui.frame(&at(0.1, vec![step]), &mut build);
         *probe.borrow_mut() = None;
         ui.frame(&at(2.0, vec![]), &mut build);
@@ -1218,6 +1249,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("layout_overlay_scrollers_hide_at_rest", layout_overlay_scrollers_hide_at_rest),
     ("layout_rtl", layout_rtl),
     ("layout_scroll_x_elastic", layout_scroll_x_elastic),
+    ("layout_scroll_x_sign", layout_scroll_x_sign),
     ("layout_grid_list", layout_grid_list),
     ("layout_split_drag", layout_split_drag),
     ("layout_cached_view_not_rerun", layout_cached_view_not_rerun),
