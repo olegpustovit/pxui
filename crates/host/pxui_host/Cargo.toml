@@ -27,6 +27,10 @@ metal_sys = { path = "../../open/metal_sys" }
 [dev-dependencies]
 mem_sys = { path = "../../open/mem_sys", features = ["counting"] }
 
+[[example]]
+name = "window"
+required-features = ["sdl"]
+
 [lints]
 workspace = true
 

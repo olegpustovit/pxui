@@ -1,5 +1,10 @@
 # PXUI development guide
 
+**Building an app on PXUI? This file is not your guide.** It is for work on the engine itself. Read
+[the app-authoring guide](crates/public/pxui/src/guide/SKILL.md) first and in full: it indexes every widget and container by
+job, and covers windows and the frame loop, input, custom drawing and styling. Then read the `///` comment of each call you
+use. See also "Embedding PXUI in an app" below.
+
 PXUI is a Rust native UI engine: `pxui_core` (layout, widgets, draw list), `pxui_text`, `pxui_render`,
 window hosts (`pxui_sdl`, `pxui_wayland`), the AT-SPI2 bridge (`pxui_atspi`) and the portable GPU layer under them (`ogpu_*`, `*_sys`).
 The Cargo workspace is the repository root; `crates/public`, `crates/private` and `crates/open` hold
@@ -87,8 +92,12 @@ nothing may reach outside this repository (no `../../..` paths past the root).
 
 ## Public API documentation
 
-The code is the documentation. There is no separate guide, tutorial or API
-reference to keep in step; `specification/` describes behaviour, not signatures.
+The `///` comments are the reference for signatures: there is no separate API reference to keep in step, and
+`specification/` describes behaviour, not signatures. The one guide is the app-authoring guide,
+[crates/public/pxui/src/guide/SKILL.md](crates/public/pxui/src/guide/SKILL.md): the index of widgets by job and the
+conventions an app author needs (windows, input, custom drawing, styling). Its Rust blocks are the `guide` module's doctests.
+A new public widget, container or convention gets its row or rule there in the same commit; a guide that lags the surface
+sends app authors back to drawing by hand.
 
 A type that crosses the C ABI as a record, and a type the engine shares (a style value both sides take, such as `Overlay` or `Choice`), lives in `pxui_types`; an authoring-only style value, callback set or response struct lives in `pxui` (`author/`).
 Style-value builders name sizes one way: a length in points ends in `_px` (`w_px`, `h_px`), a `Size` takes the bare
@@ -118,6 +127,16 @@ Change the comment in the same commit as the signature or behaviour. A commit
 that changes public behaviour without touching its comment is incomplete.
 `cargo run -p gate -- docs` enforces the shape; `#![deny(missing_docs)]`
 enforces presence.
+
+## Embedding PXUI in an app
+
+An app's own AGENTS.md (or CLAUDE.md) carries this rule and the pointer, so its agents do not rebuild what PXUI has:
+
+> Compose PXUI widgets; a canvas only for custom drawing; when PXUI lacks something, add it to PXUI.
+> Before writing UI, read `pxui/crates/public/pxui/src/guide/SKILL.md` in full (the widget index, input, styling).
+
+A missing widget, a wrong default or an undocumented trap found while building the app is a change to this repository
+(the widget or doc comment, its test, its guide row), not a workaround in the app.
 
 ## Public API errors
 
