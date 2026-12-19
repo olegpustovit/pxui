@@ -22,6 +22,8 @@ library!(lib {
     fn pxui_ui_local_rect(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut Rect) -> i32;
     fn pxui_ui_scroll_offset(ui: *mut PxuiUi, box_: *const PxuiBox, which: u32, out: *mut f32) -> i32;
     fn pxui_ui_set_scroll_offset(ui: *mut PxuiUi, box_: *const PxuiBox, value: f32) -> i32;
+    fn pxui_ui_scroll_offset_x(ui: *mut PxuiUi, box_: *const PxuiBox, which: u32, out: *mut f32) -> i32;
+    fn pxui_ui_set_scroll_offset_x(ui: *mut PxuiUi, box_: *const PxuiBox, value: f32) -> i32;
     fn pxui_ui_text_state(ui: *mut PxuiUi, box_: *const PxuiBox, present: *mut u8, out: *mut Str) -> i32;
     fn pxui_ui_set_text_state(ui: *mut PxuiUi, box_: *const PxuiBox, present: u8, value: Str) -> i32;
     fn pxui_ui_cached_label(ui: *mut PxuiUi, box_: *const PxuiBox, index: u64, text: Str, out: *mut Str) -> i32;
@@ -512,6 +514,45 @@ impl Ui {
     /// pxui::doc::frames(1, &mut |ui| { let b = ui.scroll_view("items", pxui::Node::DEFAULT.h_px(40.0), |_| {}); ui.set_scroll_offset(&b, 0.0); });
     /// ```
     #[inline] #[track_caller] pub fn set_scroll_offset(&mut self, b: &Handle, value: f32) { check(self, unsafe { lib::pxui_ui_set_scroll_offset(self.0.as_ptr(), b, value) }) }
+    /// The horizontal scroll offset of `b` in points: where it has settled and where it is painted now.
+    ///
+    /// Zero for a box that does not scroll sideways (`scroll_view` does, a list does not).
+    /// Allocates: never.
+    /// Panics: when the library refuses the call (a null `Ui` or a stale handle).
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let b = ui.scroll_view("s", pxui::Node::DEFAULT.w_px(100.0).h_px(100.0), |_| {});
+    ///     assert_eq!(ui.scroll_x(&b), pxui::ui::Scroll { settled: 0.0, painted: 0.0 });
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn scroll_x(&self, b: &Handle) -> Scroll {
+        let (mut settled, mut painted) = (0.0, 0.0);
+        check(self, unsafe { lib::pxui_ui_scroll_offset_x(self.0.as_ptr(), b, 0, &mut settled) });
+        check(self, unsafe { lib::pxui_ui_scroll_offset_x(self.0.as_ptr(), b, 1, &mut painted) });
+        Scroll { settled, painted }
+    }
+    /// Sets the settled horizontal scroll offset in logical points.
+    ///
+    /// The layout bounds it to the content, as it does the vertical one; between frames, a changed offset asks for a frame.
+    /// Allocates: never.
+    /// Panics: when the library refuses the call.
+    ///
+    /// ```
+    /// let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    /// let mut view = None;
+    /// for _ in 0..2 {
+    ///     ui.frame(&pxui::FrameIn::default(), &mut |ui| {
+    ///         let b = ui.scroll_view("wide", pxui::Node::DEFAULT.w_px(100.0).h_px(40.0), |ui| { ui.node("sheet", pxui::Node::DEFAULT.w_px(500.0).h_px(20.0)); });
+    ///         if view.is_none() { ui.set_scroll_offset_x(&b, 120.0); }
+    ///         view = Some(b);
+    ///     }).unwrap();
+    /// }
+    /// assert_eq!(ui.scroll_x(&view.unwrap()).settled, 120.0);
+    /// ```
+    #[inline] #[track_caller] pub fn set_scroll_offset_x(&mut self, b: &Handle, value: f32) { check(self, unsafe { lib::pxui_ui_set_scroll_offset_x(self.0.as_ptr(), b, value) }) }
     /// The text kept in the box's slot, or none when it holds none; borrowed from the library, valid until the
     /// next call on `ui`.
     ///

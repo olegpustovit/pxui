@@ -49,6 +49,21 @@ impl Ui {
         }
     }
 
+    /// Current painted horizontal scroll position, including elastic edge movement.
+    pub fn scroll_position_x(&self, b: &Handle) -> f32 {
+        self.scroll_offset_x(b) + self.glides[1][b.box_slot].visual as f32
+    }
+
+    /// The horizontal counterpart of `set_scroll_offset_and_settle`: between frames a changed offset invalidates the box's view.
+    pub fn set_scroll_offset_x_and_settle(&mut self, body: &Handle, value: f32) {
+        let changed = self.scroll_position_x(body) != value;
+        self.set_scroll_offset_x(body, value);
+        if changed && !self.building && self.live(body) {
+            self.mark_key(body.box_key);
+            self.request_frame();
+        }
+    }
+
     /// Scroll the minimum needed to show an item in a fixed/measured list or grid. Measured rows
     /// use their cached heights, settling new measurements without replaying input. Stale handles
     /// and out-of-range indices do nothing. A request never allocates.

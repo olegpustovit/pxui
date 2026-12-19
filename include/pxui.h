@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 20u)
+#define PXUI_ABI_BUILT ((2u << 16) | 21u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -192,6 +192,8 @@ typedef struct {
 typedef struct { uint8_t hovered,pressed,focused,disabled,checked; } PxuiState;
 /* ceil intrinsic text width (including text insets) to the integer rendering density. */
 #define PXUI_FIT_TEXT_PIXEL INT64_C(2097152)
+/* 2.21: the wheel, a trackpad's travel and its pinch at the pointer go to this node without it being a scroll box (pxui_ui_travel). */
+#define PXUI_GESTURES INT64_C(4194304)
 typedef struct {
     uint32_t size; /* sizeof(PxuiNode) */
     uint8_t axis,justify,align,wrap,role; PxuiState state; int16_t z; /* the first 16 bytes are tested as two words */
@@ -694,6 +696,12 @@ int32_t pxui_ui_state(PxuiUi *ui, const PxuiBox *box, int64_t default_value, int
 int32_t pxui_ui_set_state(PxuiUi *ui, const PxuiBox *box, int64_t value);
 /*  retains numeric routing storage; signal events remain borrowed through the next frame. */
 int32_t pxui_ui_signal(PxuiUi *ui, const PxuiBox *box, PxuiSignal *out);
+/* 2.21: how far the wheel or the fingers on a trackpad moved the box's content this frame, in points as the content moves (right and
+   down positive). They go to the topmost box under the pointer with a scroll flag (4, 32768) or PXUI_GESTURES. flags: precise (1, a
+   trackpad's own points; without it delta is wheel steps times the box's scroll step), touched (2), lifted (4), momentum (8, some of
+   delta is the system's momentum after the lift). A scroll box has already moved by it; a PXUI_GESTURES box moves its own content. */
+typedef struct { uint32_t size, flags; float delta[2]; } PxuiTravel;
+int32_t pxui_ui_travel(PxuiUi *ui, const PxuiBox *box, PxuiTravel *out);
 int32_t pxui_ui_patch_text(PxuiUi *ui, const PxuiBox *box, PxuiStr value, uint8_t *out); /* out: whether the text was written; a stale box is PXUI_ERR_STALE */
 int32_t pxui_ui_busy_step(PxuiUi *ui, const PxuiBox *box, double now, uint8_t *out);
 int32_t pxui_ui_request_frame(PxuiUi *ui);
@@ -1130,6 +1138,9 @@ int32_t pxui_ui_set_node_layout(PxuiUi *ui, const PxuiBox *box, const PxuiNode *
 int32_t pxui_ui_local_rect(PxuiUi *ui, const PxuiBox *box, PxuiRect *out);
 int32_t pxui_ui_scroll_offset(PxuiUi *ui, const PxuiBox *box, uint32_t which, float *out); /* 0 offset, 1 painted position */
 int32_t pxui_ui_set_scroll_offset(PxuiUi *ui, const PxuiBox *box, float value);
+/* 2.21: the same pair for the horizontal offset of a box that scrolls sideways. */
+int32_t pxui_ui_scroll_offset_x(PxuiUi *ui, const PxuiBox *box, uint32_t which, float *out);
+int32_t pxui_ui_set_scroll_offset_x(PxuiUi *ui, const PxuiBox *box, float value);
 /* minimum scroll to reveal a virtual list item/grid cell; out-of-range indices do nothing. */
 int32_t pxui_ui_reveal(PxuiUi *ui, const PxuiBox *list, size_t index);
 /* read, and with `in` set (may be NULL) request a node's touch gestures; commands bit 0 closes a swiped row,
@@ -1456,6 +1467,7 @@ _Static_assert(sizeof(PxuiProseMark) == 16 && offsetof(PxuiProseMark, start) == 
 _Static_assert(sizeof(PxuiProseAreaResult) == 96 && offsetof(PxuiProseAreaResult, size) == 0 && offsetof(PxuiProseAreaResult, response) == 8 && offsetof(PxuiProseAreaResult, text) == 48 && offsetof(PxuiProseAreaResult, selection) == 64 && offsetof(PxuiProseAreaResult, caret) == 72 && offsetof(PxuiProseAreaResult, changed) == 88 && offsetof(PxuiProseAreaResult, submitted) == 89 && offsetof(PxuiProseAreaResult, reserved) == 90, "PxuiProseAreaResult layout");
 _Static_assert(sizeof(PxuiProseAreaDesc) == 296 && offsetof(PxuiProseAreaDesc, size) == 0 && offsetof(PxuiProseAreaDesc, flags) == 4 && offsetof(PxuiProseAreaDesc, key) == 8 && offsetof(PxuiProseAreaDesc, name) == 24 && offsetof(PxuiProseAreaDesc, value) == 40 && offsetof(PxuiProseAreaDesc, placeholder) == 56 && offsetof(PxuiProseAreaDesc, body) == 72 && offsetof(PxuiProseAreaDesc, heading) == 136 && offsetof(PxuiProseAreaDesc, preview) == 200 && offsetof(PxuiProseAreaDesc, marks) == 216 && offsetof(PxuiProseAreaDesc, measure) == 240 && offsetof(PxuiProseAreaDesc, max_bytes) == 244 && offsetof(PxuiProseAreaDesc, preview_at) == 248 && offsetof(PxuiProseAreaDesc, selection) == 252 && offsetof(PxuiProseAreaDesc, command) == 260 && offsetof(PxuiProseAreaDesc, preview_inks) == 264 && offsetof(PxuiProseAreaDesc, selection_inks) == 272 && offsetof(PxuiProseAreaDesc, caret_ink) == 284 && offsetof(PxuiProseAreaDesc, placeholder_ink) == 288, "PxuiProseAreaDesc layout");
 _Static_assert(sizeof(PxuiMenuContext) == 80 && offsetof(PxuiMenuContext, size) == 0 && offsetof(PxuiMenuContext, flags) == 4 && offsetof(PxuiMenuContext, placement) == 5 && offsetof(PxuiMenuContext, reserved) == 6 && offsetof(PxuiMenuContext, bounds) == 8 && offsetof(PxuiMenuContext, clearance) == 24 && offsetof(PxuiMenuContext, margin) == 28 && offsetof(PxuiMenuContext, group_gap) == 32 && offsetof(PxuiMenuContext, shift) == 36 && offsetof(PxuiMenuContext, input_from) == 40 && offsetof(PxuiMenuContext, reserved2) == 44 && offsetof(PxuiMenuContext, opened_at) == 48 && offsetof(PxuiMenuContext, closed_at) == 56 && offsetof(PxuiMenuContext, enter) == 64 && offsetof(PxuiMenuContext, leave) == 72, "PxuiMenuContext layout");
+_Static_assert(sizeof(PxuiTravel) == 16 && offsetof(PxuiTravel, size) == 0 && offsetof(PxuiTravel, flags) == 4 && offsetof(PxuiTravel, delta) == 8, "PxuiTravel layout");
 _Static_assert(sizeof(PxuiDiagnostics) == 160 && offsetof(PxuiDiagnostics, size) == 0 && offsetof(PxuiDiagnostics, timing) == 4 && offsetof(PxuiDiagnostics, has_text_layouts) == 5 && offsetof(PxuiDiagnostics, has_cpu) == 6 && offsetof(PxuiDiagnostics, reserved) == 7 && offsetof(PxuiDiagnostics, rebuilt_prefix) == 8 && offsetof(PxuiDiagnostics, calls) == 24 && offsetof(PxuiDiagnostics, text_layouts) == 32 && offsetof(PxuiDiagnostics, rebuilt) == 40 && offsetof(PxuiDiagnostics, phase_nanos) == 48 && offsetof(PxuiDiagnostics, phase_cpu_nanos) == 104, "PxuiDiagnostics layout");
 _Static_assert(sizeof(PxuiFooterConfig) == 88 && offsetof(PxuiFooterConfig, size) == 0 && offsetof(PxuiFooterConfig, row) == 8 && offsetof(PxuiFooterConfig, has_right) == 40 && offsetof(PxuiFooterConfig, right) == 48 && offsetof(PxuiFooterConfig, hints) == 64 && offsetof(PxuiFooterConfig, variant) == 80, "PxuiFooterConfig layout");
 _Static_assert(sizeof(PxuiFooterDesc) == 40 && offsetof(PxuiFooterDesc, size) == 0 && offsetof(PxuiFooterDesc, has_right) == 4 && offsetof(PxuiFooterDesc, reserved) == 5 && offsetof(PxuiFooterDesc, right) == 8 && offsetof(PxuiFooterDesc, ptr) == 24, "PxuiFooterDesc layout");

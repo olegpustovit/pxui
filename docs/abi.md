@@ -37,7 +37,7 @@ library did not write at that size.
   `abi-snapshot --write` and `PXUI_LAYOUT_WRITE=1`.
 - One minor bump per additive change, made in the same commit as the export, header, snapshots and docs row.
 
-**Reserved flag bits.** Node flags (`Flags`, `u64`) use bits 0-21 today (highest is `FIT_TEXT_PIXEL`, 1 << 21). Bits 22-62 are
+**Reserved flag bits.** Node flags (`Flags`, `u64`) use bits 0-22 today (highest is `GESTURES`, 1 << 22, added in 2.21). Bits 23-62 are
 reserved for future minors and must be passed as zero. Bit 63 is unassigned.
 
 **Limits.** An untrusted caller (a compositor hosts many apps) can make no export panic, abort, poison its `Ui` or allocate without
@@ -150,3 +150,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.18 | A text field can request focus or focus and select-all through the first reserved variant byte. Existing descriptors and layouts stay valid. |
 | 2.19 | Added the proportional, wrapped text area through `pxui_ui_text_area_prose`. |
 | 2.20 | Added `pxui_ui_context_menu_with_context` and `PxuiMenuContext` for single-level context-menu placement, keyboard navigation and popup motion. |
+| 2.21 | Added node flag bit 22 (`PXUI_GESTURES`: the wheel, trackpad travel and pinch go to the node without it being a scroll box) and `pxui_ui_travel` with `PxuiTravel` (precise travel, phase flags and system momentum for the box they were routed to), and `pxui_ui_scroll_offset_x` / `pxui_ui_set_scroll_offset_x` (the horizontal pair of the scroll offset calls). Existing flags, records and calls are unchanged. |

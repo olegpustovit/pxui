@@ -705,7 +705,10 @@ impl crate::Ui {
     /// Draws `f` into node `b` each time it paints, given the node's final laid-out rectangle: after its look, before its children.
     ///
     /// `f` is kept (boxed in a pooled slot) until the library lets go of it; it must not call the `Ui`, and a panic in it surfaces at
-    /// the frame call. Shapes and text land in call order.
+    /// the frame call. Shapes and text land in call order. A canvas is for drawing no widget does (a map, a chart, a waveform), not
+    /// for controls, lists, text entry or scrolling regions. Its input is the node's: `Ui::signal(b)` (flag the node
+    /// `Flags::CLICKABLE`), `Ui::travel(b)` and `Signal::pinch` for the wheel, trackpad and pinch (`Flags::GESTURES`); name it
+    /// for assistive technology with `Ui::set_role` and `Ui::a11y_name`.
     /// Allocates: on a miss in the per-thread pool (up to 256 released boxes per capture layout).
     /// Panics: when the library refuses the call (a stale box, outside a frame).
     ///

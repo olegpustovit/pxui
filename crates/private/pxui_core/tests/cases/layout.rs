@@ -480,6 +480,61 @@ pub fn layout_scroll_x_sign() {
     ui.destroy();
 }
 
+/// A node flagged `GESTURES` (a canvas with its own camera) takes the wheel, the trackpad and the pinch over it without being a
+/// scroll box: the scroll box around it stays put, the fingers' precise travel wins over the wheel copy of the same gesture, the
+/// gesture stays with the node it began over, the system's momentum follows it after the lift, and a wheel's steps are scaled by
+/// the node's scroll step. Travel is as the content moves: right and down positive.
+pub fn layout_gestures_travel() {
+    use input::ScrollPhase::*;
+    let mut ui = new_ui(None);
+    let handles = RefCell::new(Vec::new());
+    let mut build = |ui: &mut Ui| {
+        let page = ui.node("page".into(), px(100.0, 100.0).flags(Flags::SCROLL | Flags::CLIP).scroll_step(10.0).at(0.0, 0.0));
+        let saved = ui.enter(&page);
+        let map = ui.node("map".into(), px(100.0, 60.0).flags(Flags::GESTURES).scroll_step(10.0));
+        let rest = ui.node("rest".into(), px(100.0, 300.0));
+        ui.leave(saved);
+        *handles.borrow_mut() = vec![page, map, rest];
+    };
+    let mut step = |ui: &mut Ui, t: f64, events: Vec<Event>| {
+        ui.frame(&at(t, events), &mut build);
+        let h = handles.borrow();
+        (ui.travel(&h[0]), ui.travel(&h[1]), ui.signal(&h[1]), ui.rect(&h[2]).y)
+    };
+    let pad = |x: f64, y: f64, phase, time: f64| Event::TrackpadScrolled { delta: (x, y), phase, time };
+    let quiet = Travel::default();
+    let (_, travel, signal, rest) = step(&mut ui, 0.0, vec![Event::PointerMoved((50.0, 30.0))]);
+    check(travel == quiet && rest == 60.0, &format!("at rest: {travel:?}, the rest at {rest}"));
+    let (_, _, signal_now, _) = step(&mut ui, 0.05, vec![]);
+    check(!signal.hovered && signal_now.hovered, "the node is hovered from the frame after the pointer reaches it");
+    // a mouse wheel: one step right, two toward the user; the content moves left and up by the node's scroll step
+    let (page, travel, signal, rest) = step(&mut ui, 0.1, vec![Event::Scrolled((1.0, -2.0))]);
+    check(travel == Travel { delta: (-10.0, -20.0), bits: 0 }, &format!("wheel steps in points: {travel:?}"));
+    check(signal.scroll == (1.0, -2.0) && page == quiet && rest == 60.0, &format!("the page under it did not scroll: {page:?}, rest at {rest}"));
+    // a trackpad: the gesture's wheel copy is left out, the fingers' points are the travel (6 right, 4 down)
+    let (page, travel, _, rest) = step(&mut ui, 0.2, vec![pad(0.0, 0.0, Touched, 0.2), Event::Scrolled((0.5, -0.5)), pad(-6.0, 4.0, Moved, 0.21)]);
+    check(travel == Travel { delta: (6.0, 4.0), bits: Travel::PRECISE | Travel::TOUCHED }, &format!("fingers: {travel:?}"));
+    check(page == quiet && rest == 60.0, "the fingers did not scroll the page");
+    // the pointer leaves the node mid-gesture: the gesture stays where it began
+    let (page, travel, _, _) = step(&mut ui, 0.3, vec![Event::PointerMoved((50.0, 80.0)), pad(0.0, 3.0, Moved, 0.3)]);
+    check(travel == Travel { delta: (0.0, 3.0), bits: Travel::PRECISE } && page == quiet, &format!("held by the node: {travel:?}, page {page:?}"));
+    let (_, travel, _, _) = step(&mut ui, 0.4, vec![pad(0.0, 0.0, Lifted, 0.4)]);
+    check(travel == Travel { delta: (0.0, 0.0), bits: Travel::PRECISE | Travel::LIFTED }, &format!("lifted: {travel:?}"));
+    let (page, travel, _, rest) = step(&mut ui, 0.45, vec![pad(-1.0, 2.0, Momentum, 0.45)]);
+    check(travel == Travel { delta: (1.0, 2.0), bits: Travel::PRECISE | Travel::MOMENTUM }, &format!("the system's momentum: {travel:?}"));
+    check(page == quiet && rest == 60.0, "momentum over the page's rows still belongs to the node the fingers left");
+    // a pinch goes where the wheel goes
+    step(&mut ui, 0.5, vec![Event::PointerMoved((50.0, 30.0))]);
+    let (_, travel, signal, _) = step(&mut ui, 0.55, vec![Event::Pinched(1.25), Event::Pinched(2.0)]);
+    check(signal.pinch == 2.5 && signal.pointer == (50.0, 30.0) && travel == quiet, &format!("pinch {} about {:?}", signal.pinch, signal.pointer));
+    // a gesture that begins over the page's own rows is the page's: it scrolls, and the node hears nothing
+    step(&mut ui, 0.6, vec![Event::PointerMoved((50.0, 80.0))]);
+    let (page, travel, _, rest) = step(&mut ui, 0.7, vec![pad(0.0, 0.0, Touched, 0.7), pad(0.0, -5.0, Moved, 0.71)]);
+    check(page == Travel { delta: (0.0, -5.0), bits: Travel::PRECISE | Travel::TOUCHED } && travel == quiet, &format!("the page's: {page:?}, node {travel:?}"));
+    check(rest == 55.0, &format!("the page scrolled by the fingers: rest at {rest}"));
+    ui.destroy();
+}
+
 /// A `Fit` column holding a wrapping `Grow` row hugs all its lines from the first frame (the row's
 /// lines are measured at its resolved width; the frame settles when that changes).
 pub fn layout_fit_hugs_wrapped_row() {
@@ -1250,6 +1305,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("layout_rtl", layout_rtl),
     ("layout_scroll_x_elastic", layout_scroll_x_elastic),
     ("layout_scroll_x_sign", layout_scroll_x_sign),
+    ("layout_gestures_travel", layout_gestures_travel),
     ("layout_grid_list", layout_grid_list),
     ("layout_split_drag", layout_split_drag),
     ("layout_cached_view_not_rerun", layout_cached_view_not_rerun),
