@@ -91,6 +91,30 @@ fn cocoa_layer_ownership_and_trackpad_phases() {
 
     let mut view = sdl3::MetalView::create(&window).unwrap();
     let token = view.layer().unwrap();
+    {
+        // AppKit gestures decoded by the window's native sample source: each event is a real NSEvent.
+        use sdl3_sys::pointing::{self, Pointing};
+        let mut source = Pointing::open(&token).expect("a Cocoa window has a pointing source");
+        while source.take().is_some() {}
+        for round in 0..20 {
+            mem_sys::local_reset();
+            assert!(source.test_gesture(8, 0.0, 1, (10.0, 20.0)));
+            assert!(source.test_gesture(8, 0.25, 2, (10.0, 20.0)));
+            assert!(source.test_gesture(8, 0.0, 4, (10.0, 20.0)));
+            assert!(source.test_gesture(5, 12.5, 2, (30.0, 5.0)));
+            assert!(source.test_gesture(22, 0.0, 0, (40.0, 8.0)));
+            assert!(source.test_gesture(16, 0.0, 0, (1.0, 2.0)));
+            let mut seen = [pointing::Sample::default(); 6];
+            for slot in &mut seen { *slot = source.take().expect("six samples queued"); }
+            assert!(source.take().is_none());
+            assert_eq!(seen.map(|s| s.kind), [pointing::MAGNIFY, pointing::MAGNIFY, pointing::MAGNIFY, pointing::ROTATE, pointing::SMART_MAGNIFY, pointing::SWIPE]);
+            assert_eq!([seen[0].phase, seen[1].phase, seen[2].phase, seen[3].phase], [pointing::PHASE_BEGAN, pointing::PHASE_CHANGED, pointing::PHASE_ENDED, pointing::PHASE_CHANGED]);
+            assert!((seen[1].dx - 0.25).abs() < 1e-9 && seen[0].dx == 0.0, "magnification step: {:?}", seen[1]);
+            assert!((seen[3].dx - 12.5).abs() < 1e-6, "rotation in degrees: {:?}", seen[3]);
+            assert_eq!((seen[1].x, seen[1].y, seen[4].x, seen[4].y), (10.0, 20.0, 40.0, 8.0), "the point travels with the sample");
+            if round >= 2 { assert_eq!(mem_sys::local_alloc_count(), 0, "native gesture decoding allocated Rust objects when warm"); }
+        }
+    }
     let second = view.layer().unwrap();
     assert!(token.alive());
     assert_eq!(token.owner_id(), second.owner_id());
