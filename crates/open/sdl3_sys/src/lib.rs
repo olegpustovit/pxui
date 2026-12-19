@@ -266,6 +266,17 @@ pub struct WindowState {
     pub occluded: bool,
 }
 
+/// How the window is sized by the person and the system right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowMode {
+    /// The person can resize it (and the system offers zoom and full screen).
+    pub resizable: bool,
+    /// It fills a screen: the system's full screen, entered by the app or the person.
+    pub fullscreen: bool,
+    /// It is zoomed to the screen's usable area.
+    pub maximized: bool,
+}
+
 struct WindowHandle {
     raw: Cell<Option<NonNull<ffi::SDLWindow>>>,
 }
@@ -441,6 +452,36 @@ impl Window {
             Ok(())
         } else {
             Err(sdl_error(ErrorKind::Sdl, "SDL could not resize the window"))
+        }
+    }
+
+    pub fn mode(&self) -> std::result::Result<WindowMode, Error> {
+        let raw = self.raw()?;
+        // SAFETY: the window handle is live.
+        let bits = unsafe { ffi::pxui_sdl3_window_mode(raw.as_ptr()) };
+        Ok(WindowMode { resizable: bits & 1 != 0, fullscreen: bits & 2 != 0, maximized: bits & 4 != 0 })
+    }
+
+    /// The smallest content size a resize can reach, in window coordinates; (0, 0) lifts it.
+    pub fn set_minimum_size(&self, width: i32, height: i32) -> std::result::Result<(), Error> {
+        let raw = self.raw()?;
+        clear_error();
+        // SAFETY: the window handle is live.
+        if unsafe { ffi::pxui_sdl3_set_window_minimum_size(raw.as_ptr(), width, height) } {
+            Ok(())
+        } else {
+            Err(sdl_error(ErrorKind::Sdl, "SDL could not set the window's minimum size"))
+        }
+    }
+
+    pub fn set_fullscreen(&self, enabled: bool) -> std::result::Result<(), Error> {
+        let raw = self.raw()?;
+        clear_error();
+        // SAFETY: the window handle is live.
+        if unsafe { ffi::pxui_sdl3_set_window_fullscreen(raw.as_ptr(), enabled) } {
+            Ok(())
+        } else {
+            Err(sdl_error(ErrorKind::Sdl, "SDL could not change full screen"))
         }
     }
 
@@ -881,6 +922,9 @@ mod ffi {
         pub fn pxui_sdl3_center_window(window: *mut SDLWindow) -> bool;
         pub fn pxui_sdl3_set_window_size(window: *mut SDLWindow, width: c_int, height: c_int) -> bool;
         pub fn pxui_sdl3_set_window_resizable(window: *mut SDLWindow, enabled: bool) -> bool;
+        pub fn pxui_sdl3_set_window_minimum_size(window: *mut SDLWindow, width: c_int, height: c_int) -> bool;
+        pub fn pxui_sdl3_set_window_fullscreen(window: *mut SDLWindow, enabled: bool) -> bool;
+        pub fn pxui_sdl3_window_mode(window: *mut SDLWindow) -> u32;
         pub fn pxui_sdl3_set_window_relative_mouse(window: *mut SDLWindow, enabled: bool) -> bool;
         pub fn pxui_sdl3_show_window(window: *mut SDLWindow) -> bool;
         pub fn pxui_sdl3_raise_window(window: *mut SDLWindow) -> bool;

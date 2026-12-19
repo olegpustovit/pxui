@@ -226,13 +226,20 @@ impl Window {
         Preferences::open(self.handle.id().map_err(|e| e.to_string())?, wake)
             .map_err(|e| e.to_string())
     }
-    /// A visible, vsynced, high-density window.
+    /// A visible, vsynced, high-density window of `width` by `height` logical points.
+    ///
+    /// The window has a **fixed size**: the person cannot resize it and macOS disables its zoom (green) button and full
+    /// screen. A document window calls `set_resizable(true)` after opening, and usually `set_min_size`; read the state back
+    /// with `resizable` and `fullscreen`. The default stays fixed so that captures and tests get the size they asked for.
     pub fn open(title: &str, width: i64, height: i64) -> Result<Window, Error> {
         Window::open_with(title, width, height, true, false, true)
     }
 
-    /// `high_density` asks for a drawable at the display's native density; false keeps the
-    /// drawable at the logical size, so a capture is the same bytes on every display.
+    /// `open` with its choices spelled out: `vsync` paces drawing to the display, `hidden` keeps the window off screen
+    /// (tests, captures; `show` reveals it). `high_density` asks for a drawable at the display's native density; false keeps
+    /// the drawable at the logical size, so a capture is the same bytes on every display.
+    ///
+    /// Like `open`, the window is not resizable until `set_resizable(true)`.
     pub fn open_with(title: &str, width: i64, height: i64, vsync: bool, hidden: bool, high_density: bool) -> Result<Window, Error> {
         if width <= 0 || height <= 0 {
             return Err("dimensions must be positive".to_owned());
@@ -515,9 +522,47 @@ impl Window {
         Ok(())
     }
 
+    /// Lets the person resize the window (`open` gives a fixed size). On macOS this is also what enables the zoom (green)
+    /// button and the system's full screen. `Resized` and `PixelSizeChanged` events report each new size; pass `size()` and
+    /// `scale()` to the frame as always.
     pub fn set_resizable(&mut self, enabled: bool) -> Result<(), Error> {
         self.live()?;
         self.handle.set_resizable(enabled).map_err(fail)
+    }
+
+    /// Whether the person can resize the window: what `set_resizable` last set (false after `open`).
+    pub fn resizable(&self) -> Result<bool, Error> {
+        self.live()?;
+        Ok(self.handle.mode().map_err(fail)?.resizable)
+    }
+
+    /// The smallest content size, in logical points, a resize can reach; `(0, 0)` lifts the limit. A window smaller than
+    /// the minimum grows to it. This is the plain window's call: it leaves the title bar alone (`Chrome::open` also takes a
+    /// minimum, and turns on full-size content under a transparent title bar).
+    pub fn set_min_size(&mut self, width: i64, height: i64) -> Result<(), Error> {
+        self.live()?;
+        if width < 0 || height < 0 {
+            return Err("a minimum dimension cannot be negative".to_owned());
+        }
+        // zero stays zero: it lifts the limit on that axis
+        let native = |points: i64| if points == 0 { 0 } else { to_window(self.unit, points) };
+        self.handle.set_minimum_size(native(width), native(height)).map_err(fail)?;
+        self.extent = extent_in(self.unit, &self.handle)?;
+        Ok(())
+    }
+
+    /// Enters or leaves the system's full screen (on macOS its own space, as the green button does for a resizable
+    /// window). The change is animated by the system: the new size arrives as `Resized` events, and `fullscreen` reads true
+    /// once it is in.
+    pub fn set_fullscreen(&mut self, enabled: bool) -> Result<(), Error> {
+        self.live()?;
+        self.handle.set_fullscreen(enabled).map_err(fail)
+    }
+
+    /// Whether the window is full screen now, whoever put it there (`set_fullscreen`, the green button, the system's shortcut).
+    pub fn fullscreen(&self) -> Result<bool, Error> {
+        self.live()?;
+        Ok(self.handle.mode().map_err(fail)?.fullscreen)
     }
 
     /// The native window's own background (sRGB, 0..1): what the title bar shows, since a Rays
