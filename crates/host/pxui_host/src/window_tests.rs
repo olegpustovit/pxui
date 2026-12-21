@@ -866,6 +866,85 @@ fn native_app_chrome_menu_url_and_notifications() {
     window.destroy().unwrap();
 }
 
+
+#[cfg(target_os = "macos")]
+fn worker_waker_wakes_idle_window_with_zero_warm_allocations() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    mem_sys::set_peer(pxui::library_counter);
+    let mut window = crate::Window::open_with("PXUI waker test", 320, 200, false, true, true).unwrap();
+    let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = crate::Graphics::open(&mut window, &mut ui).unwrap();
+    let mut platform = crate::Platform::default();
+    let mut encoded = crate::Events::default();
+    let mut events = Vec::with_capacity(input::EVENT_RESERVE);
+
+    let waker: crate::Waker = window.waker();
+    let waker_clone = waker.clone();
+    let _: &(dyn Send + Sync) = &waker_clone;
+
+    for round in 0..12 {
+        events.clear();
+        assert!(platform.pump(&mut window, &mut events).unwrap());
+        let wire = encoded.encode(&events);
+        let t = window.time() + round as f64 * 0.016;
+        let frame = pxui::FrameIn::new(320., 200.).scale(window.scale() as f32).time(t).events(wire);
+        ui.frame(&frame, &mut |ui| { ui.label("idle", pxui::Label::DEFAULT); }).unwrap();
+        graphics.draw_forced(&mut window, &ui, None).unwrap();
+        platform.apply(&mut window, &ui).unwrap();
+    }
+
+    events.clear();
+    assert!(platform.pump(&mut window, &mut events).unwrap());
+    let wire = encoded.encode(&events);
+    let idle_now = window.time() + 1.0;
+    assert!(!ui.wants_frame(wire, idle_now), "idle window without wakes should want 0 frames");
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let worker_ready = ready.clone();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        worker_ready.store(true, Ordering::Release);
+        for _ in 0..32 {
+            waker_clone.wake();
+        }
+    });
+
+    let wait_started = Instant::now();
+    let deadline = window.time() + 2.0;
+    while !ready.load(Ordering::Acquire) && wait_started.elapsed() < Duration::from_secs(2) {
+        window.wait(Some(deadline));
+        events.clear();
+        assert!(platform.pump(&mut window, &mut events).unwrap());
+    }
+    let wake_elapsed = wait_started.elapsed();
+    worker.join().unwrap();
+    assert!(ready.load(Ordering::Acquire), "worker did not finish");
+    assert!(wake_elapsed < Duration::from_millis(750), "worker wake took too long: {wake_elapsed:?}");
+
+    // Warm up the "woken" label once so its text cache is populated, then assert 0 allocs on woken frames.
+    for round in 0..8 {
+        mem_sys::local_reset();
+        waker.wake();
+        events.clear();
+        assert!(platform.pump(&mut window, &mut events).unwrap());
+        let wire = encoded.encode(&events);
+        let frame = pxui::FrameIn::new(320., 200.).scale(window.scale() as f32).time(window.time()).events(wire);
+        ui.frame(&frame, &mut |ui| { ui.label("woken", pxui::Label::DEFAULT); }).unwrap();
+        graphics.draw_forced(&mut window, &ui, None).unwrap();
+        platform.apply(&mut window, &ui).unwrap();
+        if round >= 3 {
+            assert_eq!(mem_sys::local_alloc_count(), 0, "warm woken frame allocated");
+        }
+    }
+
+    drop(graphics);
+    window.destroy().unwrap();
+    waker.wake();
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn main() {
     harness::run(&[
@@ -890,6 +969,7 @@ pub(crate) fn main() {
         ("window_backdrop_blur_reads_the_canvas_and_preserves_undamaged_pixels",backdrop_blur_reads_the_canvas_and_preserves_undamaged_pixels),
         ("damage_rounds_out_pads_and_clamps_to_the_drawable",crate::graphics::damage_rounds_out_pads_and_clamps_to_the_drawable),
         ("window_native_app_chrome_menu_url_and_notifications",native_app_chrome_menu_url_and_notifications),
+        ("window_worker_waker_wakes_idle_window_with_zero_warm_allocations",worker_waker_wakes_idle_window_with_zero_warm_allocations),
     ]);
 }
 
@@ -920,6 +1000,92 @@ fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
     window.destroy().unwrap();
 }
 
+
+#[cfg(target_os = "linux")]
+fn linux_worker_waker_wakes_idle_window_with_zero_warm_allocations() {
+    use crate::{Accessibility, Events, Graphics, Platform, Waker, Window};
+    use pxui::{FrameIn, Ui};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    mem_sys::set_peer(pxui::library_counter);
+    let mut window = Window::open_with("PXUI linux waker", 160, 100, false, true, true).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    let mut platform = Platform::default();
+    let mut encoded = Events::default();
+    let mut events = Vec::with_capacity(input::EVENT_RESERVE);
+    let _a11y = Accessibility::open(&mut window).ok();
+
+    let waker: Waker = window.waker();
+    let waker_clone = waker.clone();
+    let _: &(dyn Send + Sync) = &waker_clone;
+
+    for round in 0..10 {
+        events.clear();
+        assert!(platform.pump(&mut window, &mut events).unwrap());
+        let wire = encoded.encode(&events);
+        let t = window.time() + round as f64 * 0.016;
+        let frame = FrameIn::new(160., 100.).time(t).events(wire);
+        ui.frame(&frame, &mut |ui| { ui.label("idle", pxui::Label::DEFAULT); }).unwrap();
+        graphics.draw_forced(&mut window, &ui, None).unwrap();
+        platform.apply(&mut window, &ui).unwrap();
+    }
+
+    events.clear();
+    assert!(platform.pump(&mut window, &mut events).unwrap());
+    let wire = encoded.encode(&events);
+    assert!(!ui.wants_frame(wire, window.time() + 1.0), "idle window without wakes should want 0 frames");
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let worker_ready = ready.clone();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        worker_ready.store(true, Ordering::Release);
+        for _ in 0..32 {
+            waker_clone.wake();
+        }
+    });
+
+    let wait_started = Instant::now();
+    let deadline = window.time() + 2.0;
+    while !ready.load(Ordering::Acquire) && wait_started.elapsed() < Duration::from_secs(2) {
+        window.wait(Some(deadline));
+        events.clear();
+        assert!(platform.pump(&mut window, &mut events).unwrap());
+    }
+    let wake_elapsed = wait_started.elapsed();
+    worker.join().unwrap();
+    assert!(ready.load(Ordering::Acquire), "worker did not finish");
+    assert!(wake_elapsed < Duration::from_millis(750), "worker wake took too long: {wake_elapsed:?}");
+
+    for round in 0..8 {
+        mem_sys::local_reset();
+        waker.wake();
+        window.wait(Some(window.time() + 0.05));
+        events.clear();
+        assert!(platform.pump(&mut window, &mut events).unwrap());
+        let wire = encoded.encode(&events);
+        let frame = FrameIn::new(160., 100.).time(window.time()).events(wire);
+        ui.frame(&frame, &mut |ui| { ui.label("woken", pxui::Label::DEFAULT); }).unwrap();
+        graphics.draw_forced(&mut window, &ui, None).unwrap();
+        platform.apply(&mut window, &ui).unwrap();
+        if round >= 3 {
+            assert_eq!(mem_sys::local_alloc_count(), 0, "warm woken frame allocated");
+        }
+    }
+
+    drop(_a11y);
+    drop(graphics);
+    window.destroy().unwrap();
+    waker.wake();
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn main() {
     harness::run(&[
@@ -928,5 +1094,6 @@ pub(crate) fn main() {
         ("first_resume_batch_reuses_the_cold_event_reserve", crate::events::tests::first_resume_batch_reuses_the_cold_event_reserve),
         ("touch_payload_growth_owns_full_identities_and_reuses_warm_storage", crate::events::tests::touch_payload_growth_owns_full_identities_and_reuses_warm_storage),
         ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
+        ("linux_worker_waker_wakes_idle_window_with_zero_warm_allocations", linux_worker_waker_wakes_idle_window_with_zero_warm_allocations),
     ]);
 }

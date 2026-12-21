@@ -25,6 +25,8 @@ pub use sdl3::{FileSelection, NativeMenu, NativeMenuItem, TextInputOptions};
 use sdl3::cursor::{Cursor, Shape};
 use sdl3::window::{Flag, Window as SdlWindow};
 use sdl3::{DialogFilter as SdlDialogFilter, DialogKind as SdlDialogKind, NativeView, Rect};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
@@ -57,6 +59,22 @@ pub use sdl3::init::run_app;
 
 /// Thread-safe; the caller must retain a live window until its workers have stopped.
 pub fn wake() -> bool { sdl3::event::wake() }
+
+/// Thread-safe, cloneable handle that wakes a sleeping Window::wait (and the iOS run loop)
+/// from worker threads. Coalesces repeated wakes and becomes a no-op once the window closes.
+#[derive(Clone, Debug)]
+pub struct Waker {
+    alive: Arc<AtomicBool>,
+}
+
+impl Waker {
+    /// Signals the host event loop to wake up without allocating.
+    pub fn wake(&self) {
+        if self.alive.load(Ordering::Acquire) {
+            let _ = sdl3::event::wake();
+        }
+    }
+}
 
 pub type Error = String;
 
@@ -150,6 +168,7 @@ pub struct Window {
     started: Instant,
     frame_time: f64,
     dead: bool,
+    waker: Waker,
     /// event-poll and extent re-read failures since `take_failure` (the next pump tries again), at most
     /// `FAILURE_CAP`; later ones are only counted in `failures_dropped`
     failures: Vec<Error>,
@@ -326,6 +345,7 @@ impl Window {
                 started: Instant::now(),
                 frame_time: 0.0,
                 dead: false,
+                waker: Waker { alive: Arc::new(AtomicBool::new(true)) },
                 failures: Vec::new(),
                 failures_dropped: 0,
                 lost: router::Lost::default(),
@@ -723,11 +743,17 @@ impl Window {
         let _ = hz;
     }
 
+    /// Returns a cloneable, thread-safe handle that wakes this window from worker threads.
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
     pub fn destroy(&mut self) -> Result<(), Error> {
         if self.dead {
             return Ok(());
         }
         self.dead = true;
+        self.waker.alive.store(false, Ordering::Release);
         router::unregister(self.id);
         #[cfg(target_os = "macos")]
         drop(self.pacing.take());

@@ -579,6 +579,10 @@ static bool take_app_event(pxui_sdl3_event *event)
   return false;
 }
 
+#ifndef PXUI_SDL3_IOS
+static _Atomic bool wake_pending = false;
+#endif
+
 bool pxui_sdl3_poll_event(pxui_sdl3_event *event)
 {
   SDL_Event native_event;
@@ -587,6 +591,11 @@ bool pxui_sdl3_poll_event(pxui_sdl3_event *event)
   if (take_scroll_event(event)) return true;
   begin_pump();
   while (SDL_PollEvent(&native_event)) {
+#ifndef PXUI_SDL3_IOS
+    if (native_event.type == SDL_EVENT_USER) {
+      atomic_store_explicit(&wake_pending, false, memory_order_release);
+    }
+#endif
     if (translate_event(&native_event, event)) {
       pump_depth--;
       return true;
@@ -602,6 +611,9 @@ bool pxui_sdl3_wait_event_timeout(int timeout_ms)
   begin_pump();
   ready = SDL_WaitEventTimeout(NULL, timeout_ms);
   pump_depth--;
+#ifndef PXUI_SDL3_IOS
+  atomic_store_explicit(&wake_pending, false, memory_order_release);
+#endif
   return ready;
 }
 
@@ -610,9 +622,16 @@ bool pxui_sdl3_wake(void)
 #ifdef PXUI_SDL3_IOS
   return pxui_sdl3_ios_wake() != 0;
 #else
+  if (atomic_exchange_explicit(&wake_pending, true, memory_order_acq_rel)) {
+    return true;
+  }
   SDL_Event event;
   SDL_zero(event);
   event.type = SDL_EVENT_USER;
-  return SDL_PushEvent(&event);
+  if (!SDL_PushEvent(&event)) {
+    atomic_store_explicit(&wake_pending, false, memory_order_release);
+    return false;
+  }
+  return true;
 #endif
 }

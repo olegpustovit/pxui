@@ -34,12 +34,12 @@ mod accessibility;
 pub use accessibility::Accessibility;
 
 #[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
-pub use pxui_sdl::Window;
+pub use pxui_sdl::{Waker, Window};
 #[cfg(all(feature = "sdl", target_os = "macos"))]
 pub use pxui_sdl::Chrome;
 
 #[cfg(target_os = "linux")]
-pub use pxui_wayland::Window;
+pub use pxui_wayland::{Waker, Window};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod graphics;
