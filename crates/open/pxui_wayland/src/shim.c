@@ -12,7 +12,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include "../protocol/xdg-shell.h"
@@ -123,7 +122,6 @@ typedef struct rw {
   char *drop_buf;
   size_t drop_len;
   int wake_fd; /* a descriptor the host also sleeps on (the accessibility bus), or -1 */
-  int worker_fd; /* eventfd signaled by worker threads via Waker, or -1 */
   int portal_fd; /* the desktop portal's bus while a file dialog is open, or -1 */
   char *paste_buf;
   size_t paste_len;
@@ -811,7 +809,6 @@ rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
   w->paste_fd = -1;
   w->drop_fd = -1;
   w->wake_fd = -1;
-  w->worker_fd = -1;
   w->portal_fd = -1;
   w->width = width;
   w->height = height;
@@ -938,7 +935,7 @@ void rw_state(rw *w, int32_t *width, int32_t *height, int32_t *scale120, int32_t
 
 /* Reads and dispatches what arrived, waiting at most timeout_ms (-1: until something does). 0, or -1 once the
  * connection is lost. Safe beside the Vulkan WSI, which reads its own queue on the same display. */
-int32_t rw_dispatch(rw *w, int32_t timeout_ms) {
+int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   struct wl_display *d = w->display;
   if (w->failed || wl_display_dispatch_pending(d) < 0) return -1;
   while (wl_display_prepare_read(d) != 0)
@@ -951,7 +948,7 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms) {
   if (w->drop_fd >= 0) fds[count++] = (struct pollfd){.fd = w->drop_fd, .events = POLLIN};
   /* readable until the host serves it: waking is all poll has to do */
   if (w->wake_fd >= 0) fds[count++] = (struct pollfd){.fd = w->wake_fd, .events = POLLIN};
-  if (w->worker_fd >= 0) fds[count++] = (struct pollfd){.fd = w->worker_fd, .events = POLLIN};
+  if (worker_fd >= 0) fds[count++] = (struct pollfd){.fd = worker_fd, .events = POLLIN};
   if (w->portal_fd >= 0) fds[count++] = (struct pollfd){.fd = w->portal_fd, .events = POLLIN};
   for (int i = 0; i < w->write_count; ++i) fds[count++] = (struct pollfd){.fd = w->writes[i].fd, .events = POLLOUT};
   /* Events queued by an earlier dispatch must not wait for the socket. */
@@ -971,22 +968,6 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms) {
 
 /* Also wake rw_dispatch when fd is readable (-1: no such descriptor). */
 void rw_set_wake_fd(rw *w, int32_t fd) { w->wake_fd = fd; }
-/* Worker wake eventfd polled beside wake_fd (-1: detached). */
-void rw_set_worker_fd(rw *w, int32_t fd) { w->worker_fd = fd; }
-int32_t rw_eventfd_new(void) { return eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); }
-void rw_eventfd_signal(int32_t fd) {
-  if (fd < 0) return;
-  uint64_t one = 1;
-  ssize_t n;
-  do { n = write(fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
-}
-void rw_eventfd_drain(int32_t fd) {
-  if (fd < 0) return;
-  uint64_t val = 0;
-  ssize_t n;
-  do { n = read(fd, &val, sizeof(val)); } while (n > 0 || (n < 0 && errno == EINTR));
-}
-void rw_eventfd_close(int32_t fd) { if (fd >= 0) close(fd); }
 /* The same for the desktop portal's bus connection. */
 void rw_set_portal_fd(rw *w, int32_t fd) { w->portal_fd = fd; }
 /* The toplevel's xdg-foreign-unstable-v2 handle, or NULL (no exporter, or its handle has not arrived). */

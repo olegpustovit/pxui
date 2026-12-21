@@ -63,6 +63,10 @@ const char *pxui_sdl3_platform_name(void) { return SDL_GetPlatform(); }
 char *pxui_sdl3_pref_path(const char *org, const char *app) { return SDL_GetPrefPath(org, app); }
 void pxui_sdl3_free(void *value) { SDL_free(value); }
 
+#ifndef PXUI_SDL3_IOS
+static _Atomic bool wake_pending = false;
+#endif
+
 bool pxui_sdl3_init_subsystem(uint32_t bits)
 {
   SDL_InitFlags flags = 0;
@@ -79,6 +83,11 @@ void pxui_sdl3_quit_subsystem(uint32_t bits)
   if ((bits & INIT_VIDEO) != 0) flags |= SDL_INIT_VIDEO;
   if ((bits & INIT_EVENTS) != 0) flags |= SDL_INIT_EVENTS;
   SDL_QuitSubSystem(flags);
+#ifndef PXUI_SDL3_IOS
+  if (!SDL_WasInit(SDL_INIT_EVENTS)) {
+    atomic_store_explicit(&wake_pending, false, memory_order_release);
+  }
+#endif
 }
 
 SDL_Window *pxui_sdl3_create_window(const char *title, int width, int height, uint32_t bits)
@@ -579,10 +588,6 @@ static bool take_app_event(pxui_sdl3_event *event)
   return false;
 }
 
-#ifndef PXUI_SDL3_IOS
-static _Atomic bool wake_pending = false;
-#endif
-
 bool pxui_sdl3_poll_event(pxui_sdl3_event *event)
 {
   SDL_Event native_event;
@@ -592,7 +597,7 @@ bool pxui_sdl3_poll_event(pxui_sdl3_event *event)
   begin_pump();
   while (SDL_PollEvent(&native_event)) {
 #ifndef PXUI_SDL3_IOS
-    if (native_event.type == SDL_EVENT_USER) {
+    if (native_event.type == SDL_EVENT_USER && native_event.user.data1 == &wake_pending) {
       atomic_store_explicit(&wake_pending, false, memory_order_release);
     }
 #endif
@@ -611,9 +616,7 @@ bool pxui_sdl3_wait_event_timeout(int timeout_ms)
   begin_pump();
   ready = SDL_WaitEventTimeout(NULL, timeout_ms);
   pump_depth--;
-#ifndef PXUI_SDL3_IOS
-  atomic_store_explicit(&wake_pending, false, memory_order_release);
-#endif
+  // SDL leaves the event queued when called without an output pointer.
   return ready;
 }
 
@@ -628,6 +631,7 @@ bool pxui_sdl3_wake(void)
   SDL_Event event;
   SDL_zero(event);
   event.type = SDL_EVENT_USER;
+  event.user.data1 = &wake_pending;
   if (!SDL_PushEvent(&event)) {
     atomic_store_explicit(&wake_pending, false, memory_order_release);
     return false;

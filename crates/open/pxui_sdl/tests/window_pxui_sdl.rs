@@ -228,6 +228,14 @@ fn two_windows_take_only_their_own_events() {
     let moved = |events: &[Event]| events.iter().any(|e| matches!(e, Event::PointerMoved(_)));
     let typed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::TextInput(_)));
 
+    let waker = a.waker();
+    std::thread::spawn(move || waker.wake()).join().unwrap();
+    assert!(pumped(&mut b, &mut eb));
+    let started = a.time();
+    a.wait(Some(started + 1.0));
+    assert!(a.time() - started < 0.75, "b's pump swallowed a's wake");
+    assert!(pumped(&mut a, &mut ea) && ea.is_empty(), "a got {ea:?}");
+
     // b pumps first and drains the queue: a's events wait for a
     assert!(push(a.id(), key) && push(b.id(), motion) && push(a.id(), text) && push(b.id(), close));
     assert!(!pumped(&mut b, &mut eb), "b's close request closes b");

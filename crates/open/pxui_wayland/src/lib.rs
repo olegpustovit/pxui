@@ -10,6 +10,9 @@
 #![cfg(target_os = "linux")]
 use native_layer_token_sys::WaylandLayer;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixDatagram;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
@@ -166,13 +169,8 @@ unsafe extern "C" {
     fn rw_surface(window: *mut c_void) -> *mut c_void;
     fn rw_protocols(window: *mut c_void) -> i32;
     fn rw_state(window: *mut c_void, width: *mut i32, height: *mut i32, scale120: *mut i32, rate: *mut i32, delay: *mut i32);
-    fn rw_dispatch(window: *mut c_void, timeout_ms: i32) -> i32;
+    fn rw_dispatch(window: *mut c_void, timeout_ms: i32, worker_fd: i32) -> i32;
     fn rw_set_wake_fd(window: *mut c_void, fd: i32);
-    fn rw_set_worker_fd(window: *mut c_void, fd: i32);
-    fn rw_eventfd_new() -> i32;
-    fn rw_eventfd_signal(fd: i32);
-    fn rw_eventfd_drain(fd: i32);
-    fn rw_eventfd_close(fd: i32);
     fn rw_buffer_scale(window: *mut c_void, scale: i32);
     fn rw_set_portal_fd(window: *mut c_void, fd: i32);
     fn rw_exported_handle(window: *mut c_void) -> *const c_char;
@@ -207,36 +205,41 @@ fn dimension(value: i64) -> Result<i32, Error> {
 
 #[derive(Debug)]
 struct WakeInner {
-    fd: i32,
+    sender: UnixDatagram,
     alive: AtomicBool,
     pending: AtomicBool,
 }
 
-impl Drop for WakeInner {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            // SAFETY: WakeInner exclusively owns this eventfd; the window detached it on destroy.
-            unsafe { rw_eventfd_close(self.fd) };
-        }
-    }
-}
-
-/// Thread-safe, cloneable handle that wakes a sleeping Window::wait from worker threads
-/// without replacing the accessibility set_wake_fd descriptor. Coalesces repeated wakes and
-/// becomes a no-op once the window closes.
+/// A cloneable, thread-safe handle for waking the host's event loop.
+/// Repeated requests coalesce and the accessibility wake descriptor remains independent.
 #[derive(Clone, Debug)]
 pub struct Waker {
     inner: Arc<WakeInner>,
 }
 
 impl Waker {
-    /// Signals the host event loop to wake up without allocating.
+    /// Interrupts the host's wait so it can process work published by a worker.
+    /// Calls after the window closes are harmless.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn notify(waker: &pxui_wayland::Waker) { waker.wake(); }
+    /// let _: fn(&pxui_wayland::Waker) = notify;
+    /// ```
     pub fn wake(&self) {
-        if self.inner.alive.load(Ordering::Acquire)
-            && !self.inner.pending.swap(true, Ordering::AcqRel)
-        {
-            // SAFETY: inner keeps fd open for the lifetime of every cloned Waker.
-            unsafe { rw_eventfd_signal(self.inner.fd) };
+        if !self.inner.alive.load(Ordering::Acquire) || self.inner.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        loop {
+            match self.inner.sender.send(&[0]) {
+                Ok(_) => return,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.inner.pending.store(false, Ordering::Release);
+                    return;
+                }
+            }
         }
     }
 }
@@ -244,6 +247,7 @@ impl Waker {
 pub struct Window {
     raw: Option<NonNull<c_void>>,
     waker: Waker,
+    wake_receiver: UnixDatagram,
     token: Token,
     vsync: bool,
     high_density: bool,
@@ -282,6 +286,12 @@ impl Window {
         let (w, h) = (dimension(width)?, dimension(height)?);
         let title = CString::new(title).map_err(|_| "title contains a NUL byte".to_owned())?;
         let mut error = 0;
+        let (sender, wake_receiver) = UnixDatagram::pair().map_err(|error| error.to_string())?;
+        sender.set_nonblocking(true).map_err(|error| error.to_string())?;
+        wake_receiver.set_nonblocking(true).map_err(|error| error.to_string())?;
+        let waker = Waker {
+            inner: Arc::new(WakeInner { sender, alive: AtomicBool::new(true), pending: AtomicBool::new(false) }),
+        };
         // SAFETY: plain values in; the shim returns an owned window or NULL with an error code.
         let raw = NonNull::new(unsafe { rw_open(title.as_ptr(), w, h, &mut error) }).ok_or_else(|| {
             match error {
@@ -304,27 +314,11 @@ impl Window {
                 return Err(e.to_string());
             }
         };
-        // SAFETY: creates a private non-blocking eventfd owned by WakeInner.
-        let worker_fd = unsafe { rw_eventfd_new() };
-        if worker_fd < 0 {
-            token.invalidate();
-            // SAFETY: window is not returned; close raw handle before failing.
-            unsafe { rw_close(raw.as_ptr()) };
-            return Err("could not create worker wake eventfd".to_owned());
-        }
-        let waker = Waker {
-            inner: Arc::new(WakeInner {
-                fd: worker_fd,
-                alive: AtomicBool::new(true),
-                pending: AtomicBool::new(false),
-            }),
-        };
-        // SAFETY: raw is live and WakeInner owns worker_fd until after destroy detaches it.
-        unsafe { rw_set_worker_fd(raw.as_ptr(), worker_fd) };
         let extent = Extent { logical: (width, height), drawable: (width, height) };
         let mut window = Window {
             raw: Some(raw),
             waker,
+            wake_receiver,
             token,
             vsync,
             high_density,
@@ -372,7 +366,7 @@ impl Window {
     pub fn pump(&mut self, events: &mut Vec<input::Event>) -> bool {
         let Ok(raw) = self.live() else { return false };
         // SAFETY: a live window.
-        let mut open = unsafe { rw_dispatch(raw, 0) } == 0;
+        let mut open = unsafe { rw_dispatch(raw, 0, -1) } == 0;
         if !open {
             events.push(input::Event::Closed);
         }
@@ -488,7 +482,18 @@ impl Window {
         true
     }
 
-    /// Returns a cloneable, thread-safe handle that wakes this window from worker threads.
+    /// Returns a cloneable handle to send to workers that need to wake the host.
+    /// Publish work before calling the handle. The host can process it after its wait returns.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn worker(window: &pxui_wayland::Window) -> std::thread::JoinHandle<()> {
+    ///     let waker = window.waker();
+    ///     std::thread::spawn(move || waker.wake())
+    /// }
+    /// let _: fn(&pxui_wayland::Window) -> std::thread::JoinHandle<()> = worker;
+    /// ```
     pub fn waker(&self) -> Waker {
         self.waker.clone()
     }
@@ -513,12 +518,10 @@ impl Window {
         // a portal answer already read off its descriptor would not wake the poll
         let timeout = if self.portal.as_ref().is_some_and(portal::Portal::buffered) { 0 } else { timeout };
         // SAFETY: a live window. A lost connection is reported by the next pump.
-        unsafe { rw_dispatch(raw, timeout) };
-        if self.waker.inner.pending.load(Ordering::Acquire) {
-            // Drain before clearing pending so a concurrent wake after drain triggers the next wait.
-            // SAFETY: WakeInner owns fd while self is alive.
-            unsafe { rw_eventfd_drain(self.waker.inner.fd) };
-            self.waker.inner.pending.store(false, Ordering::Release);
+        unsafe { rw_dispatch(raw, timeout, self.wake_receiver.as_raw_fd()) };
+        // Clear only once the notification arrives, even if another source ended the wait first.
+        if self.waker.inner.pending.load(Ordering::Acquire) && self.wake_receiver.recv(&mut [0]).is_ok() {
+            self.waker.inner.pending.swap(false, Ordering::AcqRel);
         }
     }
 
@@ -778,8 +781,6 @@ impl Window {
     pub fn destroy(&mut self) -> Result<(), Error> {
         self.waker.inner.alive.store(false, Ordering::Release);
         if let Some(raw) = self.raw.take() {
-            // SAFETY: detach worker_fd before closing raw so WakeInner can close fd safely later.
-            unsafe { rw_set_worker_fd(raw.as_ptr(), -1) };
             self.token.invalidate();
             // SAFETY: the window is live and no longer reachable from self.
             unsafe { rw_close(raw.as_ptr()) };

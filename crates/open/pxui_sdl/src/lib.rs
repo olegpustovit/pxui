@@ -60,17 +60,32 @@ pub use sdl3::init::run_app;
 /// Thread-safe; the caller must retain a live window until its workers have stopped.
 pub fn wake() -> bool { sdl3::event::wake() }
 
-/// Thread-safe, cloneable handle that wakes a sleeping Window::wait (and the iOS run loop)
-/// from worker threads. Coalesces repeated wakes and becomes a no-op once the window closes.
+#[derive(Debug)]
+struct WakeState {
+    alive: AtomicBool,
+    pending: AtomicBool,
+}
+
+/// A cloneable, thread-safe handle for waking the host's event loop.
+/// Repeated requests coalesce. On iOS an inactive app receives a control callback.
 #[derive(Clone, Debug)]
 pub struct Waker {
-    alive: Arc<AtomicBool>,
+    state: Arc<WakeState>,
 }
 
 impl Waker {
-    /// Signals the host event loop to wake up without allocating.
+    /// Interrupts the host's wait so it can process work published by a worker.
+    /// Calls after the window closes are harmless.
+    /// Allocates: never in Rust.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn notify(waker: &pxui_sdl::Waker) { waker.wake(); }
+    /// let _: fn(&pxui_sdl::Waker) = notify;
+    /// ```
     pub fn wake(&self) {
-        if self.alive.load(Ordering::Acquire) {
+        if self.state.alive.load(Ordering::Acquire) {
+            self.state.pending.store(true, Ordering::Release);
             let _ = sdl3::event::wake();
         }
     }
@@ -352,7 +367,7 @@ impl Window {
                 started: Instant::now(),
                 frame_time: 0.0,
                 dead: false,
-                waker: Waker { alive: Arc::new(AtomicBool::new(true)) },
+                waker: Waker { state: Arc::new(WakeState { alive: AtomicBool::new(true), pending: AtomicBool::new(false) }) },
                 failures: Vec::new(),
                 failures_dropped: 0,
                 lost: router::Lost::default(),
@@ -378,6 +393,7 @@ impl Window {
     /// open: false once a close request or quit arrived. Events of the process's other windows stay
     /// queued for their own pumps.
     pub fn pump(&mut self, events: &mut Vec<input::Event>) -> bool {
+        self.waker.state.pending.swap(false, Ordering::AcqRel);
         self.dialog_selections.clear();
         let mut open = true;
         #[cfg(target_os = "macos")]
@@ -492,7 +508,7 @@ impl Window {
 
     fn event_timeout(&self, deadline: Option<f64>) -> Option<i32> {
         // another window's pump may already have routed events here
-        if router::pending(self.id) {
+        if self.waker.state.pending.load(Ordering::Acquire) || router::pending(self.id) {
             return None;
         }
         Some(deadline.map_or(i32::MAX, |at| ((at - self.time()).max(0.0) * 1000.0).ceil().min(f64::from(i32::MAX)) as i32))
@@ -750,7 +766,18 @@ impl Window {
         let _ = hz;
     }
 
-    /// Returns a cloneable, thread-safe handle that wakes this window from worker threads.
+    /// Returns a cloneable handle to send to workers that need to wake the host.
+    /// Publish work before calling the handle. The host can process it after its wait returns.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn worker(window: &pxui_sdl::Window) -> std::thread::JoinHandle<()> {
+    ///     let waker = window.waker();
+    ///     std::thread::spawn(move || waker.wake())
+    /// }
+    /// let _: fn(&pxui_sdl::Window) -> std::thread::JoinHandle<()> = worker;
+    /// ```
     pub fn waker(&self) -> Waker {
         self.waker.clone()
     }
@@ -760,7 +787,7 @@ impl Window {
             return Ok(());
         }
         self.dead = true;
-        self.waker.alive.store(false, Ordering::Release);
+        self.waker.state.alive.store(false, Ordering::Release);
         router::unregister(self.id);
         #[cfg(target_os = "macos")]
         drop(self.pacing.take());
