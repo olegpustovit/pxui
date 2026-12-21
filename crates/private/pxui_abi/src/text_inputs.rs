@@ -261,9 +261,11 @@ export!(build pub unsafe fn pxui_ui_text_area_prose(
     let ink = |value, default| if value == Rgba::CLEAR { default } else { value };
     let style = |label| {
         let (label, _) = crate::ui::label_style(label)?;
-        let style = crate::text::style(engine.resolve(&label)?)?;
-        (style.size <= 1024.0 && style.line_height <= 4096.0 && style.tracking.abs() <= 1024.0)
-            .then(|| (style, label.color.map_or(look.text, |t| engine.color(t.0))))
+        let resolved = engine.resolve(&label)?;
+        if resolved.size_points > 1024.0 || resolved.line_height > 4096.0 || resolved.tracking.abs() > 1024.0 {
+            return None;
+        }
+        Some((crate::text::style(resolved.for_prose())?, label.color.map_or(look.text, |t| engine.color(t.0))))
     };
     let Some((body, body_ink)) = style(&d.body) else { return unsafe { fail(ui, "invalid prose area body style") }; };
     let (heading, heading_ink) = if has(Desc::HEADING) {

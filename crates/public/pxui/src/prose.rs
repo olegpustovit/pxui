@@ -1,5 +1,5 @@
 //! The proportional, wrapped mode of the multiline text area.
-use crate::{Error, Key, Label, Node, Rect, Response, Rgba, Str, Ui, as_str, as_text, lent_str};
+use crate::{Error, Key, Label, Node, Rect, Response, Rgba, Str, TextStyle, Ui, as_str, as_text, lent_str};
 use pxui_types::ffi::PxuiProseAreaDesc as Desc;
 use pxui_types::ffi::{PxuiProseAreaDesc, PxuiProseAreaResult, PxuiResponse, Strided};
 
@@ -107,6 +107,28 @@ pub struct ProseAreaResponse<'a> {
 }
 
 impl Ui {
+    /// Resolves the paragraph style from a prose area's body or heading label for a worker's
+    /// `Text::prepare`. Prepare each displayed paragraph separately, with the first using the heading
+    /// if set. Use the area's width minus horizontal padding, capped by its positive measure
+    /// and floored at one point. Install the records between frames.
+    /// Very long paragraphs split at the editor's internal size limit and may shape on the UI.
+    /// Allocates: never.
+    /// Identity: resolves a style without creating a node.
+    /// Panics: when the label does not resolve or the UI has failed.
+    ///
+    /// ```
+    /// let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    /// let style = ui.resolve_prose(&pxui::ProseArea::DEFAULT.body);
+    /// let mut worker = ui.text_service().fork().unwrap();
+    /// let prepared = worker.prepare("A wrapped paragraph", &style, 120.0, &[]).unwrap();
+    /// assert!(ui.text_service().install(prepared).is_ok());
+    /// ```
+    #[track_caller]
+    pub fn resolve_prose(&self, label: &Label) -> TextStyle {
+        let resolved = self.resolve(label);
+        TextStyle(resolved.0.for_prose(), resolved.1)
+    }
+
     /// Builds the prose mode of the multiline text area, with word wrap and vertical scrolling.
     ///
     /// The container's padding insets the text and scrolls with it. Pass the edited value back on
@@ -209,6 +231,38 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::{Event, FrameIn, Handle, KeyCode, Role, UiDesc};
+
+    #[test]
+    fn prepared_heading_and_body_are_used_by_prose() {
+        let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+        let head = "A heading with enough words to wrap";
+        let body = "A body with its own size and default prose line height";
+        let text = format!("{head}\n{body}");
+        let options = ProseArea {
+            body: Label::BODY.size(14.0),
+            heading: Some(Label::BODY.size(20.0).lines(1).ellipsis()),
+            measure: 112.0,
+            ..ProseArea::DEFAULT
+        };
+        let style = [ui.resolve_prose(&options.heading.unwrap()), ui.resolve_prose(&options.body)];
+        assert_eq!(style[1].line_height(), 21.0);
+        let mut worker = ui.text_service().fork().unwrap();
+        let [head, body] = std::thread::spawn(move || {
+            [
+                worker.prepare(head, &style[0], 112.0, &[]).unwrap(),
+                worker.prepare(body, &style[1], 112.0, &[]).unwrap(),
+            ]
+        }).join().unwrap();
+        assert!(head.metrics().height > style[0].line_height());
+        for paragraph in [head, body] {
+            ui.text_service().install(paragraph).unwrap_or_else(|_| panic!("install failed"));
+        }
+        let before = ui.text_layout_count();
+        ui.frame(&FrameIn::new(240.0, 240.0), &mut |ui| {
+            ui.text_area_prose("draft", &text, Node::column().w_px(240.0).h_px(240.0), &options).unwrap();
+        }).unwrap();
+        assert_eq!(ui.text_layout_count(), before);
+    }
 
     #[test]
     fn prose_wraps_at_the_measure_and_keeps_trackpad_motion() {

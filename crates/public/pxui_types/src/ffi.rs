@@ -1251,6 +1251,25 @@ impl Default for PxuiTextStyle {
 }
 
 impl PxuiTextStyle {
+    /// The proportional editor's paragraph style. Shared by the editor and workers preparing its text.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let style = pxui_types::ffi::PxuiTextStyle::default().for_prose();
+    /// assert_eq!(style.line_height, 21.0);
+    /// ```
+    pub fn for_prose(mut self) -> Self {
+        self.wrap = crate::text::Wrap::Word as u32;
+        self.align = crate::text::TextAlign::Start as u32;
+        self.max_lines = 0;
+        self.ellipsis = crate::text::Ellipsis::None as u8;
+        if self.line_height <= 0.0 {
+            self.line_height = (self.size_points * 1.5).ceil();
+        }
+        self
+    }
+
     /// The `features` bit for tabular numbers: every digit one width (`Label::tabular`).
     pub const FEATURE_TABULAR_NUMBERS: u32 = 1;
     /// Suppress contextual alternates and standard, contextual and discretionary ligatures.

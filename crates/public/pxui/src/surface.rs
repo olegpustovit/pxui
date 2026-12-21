@@ -98,6 +98,57 @@ fn growing_wrapped_label_reuses_completed_paragraphs() {
 }
 
 #[test]
+fn growing_wrapped_label_reuses_prepared_layout() {
+    use crate::{Label, Node, UiDesc};
+    const LABEL: Label = Label::BODY.wrap().grow().line_height(16.8);
+    mem_sys::set_peer(crate::library_counter);
+    let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+    let mut worker = ui.text_service().fork().unwrap();
+    let style = ui.resolve(&LABEL);
+    let source = "a".repeat(20 * 182);
+    let (request, incoming) = std::sync::mpsc::sync_channel::<usize>(1);
+    let (outgoing, response) = std::sync::mpsc::sync_channel(1);
+    let mut text = source.as_str();
+    let frame = FrameIn::new(320.0, 2400.0);
+    let paint = |ui: &mut Ui, value: &str| {
+        ui.frame(&frame, &mut |ui| {
+            ui.column(Node::column().w_px(320.0).pad_x(16.0), |ui| { ui.label(value, LABEL); });
+        }).unwrap();
+    };
+    for _ in 0..4 { paint(&mut ui, text); }
+    let mut allocs = 0;
+    let mut layouts = 0;
+    std::thread::scope(|scope| {
+        let text_source = &source;
+        scope.spawn(move || {
+            while let Ok(len) = incoming.recv() {
+                outgoing.send(worker.prepare(&text_source[..len], &style, 288.0, &[]).unwrap()).unwrap();
+            }
+        });
+        for index in 1..=182 {
+            text = &source[..20 * index];
+            request.send(text.len()).unwrap();
+            let prepared = response.recv().unwrap();
+            let shaped = ui.text_layout_count();
+            mem_sys::local_reset();
+            let retired = ui.text_service().install(prepared).unwrap_or_else(|_| panic!("install failed"));
+            paint(&mut ui, text);
+            if index > 82 {
+                allocs += mem_sys::local_alloc_count();
+                layouts += ui.text_layout_count() - shaped;
+            }
+            drop(retired);
+        }
+        drop(request);
+    });
+    eprintln!("prepared wrapped growth: {allocs} UI allocations, {layouts} UI layouts over 100 frames");
+    assert_eq!(layouts, 0);
+    // The full-height output doubles its retained instance and clip storage as the label grows.
+    let buffer_growth = if cfg!(feature = "static") { 4 } else { 2 };
+    assert!(allocs <= buffer_growth, "wrapped frames allocated {allocs} times");
+}
+
+#[test]
 fn text_area_settles_without_allocating_after_typing() {
     use crate::{AreaCallbacks, Event, Node, TextArea, UiDesc};
     mem_sys::set_peer(crate::library_counter);

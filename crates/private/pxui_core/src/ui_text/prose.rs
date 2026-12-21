@@ -4,7 +4,7 @@ use super::{
 };
 use crate::geom::{Edges, Rect, Rgba};
 use crate::ui_core::{Cursor, Paint, int_key};
-use pxui_text::{Align, Ellipsis, Metrics, Style, Text, Wrap, content_key};
+use pxui_text::{Metrics, Style, Text, content_key};
 use pxui_types::{Flags, Node, Size, a11y::Role, ffi::PxuiProseMark, shape::Shapes};
 use std::{ops::Range, sync::Arc};
 
@@ -262,18 +262,7 @@ impl Ui {
         place: Node,
         o: &ProseArea<'_>,
     ) -> (Option<&str>, [usize; 2], Rect, bool) {
-        let styles = o.styles.map(|s| Style {
-            wrap: Wrap::Word,
-            align: Align::Left,
-            max_lines: 0,
-            ellipsis: Ellipsis::None,
-            line_height: if s.line_height > 0.0 {
-                s.line_height
-            } else {
-                (s.size * 1.5).ceil()
-            },
-            ..s
-        });
+        let styles = o.styles;
         let pad = place.padding;
         let flags = place.flags
             | Flags::CLICKABLE
