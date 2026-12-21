@@ -804,3 +804,47 @@ fn grayscale_raster_warm_frame_allocates_nothing() {
     t.glyphs(1, (5.9, 2.7), 2.0, &mut |_| {});
     assert_eq!(mem_sys::local_alloc_count(), 0, "cached phases allocate nothing when revisited");
 }
+
+#[test]
+fn appended_paragraph_keeps_previous_shaping_and_bounded_allocations() {
+    const LINE: &str = "new words for label\n";
+    let style = Style { wrap: pxui_text::Wrap::Word, ..Style::default() };
+    let mut growing = Text::new(&[&pragma()]);
+    let mut reference = Text::new(&[&pragma()]);
+    let mut value = String::with_capacity(LINE.len() * 182);
+    let key = growing.fresh_slot();
+    let mut allocated = 0;
+    for i in 0..182 {
+        value.push_str(LINE);
+        mem_sys::local_reset();
+        let actual = growing.layout(key, &value, &style, 100.0);
+        growing.glyphs(key, (0.0, 0.0), 1.0, &mut |_| {});
+        if i >= 82 { allocated += mem_sys::local_alloc_count(); }
+        if matches!(i, 1 | 81 | 181) {
+            let expected = reference.layout(i as u64, &value, &style, 100.0);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            growing.glyphs(key, (0.0, 0.0), 1.0, &mut |g| a.push(g));
+            reference.glyphs(i as u64, (0.0, 0.0), 1.0, &mut |g| b.push(g));
+            assert_eq!(actual, expected);
+            assert_eq!(a, b);
+        }
+        growing.end_frame();
+    }
+    eprintln!("append wrapped paragraphs: {allocated} allocations over 100 frames");
+    assert!(allocated < 4_000, "append reshaped previously complete paragraphs: {allocated}");
+}
+
+#[test]
+fn appended_text_matches_fresh_layout_across_split_line_endings() {
+    let style = Style { wrap: Wrap::Word, ..Style::default() };
+    let mut growing = Text::new(&[&pragma()]);
+    let mut reference = Text::new(&[&pragma()]);
+    for value in ["abc\r", "abc\r\n", "abc\r\nabc גב", "abc\r\nabc גב\n", "abc\r\nabc גב\n\rfinal"] {
+        assert_eq!(growing.layout(1, value, &style, 30.0), reference.layout(2, value, &style, 30.0));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        growing.glyphs(1, (0.0, 0.0), 1.0, &mut |g| a.push(g));
+        reference.glyphs(2, (0.0, 0.0), 1.0, &mut |g| b.push(g));
+        assert_eq!(a, b);
+        reference = Text::new(&[&pragma()]);
+    }
+}

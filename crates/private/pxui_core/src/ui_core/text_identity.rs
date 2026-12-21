@@ -1,5 +1,5 @@
 use pxui_types::Flags;
-use pxui_text::{Text,Metrics,Style,TextSpan};
+use pxui_text::{Text,Metrics,Style,TextSpan,Wrap};
 
 // Reuse the layout's retained text for equality; no second string buffer or warm byte hashing.
 // `ahead`: the node is in a list row past the viewport; text the cache has not seen goes to the prepare queue
@@ -11,8 +11,10 @@ use pxui_text::{Text,Metrics,Style,TextSpan};
 // holds an entry (prepare-queue install).
 pub(super) fn lay_out_node(t:&mut Text,memo:&std::cell::Cell<Option<(u64,u64)>>,flags:Flags,style:&Style,width:f32,value:&str,spans:&[TextSpan],ahead:bool)->Option<(u64,Metrics)> {
     let previous=memo.get();
-    let keep=flags.any(Flags::FIT_TEXT_PIXEL);
+    let pixel=flags.any(Flags::FIT_TEXT_PIXEL);
     let reuse=spans.is_empty() && width>0.0;
+    let append=reuse && width.is_finite() && style.wrap!=Wrap::None;
+    let keep=pixel || append;
     if reuse && keep {
         if let Some((key,_))=previous {
             if let Some(metrics)=t.reusable_layout(key,value,style,width) { return Some((key,metrics)); }
@@ -38,7 +40,7 @@ pub(super) fn lay_out_node(t:&mut Text,memo:&std::cell::Cell<Option<(u64,u64)>>,
     // Text bytes changed: move the previous entry onto the new content key so shaping reuses the Buffer.
     let from=previous.filter(|(_,fp)|*fp!=fingerprint)
         .map(|(old,_)|old)
-        .filter(|old|keep && *old!=key && !t.has_layout(key));
+        .filter(|old| *old!=key && !t.has_layout(key) && (pixel || (append && t.can_rekey_append(*old,value,style,width))));
     if ahead && t.defer(key,value,style,width,spans) { return Some((key,Metrics::default())); }
     let metrics=t.layout_spans_from(from,key,value,style,width,spans)?;
     if keep {memo.set(Some((key,fingerprint)));}

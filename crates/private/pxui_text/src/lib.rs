@@ -55,7 +55,7 @@
 
 use pxui_types::draw::{self, Break, Instance};
 use cosmic_text::{
-    Align as CAlign, Attrs, AttrsList, Buffer, CacheKey, CacheKeyFlags, Cursor, Ellipsize, EllipsizeHeightLimit, Family, FeatureTag, FontFeatures, FontSystem, Metrics as CMetrics, Shaping,
+    Align as CAlign, Attrs, AttrsList, Buffer, BufferLine, CacheKey, CacheKeyFlags, Cursor, Ellipsize, EllipsizeHeightLimit, Family, FeatureTag, FontFeatures, FontSystem, LineEnding, LineIter, Metrics as CMetrics, Shaping,
     Style as CStyle, SubpixelBin, Weight, Wrap as CWrap, fontdb,
 };
 pub use pxui_types::{TextSpan, TextSpans};
@@ -736,6 +736,27 @@ fn glyph_x_translates(x: f32) -> bool {
 }
 
 
+// A trailing CR or LF can pair with the first appended byte, changing the preceding line ending.
+fn append_plain(buffer: &mut Buffer, previous: &str, text: &str, attrs: &Attrs, align: CAlign) {
+    let first = buffer.lines.len().saturating_sub(2);
+    let tail_bytes: usize = buffer.lines[first..].iter().map(|line| line.text().len() + line.ending().as_str().len()).sum();
+    let tail = &text[previous.len() - tail_bytes..];
+    let end = tail.len();
+    let final_line = tail.ends_with(['\r', '\n']).then_some((end..end, LineEnding::None));
+    let mut count = first;
+    for (range, ending) in LineIter::new(tail).chain(final_line) {
+        if count == buffer.lines.len() {
+            buffer.lines.push(BufferLine::new(&tail[range], ending, AttrsList::new(attrs), Shaping::Advanced));
+        } else {
+            buffer.lines[count].set_text(&tail[range], ending, AttrsList::new(attrs));
+        }
+        buffer.lines[count].set_align(Some(align));
+        count += 1;
+    }
+    buffer.lines.truncate(count);
+    buffer.set_scroll(cosmic_text::Scroll::default());
+}
+
 struct Entry {
     buf: Buffer,
     text: String,
@@ -1018,6 +1039,14 @@ impl Text {
         self.entries.get(&key).is_some_and(|entry| entry.text == text)
     }
 
+    /// Whether a previous frame's plain layout can be moved to an appended value at the same width.
+    pub fn can_rekey_append(&self, key: u64, text: &str, style: &Style, width: f32) -> bool {
+        self.entries.get(&key).is_some_and(|entry| {
+            entry.frame != self.frame && entry.width == width.to_bits() && entry.style == *style
+                && entry.rich.is_empty() && !entry.text.is_empty() && text.starts_with(&entry.text)
+        })
+    }
+
     /// The cached layout `key` of plain `text`, when it is also the layout at `max_width`: prepared unbounded, or at a width W >= `max_width`
     /// with every line already no wider than `max_width` (`Metrics::w`). Greedy wrapping breaks only where the next word does not fit, and a
     /// word that did not fit W does not fit a narrower width, while every line that fit W and is no wider than `max_width` still fits: the
@@ -1149,10 +1178,14 @@ impl Text {
         if self.scope.0 != 0 { (e.list, e.row) = self.scope; }
         e.cached = false;
         e.cacheable = true;
+        let appended = if e.width == width.to_bits() && e.style == *style && e.rich.is_empty() && spans.is_empty()
+            && !e.text.is_empty() {
+            text.strip_prefix(e.text.as_str())
+        } else {
+            None
+        };
         e.style = *style;
         e.width = width.to_bits();
-        e.text.clear();
-        e.text.push_str(text);
         let family = match self.names.get(style.font as usize) {
             Some(n) => Family::Name(n),
             None => Family::SansSerif,
@@ -1189,7 +1222,14 @@ impl Text {
             Align::Center => CAlign::Center,
             Align::Right => CAlign::Right,
         };
-        b.set_text(text, &attrs, Shaping::Advanced, Some(align));
+        if let Some(suffix) = appended {
+            append_plain(b, &e.text, text, &attrs, align);
+            e.text.push_str(suffix);
+        } else {
+            b.set_text(text, &attrs, Shaping::Advanced, Some(align));
+            e.text.clear();
+            e.text.push_str(text);
+        }
         if spans.iter().any(|s|s.weight!=0 && s.weight!=style.weight) {
             let mut offset=0;
             for line in &mut b.lines {

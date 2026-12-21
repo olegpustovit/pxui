@@ -75,6 +75,28 @@ fn prepared_text_moves_between_worker_and_ui_without_shaping_or_allocating_on_in
     std::thread::spawn(move || drop(stale)).join().unwrap();
 }
 
+#[test]
+fn growing_wrapped_label_reuses_completed_paragraphs() {
+    use crate::{Label, UiDesc};
+    const LINE: &str = "new words for label\n";
+    mem_sys::set_peer(crate::library_counter);
+    let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+    let mut value = String::with_capacity(182 * LINE.len());
+    let frame = FrameIn::new(100.0, 6_400.0);
+    let mut allocations = 0;
+    for index in 0..182 {
+        value.push_str(LINE);
+        mem_sys::local_reset();
+        ui.frame(&frame, &mut |ui| {
+            ui.label(&value, Label::BODY.wrap().grow().pad(0.0));
+        }).unwrap();
+        if index >= 82 { allocations += mem_sys::local_alloc_count(); }
+    }
+    eprintln!("wrapped label append: {allocations} allocations over 100 frames");
+    let ceiling = if cfg!(feature = "static") { 8_000 } else { 4_000 };
+    assert!(allocations < ceiling, "the growing label reshaped its finished paragraphs");
+}
+
 #[cfg(any(target_os="macos",target_os="ios"))]
 #[test]
 fn phase_cpu_timing_is_opt_in_and_zero_warm_allocation() {
