@@ -1296,19 +1296,20 @@ impl Text {
         e.m = m;
         e.raw_baseline = raw;
         self.layout_bytes = self.layout_bytes - before + layout_cost(text.len());
-        self.fit_budget(key);
+        self.fit_budget(key, frame);
         m
     }
 
     /// Evicts layouts until `layout_bytes` fits `LAYOUT_BYTES`: the best victim by `rank` that was not laid out this frame (any but `keep`
-    /// once past twice the budget). Scans once per eviction, only while over budget.
-    fn fit_budget(&mut self, keep: u64) {
+    /// once past twice the budget). Also protects the last painted frame during between-frame installs.
+    /// Scans once per eviction, only while over budget.
+    fn fit_budget(&mut self, keep: u64, painted: u32) {
         while self.layout_bytes > LAYOUT_BYTES {
             let hard = self.layout_bytes > 2 * LAYOUT_BYTES;
             let mut best: Option<(usize, u64)> = None;
             for (at, key) in self.keys.iter().enumerate() {
                 let Some(e) = self.entries.get(key) else { best = Some((at, u64::MAX)); break };
-                if *key == keep || (!hard && e.frame == self.frame) { continue; }
+                if *key == keep || (!hard && (e.frame == self.frame || e.frame == painted)) { continue; }
                 let rank = self.rank(e);
                 if best.is_none_or(|(_, r)| rank >= r) { best = Some((at, rank)); }
             }

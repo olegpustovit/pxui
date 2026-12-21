@@ -127,7 +127,7 @@ impl Text {
                 self.note_width(layout_key(&style, 0.0, hash, &[]), width);
             }
         }
-        self.fit_budget(record.key);
+        self.fit_budget(record.key, self.frame.wrapping_sub(1));
         record.ready = false;
         true
     }
@@ -351,6 +351,36 @@ mod tests {
         let mut worker=ui.preparer();
         let mut record=worker.prepare("😀漢字",&Style::default(),200.0,&[]).unwrap();
         assert!(ui.install(&mut record));
+    }
+
+    #[test]
+    fn worker_installs_keep_layouts_from_the_previous_frame_under_cache_pressure() {
+        let style = Style::default();
+        let mut ui = Text::new(&[PRAGMASEVKA]);
+        let mut worker = ui.preparer();
+        let mut record = worker.prepare("Next stream update", &style, 0.0, &[]).unwrap();
+        let toolbar = "Recent";
+        // A superseded chat layout still belongs to the visible list row.
+        let mut obsolete = Entry::empty(&style, ui.frame);
+        obsolete.text = "x".repeat((LAYOUT_BYTES - 2 * LAYOUT_BASE_BYTES) / SHAPED_BYTES_PER_TEXT_BYTE - toolbar.len());
+        obsolete.list = 7;
+        let obsolete_key = content_key(&style, 0.0, &obsolete.text, &[]);
+        ui.list_window(7, 0, 10);
+        ui.layout_bytes = layout_cost(obsolete.text.len());
+        ui.keys.push(obsolete_key);
+        ui.entries.insert(obsolete_key, obsolete);
+        ui.end_frame();
+        let toolbar_key = content_key(&style, 0.0, toolbar, &[]);
+        ui.layout(toolbar_key, toolbar, &style, 0.0);
+        ui.end_frame();
+        let layouts = ui.layout_count();
+        mem_sys::local_reset();
+        assert!(ui.install(&mut record));
+        ui.layout(toolbar_key, toolbar, &style, 0.0);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        assert_eq!(ui.layout_count(), layouts);
+        assert!(!ui.has_layout(obsolete_key));
+        assert!(ui.layout_bytes <= LAYOUT_BYTES);
     }
 
     #[test]
