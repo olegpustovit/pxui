@@ -870,7 +870,7 @@ fn native_app_chrome_menu_url_and_notifications() {
 #[cfg(target_os = "macos")]
 fn worker_waker_wakes_idle_window_with_zero_warm_allocations() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
     mem_sys::set_peer(pxui::library_counter);
@@ -904,8 +904,10 @@ fn worker_waker_wakes_idle_window_with_zero_warm_allocations() {
 
     let ready = Arc::new(AtomicBool::new(false));
     let worker_ready = ready.clone();
+    let start = Arc::new(Barrier::new(2));
+    let worker_start = start.clone();
     let worker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
+        worker_start.wait();
         worker_ready.store(true, Ordering::Release);
         for _ in 0..32 {
             waker_clone.wake();
@@ -914,10 +916,12 @@ fn worker_waker_wakes_idle_window_with_zero_warm_allocations() {
 
     let wait_started = Instant::now();
     let deadline = window.time() + 2.0;
-    while !ready.load(Ordering::Acquire) && wait_started.elapsed() < Duration::from_secs(2) {
+    start.wait();
+    loop {
         window.wait(Some(deadline));
         events.clear();
         assert!(platform.pump(&mut window, &mut events).unwrap());
+        if ready.load(Ordering::Acquire) || wait_started.elapsed() >= Duration::from_secs(2) { break; }
     }
     let wake_elapsed = wait_started.elapsed();
     worker.join().unwrap();
@@ -1006,7 +1010,7 @@ fn linux_worker_waker_wakes_idle_window_with_zero_warm_allocations() {
     use crate::{Accessibility, Events, Graphics, Platform, Waker, Window};
     use pxui::{FrameIn, Ui};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -1044,8 +1048,10 @@ fn linux_worker_waker_wakes_idle_window_with_zero_warm_allocations() {
 
     let ready = Arc::new(AtomicBool::new(false));
     let worker_ready = ready.clone();
+    let start = Arc::new(Barrier::new(2));
+    let worker_start = start.clone();
     let worker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
+        worker_start.wait();
         worker_ready.store(true, Ordering::Release);
         for _ in 0..32 {
             waker_clone.wake();
@@ -1054,10 +1060,12 @@ fn linux_worker_waker_wakes_idle_window_with_zero_warm_allocations() {
 
     let wait_started = Instant::now();
     let deadline = window.time() + 2.0;
-    while !ready.load(Ordering::Acquire) && wait_started.elapsed() < Duration::from_secs(2) {
+    start.wait();
+    loop {
         window.wait(Some(deadline));
         events.clear();
         assert!(platform.pump(&mut window, &mut events).unwrap());
+        if ready.load(Ordering::Acquire) || wait_started.elapsed() >= Duration::from_secs(2) { break; }
     }
     let wake_elapsed = wait_started.elapsed();
     worker.join().unwrap();
