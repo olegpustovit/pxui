@@ -170,7 +170,9 @@ pub struct Painter {
     /// linear, for `flags::image::SMOOTH` images (scaled pictures); glyphs and the atlas stay nearest
     smooth: Sampler,
     mask: Texture,
-    color: Texture,
+    color: Option<Texture>,
+    color_size: (u32, u32),
+    empty_color: Texture,
     extra_atlases:[Option<Texture>;2],
     depth: bool,
     ring: Buffer,
@@ -340,7 +342,7 @@ fn pipeline(device: &Device, format: ColorFormat, depth: DepthFormat, samples: i
 
 impl Painter {
     /// A painter for passes of `format`/`depth`/`samples`, owning a `mask_size` R8 atlas and a
-    /// `color_size` RGBA8 atlas (both zeroed).
+    /// lazily allocated, zeroed `color_size` RGBA8 atlas.
     pub fn new(device: &Device, format: ColorFormat, depth: DepthFormat, samples: i64, mask_size: (u32, u32), color_size: (u32, u32)) -> Result<Painter, Error> {
         let general = pipeline(device, format, depth, samples, BLEND_LAYER_SHADERS, ["ui_vertex", "ui_fragment"], &UI_SLOTS, Blend::Alpha, Primitive::TriangleList)?;
         // the smooth sampler filters between an image's mip levels (`ui.metal` picks the level); atlases have one level
@@ -351,7 +353,7 @@ impl Painter {
         });
         let (sampler, smooth) = (filtered(SamplerFilter::Nearest, MipFilter::NoMip)?, filtered(SamplerFilter::Linear, MipFilter::LinearMip)?);
         let mask = atlas(device, "pxui_render.mask", TextureFormat::R8Unorm, mask_size)?;
-        let color = atlas(device, "pxui_render.color", TextureFormat::Rgba8Unorm, color_size)?;
+        let empty_color = atlas(device, "pxui_render.empty_color", TextureFormat::Rgba8Unorm, (1, 1))?;
         // Room for the 512-instance damage pack plus its view header. Larger draws grow the ring.
         let region_size = 64 * 1024;
         let (ring, ring_ptr) = host_ring(device, region_size)?;
@@ -360,7 +362,7 @@ impl Painter {
         let solid_format = (samples == 1 && depth == DepthFormat::NoDepth && !legacy_clip && !no_opaque_fast
             && backend::capabilities(device).standard_sample_positions).then_some(format);
         Ok(Painter {
-            device: device.clone(), pipeline: general, sampler, smooth, mask, color,extra_atlases:[None,None], depth: depth != DepthFormat::NoDepth,
+            device: device.clone(), pipeline: general, sampler, smooth, mask, color: None, color_size, empty_color, extra_atlases:[None,None], depth: depth != DepthFormat::NoDepth,
             ring, ring_ptr, region_size, region: 0, cursor: 0, retired: Vec::new(),
             solid_format, solid: None, legacy_clip, no_opaque_fast,
             legacy_blur: std::env::var_os("PXUI_LEGACY_BLUR").as_deref() == Some(std::ffi::OsStr::new("1")),
@@ -372,6 +374,7 @@ impl Painter {
     /// immediately: do not overwrite texels a frame still in flight samples (`pxui_text` never does:
     /// its atlas rewrites a shelf only `FRAMES_IN_FLIGHT` = `FRAMES` frames after its last draw).
     pub fn upload(&mut self, atlas: AtlasKind, x: u32, y: u32, w: u32, h: u32, bytes: &[u8], stride: usize) -> Result<(), Error> {
+        if atlas == AtlasKind::Color { self.prepare_color()?; }
         let texture = self.atlas(atlas).ok_or_else(||invalid("Painter.upload","atlas page is not prepared"))?;
         backend::write_texture(texture, None, Origin { x: x as i64, y: y as i64, z: 0 }, Extent { width: w as i64, height: h as i64, depth: 1 }, stride as i64, bytes)
     }
@@ -410,13 +413,30 @@ impl Painter {
     /// Instance bytes [`Painter::draw_retained`] wrote into layer storage since [`Painter::begin_frame`].
     pub fn retained_bytes(&self) -> u64 { self.retained_bytes }
     pub fn atlas(&self, atlas: AtlasKind) -> Option<&Texture> {
-        match atlas { AtlasKind::Mask=>Some(&self.mask),AtlasKind::Color=>Some(&self.color),AtlasKind::Mask2=>self.extra_atlases[0].as_ref(),AtlasKind::Color2=>self.extra_atlases[1].as_ref() }
+        match atlas { AtlasKind::Mask=>Some(&self.mask),AtlasKind::Color=>self.color.as_ref(),AtlasKind::Mask2=>self.extra_atlases[0].as_ref(),AtlasKind::Color2=>self.extra_atlases[1].as_ref() }
     }
 
-    /// Allocate a second page once, outside a render pass. The caller uploads its complete zero-padded
-    /// CPU mirror before drawing; no submission or implicit upload is made here.
+    fn color_texture(&self) -> &Texture {
+        self.color.as_ref().unwrap_or(&self.empty_color)
+    }
+
+    /// Materialize the primary color page on upload or when a caller requests its native handle.
+    pub fn prepare_color(&mut self) -> Result<(), Error> {
+        if self.color.is_none() {
+            self.color = Some(atlas(&self.device, "pxui_render.color", TextureFormat::Rgba8Unorm, self.color_size)?);
+        }
+        Ok(())
+    }
+
+    /// Allocate an atlas page once, outside a render pass. The primary color page starts zeroed.
+    /// The caller uploads a secondary page's complete zero-padded mirror before drawing.
     pub fn prepare_atlas(&mut self,kind:AtlasKind,size:(u32,u32))->Result<(),Error> {
-        let index=match kind { AtlasKind::Mask2=>0,AtlasKind::Color2=>1,_=>return Ok(()) };
+        let index=match kind {
+            AtlasKind::Color => return self.prepare_color(),
+            AtlasKind::Mask2 => 0,
+            AtlasKind::Color2 => 1,
+            AtlasKind::Mask => return Ok(()),
+        };
         if let Some(texture)=&self.extra_atlases[index] {
             let extent=backend::texture_descriptor(texture);
             if (extent.width,extent.height)!=(size.0 as i64,size.1 as i64) { return Err(invalid("Painter.prepare_atlas","atlas extent changed")); }
@@ -490,9 +510,9 @@ impl Painter {
         backend::set_stage_texture(&pass, ShaderStage::Fragment, 2, &self.mask)?;
         backend::set_stage_sampler(pass, ShaderStage::Fragment, 4, &self.sampler)?;
         backend::set_stage_sampler(pass, ShaderStage::Fragment, 6, &self.smooth)?;
-        backend::set_stage_texture(&pass, ShaderStage::Fragment, 5, &self.color)?;
+        backend::set_stage_texture(&pass, ShaderStage::Fragment, 5, self.color_texture())?;
         backend::set_stage_texture(&pass,ShaderStage::Fragment,7,self.extra_atlases[0].as_ref().unwrap_or(&self.mask))?;
-        backend::set_stage_texture(&pass,ShaderStage::Fragment,8,self.extra_atlases[1].as_ref().unwrap_or(&self.color))
+        backend::set_stage_texture(&pass,ShaderStage::Fragment,8,self.extra_atlases[1].as_ref().unwrap_or(self.color_texture()))
     }
 
     /// Coalesce small ranges for the same texture and scissor into one GPU draw.
@@ -602,7 +622,7 @@ impl Painter {
             if slice.is_empty() { continue; }
             let bytes = instance_bytes(slice);
             self.write(at, bytes);
-            let texture = texture.unwrap_or(&self.color);
+            let texture = texture.unwrap_or(self.color_texture());
             if bound != Some(texture as *const Texture) {
                 backend::set_stage_texture(&pass, ShaderStage::Fragment, 3, texture)?;
                 bound = Some(texture);
@@ -993,7 +1013,7 @@ impl Painter {
                         Some(_) => {}
                     }
                     bound_header = Some(start);
-                    let texture = if k == 0 { None } else { breaks[k - 1].texture.as_ref() }.unwrap_or(&self.color);
+                    let texture = if k == 0 { None } else { breaks[k - 1].texture.as_ref() }.unwrap_or(self.color_texture());
                     if bound != Some(texture as *const Texture) {
                         backend::set_stage_texture(&pass, ShaderStage::Fragment, 3, texture)?;
                         bound = Some(texture);
@@ -1047,7 +1067,8 @@ impl Drop for Painter {
         let _ = backend::destroy_sampler(&self.sampler);
         let _ = backend::destroy_sampler(&self.smooth);
         let _ = backend::destroy_texture(&self.mask);
-        let _ = backend::destroy_texture(&self.color);
+        if let Some(color) = &self.color { let _ = backend::destroy_texture(color); }
+        let _ = backend::destroy_texture(&self.empty_color);
         for texture in self.extra_atlases.iter().flatten() { let _=backend::destroy_texture(texture); }
         let _ = backend::destroy_buffer(&self.ring);
         for (buffer, _) in &self.retired { let _ = backend::destroy_buffer(buffer); }

@@ -193,6 +193,7 @@ export!(pub unsafe fn pxui_renderer_prepare(renderer:*mut PxuiRenderer, commands
     for (kind,atlas) in [(TextKind::Mask,AtlasKind::Mask),(TextKind::Color,AtlasKind::Color),(TextKind::Mask2,AtlasKind::Mask2),(TextKind::Color2,AtlasKind::Color2)] {
         let index=kind as usize;
         if !ui.text_mut().atlas_active(kind) || renderer.atlas_initialized[index] { continue; }
+        if kind == TextKind::Color && ui.text_mut().atlas_rows(kind).0 == 0 { continue; }
         let (w,h)=ui.text_mut().atlas_size(kind);
         if let Err(error)=renderer.painter.prepare_atlas(atlas,(w,h)) {
             renderer.atlas_initialized=[false;4];
@@ -646,6 +647,9 @@ export!(pub unsafe fn pxui_renderer_atlas(renderer:*mut PxuiRenderer, kind:u32, 
     let renderer=unsafe { &mut *renderer };
     if out.is_null() || unsafe { (*out).size } < core::mem::size_of::<pxui_types::Image>() as u32 { return renderer.fail(PXUI_ERR_ARGUMENT, "invalid image output"); }
     let (atlas,format)=match kind { 0=>(AtlasKind::Mask,pxui_types::Image::FORMAT_R8), 1=>(AtlasKind::Color,pxui_types::Image::FORMAT_RGBA8), 2=>(AtlasKind::Mask2,pxui_types::Image::FORMAT_R8), 3=>(AtlasKind::Color2,pxui_types::Image::FORMAT_RGBA8), _=>return renderer.fail(PXUI_ERR_ARGUMENT, "unknown atlas kind") };
+    if atlas == AtlasKind::Color && let Err(error) = renderer.painter.prepare_color() {
+        return renderer.fail_gpu(error);
+    }
     let Some(texture)=renderer.painter.atlas(atlas) else { return renderer.fail(PXUI_ERR_STATE,"atlas page has not been prepared") };
     let native=match gpu_backend::native_texture(texture) { Ok(native)=>native, Err(e)=>return renderer.fail_gpu(e) };
     unsafe { *out=pxui_types::Image { size:core::mem::size_of::<pxui_types::Image>() as u32, vk_image_view:native.vk_image_view, mtl_texture:native.mtl_texture, width:native.width, height:native.height, format }; }

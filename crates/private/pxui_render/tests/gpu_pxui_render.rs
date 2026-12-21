@@ -1303,6 +1303,7 @@ fn gpu_second_atlas_pages_sample_in_one_draw() {
     let Some(device)=open() else { return };
     let queue=ok(be::create_queue(&device));
     let mut painter=painter(&device);
+    assert!(painter.atlas(AtlasKind::Color).is_none(), "unused primary color page must stay unallocated");
     assert!(painter.atlas(AtlasKind::Mask2).is_none() && painter.atlas(AtlasKind::Color2).is_none());
     ok(painter.prepare_atlas(AtlasKind::Mask2,(2,2)));
     ok(painter.prepare_atlas(AtlasKind::Color2,(2,2)));
@@ -1350,6 +1351,12 @@ fn shared_second_atlas_activates_after_prepare_without_replacing_first_page() {
     let mut renderer=shared_renderer(&device,&ui);
     assert!(matches!(renderer.atlas(pxui::AtlasKind::Mask2),Err(pxui::Error::State)));
     let first=renderer.atlas(pxui::AtlasKind::Mask).unwrap();
+    let color=renderer.atlas(pxui::AtlasKind::Color).unwrap();
+    assert_eq!((color.width,color.height,color.format),(1024,1024,pxui::Image::FORMAT_RGBA8));
+    mem_sys::local_reset();
+    let same=renderer.atlas(pxui::AtlasKind::Color).unwrap();
+    assert_eq!(mem_sys::local_alloc_count(),0);
+    assert_eq!((color.mtl_texture,color.vk_image_view),(same.mtl_texture,same.vk_image_view));
     let black=pxui::geom::Rgba::rgba(0,0,0,255);
     let mut theme = pxui::ThemeHandle::default();
     theme.set_color(pxui::theme::ColorToken(0), black);

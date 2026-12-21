@@ -555,7 +555,7 @@ impl Renderer {
     /// Second pages return `PXUI_ERR_STATE` until a prepare uploads their first glyphs.
     ///
     /// Errors: State for a second page before a prepare has uploaded its first glyphs.
-    /// Allocates: never.
+    /// Allocates: on the first `Color` request if the renderer has yet to upload a color glyph.
     /// Panics: never.
     ///
     /// ```
