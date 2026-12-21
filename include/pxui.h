@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 22u)
+#define PXUI_ABI_BUILT ((2u << 16) | 23u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1109,6 +1109,8 @@ int32_t pxui_ui_row_points(PxuiUi *ui, float *out);
 int32_t pxui_ui_set_font_points(PxuiUi *ui, float points);
 int32_t pxui_ui_unfocus(PxuiUi *ui);
 int32_t pxui_ui_dismiss_popup(PxuiUi *ui);
+int32_t pxui_ui_request_clipboard_write(PxuiUi *ui, PxuiStr text); /* during build, at most 16 MiB, no NUL */
+int32_t pxui_ui_request_paste(PxuiUi *ui); /* during build, request a paste event */
 int32_t pxui_ui_request_cursor(PxuiUi *ui, uint32_t shape); /* 1 horizontal resize, 2 vertical resize, 3 text */
 int32_t pxui_ui_repaint_after(PxuiUi *ui, double seconds);
 int32_t pxui_ui_verify_views(PxuiUi *ui, uint8_t on);

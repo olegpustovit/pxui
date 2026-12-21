@@ -29,6 +29,8 @@ library!(lib {
     fn pxui_ui_set_font_points(ui: *mut PxuiUi, points: f32) -> i32;
     fn pxui_ui_unfocus(ui: *mut PxuiUi) -> i32;
     fn pxui_ui_dismiss_popup(ui: *mut PxuiUi) -> i32;
+    fn pxui_ui_request_clipboard_write(ui: *mut PxuiUi, text: pxui_types::Str) -> i32;
+    fn pxui_ui_request_paste(ui: *mut PxuiUi) -> i32;
     fn pxui_ui_request_cursor(ui: *mut PxuiUi, shape: u32) -> i32;
     fn pxui_ui_repaint_after(ui: *mut PxuiUi, seconds: f64) -> i32;
     fn pxui_ui_verify_views(ui: *mut PxuiUi, on: u8) -> i32;
@@ -67,6 +69,38 @@ pub struct Ime {
 }
 
 impl Ui {
+    /// Asks the host to write `text` to the clipboard when this frame ends.
+    ///
+    /// Call during a frame. Empty text clears the clipboard. Returns an error for text
+    /// over 16 MiB or containing NUL. The last successful write in the frame wins.
+    /// Allocates: copies the text into the frame output.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let ui = pxui::doc::frames(1, &mut |ui| ui.request_clipboard_write("hello").unwrap());
+    /// assert_eq!(ui.clipboard_request(), Some("hello"));
+    /// ```
+    pub fn request_clipboard_write(&mut self, text: &str) -> Result<(), crate::Error> {
+        let rc = unsafe { lib::pxui_ui_request_clipboard_write(self.0.as_ptr(), crate::as_text(text)) };
+        if rc == 0 { Ok(()) } else { Err(crate::Error::from_code(rc)) }
+    }
+
+    /// Asks the host to send the clipboard text back as a paste event.
+    ///
+    /// Call during a frame in response to a paste action. The focused view can receive
+    /// the resulting paste with its key signals. Returns an error outside a frame.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let ui = pxui::doc::frames(1, &mut |ui| ui.request_paste().unwrap());
+    /// assert!(ui.paste_requested());
+    /// ```
+    pub fn request_paste(&mut self) -> Result<(), crate::Error> {
+        let rc = unsafe { lib::pxui_ui_request_paste(self.0.as_ptr()) };
+        if rc == 0 { Ok(()) } else { Err(crate::Error::from_code(rc)) }
+    }
+
     /// The last frame asked for the clipboard's text: send it with the next frame as a paste event.
     /// Allocates: never.
     /// Panics: when the library refuses the call.
@@ -546,6 +580,23 @@ impl Ui {
         out != 0
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_requests_are_validated_and_last_one_frame() {
+    let mut ui = crate::doc::frames(1, &mut |ui| {
+        ui.request_clipboard_write("old").unwrap();
+        ui.request_clipboard_write("").unwrap();
+        assert_eq!(ui.request_clipboard_write("bad\0text"), Err(crate::Error::InvalidInput));
+        ui.request_paste().unwrap();
+    });
+    assert_eq!(ui.clipboard_request(), Some(""));
+    assert!(ui.paste_requested());
+    assert_eq!(ui.request_paste(), Err(crate::Error::State));
+    crate::testing::frame(&mut ui, &[], &mut |_| {});
+    assert_eq!(ui.clipboard_request(), None);
+    assert!(!ui.paste_requested());
 }
 
 // The extension set (`pxui::ext`): free functions on a `Ui`, out of the prelude, with no stability promise.

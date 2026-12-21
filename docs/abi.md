@@ -152,3 +152,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.20 | Added `pxui_ui_context_menu_with_context` and `PxuiMenuContext` for single-level context-menu placement, keyboard navigation and popup motion. |
 | 2.21 | Added `PXUI_OPEN_URL` (27) and `PXUI_MENU_ACTION` (28) input event kinds for URL-scheme opens, notification taps and native menu-bar actions. |
 | 2.22 | Added `PXUI_NOTIFICATION_PERMISSION` (29), `PXUI_REMOTE_NOTIFICATION_TOKEN` (30) and `PXUI_REMOTE_NOTIFICATION_ERROR` (31) input event kinds for notification authorization and iOS remote push registration. |
+| 2.23 | Added `pxui_ui_request_clipboard_write` and `pxui_ui_request_paste` for custom views and copy actions. |

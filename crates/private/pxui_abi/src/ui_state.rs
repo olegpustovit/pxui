@@ -138,6 +138,21 @@ export!(pub unsafe fn pxui_ui_request_cursor(ui: *mut PxuiUi, shape: u32) -> i32
     0
 });
 
+export!(build pub unsafe fn pxui_ui_request_clipboard_write(ui: *mut PxuiUi, text: Str) -> i32 {
+    let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    let Some(text) = (unsafe { crate::state::checked_text(text) }).filter(|text| !text.as_bytes().contains(&0)) else {
+        return unsafe { fail(ui, "invalid clipboard text") };
+    };
+    e.copy(text);
+    0
+});
+
+export!(build pub unsafe fn pxui_ui_request_paste(ui: *mut PxuiUi) -> i32 {
+    let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    e.request_paste();
+    0
+});
+
 export!(pub unsafe fn pxui_ui_repaint_after(ui: *mut PxuiUi, seconds: f64) -> i32 {
     let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
     if !seconds.is_finite() { return unsafe { fail(ui, "repaint time is not finite") }; }

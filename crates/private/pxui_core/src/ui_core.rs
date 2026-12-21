@@ -2791,11 +2791,12 @@ impl Ui {
     }
 
     /// Ask the host for the clipboard's text; it arrives as `Event::Paste` with the next frame.
-    pub(crate) fn request_paste(&mut self) {
+    pub fn request_paste(&mut self) {
         self.out.paste = true;
     }
 
-    pub(crate) fn copy(&mut self, text: &str) {
+    /// Sends text to the host clipboard at the end of the frame.
+    pub fn copy(&mut self, text: &str) {
         self.out.clipboard = Some(text.to_owned());
     }
 

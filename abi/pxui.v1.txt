@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 22
+minor 23
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -160,8 +160,10 @@ function pxui_ui_remember int32_t pxui_ui_remember ( PxuiUi * ui , int64_t key ,
 function pxui_ui_remove_surface int32_t pxui_ui_remove_surface ( PxuiUi * ui , uint64_t surface ) ;
 function pxui_ui_reordering uint8_t pxui_ui_reordering ( PxuiUi * ui ) ;
 function pxui_ui_repaint_after int32_t pxui_ui_repaint_after ( PxuiUi * ui , double seconds ) ;
+function pxui_ui_request_clipboard_write int32_t pxui_ui_request_clipboard_write ( PxuiUi * ui , PxuiStr text ) ;
 function pxui_ui_request_cursor int32_t pxui_ui_request_cursor ( PxuiUi * ui , uint32_t shape ) ;
 function pxui_ui_request_frame int32_t pxui_ui_request_frame ( PxuiUi * ui ) ;
+function pxui_ui_request_paste int32_t pxui_ui_request_paste ( PxuiUi * ui ) ;
 function pxui_ui_resolve_label int32_t pxui_ui_resolve_label ( PxuiUi * ui , const PxuiLabelStyle * style , PxuiTextStyle * out ) ;
 function pxui_ui_retain_palette_labels int32_t pxui_ui_retain_palette_labels ( PxuiUi * ui ) ;
 function pxui_ui_retain_palette_paint int32_t pxui_ui_retain_palette_paint ( PxuiUi * ui ) ;
