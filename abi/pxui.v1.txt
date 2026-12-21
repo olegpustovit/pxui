@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 23
+minor 24
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -219,6 +219,7 @@ function pxui_ui_themed int32_t pxui_ui_themed ( PxuiUi * ui , const PxuiTheme *
 function pxui_ui_tip int32_t pxui_ui_tip ( PxuiUi * ui , const PxuiBox * box , PxuiStr label ) ;
 function pxui_ui_to_front int32_t pxui_ui_to_front ( PxuiUi * ui , int64_t order , const PxuiBox * box ) ;
 function pxui_ui_toasts int32_t pxui_ui_toasts ( PxuiUi * ui , const PxuiKeyedDesc * keyed , PxuiStrSpan items , PxuiI64Span ids , double seconds , int64_t * out_index ) ;
+function pxui_ui_toasts_at int32_t pxui_ui_toasts_at ( PxuiUi * ui , const PxuiKeyedDesc * keyed , PxuiStrSpan items , PxuiI64Span ids , double seconds , uint32_t anchor , int64_t * out_index ) ;
 function pxui_ui_toggle int32_t pxui_ui_toggle ( PxuiUi * ui , const PxuiToggleDesc * desc , PxuiResponse * out ) ;
 function pxui_ui_toggle_plain int32_t pxui_ui_toggle_plain ( PxuiUi * ui , PxuiStr key , PxuiStr text , uint8_t on , PxuiResponse * out ) ;
 function pxui_ui_transfer_carry int32_t pxui_ui_transfer_carry ( PxuiUi * ui , const PxuiBox * to , uint8_t * out ) ;

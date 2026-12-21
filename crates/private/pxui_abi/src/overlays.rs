@@ -2,7 +2,7 @@ use crate::state::{MAX_TOTAL_TEXT_BYTES, PxuiUi, checked, fail, finite, get, str
 use crate::{PXUI_ERR_ARGUMENT, PxuiBox, Str};
 use core::{cell::Cell, ffi::c_void};
 use pxui_core::ui_text::{Menu, MenuItem, Chosen, Pick, PickerOpts, PickRows};
-use pxui_types::{ffi::PxuiKeyedDesc, ui::Toast};
+use pxui_types::{ffi::PxuiKeyedDesc, ui::{Toast, ToastAnchor}};
 use pxui_types::ui::{Key as NodeKey, MenuContext, MenuPlacement};
 use pxui_types::ffi::{PxuiMenuContext, PxuiMenuOptions, PxuiMenuRow, Slice, Strided};
 
@@ -23,7 +23,7 @@ export!(trusted pub unsafe fn pxui_ui_tip(ui: *mut PxuiUi, box_: *const PxuiBox,
 
 /// Toasts of `items` keyed by `key`, each by its id in `ids` (as many), the body of `pxui_ui_toasts`; up to 32 on the stack, more in a
 /// buffer. `out_index` is written only when the call is not refused.
-unsafe fn toasts(ui: *mut PxuiUi, key: &str, items: Slice<Str>, ids: Slice<i64>, seconds: f64, out_index: *mut i64) -> i32 {
+unsafe fn toasts(ui: *mut PxuiUi, key: &str, items: Slice<Str>, ids: Slice<i64>, seconds: f64, anchor: ToastAnchor, out_index: *mut i64) -> i32 {
     let Some(state) = (unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
     if out_index.is_null() || !seconds.is_finite() || seconds < 0.0 || ids.len != items.len || (ids.len != 0 && ids.ptr.is_null()) {
         return unsafe { fail(ui, "invalid toast arguments") };
@@ -42,7 +42,7 @@ unsafe fn toasts(ui: *mut PxuiUi, key: &str, items: Slice<Str>, ids: Slice<i64>,
         &heap
     };
     let mut gone = None;
-    let rc = unsafe { crate::trusted::toasts(ui, key, items, seconds, &mut gone) };
+    let rc = unsafe { crate::trusted::toasts(ui, key, items, seconds, anchor, &mut gone) };
     state.shared().put_strs(list);
     if rc == 0 { unsafe { *out_index = gone.map_or(-1, |index| index as i64); } }
     rc
@@ -52,7 +52,18 @@ unsafe fn toasts(ui: *mut PxuiUi, key: &str, items: Slice<Str>, ids: Slice<i64>,
 export!(build pub unsafe fn pxui_ui_toasts(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, items: Slice<Str>, ids: Slice<i64>, seconds: f64, out_index: *mut i64) -> i32 {
     if unsafe { get(ui) }.is_none() { return PXUI_ERR_ARGUMENT; }
     let Some((key, _name)) = (unsafe { crate::widgets::read_keyed(keyed) }) else { return unsafe { fail(ui, "invalid keyed descriptor") } };
-    unsafe { toasts(ui, key, items, ids, seconds, out_index) }
+    unsafe { toasts(ui, key, items, ids, seconds, ToastAnchor::BottomEnd, out_index) }
+});
+
+export!(build pub unsafe fn pxui_ui_toasts_at(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, items: Slice<Str>, ids: Slice<i64>, seconds: f64, anchor: u32, out_index: *mut i64) -> i32 {
+    if unsafe { get(ui) }.is_none() { return PXUI_ERR_ARGUMENT; }
+    let Some((key, _name)) = (unsafe { crate::widgets::read_keyed(keyed) }) else { return unsafe { fail(ui, "invalid keyed descriptor") } };
+    let anchor = match anchor {
+        0 => ToastAnchor::BottomEnd,
+        1 => ToastAnchor::TopRight,
+        _ => return unsafe { fail(ui, "invalid toast anchor") },
+    };
+    unsafe { toasts(ui, key, items, ids, seconds, anchor, out_index) }
 });
 
 // A context menu at (`x`, `y`): `rows` (strided, each read at its own size, at most `MAX_ROWS`) with the options `options` (null: the

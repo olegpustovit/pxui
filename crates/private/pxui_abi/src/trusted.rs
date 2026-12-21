@@ -958,12 +958,12 @@ pub unsafe fn modal(ui: *mut PxuiUi, key: &str, overlay: &Overlay, f: Inner, out
 
 /// Toasts keyed by `key`, each by its item id; `out` is the index of one clicked away or expired.
 #[inline]
-pub unsafe fn toasts(ui: *mut PxuiUi, key: &str, items: &[pxui_types::ui::Toast], seconds: f64, out: &mut Option<usize>) -> i32 {
+pub unsafe fn toasts(ui: *mut PxuiUi, key: &str, items: &[pxui_types::ui::Toast], seconds: f64, anchor: pxui_types::ui::ToastAnchor, out: &mut Option<usize>) -> i32 {
     enter!(ui);
     if bad_key(key) || items.len() > MAX_OPTIONS || !seconds.is_finite() || seconds < 0.0 { return unsafe { fail(ui, "invalid toasts") }; }
     let spare: Vec<pxui_types::ui::Toast>;
     let items = if items.iter().all(|t| !long(t.text)) { items } else { spare = items.iter().map(|t| pxui_types::ui::Toast::new(t.id, clip(t.text))).collect(); &spare };
-    *out = unsafe { engine(ui) }.toasts(key, items, seconds).chosen;
+    *out = unsafe { engine(ui) }.toasts_at(key, items, seconds, anchor).chosen;
     0
 }
 

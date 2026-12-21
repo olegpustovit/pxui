@@ -114,7 +114,26 @@ impl Ui {
     /// ```
     #[inline]
     #[track_caller]
-    pub fn toasts<K: Into<Key>>(&mut self, key: K, items: &[Toast<'_>], seconds: f64) -> Chosen { self.toasts_key(key.into(), items, seconds) }
+    pub fn toasts<K: Into<Key>>(&mut self, key: K, items: &[Toast<'_>], seconds: f64) -> Chosen { self.toasts_key(key.into(), items, seconds, crate::ToastAnchor::BottomEnd) }
+
+    /// Stacks notices in the requested corner and reports one clicked away or expired.
+    ///
+    /// The caller drops the chosen toast. Each item expires after the requested duration.
+    /// Allocates: never on a warm frame with up to 32 toasts.
+    /// Identity: `key` names the stack and each toast is keyed by its id.
+    /// Panics: outside a frame, with an invalid key, or if `seconds` is negative or nonfinite.
+    ///
+    /// ```
+    /// use pxui::{Toast, ToastAnchor};
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     ui.toasts_at("toasts", &[Toast::new(1, "Saved")], 3.0, ToastAnchor::TopRight);
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn toasts_at<K: Into<Key>>(&mut self, key: K, items: &[Toast<'_>], seconds: f64, anchor: crate::ToastAnchor) -> Chosen {
+        self.toasts_key(key.into(), items, seconds, anchor)
+    }
 
     /// A focused search row over the `(label, detail)` rows `fill(query, rows)` pushes into `rows` for the current query (kept between
     /// frames, their strings reused), windowed to `Picker::limit` around the cursor; reports the edited query and what happened.
@@ -175,6 +194,26 @@ mod tests {
         ui.toasts("toasts", &[crate::ui::Toast::new(1, "Saved")], 3.0);
         ui.picker("find", "Search", "", &Picker::DEFAULT, &mut |_, _| {});
         ui.modal("confirm", &Overlay::DEFAULT.name("Delete?"), |ui| { ui.label("in modal", crate::Label::BODY); });
+    }
+
+    #[test]
+    fn toast_anchor_preserves_warm_frames_and_moves_to_the_upper_right() {
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        let mut build = |ui: &mut Ui| {
+            ui.toasts("bottom", &[crate::Toast::new(1, "Bottom")], 600.0);
+            ui.toasts_at("top", &[crate::Toast::new(2, "Top")], 600.0, crate::ToastAnchor::TopRight);
+        };
+        let frame = FrameIn::new(640.0, 480.0);
+        for _ in 0..8 { ui.frame(&frame, &mut build).unwrap(); }
+        mem_sys::local_reset();
+        ui.frame(&frame, &mut build).unwrap();
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        let top = testing::find(&ui, Role::StatusBar, "Top").unwrap();
+        let bottom = testing::find(&ui, Role::StatusBar, "Bottom").unwrap();
+        assert!(top.y < 30.0 && bottom.y > 400.0);
+        assert_eq!(top.x, bottom.x);
+        assert!(top.x > 320.0);
     }
 
     #[test]

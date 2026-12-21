@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 23u)
+#define PXUI_ABI_BUILT ((2u << 16) | 24u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1250,6 +1250,8 @@ int32_t pxui_ui_retain_view_on_resize(PxuiUi *ui);
    main axis of a row or column whose size there is fit; build runs only when revision (a hash of what it reads) changed. */
 int32_t pxui_ui_view(PxuiUi *ui, const PxuiKeyedDesc *keyed, uint64_t revision, PxuiBuild build, void *user, PxuiBox *out);
 int32_t pxui_ui_toasts(PxuiUi *ui, const PxuiKeyedDesc *keyed, PxuiStrSpan items, PxuiI64Span ids, double seconds, int64_t *out_index);
+/* anchor: 0 lower trailing, 1 upper right. */
+int32_t pxui_ui_toasts_at(PxuiUi *ui, const PxuiKeyedDesc *keyed, PxuiStrSpan items, PxuiI64Span ids, double seconds, uint32_t anchor, int64_t *out_index);
 int32_t pxui_ui_picker(PxuiUi *ui, const PxuiKeyedDesc *keyed, int64_t limit, uint8_t slash, uint8_t at_rest, PxuiStr query, PxuiPickerRows rows, PxuiPickerMark mark, PxuiPickerOff off, PxuiPickerImage image, void *user, PxuiStr *out_query, uint32_t *out_tag, int64_t *out_index);
 
 /* Themes a caller builds and scopes over a subtree. set and load apply over what the theme holds, as a theme file applies over

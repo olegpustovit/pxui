@@ -1,6 +1,6 @@
 use crate::Handle;
 use core::{cell::Cell, ffi::c_void};
-use pxui_types::{Str, ffi::{PxuiKeyedDesc, PxuiPopupDesc, Slice}, ui::{Key, Menu, MenuItem, Chosen, Overlay, Pick, PickRows, PickerResponse, Toast}};
+use pxui_types::{Str, ffi::{PxuiKeyedDesc, PxuiPopupDesc, Slice}, ui::{Key, Menu, MenuItem, Chosen, Overlay, Pick, PickRows, PickerResponse, Toast, ToastAnchor}};
 #[cfg(not(feature = "static"))]
 use pxui_types::ffi::{PxuiMenuContext, PxuiMenuOptions, PxuiMenuRow, Strided};
 use crate::{composite::{defer_callback_panic, deferred}, check, OverlayResponse, Strs, Ui};
@@ -13,7 +13,7 @@ library!(popup_lib {
 
 #[cfg(feature = "static")]
 mod raw {
-    pub use pxui_abi_link::{pxui_ui_picker, pxui_ui_toasts};
+    pub use pxui_abi_link::{pxui_ui_picker, pxui_ui_toasts_at};
 }
 
 #[cfg(not(feature = "static"))]
@@ -54,7 +54,7 @@ mod raw {
     /// use pxui::ui::Toast;
     /// pxui::doc::frames(1, &mut |ui| { ui.toasts("toasts", &[Toast::new(1, "Saved")], 3.0); });
     /// ```
-    pub fn pxui_ui_toasts(ui:*mut PxuiUi,keyed:*const PxuiKeyedDesc,items:Slice<Str>,ids:Slice<i64>,seconds:f64,out_index:*mut i64)->i32;
+    pub fn pxui_ui_toasts_at(ui:*mut PxuiUi,keyed:*const PxuiKeyedDesc,items:Slice<Str>,ids:Slice<i64>,seconds:f64,anchor:u32,out_index:*mut i64)->i32;
     /// The C entry `Ui::menu` calls (the dynamic-link path): shows the menu `items` at (`x`, `y`) with the enabled flags, optional width and selected row and the `extra` columns (keys, swatches, danger rows, submenus, marks); writes the outcome tag (0 open, 1 chosen, 2 dismissed) and the chosen row to the outputs; an error code for invalid arguments.
     /// `extra` is read by its `size` field, so an older caller's shorter record is served.
     /// Allocates: never on a warm frame.
@@ -179,7 +179,7 @@ impl Ui {
 
     /// The one body of `toasts`: keyed by `key`, each toast by its id; texts and ids as the export's columns (on the stack up to 32).
     #[track_caller]
-    pub(crate) fn toasts_key(&mut self, key: Key, items: &[Toast], seconds: f64) -> Chosen {
+    pub(crate) fn toasts_key(&mut self, key: Key, items: &[Toast], seconds: f64, anchor: ToastAnchor) -> Chosen {
         let mut id_label = [0u8; 17];
         let keyed = PxuiKeyedDesc::new(key.label(&mut id_label), "");
         let texts = Strs::each(items.len(), &|i| items[i].text);
@@ -193,7 +193,7 @@ impl Ui {
             &heap
         };
         let mut index: i64 = -1;
-        check(self, unsafe { raw::pxui_ui_toasts(self.0.as_ptr(), &keyed, texts.span(), Slice { ptr: ids.as_ptr(), len: ids.len() }, seconds, &mut index) });
+        check(self, unsafe { raw::pxui_ui_toasts_at(self.0.as_ptr(), &keyed, texts.span(), Slice { ptr: ids.as_ptr(), len: ids.len() }, seconds, anchor as u32, &mut index) });
         let chosen = (index >= 0).then_some(index as usize);
         Chosen { chosen, chosen_id: chosen.and_then(|index| items.get(index).map(|item| item.id)), dismissed: false }
     }

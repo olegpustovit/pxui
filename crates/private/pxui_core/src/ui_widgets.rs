@@ -1243,22 +1243,33 @@ impl Ui {
     /// id and asks for the frame (`repaint_after`), so the host needs no timer. Returns a toast
     /// clicked away or expired (one a frame; the caller drops it).
     pub fn toasts(&mut self, key: &str, items: &[Toast], seconds: f64) -> Chosen {
-        let chosen = self.toast_stack(key, items, seconds);
+        self.toasts_at(key, items, seconds, pxui_types::ui::ToastAnchor::BottomEnd)
+    }
+
+    /// Toasts with the requested anchor. Timing and item identity are shared with the default stack.
+    pub fn toasts_at(&mut self, key: &str, items: &[Toast], seconds: f64, anchor: pxui_types::ui::ToastAnchor) -> Chosen {
+        let chosen = self.toast_stack(key, items, seconds, anchor);
         Chosen { chosen, chosen_id: chosen.and_then(|i| items.get(i).map(|t| t.id)), dismissed: false }
     }
 
     /// The toast clicked away or expired this frame (`toasts`' index).
-    fn toast_stack(&mut self, key: &str, items: &[Toast], seconds: f64) -> Option<usize> {
+    fn toast_stack(&mut self, key: &str, items: &[Toast], seconds: f64, anchor: pxui_types::ui::ToastAnchor) -> Option<usize> {
         let label = key;
         if items.is_empty() {
             return None;
         }
         let ((w, h), m) = (self.view_size(), self.space(2));
-        let x = if self.rtl() { m } else { w - m };
-        let place = Placement { side: Side::Above, align: if self.rtl() { Along::Start } else { Along::End }, gap: 0.0, margin: m, flip: false };
+        let (x, y, side, align) = match anchor {
+            pxui_types::ui::ToastAnchor::TopRight => (w - m, m, Side::Below, Along::End),
+            pxui_types::ui::ToastAnchor::BottomEnd => {
+                let (x, align) = if self.rtl() { (m, Along::Start) } else { (w - m, Along::End) };
+                (x, h - m, Side::Above, align)
+            }
+        };
+        let place = Placement { side, align, gap: 0.0, margin: m, flip: false };
         let mut gone = None;
         let now = self.now();
-        let stack = self.anchored_label(label, Rect::new(x, h - m, 0.0, 0.0), place, Size::Px(260.0), Size::Fit, &mut |ui| {
+        let stack = self.anchored_label(label, Rect::new(x, y, 0.0, 0.0), place, Size::Px(260.0), Size::Fit, &mut |ui| {
             for (i, item) in items.iter().enumerate() {
                 // keyed by the item's id, so dropping one keeps the others' times
                 let n = ui.node_keyed(int_key(ui.current_seed(), item.id), Node { flags: ROW_FLAGS | Flags::FIT_TEXT, role: Role::StatusBar, ..Node::DEFAULT });

@@ -342,6 +342,17 @@ pub struct TreeResponse {
     pub shown: usize,
 }
 
+/// The corner where a toast stack appears.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ToastAnchor {
+    /// The lower trailing corner, mirrored for right-to-left layouts.
+    #[default]
+    BottomEnd = 0,
+    /// The upper right corner, in either layout direction.
+    TopRight = 1,
+}
+
 /// One toast of `Ui::toasts`: its text and the item id that keys it (never its text), a `Copy` value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Toast<'a> {
