@@ -560,7 +560,7 @@ fn inline_spans_validate_ranges_and_keep_colors_rules_and_warm_replay() {
         text.decorations(1,underline,&mut |d|rects.push(d));
         assert_eq!(rects.len(),1);
         assert!((rects[0].rect.w-(text.caret(1,5).x-text.caret(1,3).x)).abs()<1e-4);
-        assert_eq!(rects[0].color,if underline { [0,255,0,255] } else { [0,0,255,64] });
+        assert_eq!(rects[0].color, Some(if underline { [0,255,0,255] } else { [0,0,255,64] }));
         if underline { assert_eq!(rects[0].rect.h,1.5); }
     }
     for _ in 0..4 {
@@ -573,7 +573,7 @@ fn inline_spans_validate_ranges_and_keep_colors_rules_and_warm_replay() {
         assert_eq!(count,glyphs.len()+2);
         assert_eq!(mem_sys::local_alloc_count(),0);
     }
-    for invalid in [{ let mut record = span; record.end = 99; record },{ let mut record = span; record.start = 5; record.end = 4; record },{ let mut record = span; record.start = 3; record.end = 3; record },{ let mut record = span; record.flags = 8; record }] {
+    for invalid in [{ let mut record = span; record.end = 99; record },{ let mut record = span; record.start = 5; record.end = 4; record },{ let mut record = span; record.start = 3; record.end = 3; record },{ let mut record = span; record.flags = 1 << 15; record }] {
         assert!(text.layout_spans(1,content,&style,0.0,&[invalid]).is_none());
     }
     assert!(text.layout_spans(1,content,&style,0.0,&[span,span]).is_none());

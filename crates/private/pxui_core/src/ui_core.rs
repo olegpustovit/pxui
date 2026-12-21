@@ -7025,7 +7025,7 @@ impl Paint {
         let color = fade(rgba(color.unwrap_or(self.theme.foreground)));
         let decoration=|deco:pxui_text::Decoration,layer:&mut Layer| {
             let r=deco.rect;
-            layer.instances.push(Instance { clip,view,..Instance::rect([origin.0+r.x,origin.1+r.y,origin.0+r.x+r.w,origin.1+r.y+r.h],fade(deco.color)) });
+            layer.instances.push(Instance { clip,view,..Instance::rect([origin.0+r.x,origin.1+r.y,origin.0+r.x+r.w,origin.1+r.y+r.h],deco.color.map_or(color, fade)) });
         };
         if decorated { t.decorations(key,false,&mut |deco|decoration(deco,layer)); }
         let glyph_paint = pxui_text::GlyphPaint { clip, view, color, opacity };

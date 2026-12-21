@@ -28,6 +28,8 @@ impl Text {
     /// Between frames: reserve the bounded receiving cache and clone immutable font sources.
     /// Later font additions/discovery invalidate this preparer's deliveries.
     pub fn preparer(&mut self) -> Text {
+        // Install the code face before forking so prepared glyphs use the same face ids.
+        self.ensure_code_font();
         self.entries.reserve(MAX_LAYOUTS - self.entries.len());
         self.keys.reserve(MAX_LAYOUTS - self.keys.len());
         #[cfg(debug_assertions)]

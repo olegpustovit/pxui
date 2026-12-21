@@ -209,7 +209,7 @@ fn emit_glyph(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Decoration { pub rect: Rect, pub color:[u8;4] }
+pub struct Decoration { pub rect: Rect, pub color: Option<[u8;4]> }
 
 /// Inline spans are byte ranges in source order, with one style per byte.
 pub fn valid_spans(text: &str, spans: &[TextSpan]) -> bool {
@@ -217,7 +217,7 @@ pub fn valid_spans(text: &str, spans: &[TextSpan]) -> bool {
     let mut end=0;
     for span in spans {
         let (start,next)=(span.start as usize,span.end as usize);
-        if span.flags & !(TextSpan::COLOR|TextSpan::BACKGROUND|TextSpan::UNDERLINE)!=0 || start<end || start>=next
+        if span.flags & !TextSpan::KNOWN_FLAGS!=0 || start<end || start>=next
             || !text.is_char_boundary(start) || !text.is_char_boundary(next) { return false; }
         end=next;
     }
@@ -387,6 +387,8 @@ impl ListWindow {
         else { 0 }
     }
 }
+
+const CODE_FAMILY: &str = "Pragmasevka";
 
 /// The bundled UI face (the PXUI default theme's font).
 pub static PRAGMASEVKA: &[u8] = include_bytes!("../../../../assets/fonts/Pragmasevka-Regular.ttf");
@@ -989,6 +991,13 @@ impl Text {
         Some(self.names.len() - 1)
     }
 
+    fn ensure_code_font(&mut self) {
+        if self.g.fs.db().query(&fontdb::Query { families: &[Family::Name(CODE_FAMILY)], ..Default::default() }).is_none() {
+            // Use one database face without changing the app's font indices.
+            self.g.fs.db_mut().load_font_source(fontdb::Source::Binary(Arc::new(PRAGMASEVKA)));
+        }
+    }
+
     /// Whether the kit face has Pragmasevka's exact half-em advances and caret stops for printable ASCII.
     pub fn kit_ascii_cells(&self) -> bool { self.kit_ascii_cells }
 
@@ -1156,6 +1165,7 @@ impl Text {
         if spans.is_empty() && width.is_finite() { self.note_width(layout_key(style, 0.0, text_hash(text), &[]), width); }
         let lh = if style.line_height > 0.0 { style.line_height } else { style.size * 1.2 };
         let css = self.css_baseline(style);
+        if spans.iter().any(|span| span.flags & TextSpan::MONOSPACE != 0) { self.ensure_code_font(); }
         let before = self.entries.get(&key).map_or(0, |e| layout_cost(e.text.len()));
         let keys = &mut self.keys;
         let (spare, cache_bytes) = (&mut self.spare, &mut self.cache_bytes);
@@ -1234,15 +1244,20 @@ impl Text {
             e.text.clear();
             e.text.push_str(text);
         }
-        if spans.iter().any(|s|s.weight!=0 && s.weight!=style.weight) {
+        let changes_font = |span: &TextSpan| (span.weight != 0 && span.weight != style.weight)
+            || span.flags & (TextSpan::ITALIC | TextSpan::MONOSPACE) != 0;
+        if spans.iter().any(changes_font) {
             let mut offset=0;
             for line in &mut b.lines {
                 let end=offset+line.text().len();
                 let mut list=AttrsList::new(&attrs);
-                for span in spans.iter().filter(|s|s.weight!=0) {
+                for span in spans.iter().filter(|span| changes_font(span)) {
                     let (start,stop)=((span.start as usize).max(offset),(span.end as usize).min(end));
                     if start>=stop { continue; }
-                    let custom=attrs.clone().weight(Weight(span.weight));
+                    let mut custom = attrs.clone();
+                    if span.weight != 0 { custom = custom.weight(Weight(span.weight)); }
+                    if span.flags & TextSpan::ITALIC != 0 { custom = custom.style(CStyle::Italic); }
+                    if span.flags & TextSpan::MONOSPACE != 0 { custom = custom.family(Family::Name(CODE_FAMILY)); }
                     list.add_span(start-offset..stop-offset,&custom);
                 }
                 offset=end+line.ending().as_str().len();
@@ -1324,21 +1339,31 @@ impl Text {
     pub fn glyph_baseline(&self,key:u64)->f32 { self.entries.get(&key).map_or(0.0,|e|e.raw_baseline) }
 
     /// Line boxes from the retained shaped runs, with no temporary allocation.
-    pub fn decorations(&self,key:u64,underline:bool,f:&mut dyn FnMut(Decoration)) {
+    pub fn decorations(&self,key:u64,foreground:bool,f:&mut dyn FnMut(Decoration)) {
         let Some(entry)=self.entries.get(&key) else { return };
         if !entry.is_rich { return; }
-        let flag=if underline { TextSpan::UNDERLINE } else { TextSpan::BACKGROUND };
+        let flag=if foreground { TextSpan::UNDERLINE | TextSpan::STRIKETHROUGH } else { TextSpan::BACKGROUND };
         for span in entry.rich.iter().filter(|s|s.flags & flag!=0) {
             let (a,b)=(Self::line_of(&entry.buf,span.start as usize),Self::line_of(&entry.buf,span.end as usize));
             for run in entry.buf.layout_runs().filter(|r|r.line_i>=a.line && r.line_i<=b.line) {
                 let start=if run.line_i==a.line { a.index } else { 0 };
                 let end=if run.line_i==b.line { b.index } else { run.text.len() };
-                let emit=|range:[f32;2],f:&mut dyn FnMut(Decoration)| {
-                    let h=if underline { run.line_height.min(1.5) } else { run.line_height };
-                    let y=if underline { run.line_top+run.line_height-h } else { run.line_top };
-                    f(Decoration { rect:Rect { x:range[0],y,w:range[1]-range[0],h },color:rgba(if underline { span.underline } else { span.background }) });
-                };
-                run_ranges(&run,start,end,&mut |range| emit(range,f));
+                run_ranges(&run, start, end, &mut |range| {
+                    let mut emit = |y, h, color| f(Decoration { rect: Rect { x: range[0], y, w: range[1] - range[0], h }, color });
+                    let stroke = run.line_height.min(1.5);
+                    if !foreground {
+                        emit(run.line_top, run.line_height, Some(rgba(span.background)));
+                    } else {
+                        if span.flags & TextSpan::UNDERLINE != 0 {
+                            emit(run.line_top + run.line_height - stroke, stroke, Some(rgba(span.underline)));
+                        }
+                        if span.flags & TextSpan::STRIKETHROUGH != 0 {
+                            let y = (run.line_y - entry.style.size * 0.3).max(run.line_top);
+                            let color = (span.flags & TextSpan::COLOR != 0).then(|| rgba(span.color));
+                            emit(y, stroke, color);
+                        }
+                    }
+                });
             }
         }
     }
@@ -1867,6 +1892,36 @@ impl Text {
 #[cfg(test)]
 mod layout_cache_tests {
     use super::*;
+
+    #[test]
+    fn inline_code_italic_and_strike_reuse_warm_layouts() {
+        let arabic = include_bytes!("../../../../assets/fonts/NotoSansArabic.ttf");
+        let mut text = Text::new(&[arabic]);
+        let style = Style::default();
+        let value = "Wii";
+        let spans = [TextSpan::new(0, 3).code(pxui_types::geom::Rgba::BLACK).italic().strikethrough()];
+        let shaped = text.layout_spans(1, value, &style, 200.0, &spans).unwrap();
+        assert_eq!(text.font_count(), 1, "code fonts are internal");
+        let entry = &text.entries[&1];
+        let run = entry.buf.layout_runs().next().unwrap();
+        assert_eq!(run.glyphs.len(), 3);
+        for glyph in run.glyphs {
+            assert_eq!(text.g.fs.db().face(glyph.font_id).unwrap().families[0].0, CODE_FAMILY);
+            assert!(glyph.cache_key_flags.contains(CacheKeyFlags::FAKE_ITALIC));
+            assert!((glyph.w - run.glyphs[0].w).abs() < 0.001);
+        }
+        let mut marks = [None; 2];
+        text.decorations(1, false, &mut |mark| marks[0] = Some(mark));
+        text.decorations(1, true, &mut |mark| marks[1] = Some(mark));
+        let [Some(background), Some(strike)] = marks else { panic!("expected a background and a strike"); };
+        assert_eq!(strike.color, None);
+        assert!(strike.rect.y > background.rect.y && strike.rect.y + strike.rect.h < background.rect.y + background.rect.h);
+        assert_eq!(strike.rect.w, background.rect.w);
+        mem_sys::local_reset();
+        assert_eq!(text.layout_spans(1, value, &style, 200.0, &spans), Some(shaped));
+        text.decorations(1, true, &mut |_| {});
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
 
     #[test]
     fn static_font_sources_share_the_input_and_survive_a_fork() {

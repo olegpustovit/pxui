@@ -511,7 +511,7 @@ pub struct TextSpan {
     pub end: u32,
     /// Font weight, with zero selecting the default where supported.
     pub weight: u16,
-    /// Mask of colour, background and underline overrides.
+    /// Mask of colour, background, decoration and font overrides.
     pub flags: u16,
     /// Text colour used when the colour bit is set.
     pub color: crate::geom::Rgba,
@@ -579,12 +579,53 @@ impl TextSpan {
     /// ```
     pub const fn underline(self, underline: crate::geom::Rgba) -> TextSpan { TextSpan { underline, flags: self.flags | TextSpan::UNDERLINE, ..self } }
 
+    /// Sets italic styling for this span.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let span = pxui_types::TextSpan::new(0, 4).italic();
+    /// assert_eq!(span.flags, pxui_types::TextSpan::ITALIC);
+    /// ```
+    pub const fn italic(self) -> TextSpan { TextSpan { flags: self.flags | Self::ITALIC, ..self } }
+
+    /// Uses the bundled monospace face over a background colour for inline code.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::{geom::Rgba, TextSpan};
+    /// let span = TextSpan::new(0, 4).code(Rgba::rgb(40, 40, 40));
+    /// assert_eq!(span.flags, TextSpan::MONOSPACE | TextSpan::BACKGROUND);
+    /// ```
+    pub const fn code(self, background: crate::geom::Rgba) -> TextSpan {
+        TextSpan { flags: self.flags | Self::MONOSPACE | Self::BACKGROUND, background, ..self }
+    }
+
+    /// Strikes through this span in its text colour.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let span = pxui_types::TextSpan::new(0, 4).strikethrough();
+    /// assert_eq!(span.flags, pxui_types::TextSpan::STRIKETHROUGH);
+    /// ```
+    pub const fn strikethrough(self) -> TextSpan { TextSpan { flags: self.flags | Self::STRIKETHROUGH, ..self } }
+
     /// Bit indicating a text colour override.
     pub const COLOR: u16=1;
     /// Bit indicating a background colour override.
     pub const BACKGROUND: u16=2;
     /// Bit indicating an underline colour override.
     pub const UNDERLINE: u16=4;
+    /// Bit indicating italic type.
+    pub const ITALIC: u16 = 8;
+    /// Bit selecting the bundled monospace face.
+    pub const MONOSPACE: u16 = 16;
+    /// Bit indicating a line through the text.
+    pub const STRIKETHROUGH: u16 = 32;
+    /// All recognised style flags.
+    pub const KNOWN_FLAGS: u16 = Self::COLOR | Self::BACKGROUND | Self::UNDERLINE | Self::ITALIC | Self::MONOSPACE | Self::STRIKETHROUGH;
 }
 
 /// The inline spans of one text call: a borrowed run of up to 256 `TextSpan`s (`TextSpans::MAX`), `{size, reserved, ptr, len, stride}` on the wire.

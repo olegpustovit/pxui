@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 25u)
+#define PXUI_ABI_BUILT ((2u << 16) | 26u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -280,6 +280,9 @@ typedef struct { uint32_t size, reserved; const PxuiTextSpan *ptr; size_t len; s
 #define PXUI_TEXT_SPAN_COLOR 1u
 #define PXUI_TEXT_SPAN_BACKGROUND 2u
 #define PXUI_TEXT_SPAN_UNDERLINE 4u
+#define PXUI_TEXT_SPAN_ITALIC 8u
+#define PXUI_TEXT_SPAN_MONOSPACE 16u
+#define PXUI_TEXT_SPAN_STRIKETHROUGH 32u
 /* size-prefixed (20 bytes): an out record's size must cover it (the call writes it whole), else PXUI_ERR_ARGUMENT; pxui_paint_label returns it by value. */
 typedef struct { uint32_t size; float width,height,baseline; uint32_t lines; } PxuiTextMetrics;
 typedef struct { float rect[4],uv[4]; uint32_t atlas,reserved; } PxuiTextGlyph;
