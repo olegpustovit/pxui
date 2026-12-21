@@ -321,8 +321,7 @@ impl Window {
             let handle = SdlWindow::create(title, width as i32, height as i32, &flags).map_err(fail)?;
             #[cfg(target_os = "macos")]
             if !hidden {
-                // Cocoa sets the frame origin synchronously for a new window.
-                handle.center().map_err(fail)?;
+                // SDL's default position is centered on Cocoa before it creates the NSWindow.
                 handle.raise_window().map_err(fail)?;
             }
             let unit = window_unit(&handle)?;

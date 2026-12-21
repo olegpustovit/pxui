@@ -57,9 +57,9 @@ case "$(uname -s)" in
     Darwin) libs=$(otool -L "$prefix/lib/gallery/pxui_gallery" | tail -n +2);;
     *) libs=$(ldd "$prefix/lib/gallery/pxui_gallery");;
 esac
-echo "$libs" | grep -q libpxui
+grep -q libpxui <<< "$libs"
 # nothing else of PXUI's (an ogpu, sdl3 or pxui_* library of its own) is a library the app loads
 test "$(echo "$libs" | grep -ci 'pxui\|ogpu')" -eq 1 || { echo "install-smoke: the gallery loads PXUI libraries besides libpxui:"; echo "$libs"; exit 1; }
 out=$(env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH PXUI_GALLERY_HIDDEN=1 PXUI_GALLERY_EXIT_AFTER=1 PXUI_GALLERY_COUNT=1 "$prefix/lib/gallery/pxui_gallery")
-echo "$out" | grep -q 'draws [1-9]' || { echo "install-smoke: the installed-prefix gallery drew no frame: $out"; exit 1; }
+grep -q 'draws [1-9]' <<< "$out" || { echo "install-smoke: the installed-prefix gallery drew no frame: $out"; exit 1; }
 echo "install-smoke: gallery from the installed prefix drew a frame; libpxui is its only PXUI library"
