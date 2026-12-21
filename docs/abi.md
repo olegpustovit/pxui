@@ -156,3 +156,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.24 | Added `pxui_ui_toasts_at` with an upper-right anchor. |
 | 2.25 | Added `pxui_ui_request_text_input` for custom focusable nodes. |
 | 2.26 | Added italic, monospace and strikethrough flags to `PxuiTextSpan`. |
+| 2.27 | Added `pxui_renderer_atlas_texture_bytes` to count allocated atlas texels. |

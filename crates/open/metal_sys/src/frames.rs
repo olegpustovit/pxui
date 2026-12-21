@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn rays_metal_frames_can_draw(host: *mut c_void) -> i32;
     fn rays_metal_frames_serial(host: *mut c_void) -> u64;
     fn rays_metal_frames_completed(host: *mut c_void) -> u64;
+    fn rays_metal_frames_texture_bytes(host: *mut c_void, canvas: *mut u64, drawable_pool: *mut u64);
     fn rays_metal_frames_commands(host: *mut c_void) -> *mut c_void;
     fn rays_metal_frames_pass(host: *mut c_void, red: f64, green: f64, blue: f64, rects: *const [u32; 4], count: u32, partial: *mut u32) -> *mut c_void;
     fn rays_metal_frames_scissor(host: *mut c_void, rect: *const [u32; 4]);
@@ -111,6 +112,15 @@ impl Frames {
     pub fn completed(&self) -> u64 {
         unsafe { rays_metal_frames_completed(self.raw) }
     }
+    /// The allocated retained canvas and the configured capacity of the BGRA8 drawable pool.
+    pub fn texture_bytes(&self) -> (u64, u64) {
+        let (mut canvas, mut drawables) = (0, 0);
+        if self.layer.alive() {
+            unsafe { rays_metal_frames_texture_bytes(self.raw, &mut canvas, &mut drawables) };
+        }
+        (canvas, drawables)
+    }
+
     pub fn commands(&self) -> *mut c_void {
         unsafe { rays_metal_frames_commands(self.raw) }
     }

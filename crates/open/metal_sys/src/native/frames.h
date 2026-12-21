@@ -14,6 +14,7 @@ int rays_metal_frames_begin(void *host, uint32_t width, uint32_t height);
 int rays_metal_frames_can_draw(void *host);
 uint64_t rays_metal_frames_serial(void *host);
 uint64_t rays_metal_frames_completed(void *host);
+void rays_metal_frames_texture_bytes(void *host, uint64_t *canvas, uint64_t *drawable_pool);
 void *rays_metal_frames_commands(void *host);
 void *rays_metal_frames_pass(void *host, double red, double green, double blue, const uint32_t (*rects)[4], uint32_t count, uint32_t *partial);
 void rays_metal_frames_scissor(void *host, const uint32_t rect[4]);

@@ -1831,6 +1831,9 @@ impl DriverSurface for SurfaceHandle {
         self.cell.borrow_mut().as_mut().ok_or_else(surface_stale)?.set_full_present(on);
         Ok(())
     }
+    fn drawable_bytes(&self) -> u64 {
+        self.cell.borrow().as_ref().map_or(0, vk::Surface::drawable_bytes)
+    }
     fn present_stats(&self) -> Result<ogpu_core::backend::PresentStats, Error> {
         Ok(self.cell.borrow().as_ref().ok_or_else(surface_stale)?.present_stats())
     }

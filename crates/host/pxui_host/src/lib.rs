@@ -22,6 +22,17 @@ mod events;
 pub use events::Events;
 mod images;
 
+/// GPU texture bytes attributable to one window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RendererMemory {
+    /// Texel bytes in the allocated glyph atlas textures, excluding CPU copies.
+    pub atlas_texture_bytes: u64,
+    /// Retained offscreen colour targets. Metal reports allocated bytes and Vulkan reports texel bytes.
+    pub retained_canvas_bytes: u64,
+    /// Presentation texel bytes. Metal reports the configured pool capacity and Vulkan the current swapchain.
+    pub drawable_bytes: u64,
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[cfg(feature = "sdl")]
 mod platform;

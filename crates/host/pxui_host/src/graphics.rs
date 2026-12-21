@@ -75,6 +75,23 @@ impl Graphics {
     pub fn can_draw(&self) -> bool {
         self.frames.as_ref().is_some_and(Frames::can_draw)
     }
+
+    /// Reads the surface's texture counters without waiting for drawing or acquiring a drawable.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn sample(graphics: &pxui_host::Graphics) -> pxui_host::RendererMemory { graphics.renderer_memory() }
+    /// let _ = sample;
+    /// ```
+    pub fn renderer_memory(&self) -> crate::RendererMemory {
+        let (retained_canvas_bytes, drawable_bytes) = self.frames.as_ref().map_or((0, 0), Frames::texture_bytes);
+        crate::RendererMemory {
+            atlas_texture_bytes: self.renderer.as_ref().map_or(0, Renderer::atlas_texture_bytes),
+            retained_canvas_bytes,
+            drawable_bytes,
+        }
+    }
     /// Creates a device, queue, frame context and renderer for this surface on the main thread.
     ///
     /// A native startup failure returns `Error::Host` with the operation that failed.

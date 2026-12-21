@@ -278,6 +278,12 @@ int rays_metal_frames_begin(void *raw, uint32_t width, uint32_t height) {
 
 uint64_t rays_metal_frames_serial(void *raw) { return (static_cast<PXUIMetalFrames *>(raw))->serial; }
 uint64_t rays_metal_frames_completed(void *raw) { return (static_cast<PXUIMetalFrames *>(raw))->completed; }
+
+void rays_metal_frames_texture_bytes(void *raw, uint64_t *canvas, uint64_t *drawable_pool) {
+    const auto *frames = static_cast<PXUIMetalFrames *>(raw);
+    *canvas = frames->canvas.allocatedSize;
+    *drawable_pool = static_cast<uint64_t>(frames->width) * frames->height * 4 * frames->layer.maximumDrawableCount;
+}
 void *rays_metal_frames_commands(void *raw) { return (__bridge void *)(static_cast<PXUIMetalFrames *>(raw))->commands; }
 
 void *rays_metal_frames_pass(void *raw, double red, double green, double blue, const uint32_t (*rects)[4], uint32_t count, uint32_t *partial) {

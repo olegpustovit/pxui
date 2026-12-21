@@ -33,7 +33,10 @@ fn window_direct_draw_matches_canvas_and_reuses_warm_frames() {
     let mut canvas = Graphics::open(&mut window, &mut ui).unwrap();
     ui.set_theme(&theme).unwrap();
     ui.frame(&FrameIn::new(160., 100.), &mut build).unwrap();
-    let (_, _, expected) = canvas.screenshot(&mut window, &ui).unwrap();
+    let (width, height, expected) = canvas.screenshot(&mut window, &ui).unwrap();
+    let memory = canvas.renderer_memory();
+    assert!(memory.atlas_texture_bytes >= 1024 * 2048);
+    assert!(memory.retained_canvas_bytes >= u64::from(width) * u64::from(height) * 4);
     canvas.close().unwrap();
 
     let token = window.token().unwrap();
@@ -46,6 +49,11 @@ fn window_direct_draw_matches_canvas_and_reuses_warm_frames() {
     direct.test_capture_drawables(true).unwrap();
     assert!(direct.draw_surface(surface, &ui, true, None).unwrap());
     assert_eq!(direct.test_presented_pixels().unwrap().2, expected);
+    mem_sys::local_reset();
+    let memory = direct.renderer_memory();
+    assert_eq!(memory.retained_canvas_bytes, 0);
+    assert_eq!(memory.drawable_bytes, 160 * 100 * 4 * 2);
+    assert_eq!(mem_sys::local_alloc_count(), 0);
     direct.test_capture_drawables(false).unwrap();
     for _ in 0..12 {
         assert!(direct.draw_surface(surface, &ui, true, None).unwrap());
@@ -998,6 +1006,10 @@ fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
         mem_sys::local_reset();
         ui.frame(&FrameIn::new(160., 100.), &mut |ui| { ui.label("warm", pxui::Label::DEFAULT); }).unwrap();
         graphics.draw_forced(&mut window, &ui, None).unwrap();
+        let memory = graphics.renderer_memory();
+        assert!(memory.atlas_texture_bytes >= 1024 * 2048);
+        assert_eq!(memory.drawable_bytes, 0);
+        assert_eq!(memory.retained_canvas_bytes, 160 * 100 * 4);
         if round >= 3 { assert_eq!(mem_sys::local_alloc_count(), 0, "warm hidden draw allocated"); }
     }
     drop(graphics);

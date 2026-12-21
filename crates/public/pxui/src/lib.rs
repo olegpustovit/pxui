@@ -211,6 +211,7 @@ mod sys {
         pub fn pxui_renderer_forget_image(renderer:*mut PxuiRenderer,image:*const pxui_types::Image,completed:u64)->i32;
         pub fn pxui_renderer_draw_calls(renderer:*mut PxuiRenderer)->u64;
         pub fn pxui_renderer_atlas(renderer:*mut PxuiRenderer,kind:u32,out:*mut pxui_types::Image)->i32;
+        pub fn pxui_renderer_atlas_texture_bytes(renderer:*mut PxuiRenderer)->u64;
         pub fn pxui_renderer_destroy(renderer:*mut PxuiRenderer);
     }
 }
@@ -551,6 +552,20 @@ pub enum AtlasKind {
 }
 
 impl Renderer {
+    /// Returns the texel bytes of the renderer's allocated glyph atlas textures.
+    ///
+    /// Includes the fallback texel. Reading the counter leaves absent pages unallocated.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn sample(renderer: &pxui::Renderer) -> u64 { renderer.atlas_texture_bytes() }
+    /// let _ = sample;
+    /// ```
+    pub fn atlas_texture_bytes(&self) -> u64 {
+        unsafe { sys::pxui_renderer_atlas_texture_bytes(self.raw.as_ptr()) }
+    }
+
     /// The renderer's atlas: R8 for `Mask`/`Mask2`, RGBA8 for `Color`/`Color2`.
     /// Second pages return `PXUI_ERR_STATE` until a prepare uploads their first glyphs.
     ///

@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 26u)
+#define PXUI_ABI_BUILT ((2u << 16) | 27u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1074,6 +1074,7 @@ int32_t pxui_renderer_composite(PxuiRenderer *renderer, const PxuiPass *pass, co
    Refuses ERR_STATE while a draw of the image exceeds completed. No extra frame; never destroys the app image. */
 int32_t pxui_renderer_forget_image(PxuiRenderer *renderer, const PxuiImage *image, uint64_t completed);
 uint64_t pxui_renderer_draw_calls(PxuiRenderer *renderer);
+uint64_t pxui_renderer_atlas_texture_bytes(PxuiRenderer *renderer); /* allocated texels, does not create pages */
 int32_t pxui_renderer_atlas(PxuiRenderer *renderer, uint32_t kind, PxuiImage *out); /* PXUI_ATLAS_*: mask R8, colour RGBA8; second pages return ERR_STATE until prepared. The texture stays the renderer's. */
 void pxui_renderer_destroy(PxuiRenderer *renderer);
 

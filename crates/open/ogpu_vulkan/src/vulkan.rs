@@ -304,6 +304,12 @@ impl Surface {
     }
     /// The kill switch: on, every present copies the whole canvas and carries no regions.
     pub fn set_full_present(&mut self, on: bool) { self.history.set_force_full(on) }
+    /// Unpadded BGRA8 bytes across the current swapchain images.
+    pub fn drawable_bytes(&self) -> u64 {
+        let state = self.inner.state();
+        u64::from(state.width).saturating_mul(u64::from(state.height))
+            .saturating_mul(4 * u64::from(state.images))
+    }
     pub fn present_stats(&self) -> PresentStats {
         let [full, partial, rects, regions] = self.inner.stats();
         PresentStats { full, partial, rects, regions, incremental: self.inner.state().incremental }

@@ -172,6 +172,7 @@ pub trait DriverSurface {
     fn destroy_surface(&self) -> Result<(), Error>;
     /// The kill switch: true makes every present copy the whole image and carry no regions.
     fn set_full_present(&self, _on: bool) -> Result<(), Error> { Ok(()) }
+    fn drawable_bytes(&self) -> u64 { 0 }
     fn present_stats(&self) -> Result<PresentStats, Error> {
         Err(error::make("Backend.present_stats", ErrorKind::Unsupported, "present statistics are unavailable"))
     }
@@ -1430,6 +1431,12 @@ fn live_surface(operation: &str, surface: &Surface) -> Result<(), Error> {
 pub fn set_full_present(surface: &Surface, on: bool) -> Result<(), Error> {
     live_surface("Backend.set_full_present", surface)?;
     surface.0.raw().set_full_present(on)
+}
+
+/// Texel bytes in the surface's current presentation images, when reported by the driver.
+pub fn drawable_bytes(surface: &Surface) -> u64 {
+    if surface.0.dead.get() { return 0; }
+    surface.0.raw().drawable_bytes()
 }
 
 /// What `surface`'s presents did so far; `Unsupported` for a driver that does not count them.

@@ -107,6 +107,26 @@ impl Graphics {
 
     pub fn images(&self) -> &pxui::images::Images { &self.images.descriptors }
     pub fn resident_image_bytes(&self) -> usize { self.images.resident_bytes() }
+
+    /// Reads the surface's texture counters without waiting for drawing or acquiring a drawable.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn sample(graphics: &pxui_host::Graphics) -> pxui_host::RendererMemory { graphics.renderer_memory() }
+    /// let _ = sample;
+    /// ```
+    pub fn renderer_memory(&self) -> crate::RendererMemory {
+        let retained_canvas_bytes = std::iter::once(&self.canvas).chain(self.composed.as_ref()).map(|texture| {
+            let desc = be::texture_descriptor(texture);
+            (desc.width as u64).saturating_mul(desc.height as u64).saturating_mul(4)
+        }).sum();
+        crate::RendererMemory {
+            atlas_texture_bytes: self.renderer.as_ref().map_or(0, Renderer::atlas_texture_bytes),
+            retained_canvas_bytes,
+            drawable_bytes: self.surface.as_ref().map_or(0, be::drawable_bytes),
+        }
+    }
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn image_texture(&self, id: usize) -> Option<&be::Texture> { self.images.texture(id) }

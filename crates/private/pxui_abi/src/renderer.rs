@@ -656,6 +656,11 @@ export!(pub unsafe fn pxui_renderer_atlas(renderer:*mut PxuiRenderer, kind:u32, 
     0
 });
 
+// Texel bytes in allocated atlas textures. Reading this does not create missing atlas pages.
+export!(pub unsafe fn pxui_renderer_atlas_texture_bytes(renderer:*mut PxuiRenderer) -> u64 {
+    unsafe { renderer.as_ref() }.map_or(0, |renderer| renderer.painter.atlas_texture_bytes())
+});
+
 // The draw calls this renderer's painter has issued so far, for tests that pin how many a frame takes.
 export!(pub unsafe fn pxui_renderer_draw_calls(renderer:*mut PxuiRenderer) -> u64 {
     unsafe { renderer.as_ref() }.map_or(0, |r| r.painter.draw_calls())

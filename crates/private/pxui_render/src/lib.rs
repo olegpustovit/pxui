@@ -416,6 +416,15 @@ impl Painter {
         match atlas { AtlasKind::Mask=>Some(&self.mask),AtlasKind::Color=>self.color.as_ref(),AtlasKind::Mask2=>self.extra_atlases[0].as_ref(),AtlasKind::Color2=>self.extra_atlases[1].as_ref() }
     }
 
+    /// Unpadded bytes in the allocated atlas pages and the one-texel fallback.
+    pub fn atlas_texture_bytes(&self) -> u64 {
+        [&self.mask, &self.empty_color].into_iter().chain(self.color.iter())
+            .chain(self.extra_atlases.iter().flatten()).map(|texture| {
+                let desc = backend::texture_descriptor(texture);
+                (desc.width as u64) * (desc.height as u64) * ogpu_core::types::texel_bytes(desc.format) as u64
+            }).sum()
+    }
+
     fn color_texture(&self) -> &Texture {
         self.color.as_ref().unwrap_or(&self.empty_color)
     }
