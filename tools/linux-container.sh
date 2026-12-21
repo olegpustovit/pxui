@@ -30,7 +30,7 @@ create() {
 }
 
 provision() {
-  docker exec "$NAME" bash -lc '
+  docker exec -w "$ROOT" "$NAME" bash -lc '
     set -euo pipefail
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
@@ -44,7 +44,7 @@ provision() {
     if ! command -v rustup >/dev/null; then
       curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
     fi
-    channel=$(sed -n "s/^channel = "\(.*\)"$/\1/p" "$ROOT/rust-toolchain.toml" | head -1)
+    channel=$(grep "^channel = " rust-toolchain.toml | cut -d \" -f 2)
     rustup toolchain install "${channel:-1.99.1}" -c rustfmt -c clippy
     rustup default "${channel:-1.99.1}"
   '
