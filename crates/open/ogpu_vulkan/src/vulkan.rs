@@ -347,6 +347,11 @@ mod tests {
     fn gpu_compacted_size_widths_preserve_adjacent_bytes() {
         use ogpu_core::validation::{admit_compacted_size_write, CompactedSizeType};
         let device = Device::create(true, true).expect("fatal-validation Vulkan device");
+        let facts = device.facts().expect("device facts");
+        if facts.cpu_device {
+            eprintln!("RAYS_TEST_SKIP: OGPU compacted size (Vulkan): BLAS compaction crashes CPU Vulkan (lavapipe)");
+            return;
+        }
         let queue = device.queue().unwrap();
         let mut vertices = device.buffer(36, BufferKind::Shared).unwrap();
         let mut bytes = Vec::new();

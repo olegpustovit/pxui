@@ -1,11 +1,11 @@
 use crate::Window;
 use pxui::Error;
 
-/// One UI/window pair's platform output and pending clipboard input: one per surface. The clipboard
-/// itself is the system's (`pxui_sdl::clipboard_*`), shared by every window of the process.
+/// One UI/window pair's platform output and pending clipboard input: one per surface.
 #[derive(Default)]
 pub struct Platform {
     applied: Option<(usize, u64)>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     menu_hash: Option<u64>,
     pending: Vec<input::Event>,
     environment: pxui::Environment,
@@ -14,6 +14,7 @@ pub struct Platform {
     ios_clock: Option<f64>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
@@ -22,6 +23,7 @@ fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash ^ 0xff
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn hash_menu_items(mut hash: u64, items: &[pxui::MenuItem<'_>], flat_index: &mut i64) -> u64 {
     hash = fnv_bytes(hash, &(items.len() as u64).to_le_bytes());
     for item in items {
@@ -38,6 +40,7 @@ fn hash_menu_items(mut hash: u64, items: &[pxui::MenuItem<'_>], flat_index: &mut
     hash
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn hash_menu_bar(menus: &[pxui::MenuBarMenu<'_>]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut flat_index = 0i64;
@@ -49,6 +52,7 @@ fn hash_menu_bar(menus: &[pxui::MenuBarMenu<'_>]) -> u64 {
     hash
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn convert_menu_items(items: &[pxui::MenuItem<'_>], flat_index: &mut i64) -> Vec<pxui_sdl::NativeMenuItem> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -67,11 +71,24 @@ fn convert_menu_items(items: &[pxui::MenuItem<'_>], flat_index: &mut i64) -> Vec
     }
     out
 }
+
+#[cfg(target_os = "linux")]
+fn valid_url_scheme(url: &str) -> bool {
+    if url.is_empty() || url.as_bytes().contains(&0) {
+        return false;
+    }
+    let Some(colon) = url.find(':') else {
+        return false;
+    };
+    let scheme = &url.as_bytes()[..colon];
+    let Some((&first, rest)) = scheme.split_first() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && rest.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 impl Platform {
-    /// Appends pending paste input before the window's next batch.
-    ///
-    /// Returns false when the window closes. On iOS, a native environment read can
-    /// return `Error::Host`.
     pub fn pump(
         &mut self,
         window: &mut Window,
@@ -89,7 +106,6 @@ impl Platform {
             let mut value = pxui::Environment::new(raw.safe_area).keyboard_animation(
                 raw.keyboard_frame, raw.keyboard_from, started, raw.keyboard_duration, raw.keyboard_curve, raw.keyboard_visible != 0,
             );
-            // the native flag is the 0 or 1 UIKit reports: keep it as given, the frame call validates it
             value.keyboard_visible = raw.keyboard_visible;
             let mut keyboard = pxui::Keyboard::default();
             (keyboard.frame, keyboard.flags) = (raw.keyboard_current, raw.keyboard_flags);
@@ -105,7 +121,6 @@ impl Platform {
                 let bottom = window.extent().logical.1 as f32 - raw.safe_area[2];
                 let mut start = raw.keyboard_from;
                 let mut end = raw.keyboard_frame;
-                // The layout guide rests on the safe-area edge when the keyboard is offscreen.
                 start[1] = start[1].min(bottom);
                 end[1] = end[1].min(bottom);
                 keyboard.frame = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * t);
@@ -118,42 +133,64 @@ impl Platform {
         }
         Ok(open)
     }
-    /// Feed this snapshot to FrameIn::environment after pumping input.
-    pub fn environment(&self) -> pxui::Environment {
-        self.environment
-    }
-    /// Current keyboard geometry sampled by pxui; pass to FrameIn::keyboard with the environment.
+
+    pub fn environment(&self) -> pxui::Environment { self.environment }
     pub fn keyboard(&self) -> pxui::Keyboard { self.keyboard }
-    /// Installs or updates the native menu bar from the same `pxui::MenuBarMenu` description.
+
+    /// Installs or updates the native menu bar from the same MenuBarMenu description.
     ///
     /// Unchanged descriptions return immediately without allocating or calling AppKit.
-    /// Activating an item delivers `input::Event::MenuAction` with its explicit `MenuItem::id`
-    /// (or its flat 0-based index when omitted). No-op on iOS.
+    /// Activating an item delivers input::Event::MenuAction with its explicit MenuItem::id
+    /// (or its flat 0-based index when omitted). No-op on iOS and Linux Wayland.
     pub fn set_menu_bar(&mut self, menus: &[pxui::MenuBarMenu<'_>]) -> Result<(), Error> {
-        let hash = hash_menu_bar(menus);
-        if self.menu_hash == Some(hash) {
-            return Ok(());
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let hash = hash_menu_bar(menus);
+            if self.menu_hash == Some(hash) {
+                return Ok(());
+            }
+            let mut flat_index = 0i64;
+            let native: Vec<pxui_sdl::NativeMenu> = menus
+                .iter()
+                .map(|menu| pxui_sdl::NativeMenu {
+                    title: menu.title().to_owned(),
+                    items: convert_menu_items(menu.items(), &mut flat_index),
+                })
+                .collect();
+            pxui_sdl::set_menu_bar(&native).map_err(|_| Error::Host("could not set native menu bar"))?;
+            self.menu_hash = Some(hash);
+            Ok(())
         }
-        let mut flat_index = 0i64;
-        let native: Vec<pxui_sdl::NativeMenu> = menus
-            .iter()
-            .map(|menu| pxui_sdl::NativeMenu {
-                title: menu.title().to_owned(),
-                items: convert_menu_items(menu.items(), &mut flat_index),
-            })
-            .collect();
-        pxui_sdl::set_menu_bar(&native).map_err(|_| Error::Host("could not set native menu bar"))?;
-        self.menu_hash = Some(hash);
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            let _ = menus;
+            Ok(())
+        }
     }
-    /// Opens `url` through the operating system's default handler (NSWorkspace on macOS,
-    /// UIApplication on iOS, SDL_OpenURL elsewhere).
+
+    /// Opens url through the operating system default handler (NSWorkspace on macOS,
+    /// UIApplication on iOS, xdg-open on Linux).
     pub fn open_url(&self, url: &str) -> Result<(), Error> {
-        pxui_sdl::open_url(url).map_err(|_| Error::Host("could not open URL"))
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            pxui_sdl::open_url(url).map_err(|_| Error::Host("could not open URL"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if !valid_url_scheme(url) {
+                return Err(Error::Host("could not open URL"));
+            }
+            std::process::Command::new("xdg-open")
+                .arg(url)
+                .spawn()
+                .map(|_| ())
+                .map_err(|_| Error::Host("could not open URL"))
+        }
     }
+
     /// Posts a local notification through the platform notification center.
     ///
-    /// When tapped, a non-empty `url` is delivered as `input::Event::OpenUrl`.
+    /// When tapped, a non-empty url is delivered as input::Event::OpenUrl.
     pub fn post_notification(
         &self,
         id: &str,
@@ -161,51 +198,80 @@ impl Platform {
         body: &str,
         url: Option<&str>,
     ) -> Result<(), Error> {
-        pxui_sdl::post_notification(id, title, body, url)
-            .map_err(|_| Error::Host("could not post notification"))
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            pxui_sdl::post_notification(id, title, body, url)
+                .map_err(|_| Error::Host("could not post notification"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (id, body, url);
+            if title.is_empty() {
+                return Err(Error::Host("could not post notification"));
+            }
+            // shortcut: Linux local notification delivery is a no-op until xdg-desktop-portal Notifications is wired.
+            Ok(())
+        }
     }
-    /// Requests user authorization for notifications; delivers `input::Event::NotificationPermission`.
+
+    /// Requests user authorization for notifications; delivers input::Event::NotificationPermission.
     pub fn request_notification_permission(&self) -> Result<(), Error> {
-        pxui_sdl::request_notification_permission()
-            .map_err(|_| Error::Host("could not request notification permission"))
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            pxui_sdl::request_notification_permission()
+                .map_err(|_| Error::Host("could not request notification permission"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(())
+        }
     }
-    /// Registers for iOS remote push notifications; delivers `input::Event::RemoteNotificationToken`
-    /// or `input::Event::RemoteNotificationError`.
+
+    /// Registers for iOS remote push notifications; delivers input::Event::RemoteNotificationToken
+    /// or input::Event::RemoteNotificationError.
     pub fn register_remote_notifications(&self) -> Result<(), Error> {
-        pxui_sdl::register_remote_notifications()
-            .map_err(|_| Error::Host("could not register for remote notifications"))
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            pxui_sdl::register_remote_notifications()
+                .map_err(|_| Error::Host("could not register for remote notifications"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Err(Error::Host("could not register for remote notifications"))
+        }
     }
-    /// Applies the UI's text input, cursor, background and clipboard output to its window.
+
+    /// Applies the UI text input, cursor, background and clipboard output to its window.
     ///
     /// Call after every frame, including frames with unchanged draw output. Native
-    /// failures return `Error::Host` with the operation that failed.
+    /// failures return Error::Host with the operation that failed.
     pub fn apply(&mut self, window: &mut Window, ui: &pxui::Ui) -> Result<(), Error> {
         let out = ui.output().platform;
         let ime = (out.has_ime != 0).then(|| {
-            (
-                (
-                    out.ime_rect[0],
-                    out.ime_rect[1],
-                    out.ime_rect[2],
-                    out.ime_rect[3],
-                ),
-                out.ime_caret,
-            )
+            ((out.ime_rect[0], out.ime_rect[1], out.ime_rect[2], out.ime_rect[3]), out.ime_caret)
         });
-        let options=if ime.is_some() {ui.text_traits()} else {pxui::TextTraits::default()};
-        window.set_text_input_with_options(ime,pxui_sdl::TextInputOptions {
-            autocorrect:options.autocorrects() as u32,capitalization:options.capitalizes() as u32,action:options.return_key() as u32,
-        }).map_err(|_| Error::Host("could not set native text input"))?;
-        let frame = (ui.instance_id(), ui.frame_index());
-        if self.applied == Some(frame) {
-            return Ok(());
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let options = if ime.is_some() { ui.text_traits() } else { pxui::TextTraits::default() };
+            window.set_text_input_with_options(ime, pxui_sdl::TextInputOptions {
+                autocorrect: options.autocorrects() as u32,
+                capitalization: options.capitalizes() as u32,
+                action: options.return_key() as u32,
+            }).map_err(|_| Error::Host("could not set native text input"))?;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "linux")] {
+            window.set_text_input(ime).map_err(|_| Error::Host("could not set native text input"))?;
+            // shortcut: pxui has no host-facing surrounding-text API yet; clear stale IME context when unfocused.
+            window.set_surrounding_text(None).map_err(|_| Error::Host("could not clear surrounding text"))?;
+        }
+
+        let frame = (ui.instance_id(), ui.frame_index());
+        if self.applied == Some(frame) { return Ok(()); }
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             use pxui_sdl::CursorShape;
-            let cursor = if out.has_cursor == 0 {
-                CursorShape::Default
-            } else {
+            let cursor = if out.has_cursor == 0 { CursorShape::Default } else {
                 match out.cursor {
                     1 => CursorShape::HorizontalResize,
                     2 => CursorShape::VerticalResize,
@@ -215,6 +281,21 @@ impl Platform {
             };
             window.set_cursor(cursor).map_err(|_| Error::Host("could not set window cursor"))?;
         }
+        #[cfg(target_os = "linux")]
+        {
+            use pxui_wayland::CursorShape;
+            let cursor = if out.has_cursor == 0 { CursorShape::Default } else {
+                match out.cursor {
+                    1 => CursorShape::HorizontalResize,
+                    2 => CursorShape::VerticalResize,
+                    3 => CursorShape::Text,
+                    _ => CursorShape::Default,
+                }
+            };
+            window.set_cursor(cursor).map_err(|_| Error::Host("could not set window cursor"))?;
+        }
+
+        #[cfg(not(target_os = "linux"))]
         if out.has_background != 0 {
             let color = out.background;
             window.set_background((
@@ -223,16 +304,26 @@ impl Platform {
                 f64::from(color.b) / 255.0,
             )).map_err(|_| Error::Host("could not set window background"))?;
         }
-        if out.has_clipboard != 0
-            && let Some(text) = ui.clipboard_request()
-        {
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if out.has_clipboard != 0 && let Some(text) = ui.clipboard_request() {
             pxui_sdl::clipboard_set_text(text).map_err(|_| Error::Host("could not write the clipboard"))?;
         }
+        #[cfg(target_os = "linux")]
+        if out.has_clipboard != 0 && let Some(text) = ui.clipboard_request() {
+            window.clipboard_set_text(text).map_err(|_| Error::Host("could not write the clipboard"))?;
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if out.paste != 0 {
-            self.pending
-                .push(input::Event::Paste(pxui_sdl::clipboard_get_text().map_err(|_| Error::Host("could not read the clipboard"))?));
+            self.pending.push(input::Event::Paste(pxui_sdl::clipboard_get_text().map_err(|_| Error::Host("could not read the clipboard"))?));
             pxui_sdl::wake();
         }
+        #[cfg(target_os = "linux")]
+        if out.paste != 0 {
+            let _ = window.request_paste();
+        }
+
         self.applied = Some(frame);
         Ok(())
     }

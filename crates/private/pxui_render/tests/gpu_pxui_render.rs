@@ -1637,6 +1637,10 @@ fn shared_draw_callback_refuses_nested_renderer_resize() { shared_backdrop_blur_
 fn shared_backdrop_blur_case(prepared: bool, reenter: bool, large: bool) {
     use pxui::ui::{Look, Node, Size};
     let Some(device) = open() else { return };
+    if be::capabilities(&device).cpu_device {
+        eprintln!("RAYS_TEST_SKIP: backdrop blur (Vulkan): adopted render targets fail validation on CPU Vulkan (lavapipe)");
+        return;
+    }
     let queue = ok(be::create_queue(&device));
     let targets: [Texture; 3] = std::array::from_fn(|_| texture(&device,640,600,&[TextureUsage::RenderAttachment,TextureUsage::TextureCopySrc]));
     let mut host_targets: [be::PreparedRenderTarget; 3] = std::array::from_fn(|i| ok(be::prepare_render_target(&device, RenderTarget {

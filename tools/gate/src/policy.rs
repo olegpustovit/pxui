@@ -43,7 +43,7 @@ pub fn direct_allowlist() -> HashMap<&'static str, &'static [&'static str]> {
         ("pxui_render", &["ogpu_core", "pxui_core", "pxui_types"][..]),
         // The window hosts are leaves: SDL, the input types and the native layer token.
         ("pxui_sdl", &["sdl3", "input", "native_layer_token_sys"][..]),
-        ("pxui_host", &["pxui", "pxui_sdl", "input", "mem_sys", "ogpu_core", "ogpu_metal", "metal_sys"][..]),
+        ("pxui_host", &["pxui", "pxui_sdl", "pxui_wayland", "input", "mem_sys", "ogpu_core", "ogpu_metal", "ogpu_vulkan", "metal_sys"][..]),
         // pxui_wayland links libwayland-client, libxkbcommon and (file dialogs through the desktop portal) libdbus-1
         // through its own C shims, like pxui_atspi.
         ("pxui_wayland", &["input", "native_layer_token_sys"][..]),
@@ -59,7 +59,7 @@ pub fn direct_allowlist() -> HashMap<&'static str, &'static [&'static str]> {
         // The direct-engine build of the gallery pages for the A7 bench: a tool, so it names the private engine.
         ("abi_bench", &["pxui_core", "pxui_types"][..]),
         ("abi_equal", &["input", "mem_sys", "pxui", "pxui_core", "pxui_types"][..]),
-        ("pxui_gallery", &["pxui", "input", "mem_sys", "ogpu_core", "pxui_types", "ogpu_metal", "ogpu_vulkan", "pxui_sdl", "pxui_wayland"][..]),
+        ("pxui_gallery", &["pxui", "pxui_host", "input", "mem_sys", "ogpu_core", "pxui_types", "ogpu_metal", "ogpu_vulkan", "pxui_sdl", "pxui_wayland"][..]),
     ])
 }
 
