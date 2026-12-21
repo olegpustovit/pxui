@@ -213,6 +213,27 @@ fn window_dialog_capabilities_are_taken_once_and_expire_on_the_next_pump() {
 
 // Two windows share SDL's one process queue: each pump returns only events naming its own window,
 // whichever window drains the queue first; focus, close and quit are per window.
+fn window_worker_wakes_are_safe_during_sdl_teardown() {
+    let mut window = Window::open_with("wake shutdown", 40, 30, false, true, true).unwrap();
+    let waker = window.waker();
+    let worker = waker.clone();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..128 { worker.wake(); }
+        });
+        start.wait();
+        window.destroy().unwrap();
+    });
+    let mut next = Window::open_with("wake reopen", 40, 30, false, true, true).unwrap();
+    next.pump(&mut Vec::new());
+    waker.wake();
+    assert!(!sdl3_sys::wait_event_timeout(0), "closed window signalled the reopened SDL queue");
+    next.waker().wake();
+    assert!(sdl3_sys::wait_event_timeout(0), "reopened SDL queue lost its first wake");
+}
+
 fn two_windows_take_only_their_own_events() {
     use input::{Event, Key};
     use sdl3_sys::test_util::push_window_event as push;
@@ -612,6 +633,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         ("window_native_gestures_are_typed_and_allocate_nothing", window_native_gestures_are_typed_and_allocate_nothing),
         ("two_windows_take_only_their_own_events", two_windows_take_only_their_own_events),
+        ("window_worker_wakes_are_safe_during_sdl_teardown", window_worker_wakes_are_safe_during_sdl_teardown),
         ("window_dialog_capabilities_are_taken_once_and_expire_on_the_next_pump", window_dialog_capabilities_are_taken_once_and_expire_on_the_next_pump),
         #[cfg(target_os = "macos")]
         ("original_url_bookmarks_refuse_the_initial_thread", original_url_bookmarks_refuse_the_initial_thread),

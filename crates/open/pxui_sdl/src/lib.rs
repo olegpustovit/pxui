@@ -26,7 +26,7 @@ use sdl3::cursor::{Cursor, Shape};
 use sdl3::window::{Flag, Window as SdlWindow};
 use sdl3::{DialogFilter as SdlDialogFilter, DialogKind as SdlDialogKind, NativeView, Rect};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
@@ -62,7 +62,7 @@ pub fn wake() -> bool { sdl3::event::wake() }
 
 #[derive(Debug)]
 struct WakeState {
-    alive: AtomicBool,
+    alive: Mutex<bool>,
     pending: AtomicBool,
 }
 
@@ -84,7 +84,8 @@ impl Waker {
     /// let _: fn(&pxui_sdl::Waker) = notify;
     /// ```
     pub fn wake(&self) {
-        if self.state.alive.load(Ordering::Acquire) {
+        let alive = self.state.alive.lock().unwrap_or_else(PoisonError::into_inner);
+        if *alive {
             self.state.pending.store(true, Ordering::Release);
             let _ = sdl3::event::wake();
         }
@@ -368,7 +369,7 @@ impl Window {
                 started: Instant::now(),
                 frame_time: 0.0,
                 dead: false,
-                waker: Waker { state: Arc::new(WakeState { alive: AtomicBool::new(true), pending: AtomicBool::new(false) }) },
+                waker: Waker { state: Arc::new(WakeState { alive: Mutex::new(true), pending: AtomicBool::new(false) }) },
                 failures: Vec::new(),
                 failures_dropped: 0,
                 lost: router::Lost::default(),
@@ -788,7 +789,8 @@ impl Window {
             return Ok(());
         }
         self.dead = true;
-        self.waker.state.alive.store(false, Ordering::Release);
+        // An in-flight worker push must finish before SDL can tear down its queue.
+        *self.waker.state.alive.lock().unwrap_or_else(PoisonError::into_inner) = false;
         router::unregister(self.id);
         #[cfg(target_os = "macos")]
         drop(self.pacing.take());

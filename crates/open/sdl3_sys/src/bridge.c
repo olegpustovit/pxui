@@ -632,7 +632,8 @@ bool pxui_sdl3_wake(void)
   SDL_zero(event);
   event.type = SDL_EVENT_USER;
   event.user.data1 = &wake_pending;
-  if (!SDL_PushEvent(&event)) {
+  // Queue and signal the waiter without invoking event watches on the worker.
+  if (SDL_PeepEvents(&event, 1, SDL_ADDEVENT, 0, 0) != 1) {
     atomic_store_explicit(&wake_pending, false, memory_order_release);
     return false;
   }
