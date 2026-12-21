@@ -811,5 +811,79 @@ pub(crate) fn main() {
     ]);
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn main() {}
+#[cfg(target_os = "linux")]
+#[path = "../../../../tools/t/window_harness.rs"]
+#[allow(clippy::type_complexity)]
+mod harness;
+
+#[cfg(target_os = "linux")]
+fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
+    use crate::{Graphics, Window};
+    use pxui::{FrameIn, Ui};
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    mem_sys::set_peer(pxui::library_counter);
+    let mut window = Window::open_with("PXUI host upload", 160, 100, false, true, true).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    let rgba: Vec<u8> = (0..64 * 64 * 4).map(|i| (i % 251) as u8).collect();
+    for round in 0..20 {
+        mem_sys::local_reset();
+        ui.frame(&FrameIn::new(160., 100.), &mut |_| {}).unwrap();
+        let _ = graphics.draw(&mut window, &ui, None);
+        let want = pxui::images::Want::new(3, 64).unwrap();
+        graphics.upload_image(want, ui.images_epoch(), round as u64 + 1, Some((64, 64, &rgba))).unwrap();
+        if round >= 3 { assert_eq!(mem_sys::local_alloc_count(), 0, "warm image upload allocated"); }
+    }
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn main() {
+    harness::run(&[
+        ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage", crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
+        ("mip_chain_halves_by_alpha_weight_down_to_one_texel", crate::images::tests::mip_chain_halves_by_alpha_weight_down_to_one_texel),
+        ("first_resume_batch_reuses_the_cold_event_reserve", crate::events::tests::first_resume_batch_reuses_the_cold_event_reserve),
+        ("touch_payload_growth_owns_full_identities_and_reuses_warm_storage", crate::events::tests::touch_payload_growth_owns_full_identities_and_reuses_warm_storage),
+        ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
+    ]);
+}
+
+#[cfg(target_os = "linux")]
+fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
+    use crate::{Graphics, Window};
+    use pxui::{FrameIn, Ui};
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    mem_sys::set_peer(pxui::library_counter);
+    let mut window = Window::open_with("PXUI host upload", 160, 100, false, true, true).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    let rgba: Vec<u8> = (0..64 * 64 * 4).map(|i| (i % 251) as u8).collect();
+    for round in 0..20 {
+        mem_sys::local_reset();
+        ui.frame(&FrameIn::new(160., 100.), &mut |_| {}).unwrap();
+        let _ = graphics.draw(&mut window, &ui, None);
+        let want = pxui::images::Want::new(3, 64).unwrap();
+        graphics.upload_image(want, ui.images_epoch(), round as u64 + 1, Some((64, 64, &rgba))).unwrap();
+        if round >= 3 { assert_eq!(mem_sys::local_alloc_count(), 0, "warm image upload allocated"); }
+    }
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn main() {
+    harness::run(&[
+        ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage", crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
+        ("mip_chain_halves_by_alpha_weight_down_to_one_texel", crate::images::tests::mip_chain_halves_by_alpha_weight_down_to_one_texel),
+        ("first_resume_batch_reuses_the_cold_event_reserve", crate::events::tests::first_resume_batch_reuses_the_cold_event_reserve),
+        ("touch_payload_growth_owns_full_identities_and_reuses_warm_storage", crate::events::tests::touch_payload_growth_owns_full_identities_and_reuses_warm_storage),
+        ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
+    ]);
+}

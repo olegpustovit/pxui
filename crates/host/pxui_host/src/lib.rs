@@ -2,37 +2,60 @@
 //!
 //! Ownership is per surface. An SDL window uses one UI, platform, graphics and accessibility
 //! bridge. On macOS an AppKit host can instead supply its own CAMetalLayer and input, without SDL.
+//! On Linux a Wayland window owns Vulkan presentation and AT-SPI through the same public types.
 //!
 //! The UI, windows and frame encoding belong to the initial thread. The optional Metal warmup
 //! opens the default device concurrently with AppKit setup without accessing its windows.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod events;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use events::Events;
-#[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
+mod images;
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(feature = "sdl")]
 mod platform;
-#[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(feature = "sdl")]
 pub use platform::Platform;
-#[cfg(all(feature = "sdl", target_os = "macos"))]
-pub use pxui_sdl::Chrome;
+
+#[cfg(target_os = "linux")]
+mod platform;
+#[cfg(target_os = "linux")]
+pub use platform::Platform;
+
 #[cfg(all(feature = "sdl", target_os = "macos"))]
 mod accessibility;
 #[cfg(all(feature = "sdl", target_os = "macos"))]
 pub use accessibility::Accessibility;
+
+#[cfg(target_os = "linux")]
+#[path = "accessibility_linux.rs"]
+mod accessibility;
+#[cfg(target_os = "linux")]
+pub use accessibility::Accessibility;
+
 #[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
 pub use pxui_sdl::Window;
+#[cfg(all(feature = "sdl", target_os = "macos"))]
+pub use pxui_sdl::Chrome;
+
+#[cfg(target_os = "linux")]
+pub use pxui_wayland::Window;
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod graphics;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-mod images;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use graphics::Graphics;
 #[cfg(target_os = "macos")]
 pub use graphics::{MetalSurface, MetalWarmup};
 
-#[cfg(all(test, feature = "sdl"))]
+#[cfg(target_os = "linux")]
+mod graphics_vulkan;
+#[cfg(target_os = "linux")]
+pub use graphics_vulkan::Graphics;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod window_tests;
-#[cfg(all(test, feature = "sdl"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 fn main() { window_tests::main(); }
-#[cfg(all(test, not(feature = "sdl")))]
+#[cfg(all(test, not(any(target_os = "macos", target_os = "linux"))))]
 fn main() {}

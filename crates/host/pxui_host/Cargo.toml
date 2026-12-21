@@ -24,6 +24,13 @@ ogpu_core = { path = "../../open/ogpu_core" }
 ogpu_metal = { path = "../../open/ogpu_metal" }
 metal_sys = { path = "../../open/metal_sys" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+input = { path = "../../open/input" }
+pxui = { path = "../../public/pxui" }
+ogpu_core = { path = "../../open/ogpu_core" }
+ogpu_vulkan = { path = "../../open/ogpu_vulkan" }
+pxui_wayland = { path = "../../open/pxui_wayland" }
+
 [dev-dependencies]
 mem_sys = { path = "../../open/mem_sys", features = ["counting"] }
 

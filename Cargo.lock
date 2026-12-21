@@ -345,8 +345,10 @@ dependencies = [
  "metal_sys",
  "ogpu_core",
  "ogpu_metal",
+ "ogpu_vulkan",
  "pxui",
  "pxui_sdl",
+ "pxui_wayland",
 ]
 
 [[package]]
