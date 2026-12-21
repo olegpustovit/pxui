@@ -24,6 +24,7 @@ pub use sdl3::{FileSelection, NativeMenu, NativeMenuItem, TextInputOptions};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use sdl3::clipboard::media as clipboard_media;
 
+#[cfg(not(target_os = "ios"))]
 use sdl3::cursor::{Cursor, Shape};
 use sdl3::window::{Flag, Window as SdlWindow};
 use sdl3::{DialogFilter as SdlDialogFilter, DialogKind as SdlDialogKind, NativeView, Rect};
@@ -174,7 +175,9 @@ pub struct Window {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     repaint_hz: u32,
     vsync: bool,
+    #[cfg(not(target_os = "ios"))]
     cursors: Vec<(CursorShape, Cursor)>,
+    #[cfg(not(target_os = "ios"))]
     cursor_shape: Option<CursorShape>,
     text_input: bool,
     text_input_options: TextInputOptions,
@@ -359,7 +362,9 @@ impl Window {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 repaint_hz: 0,
                 vsync,
+                #[cfg(not(target_os = "ios"))]
                 cursors: Vec::new(),
+                #[cfg(not(target_os = "ios"))]
                 cursor_shape: None,
                 text_input: false,
                 text_input_options: TextInputOptions::default(),
@@ -607,28 +612,37 @@ impl Window {
         self.handle.set_relative_mouse(enabled).map_err(fail)
     }
 
+    /// Applies a pointer cursor on desktop. On iOS, cursor hints leave the window unchanged.
     pub fn set_cursor(&mut self, shape: CursorShape) -> Result<(), Error> {
         self.live()?;
-        if self.cursor_shape == Some(shape) {
-            return Ok(());
+        #[cfg(target_os = "ios")]
+        {
+            let _ = shape;
+            Ok(())
         }
-        let index = match self.cursors.iter().position(|(s, _)| *s == shape) {
-            Some(i) => i,
-            None => {
-                let native = match shape {
-                    CursorShape::Default => Shape::Default,
-                    CursorShape::HorizontalResize => Shape::EwResize,
-                    CursorShape::VerticalResize => Shape::NsResize,
-                    CursorShape::Text => Shape::Text,
-                };
-                // Lookup is by key; retained list order determines destruction order.
-                self.cursors.insert(0, (shape, Cursor::create(native).map_err(fail)?));
-                0
+        #[cfg(not(target_os = "ios"))]
+        {
+            if self.cursor_shape == Some(shape) {
+                return Ok(());
             }
-        };
-        self.cursors[index].1.set().map_err(fail)?;
-        self.cursor_shape = Some(shape);
-        Ok(())
+            let index = match self.cursors.iter().position(|(s, _)| *s == shape) {
+                Some(i) => i,
+                None => {
+                    let native = match shape {
+                        CursorShape::Default => Shape::Default,
+                        CursorShape::HorizontalResize => Shape::EwResize,
+                        CursorShape::VerticalResize => Shape::NsResize,
+                        CursorShape::Text => Shape::Text,
+                    };
+                    // Lookup is by key; retained list order determines destruction order.
+                    self.cursors.insert(0, (shape, Cursor::create(native).map_err(fail)?));
+                    0
+                }
+            };
+            self.cursors[index].1.set().map_err(fail)?;
+            self.cursor_shape = Some(shape);
+            Ok(())
+        }
     }
 
     /// Accepted for pxui_wayland parity: SDL's text input takes no surrounding text.
@@ -807,10 +821,13 @@ impl Window {
         if self.text_input {
             record(sdl3::text_input::stop(&self.handle));
         }
-        for (_, cursor) in self.cursors.iter_mut() {
-            record(cursor.destroy());
+        #[cfg(not(target_os = "ios"))]
+        {
+            for (_, cursor) in self.cursors.iter_mut() {
+                record(cursor.destroy());
+            }
+            self.cursors.clear();
         }
-        self.cursors.clear();
         #[cfg(target_os = "ios")]
         record(self.handle.hide());
         record(self.view.destroy());

@@ -308,7 +308,7 @@ impl Platform {
     /// Applies the UI text input, cursor, background and clipboard output to its window.
     ///
     /// Call after every frame, including frames with unchanged draw output. Native
-    /// failures return Error::Host with the operation that failed.
+    /// failures return Error::Host with the operation that failed. iOS ignores cursor hints.
     pub fn apply(&mut self, window: &mut Window, ui: &pxui::Ui) -> Result<(), Error> {
         let out = ui.output().platform;
         let ime = (out.has_ime != 0).then(|| {
@@ -333,7 +333,7 @@ impl Platform {
         let frame = (ui.instance_id(), ui.frame_index());
         if self.applied == Some(frame) { return Ok(()); }
 
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "macos")]
         {
             use pxui_sdl::CursorShape;
             let cursor = if out.has_cursor == 0 { CursorShape::Default } else {
