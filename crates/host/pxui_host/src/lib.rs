@@ -6,6 +6,18 @@
 //!
 //! The UI, windows and frame encoding belong to the initial thread. The optional Metal warmup
 //! opens the default device concurrently with AppKit setup without accessing its windows.
+//!
+//! File pickers use the types from this crate on all three platforms:
+//! ```
+//! # #[cfg(any(target_os = "linux", all(feature = "sdl", any(target_os = "macos", target_os = "ios"))))]
+//! # {
+//! use pxui_host::{DialogFilter, DialogKind};
+//! let filter = DialogFilter { name: "Images".into(), pattern: "png;jpg".into() };
+//! let kind = DialogKind::OpenFiles;
+//! assert_eq!(filter.name, "Images");
+//! assert_ne!(kind, DialogKind::OpenFolder);
+//! # }
+//! ```
 mod events;
 pub use events::Events;
 mod images;
@@ -34,12 +46,12 @@ mod accessibility;
 pub use accessibility::Accessibility;
 
 #[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
-pub use pxui_sdl::{Waker, Window};
+pub use pxui_sdl::{DialogFilter, DialogKind, FileSelection, Waker, Window};
 #[cfg(all(feature = "sdl", target_os = "macos"))]
 pub use pxui_sdl::Chrome;
 
 #[cfg(target_os = "linux")]
-pub use pxui_wayland::{Waker, Window};
+pub use pxui_wayland::{DialogFilter, DialogKind, Waker, Window};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod graphics;
