@@ -75,8 +75,11 @@ impl Platform {
                 action: options.return_key() as u32,
             }).map_err(|_| Error::Host("could not set native text input"))?;
         }
-        #[cfg(target_os = "linux")]
-        window.set_text_input(ime).map_err(|_| Error::Host("could not set native text input"))?;
+        #[cfg(target_os = "linux")] {
+            window.set_text_input(ime).map_err(|_| Error::Host("could not set native text input"))?;
+            // shortcut: pxui has no host-facing surrounding-text API yet; clear stale IME context when unfocused.
+            window.set_surrounding_text(None).map_err(|_| Error::Host("could not clear surrounding text"))?;
+        }
 
         let frame = (ui.instance_id(), ui.frame_index());
         if self.applied == Some(frame) { return Ok(()); }

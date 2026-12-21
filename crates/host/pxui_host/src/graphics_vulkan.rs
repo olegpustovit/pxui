@@ -4,7 +4,7 @@ use ogpu_core::backend::{AcquireResult, ColorAttachment, RenderEncoder, RenderTa
 use ogpu_core::render_pass::{Load, Store};
 use ogpu_core::surface::{Configuration, Format, PresentMode};
 use ogpu_core::types::{TextureDescriptor, TextureFormat, TextureUsage};
-use pxui::{Commands, DamageList, Error, Gpu, Pass, PxuiTargetDesc, Rect, Renderer, Ui};
+use pxui::{Commands, DamageList, Error, Gpu, Image, Pass, PxuiTargetDesc, Rect, Renderer, Ui};
 use pxui_wayland::{Extent, Window};
 
 const TARGET_RGBA8: u32 = 1;
@@ -29,6 +29,8 @@ pub struct Graphics {
     presented_revision: Option<u64>,
     canvas_pending: bool,
     hidden: bool,
+    check: Option<be::Texture>,
+    extras: Vec<be::Texture>,
 }
 
 fn configuration(window: &mut Window) -> Configuration {
@@ -89,7 +91,7 @@ impl Graphics {
             },
             PxuiTargetDesc { format: TARGET_RGBA8, ..PxuiTargetDesc::default() },
         )?;
-        let mut host = Self {
+        let host = Self {
             images: crate::images::ImageCache::default(), renderer: Some(renderer), device, queue, surface,
             canvas, composed: None, extent, submission: 0, completed: 0, acquire_wall: std::time::Duration::ZERO,
             held: None,
@@ -97,6 +99,7 @@ impl Graphics {
             no_cull: std::env::var_os("PXUI_NO_CULL").as_deref() == Some(std::ffi::OsStr::new("1")),
             no_layers: std::env::var_os("PXUI_NO_LAYERS").as_deref() == Some(std::ffi::OsStr::new("1")),
             present_debt: false, presented_revision: None, canvas_pending: false, hidden,
+            check: None, extras: Vec::new(),
         };
         ui.set_promotion(!host.no_layers);
         Ok(host)
@@ -105,6 +108,7 @@ impl Graphics {
     pub fn images(&self) -> &pxui::images::Images { &self.images.descriptors }
     pub fn resident_image_bytes(&self) -> usize { self.images.resident_bytes() }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn image_texture(&self, id: usize) -> Option<&be::Texture> { self.images.texture(id) }
 
     pub fn configure_images(&mut self, density: f32, max_pixels: u32) -> Result<(), pxui::Error> {
@@ -223,7 +227,8 @@ impl Graphics {
         if !animation_only {
             let encoder = open(&self.canvas, Load::Clear)?;
             let pass = Self::pass(&commands, &encoder, size, scale)?;
-            renderer.draw(&pass)?;
+            let canvas_ref = self.canvas.clone();
+            renderer.draw_with_split(&pass, &mut |record| split_backdrop(&commands, &encoder, &canvas_ref, pass, record))?;
             be::end_render(&encoder).map_err(|_| Error::Host("could not end render pass"))?;
         }
         let present_from = if has_layers {
@@ -233,8 +238,7 @@ impl Graphics {
             let pass = Self::pass(&commands, &encoder, size, scale)?;
             let canvas = be::native_texture(&self.canvas).map_err(|_| Error::Host("could not read canvas texture"))?;
             let image = pxui::Image::rgba8(canvas.width, canvas.height, canvas.vk_image_view, canvas.mtl_texture);
-            let scissor = damage.map(|[x, y, w, h]| ogpu_core::render_pass::Rect { x: x as i64, y: y as i64, width: w as i64, height: h as i64 });
-            renderer.composite(&pass, Some(&image), scissor.as_ref())?;
+            renderer.composite(&pass, Some(&image), damage)?;
             be::end_render(&encoder).map_err(|_| Error::Host("could not end composite pass"))?;
             target
         } else { &self.canvas };
@@ -278,12 +282,71 @@ impl Graphics {
     pub fn acquire_wall(&self) -> std::time::Duration { self.acquire_wall }
 
     pub fn verify_canvas(&mut self, ui: &Ui, scale: f32) -> Result<bool, Error> {
-        let _ = (ui, scale);
-        Ok(true)
+        let size = [self.extent.drawable.0 as u32, self.extent.drawable.1 as u32];
+        if size[0] == 0 || size[1] == 0 { return Ok(true); }
+        be::complete_through(&self.queue, i64::try_from(self.submission).map_err(|_| Error::Host("graphics submission out of range"))?)
+            .map_err(|_| Error::Host("could not wait for graphics before canvas check"))?;
+        let stride = size[0] as i64 * 4;
+        let canvas_pixels = be::read_texture(&self.canvas, stride)
+            .map_err(|_| Error::Host("could not read canvas"))?;
+        let resize = self.check.as_ref().map_or(true, |t| {
+            be::native_texture(t).map(|n| n.width != size[0] || n.height != size[1]).unwrap_or(true)
+        });
+        if resize {
+            if let Some(old) = self.check.take() { let _ = be::destroy_texture(&old); }
+            self.check = Some(offscreen(&self.device, (size[0] as i64, size[1] as i64))?);
+        }
+        let check = self.check.as_ref().ok_or(Error::Host("canvas check target missing"))?;
+        let renderer = self.renderer.as_mut().expect("Live graphics renderer");
+        let ground = ui.theme().tokens.panel;
+        let commands = be::begin_commands(&self.queue).map_err(|_| Error::Host("could not begin canvas check"))?;
+        renderer.exclude_promoted(!ui.promoted().is_empty())?;
+        let native = be::native_commands(&commands).map_err(|_| Error::Host("could not read command buffer"))?;
+        let ui_commands = Commands {
+            size: core::mem::size_of::<Commands>() as u32,
+            vk_command_buffer: native.vk_command_buffer,
+            mtl_command_buffer: native.mtl_command_buffer,
+        };
+        self.submission = self.submission.saturating_add(1);
+        renderer.prepare(&ui_commands, self.submission, self.completed)?;
+        let encoder = be::render_encoder(&commands, &RenderTarget {
+            colors: vec![ColorAttachment {
+                texture: check.clone(), resolve: None, load: Load::Clear, store: Store::Store,
+                clear: (ground.r as f64 / 255.0, ground.g as f64 / 255.0, ground.b as f64 / 255.0, 1.0),
+            }],
+            depth: None,
+        }).map_err(|_| Error::Host("could not open canvas check pass"))?;
+        let pass = Self::pass(&commands, &encoder, size, scale)?;
+        let canvas_ref = self.canvas.clone();
+        renderer.draw_with_split(&pass, &mut |record| split_backdrop(&commands, &encoder, &canvas_ref, pass, record))?;
+        be::end_render(&encoder).map_err(|_| Error::Host("could not end canvas check pass"))?;
+        let receipt = be::commit(&commands).map_err(|_| Error::Host("could not submit canvas check"))?;
+        be::complete_through(&self.queue, receipt.epoch)
+            .map_err(|_| Error::Host("could not finish canvas check"))?;
+        let check_pixels = be::read_texture(check, stride).map_err(|_| Error::Host("could not read canvas check"))?;
+        Ok(canvas_pixels == check_pixels)
     }
 
-    pub fn close(mut self) -> Result<(), Error> {
-        be::complete_through(&self.queue, self.submission).map_err(|_| Error::Host("could not wait for graphics completion"))
+    /// RGBA8 pixels uploaded for gallery fixtures and kept alive with the graphics device.
+    pub fn image_rgba8(&mut self, w: i32, h: i32, rgba: &[u8]) -> Result<Image, Error> {
+        use ogpu_core::types::{Extent, Origin};
+        let (w, h) = (w as i64, h as i64);
+        let texture = be::create_texture(&self.device, TextureDescriptor {
+            label: Some("pxui_host.image".into()), width: w, height: h, depth: 1, mip_levels: 1, sample_count: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
+        }).map_err(|_| Error::Gpu)?;
+        be::write_texture(
+            &texture, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: w, height: h, depth: 1 }, w * 4, rgba,
+        ).map_err(|_| Error::Gpu)?;
+        let native = be::native_texture(&texture).map_err(|_| Error::Gpu)?;
+        let image = Image::rgba8(native.width, native.height, native.vk_image_view, native.mtl_texture);
+        self.extras.push(texture);
+        Ok(image)
+    }
+
+    pub fn close(self) -> Result<(), Error> {
+        be::complete_through(&self.queue, i64::try_from(self.submission).map_err(|_| Error::Host("graphics submission out of range"))?).map_err(|_| Error::Host("could not wait for graphics completion"))
     }
 
     fn retire_images(&mut self, completed: u64) -> Result<(), pxui::Error> {
@@ -302,15 +365,40 @@ impl Graphics {
 
 impl Drop for Graphics {
     fn drop(&mut self) {
-        let _ = be::complete_through(&self.queue, self.submission);
+        let _ = be::complete_through(&self.queue, i64::try_from(self.submission).unwrap_or(i64::MAX));
         drop(self.renderer.take());
         let _ = self.images.destroy();
         if let Some(target) = self.composed.take() { let _ = be::destroy_texture(&target); }
+        if let Some(target) = self.check.take() { let _ = be::destroy_texture(&target); }
+        for extra in self.extras.drain(..) { let _ = be::destroy_texture(&extra); }
         let _ = be::destroy_texture(&self.canvas);
         if let Some(surface) = self.surface.take() { let _ = be::destroy_surface(&surface); }
         let _ = be::destroy_queue(&self.queue);
         let _ = be::destroy_device(&self.device);
     }
+}
+
+fn split_backdrop(
+    commands: &be::Commands,
+    encoder: &RenderEncoder,
+    canvas: &be::Texture,
+    mut pass: Pass,
+    record: pxui::Recorder<'_>,
+) -> Result<Pass, Error> {
+    be::end_render(encoder).map_err(|_| Error::Host("could not end render pass for backdrop"))?;
+    let native = be::native_texture(canvas).map_err(|_| Error::Host("could not read canvas for backdrop"))?;
+    record(&Image::rgba8(native.width, native.height, native.vk_image_view, native.mtl_texture))?;
+    let resumed = be::render_encoder(commands, &RenderTarget {
+        colors: vec![ColorAttachment {
+            texture: canvas.clone(), resolve: None, load: Load::Load, store: Store::Store,
+            clear: (0.0, 0.0, 0.0, 1.0),
+        }],
+        depth: None,
+    }).map_err(|_| Error::Host("could not resume render pass for backdrop"))?;
+    let native_pass = be::native_pass(&resumed).map_err(|_| Error::Host("could not read resumed pass"))?;
+    pass.vk_command_buffer = native_pass.vk_command_buffer;
+    pass.mtl_render_encoder = native_pass.mtl_render_encoder;
+    Ok(pass)
 }
 
 fn layer_damage(ui: &Ui, scale: f32, size: [u32; 2]) -> [u32; 4] {

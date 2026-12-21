@@ -90,6 +90,7 @@ impl ImageCache {
         self.bytes
     }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn texture(&self, id: usize) -> Option<&be::Texture> {
         self.textures.iter().find(|texture| texture.id == id).map(|texture| &texture.value)
     }
