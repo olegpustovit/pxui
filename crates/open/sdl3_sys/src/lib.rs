@@ -679,6 +679,9 @@ pub enum Event {
     Scroll { x: f64, y: f64, phase: ScrollPhase, seconds: f64 },
     OpenUrl(String),
     MenuAction(i64),
+    NotificationPermission(bool),
+    RemoteNotificationToken(Vec<u8>),
+    RemoteNotificationError(String),
 }
 
 #[repr(C)]
@@ -797,6 +800,17 @@ unsafe fn decode(event: &mut RawEvent) -> Option<Event> {
         12=>Event::Touch {device:event.touch_id,finger:event.finger_id,phase:match event.a {0=>TouchPhase::Began,1=>TouchPhase::Moved,2=>TouchPhase::Ended,3=>TouchPhase::Cancelled,_=>return None},x:event.x,y:event.y,pressure:event.w as f32,seconds:event.z},
         13 => Event::OpenUrl(unsafe { event_text(event) }),
         14 => Event::MenuAction(event.touch_id as i64),
+        15 => Event::NotificationPermission(event.a != 0),
+        16 => {
+            let bytes = if event.text.is_null() || event.text_len == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: text points to text_len malloc-owned token bytes freed by EventBuffer.
+                unsafe { std::slice::from_raw_parts(event.text.cast::<u8>(), event.text_len) }.to_vec()
+            };
+            Event::RemoteNotificationToken(bytes)
+        }
+        17 => Event::RemoteNotificationError(unsafe { event_text(event) }),
         _ => return None,
     })
 }
@@ -962,6 +976,18 @@ mod ffi {
         pub fn pxui_sdl3_test_deliver_url(url: *const c_char) -> bool;
         #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_deliver_notification_tap(url: *const c_char) -> bool;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_deliver_notification_permission(granted: bool) -> bool;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_deliver_remote_token(bytes: *const u8, len: usize) -> bool;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_deliver_remote_error(message: *const c_char) -> bool;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_notification_delegate_active() -> bool;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_foreground_banners() -> u32;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_tap_last_presented_notification() -> bool;
         #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_trigger_menu_action(id: i64) -> bool;
         #[cfg(feature = "test-util")]

@@ -1,8 +1,14 @@
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
+#include <stdatomic.h>
 #include "app_chrome.h"
 #include "bridge.h"
+
+#ifdef PXUI_SDL3_TEST_UTIL
+static _Atomic uint32_t iosForegroundBanners;
+static UNNotification *iosLastPresentedNotification;
+#endif
 
 @interface PXUIIOSNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
 @property(nonatomic, weak) id<UNUserNotificationCenterDelegate> previous;
@@ -12,7 +18,13 @@
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
        willPresentNotification:(UNNotification *)notification
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions options))completionHandler {
-    (void)center; (void)notification;
+    (void)center;
+#ifdef PXUI_SDL3_TEST_UTIL
+    iosLastPresentedNotification = notification;
+    atomic_fetch_add(&iosForegroundBanners, 1);
+#else
+    (void)notification;
+#endif
     completionHandler(UNNotificationPresentationOptionBanner
         | UNNotificationPresentationOptionList
         | UNNotificationPresentationOptionSound);
@@ -26,13 +38,30 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
     if ([url isKindOfClass:NSString.class] && [(NSString *)url length] > 0) {
         pxui_sdl3_app_event_push_url([(NSString *)url UTF8String]);
     }
+    id<UNUserNotificationCenterDelegate> prev = self.previous;
+    if (prev && [prev respondsToSelector:@selector(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:)]) {
+        [prev userNotificationCenter:center didReceiveNotificationResponse:response withCompletionHandler:completionHandler];
+        return;
+    }
     completionHandler();
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+   openSettingsForNotification:(UNNotification *)notification {
+    id<UNUserNotificationCenterDelegate> prev = self.previous;
+    if (prev && [prev respondsToSelector:@selector(userNotificationCenter:openSettingsForNotification:)]) {
+        [prev userNotificationCenter:center openSettingsForNotification:notification];
+    }
 }
 @end
 
 static PXUIIOSNotificationDelegate *iosNotifDelegate;
+static id<UIApplicationDelegate> retainedIOSDelegate;
 static Class hookedIOSDelegateClass;
 static BOOL (*origIOSOpenURL)(id, SEL, UIApplication *, NSURL *, NSDictionary<UIApplicationOpenURLOptionsKey, id> *);
+static void (*origIOSHandleURL)(id, SEL, NSURL *);
+static void (*origIOSDidRegister)(id, SEL, UIApplication *, NSData *);
+static void (*origIOSDidFail)(id, SEL, UIApplication *, NSError *);
 
 static BOOL pxui_ios_open_url(id self, SEL _cmd, UIApplication *app, NSURL *url,
     NSDictionary<UIApplicationOpenURLOptionsKey, id> *options) {
@@ -46,6 +75,50 @@ static BOOL pxui_ios_open_url(id self, SEL _cmd, UIApplication *app, NSURL *url,
     return NO;
 }
 
+static void pxui_ios_handle_url(id self, SEL _cmd, NSURL *url) {
+    if (url != nil && !url.isFileURL && url.absoluteString.length > 0) {
+        pxui_sdl3_app_event_push_url(url.absoluteString.UTF8String);
+        return;
+    }
+    if (origIOSHandleURL != NULL) {
+        origIOSHandleURL(self, _cmd, url);
+    }
+}
+
+static void pxui_ios_did_register_remote(id self, SEL _cmd, UIApplication *app, NSData *deviceToken) {
+    if (deviceToken != nil) {
+        pxui_sdl3_app_event_push_remote_token((const uint8_t *)deviceToken.bytes, (size_t)deviceToken.length);
+    }
+    if (origIOSDidRegister != NULL) {
+        origIOSDidRegister(self, _cmd, app, deviceToken);
+    }
+}
+
+static void pxui_ios_did_fail_remote(id self, SEL _cmd, UIApplication *app, NSError *error) {
+    const char *msg = error.localizedDescription ? error.localizedDescription.UTF8String : "remote notification registration failed";
+    pxui_sdl3_app_event_push_remote_error(msg);
+    if (origIOSDidFail != NULL) {
+        origIOSDidFail(self, _cmd, app, error);
+    }
+}
+
+static BOOL hookSelector(Class cls, SEL sel, IMP replacement, const char *types, IMP *outOrig) {
+    Method existing = class_getInstanceMethod(cls, sel);
+    if (existing != NULL) {
+        IMP prev = method_getImplementation(existing);
+        if (prev != replacement) {
+            *outOrig = prev;
+            if (!class_addMethod(cls, sel, replacement, method_getTypeEncoding(existing))) {
+                method_setImplementation(existing, replacement);
+            }
+        }
+        return NO;
+    }
+    *outOrig = NULL;
+    class_addMethod(cls, sel, replacement, types);
+    return YES;
+}
+
 void pxui_sdl3_app_hooks_install(void) {
     if (!NSThread.isMainThread) return;
     @autoreleasepool {
@@ -54,22 +127,23 @@ void pxui_sdl3_app_hooks_install(void) {
         if (delegate != nil) {
             Class cls = object_getClass(delegate);
             if (cls != hookedIOSDelegateClass) {
-                SEL sel = @selector(application:openURL:options:);
-                Method existing = class_getInstanceMethod(cls, sel);
-                if (existing != NULL) {
-                    IMP prev = method_getImplementation(existing);
-                    if (prev != (IMP)pxui_ios_open_url) {
-                        origIOSOpenURL = (BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary<UIApplicationOpenURLOptionsKey, id> *))prev;
-                        if (!class_addMethod(cls, sel, (IMP)pxui_ios_open_url, method_getTypeEncoding(existing))) {
-                            method_setImplementation(existing, (IMP)pxui_ios_open_url);
-                        }
-                    }
-                } else {
-                    origIOSOpenURL = NULL;
-                    class_addMethod(cls, sel, (IMP)pxui_ios_open_url, "B@:@@@");
-                    id<UIApplicationDelegate> retained = delegate;
+                BOOL added = NO;
+                added |= hookSelector(cls, @selector(application:openURL:options:),
+                    (IMP)pxui_ios_open_url, "B@:@@@", (IMP *)&origIOSOpenURL);
+                if (class_getInstanceMethod(cls, @selector(handleURL:)) != NULL) {
+                    hookSelector(cls, @selector(handleURL:),
+                        (IMP)pxui_ios_handle_url, "v@:@", (IMP *)&origIOSHandleURL);
+                }
+                added |= hookSelector(cls, @selector(application:didRegisterForRemoteNotificationsWithDeviceToken:),
+                    (IMP)pxui_ios_did_register_remote, "v@:@@", (IMP *)&origIOSDidRegister);
+                added |= hookSelector(cls, @selector(application:didFailToRegisterForRemoteNotificationsWithError:),
+                    (IMP)pxui_ios_did_fail_remote, "v@:@@", (IMP *)&origIOSDidFail);
+                if (added) {
+                    // UIApplication.delegate is non-owning (assign); hold a strong reference across re-assignment
+                    // so UIKit refreshes its cached delegate selector table without freeing SDL's delegate.
+                    retainedIOSDelegate = delegate;
                     app.delegate = nil;
-                    app.delegate = retained;
+                    app.delegate = delegate;
                 }
                 hookedIOSDelegateClass = cls;
             }
@@ -107,6 +181,37 @@ bool pxui_sdl3_open_url(const char *url) {
             return false;
         }
         [[UIApplication sharedApplication] openURL:nsurl options:@{} completionHandler:nil];
+        return true;
+    }
+}
+
+bool pxui_sdl3_request_notification_permission(void) {
+    if (!NSThread.isMainThread) {
+        SDL_SetError("request_notification_permission requires the main thread");
+        return false;
+    }
+    @autoreleasepool {
+        pxui_sdl3_app_hooks_install();
+        UNAuthorizationOptions opts = UNAuthorizationOptionAlert
+            | UNAuthorizationOptionSound
+            | UNAuthorizationOptionBadge;
+        [[UNUserNotificationCenter currentNotificationCenter]
+            requestAuthorizationWithOptions:opts
+                          completionHandler:^(BOOL granted, NSError *error) {
+            pxui_sdl3_app_event_push_notification_permission(granted && error == nil);
+        }];
+        return true;
+    }
+}
+
+bool pxui_sdl3_register_remote_notifications(void) {
+    if (!NSThread.isMainThread) {
+        SDL_SetError("register_remote_notifications requires the main thread");
+        return false;
+    }
+    @autoreleasepool {
+        pxui_sdl3_app_hooks_install();
+        [[UIApplication sharedApplication] registerForRemoteNotifications];
         return true;
     }
 }
@@ -150,6 +255,12 @@ bool pxui_sdl3_post_notification(const char *id, const char *title, const char *
 }
 
 #ifdef PXUI_SDL3_TEST_UTIL
+@interface PXUITestNotificationResponse : NSObject
+@property(nonatomic, strong) UNNotification *notification;
+@end
+@implementation PXUITestNotificationResponse
+@end
+
 bool pxui_sdl3_test_deliver_url(const char *url) {
     if (!NSThread.isMainThread || url == NULL || url[0] == '\0') return false;
     @autoreleasepool {
@@ -175,10 +286,78 @@ bool pxui_sdl3_test_deliver_notification_tap(const char *url) {
     }
 }
 
-bool pxui_sdl3_test_trigger_menu_action(int64_t id) {
-    (void)id;
-    return false;
+bool pxui_sdl3_test_deliver_notification_permission(bool granted) {
+    if (!NSThread.isMainThread) return false;
+    pxui_sdl3_app_event_push_notification_permission(granted);
+    return true;
 }
+
+bool pxui_sdl3_test_deliver_remote_token(const uint8_t *bytes, size_t len) {
+    if (!NSThread.isMainThread || (len > 0 && bytes == NULL)) return false;
+    @autoreleasepool {
+        pxui_sdl3_app_hooks_install();
+        UIApplication *app = [UIApplication sharedApplication];
+        id<UIApplicationDelegate> delegate = app.delegate;
+        if (!delegate || ![delegate respondsToSelector:@selector(application:didRegisterForRemoteNotificationsWithDeviceToken:)]) {
+            return false;
+        }
+        NSData *data = [NSData dataWithBytes:bytes length:len];
+        [delegate application:app didRegisterForRemoteNotificationsWithDeviceToken:data];
+        return true;
+    }
+}
+
+bool pxui_sdl3_test_deliver_remote_error(const char *message) {
+    if (!NSThread.isMainThread || message == NULL) return false;
+    @autoreleasepool {
+        pxui_sdl3_app_hooks_install();
+        UIApplication *app = [UIApplication sharedApplication];
+        id<UIApplicationDelegate> delegate = app.delegate;
+        if (!delegate || ![delegate respondsToSelector:@selector(application:didFailToRegisterForRemoteNotificationsWithError:)]) {
+            return false;
+        }
+        NSString *desc = [NSString stringWithUTF8String:message] ?: @"remote error";
+        NSError *err = [NSError errorWithDomain:@"org.pxui.test" code:1 userInfo:@{ NSLocalizedDescriptionKey: desc }];
+        [delegate application:app didFailToRegisterForRemoteNotificationsWithError:err];
+        return true;
+    }
+}
+
+bool pxui_sdl3_test_notification_delegate_active(void) {
+    if (!NSThread.isMainThread) return false;
+    @autoreleasepool {
+        pxui_sdl3_app_hooks_install();
+        UIApplication *app = [UIApplication sharedApplication];
+        id<UIApplicationDelegate> delegate = app.delegate;
+        id<UNUserNotificationCenterDelegate> notif = [UNUserNotificationCenter currentNotificationCenter].delegate;
+        return delegate != nil
+            && notif == iosNotifDelegate
+            && [delegate respondsToSelector:@selector(application:openURL:options:)]
+            && [delegate respondsToSelector:@selector(application:didRegisterForRemoteNotificationsWithDeviceToken:)]
+            && [delegate respondsToSelector:@selector(application:didFailToRegisterForRemoteNotificationsWithError:)]
+            && ([delegate respondsToSelector:@selector(application:configurationForConnectingSceneSession:options:)]
+                || [delegate respondsToSelector:@selector(application:didFinishLaunchingWithOptions:)]);
+    }
+}
+
+uint32_t pxui_sdl3_test_foreground_banners(void) {
+    return atomic_load(&iosForegroundBanners);
+}
+
+bool pxui_sdl3_test_tap_last_presented_notification(void) {
+    if (!NSThread.isMainThread || iosLastPresentedNotification == nil || iosNotifDelegate == nil) return false;
+    @autoreleasepool {
+        PXUITestNotificationResponse *fake = [PXUITestNotificationResponse new];
+        fake.notification = iosLastPresentedNotification;
+        __block BOOL completed = NO;
+        [iosNotifDelegate userNotificationCenter:[UNUserNotificationCenter currentNotificationCenter]
+                  didReceiveNotificationResponse:(UNNotificationResponse *)fake
+                           withCompletionHandler:^{ completed = YES; }];
+        return completed ? true : false;
+    }
+}
+
+bool pxui_sdl3_test_trigger_menu_action(int64_t id) { (void)id; return false; }
 
 bool pxui_sdl3_test_menu_item_state(int64_t id, int *enabled, int *checked,
     char *title_buf, size_t title_cap, char *key_buf, size_t key_cap, uint64_t *mods) {

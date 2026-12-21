@@ -194,6 +194,16 @@ pub fn post_notification(id: &str, title: &str, body: &str, url: Option<&str>) -
     sdl3::post_notification(id, title, body, url).map_err(fail)
 }
 
+/// Requests user authorization for notifications; delivers `input::Event::NotificationPermission`.
+pub fn request_notification_permission() -> Result<(), Error> {
+    sdl3::request_notification_permission().map_err(fail)
+}
+
+/// Registers for remote notifications on iOS; delivers `input::Event::RemoteNotificationToken` or `input::Event::RemoteNotificationError`.
+pub fn register_remote_notifications() -> Result<(), Error> {
+    sdl3::register_remote_notifications().map_err(fail)
+}
+
 // macOS reports window coordinates in points (display scale 2 over density 2: one coordinate a
 // point); Windows reports pixels with density 1 and the monitor's scaling as the display scale
 // (1.5 at 150%). Rays lays out in points, so window coordinates are divided by that ratio here

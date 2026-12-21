@@ -65,7 +65,14 @@ impl Router {
             }
             return;
         }
-        let app_event = matches!(event, sdl3::Event::OpenUrl(_) | sdl3::Event::MenuAction(_));
+        let app_event = matches!(
+            event,
+            sdl3::Event::OpenUrl(_)
+                | sdl3::Event::MenuAction(_)
+                | sdl3::Event::NotificationPermission(_)
+                | sdl3::Event::RemoteNotificationToken(_)
+                | sdl3::Event::RemoteNotificationError(_)
+        );
         let target = if window != 0 {
             window
         } else if self.focused != 0 {

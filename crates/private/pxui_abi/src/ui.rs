@@ -1320,6 +1320,39 @@ mod tests {
             assert_eq!(routed.events.len, 1);
             if round > 2 { assert_eq!(mem_sys::local_alloc_count(), 0); }
         }
+        // Notification permission, remote token hex and remote error events.
+        let tok_hex = "00deadbeef0123456789abcdef";
+        let err_msg = "APNs unavailable on simulator";
+        let push_events = [
+            { let mut e = Wire::new(Wire::NOTIFICATION_PERMISSION); e.value = 1.0; e },
+            { let mut e = Wire::new(Wire::REMOTE_NOTIFICATION_TOKEN); e.text = crate::state::pair(tok_hex); e },
+            { let mut e = Wire::new(Wire::REMOTE_NOTIFICATION_ERROR); e.text = crate::state::pair(err_msg); e },
+        ];
+        let push_frame = { let mut f = FrameIn::new(320.0, 240.0); f.events = pxui_types::ffi::Strided::of(&push_events); f };
+        assert_eq!(unsafe { pxui_frame(ui, &push_frame, None, core::ptr::null_mut(), &mut out) }, 0);
+        let mut routed_push = Input::default();
+        assert_eq!(unsafe { pxui_ui_input(ui, 0, 0, &mut routed_push) }, 0);
+        assert_eq!(routed_push.events.len, 3);
+        let p0 = unsafe { routed_push.events.ptr.read() };
+        let p1 = unsafe { routed_push.events.ptr.add(1).read() };
+        let p2 = unsafe { routed_push.events.ptr.add(2).read() };
+        assert_eq!((p0.kind, p0.value), (Wire::NOTIFICATION_PERMISSION, 1.0));
+        assert_eq!(p1.kind, Wire::REMOTE_NOTIFICATION_TOKEN);
+        assert_eq!(unsafe { text(p1.text) }, Some(tok_hex));
+        assert_eq!(p2.kind, Wire::REMOTE_NOTIFICATION_ERROR);
+        assert_eq!(unsafe { text(p2.text) }, Some(err_msg));
+
+        for invalid in [
+            { let mut e = Wire::new(Wire::NOTIFICATION_PERMISSION); e.value = 2.0; e },
+            { let mut e = Wire::new(Wire::NOTIFICATION_PERMISSION); e.code = 1; e },
+            { let mut e = Wire::new(Wire::REMOTE_NOTIFICATION_TOKEN); e.text = crate::state::pair("abc"); e },
+            { let mut e = Wire::new(Wire::REMOTE_NOTIFICATION_TOKEN); e.text = crate::state::pair("zzzz"); e },
+            { let mut e = Wire::new(Wire::REMOTE_NOTIFICATION_ERROR); e.code = 1; e },
+        ] {
+            let bad_frame = { let mut f = FrameIn::new(320.0, 240.0); f.events = pxui_types::ffi::Strided::of(&[invalid]); f };
+            assert_eq!(unsafe { pxui_frame(ui, &bad_frame, None, core::ptr::null_mut(), &mut out) }, PXUI_ERR_ARGUMENT);
+        }
+
         assert_eq!(unsafe { pxui_ui_destroy(ui) }, 0);
     }
 
@@ -1333,7 +1366,7 @@ mod tests {
             (w::PASTE, C::PASTE), (w::TEXT_EDITING, C::TEXT_EDITING), (w::FILE_DRAG_MOVED, C::FILE_DRAG_MOVED),
             (w::FILE_DRAG_ENDED, C::FILE_DRAG_ENDED), (w::PINCHED, C::PINCHED), (w::FILE_DIALOG, C::FILE_DIALOG), (w::DIALOG_OPENED, C::DIALOG_OPENED),
             (w::RESIZED, C::RESIZED), (w::FOCUS_LOST, C::FOCUS_LOST), (w::FOCUS_GAINED, C::FOCUS_GAINED), (w::CLOSED, C::CLOSED),
-            (w::PIXEL_SIZE_CHANGED, C::PIXEL_SIZE_CHANGED), (w::VISIBILITY_CHANGED, C::VISIBILITY_CHANGED), (w::TRACKPAD_SCROLLED, C::TRACKPAD_SCROLLED), (w::ENVIRONMENT_CHANGED, C::ENVIRONMENT_CHANGED), (w::TOUCH, C::TOUCH), (w::FILES_DROPPED,C::FILES_DROPPED), (w::OPEN_URL, C::OPEN_URL), (w::MENU_ACTION, C::MENU_ACTION)];
+            (w::PIXEL_SIZE_CHANGED, C::PIXEL_SIZE_CHANGED), (w::VISIBILITY_CHANGED, C::VISIBILITY_CHANGED), (w::TRACKPAD_SCROLLED, C::TRACKPAD_SCROLLED), (w::ENVIRONMENT_CHANGED, C::ENVIRONMENT_CHANGED), (w::TOUCH, C::TOUCH), (w::FILES_DROPPED,C::FILES_DROPPED), (w::OPEN_URL, C::OPEN_URL), (w::MENU_ACTION, C::MENU_ACTION), (w::NOTIFICATION_PERMISSION, C::NOTIFICATION_PERMISSION), (w::REMOTE_NOTIFICATION_TOKEN, C::REMOTE_NOTIFICATION_TOKEN), (w::REMOTE_NOTIFICATION_ERROR, C::REMOTE_NOTIFICATION_ERROR)];
         for (wire, abi) in pairs { assert_eq!(wire, abi); }
     }
 }

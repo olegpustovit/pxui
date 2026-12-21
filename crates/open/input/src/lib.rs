@@ -104,6 +104,12 @@ pub enum Event {
     OpenUrl(String),
     /// The user chose an item in the native menu bar (its explicit id or flat index).
     MenuAction(i64),
+    /// Result of a platform notification permission request (`true` when granted).
+    NotificationPermission(bool),
+    /// APNs/platform remote notification device token bytes.
+    RemoteNotificationToken(Vec<u8>),
+    /// Error returned when remote notification registration fails.
+    RemoteNotificationError(String),
 }
 
 /// Initial capacity for retained focus/visibility/environment batches; larger batches still grow.
@@ -416,6 +422,12 @@ fn put_event(out: &mut String, event: &Event) {
         }
         Event::OpenUrl(url) => { put_byte(out, 26); put_str(out, url); }
         Event::MenuAction(id) => { put_byte(out, 27); put_int(out, *id); }
+        Event::NotificationPermission(granted) => { put_byte(out, 28); put_byte(out, u8::from(*granted)); }
+        Event::RemoteNotificationToken(bytes) => {
+            put_byte(out, 29); put_len(out, bytes.len());
+            for &b in bytes { put_byte(out, b); }
+        }
+        Event::RemoteNotificationError(err) => { put_byte(out, 30); put_str(out, err); }
     }
 }
 
@@ -433,7 +445,8 @@ fn event_eq(a: &Event, b: &Event) -> bool {
         (PointerMoved(a), PointerMoved(b)) | (Scrolled(a), Scrolled(b)) | (FileDragMoved(a), FileDragMoved(b)) => pair_eq(*a, *b),
         (PointerPressed(ab, ap), PointerPressed(bb, bp)) | (PointerReleased(ab, ap), PointerReleased(bb, bp)) => ab == bb && pair_eq(*ap, *bp),
         (PointerCancelled(a), PointerCancelled(b)) => a == b,
-        (TextInput(a), TextInput(b)) | (Paste(a), Paste(b)) | (OpenUrl(a), OpenUrl(b)) => a == b,
+        (TextInput(a), TextInput(b)) | (Paste(a), Paste(b)) | (OpenUrl(a), OpenUrl(b)) | (RemoteNotificationError(a), RemoteNotificationError(b)) => a == b,
+        (RemoteNotificationToken(a), RemoteNotificationToken(b)) => a == b,
         (TextEditing { text: at, start: as_, length: al }, TextEditing { text: bt, start: bs, length: bl }) => at == bt && as_ == bs && al == bl,
         (EnvironmentChanged, EnvironmentChanged) | (FileDragEnded, FileDragEnded) | (FocusLost, FocusLost) | (FocusGained, FocusGained) | (Closed, Closed) => true,
         (Pinched(a), Pinched(b)) => float_eq(*a, *b),
@@ -441,7 +454,7 @@ fn event_eq(a: &Event, b: &Event) -> bool {
         (FilesDropped { position: a, paths: ap }, FilesDropped { position: b, paths: bp }) => pair_eq(*a, *b) && ap == bp,
         (DialogOpened(a), DialogOpened(b)) | (MenuAction(a), MenuAction(b)) => a == b,
         (Resized(a), Resized(b)) | (PixelSizeChanged(a), PixelSizeChanged(b)) => a == b,
-        (VisibilityChanged(a), VisibilityChanged(b)) => a == b,
+        (VisibilityChanged(a), VisibilityChanged(b)) | (NotificationPermission(a), NotificationPermission(b)) => a == b,
         (TrackpadScrolled { delta: ad, phase: ap, time: at }, TrackpadScrolled { delta: bd, phase: bp, time: bt }) => pair_eq(*ad, *bd) && ap == bp && float_eq(*at, *bt),
         _ => false,
     }
@@ -805,6 +818,9 @@ mod tests {
             (Event::TrackpadScrolled { delta: (1.0, 2.0), phase: ScrollPhase::Moved, time: 3.0 }, Event::TrackpadScrolled { delta: (1.0, 2.0), phase: ScrollPhase::Lifted, time: 3.0 }),
             (Event::OpenUrl("agentpack://a".into()), Event::OpenUrl("agentpack://b".into())),
             (Event::MenuAction(1), Event::MenuAction(2)),
+            (Event::NotificationPermission(false), Event::NotificationPermission(true)),
+            (Event::RemoteNotificationToken(vec![0x00, 0xab]), Event::RemoteNotificationToken(vec![0x00, 0xac])),
+            (Event::RemoteNotificationError("a".into()), Event::RemoteNotificationError("b".into())),
         ];
         for (before, after) in payload_changes {
             let mut a = at_time(0.0);

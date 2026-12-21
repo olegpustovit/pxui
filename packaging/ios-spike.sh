@@ -30,6 +30,7 @@ cat > "$bundle/Info.plist" <<EOF
 <key>UILaunchScreen</key><dict/>
 <key>UIApplicationSupportsIndirectInputEvents</key><true/>
 <key>CADisableMinimumFrameDurationOnPhone</key><true/>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>dev.pxui.host-spike</string><key>CFBundleURLSchemes</key><array><string>agentpack</string><string>pxui-gallery</string></array></dict></array>
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 </dict></plist>
 EOF

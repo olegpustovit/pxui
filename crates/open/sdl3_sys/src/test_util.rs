@@ -136,6 +136,31 @@ pub fn deliver_notification_tap(url: &str) -> bool {
     unsafe { super::ffi::pxui_sdl3_test_deliver_notification_tap(url.as_ptr()) }
 }
 
+pub fn deliver_notification_permission(granted: bool) -> bool {
+    unsafe { super::ffi::pxui_sdl3_test_deliver_notification_permission(granted) }
+}
+
+pub fn deliver_remote_token(bytes: &[u8]) -> bool {
+    unsafe { super::ffi::pxui_sdl3_test_deliver_remote_token(bytes.as_ptr(), bytes.len()) }
+}
+
+pub fn deliver_remote_error(message: &str) -> bool {
+    let Ok(message) = CString::new(message) else { return false; };
+    unsafe { super::ffi::pxui_sdl3_test_deliver_remote_error(message.as_ptr()) }
+}
+
+pub fn notification_delegate_active() -> bool {
+    unsafe { super::ffi::pxui_sdl3_test_notification_delegate_active() }
+}
+
+pub fn foreground_banners() -> u32 {
+    unsafe { super::ffi::pxui_sdl3_test_foreground_banners() }
+}
+
+pub fn tap_last_presented_notification() -> bool {
+    unsafe { super::ffi::pxui_sdl3_test_tap_last_presented_notification() }
+}
+
 pub fn trigger_menu_action(id: i64) -> bool {
     unsafe { super::ffi::pxui_sdl3_test_trigger_menu_action(id) }
 }

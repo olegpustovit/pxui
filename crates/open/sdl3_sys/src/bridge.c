@@ -20,7 +20,8 @@ enum {
   EVENT_QUIT, EVENT_WINDOW, EVENT_KEY, EVENT_TEXT_INPUT, EVENT_TEXT_EDITING,
   EVENT_MOUSE_MOTION, EVENT_MOUSE_BUTTON, EVENT_MOUSE_WHEEL, EVENT_PINCH,
   EVENT_DROP, EVENT_DIALOG, EVENT_SCROLL, EVENT_TOUCH,
-  EVENT_OPEN_URL, EVENT_MENU_ACTION
+  EVENT_OPEN_URL, EVENT_MENU_ACTION,
+  EVENT_NOTIFICATION_PERMISSION, EVENT_REMOTE_TOKEN, EVENT_REMOTE_ERROR
 };
 
 enum {
@@ -554,6 +555,24 @@ static bool take_app_event(pxui_sdl3_event *event)
     event->tag = EVENT_MENU_ACTION;
     event->touch_id = (uint64_t)item.value;
     free(item.text);
+    return true;
+  }
+  if (item.kind == PXUI_APP_EVENT_NOTIFICATION_PERMISSION) {
+    event->tag = EVENT_NOTIFICATION_PERMISSION;
+    event->a = item.value != 0 ? 1 : 0;
+    free(item.text);
+    return true;
+  }
+  if (item.kind == PXUI_APP_EVENT_REMOTE_TOKEN) {
+    event->tag = EVENT_REMOTE_TOKEN;
+    event->text = item.text;
+    event->text_len = item.text_len;
+    return true;
+  }
+  if (item.kind == PXUI_APP_EVENT_REMOTE_ERROR) {
+    event->tag = EVENT_REMOTE_ERROR;
+    event->text = item.text;
+    event->text_len = item.text_len;
     return true;
   }
   free(item.text);

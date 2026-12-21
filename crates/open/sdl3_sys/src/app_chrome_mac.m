@@ -69,6 +69,7 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 static PXUIMacMenuTarget *menuTarget;
 static PXUIMacNotificationDelegate *notifDelegate;
 static PXUIMacAppleEventHandler *aeHandler;
+static id<NSApplicationDelegate> retainedMacDelegate;
 static Class hookedDelegateClass;
 static void (*origMacOpenURLs)(id, SEL, NSApplication *, NSArray<NSURL *> *);
 static BOOL aeHandlerInstalled;
@@ -126,9 +127,9 @@ void pxui_sdl3_app_hooks_install(void) {
                 } else {
                     origMacOpenURLs = NULL;
                     class_addMethod(cls, sel, (IMP)pxui_mac_open_urls, "v@:@@");
-                    id<NSApplicationDelegate> retained = delegate;
+                    retainedMacDelegate = delegate;
                     app.delegate = nil;
-                    app.delegate = retained;
+                    app.delegate = delegate;
                 }
                 hookedDelegateClass = cls;
             }
@@ -323,6 +324,39 @@ bool pxui_sdl3_open_url(const char *url) {
     }
 }
 
+bool pxui_sdl3_request_notification_permission(void) {
+    if (!NSThread.isMainThread) {
+        SDL_SetError("request_notification_permission requires the main thread");
+        return false;
+    }
+    @autoreleasepool {
+        if (!hasBundleIdentifier()) {
+            SDL_SetError("local notifications require an application bundle");
+            return false;
+        }
+        installNotificationDelegate();
+        @try {
+            UNAuthorizationOptions opts = UNAuthorizationOptionAlert
+                | UNAuthorizationOptionSound
+                | UNAuthorizationOptionBadge;
+            [[UNUserNotificationCenter currentNotificationCenter]
+                requestAuthorizationWithOptions:opts
+                              completionHandler:^(BOOL granted, NSError *error) {
+                pxui_sdl3_app_event_push_notification_permission(granted && error == nil);
+            }];
+            return true;
+        } @catch (NSException *exception) {
+            SDL_SetError("%s", exception.reason ? exception.reason.UTF8String : "notification center exception");
+            return false;
+        }
+    }
+}
+
+bool pxui_sdl3_register_remote_notifications(void) {
+    SDL_SetError("remote notifications are only supported on iOS");
+    return false;
+}
+
 bool pxui_sdl3_post_notification(const char *id, const char *title, const char *body, const char *url) {
     if (!NSThread.isMainThread) {
         SDL_SetError("post_notification requires the main thread");
@@ -443,4 +477,29 @@ bool pxui_sdl3_test_deliver_notification_tap(const char *url) {
         return true;
     }
 }
+
+bool pxui_sdl3_test_deliver_notification_permission(bool granted) {
+    if (!NSThread.isMainThread) return false;
+    pxui_sdl3_app_event_push_notification_permission(granted);
+    return true;
+}
+
+bool pxui_sdl3_test_deliver_remote_token(const uint8_t *bytes, size_t len) {
+    if (!NSThread.isMainThread) return false;
+    pxui_sdl3_app_event_push_remote_token(bytes, len);
+    return true;
+}
+
+bool pxui_sdl3_test_deliver_remote_error(const char *message) {
+    if (!NSThread.isMainThread) return false;
+    pxui_sdl3_app_event_push_remote_error(message);
+    return true;
+}
+
+bool pxui_sdl3_test_notification_delegate_active(void) {
+    return notifDelegate != nil;
+}
+
+uint32_t pxui_sdl3_test_foreground_banners(void) { return 0; }
+bool pxui_sdl3_test_tap_last_presented_notification(void) { return false; }
 #endif

@@ -138,6 +138,9 @@ pub fn translate(event: SdlEvent) -> Option<Event> {
         }
         SdlEvent::OpenUrl(url) => Some(Event::OpenUrl(url)),
         SdlEvent::MenuAction(id) => Some(Event::MenuAction(id)),
+        SdlEvent::NotificationPermission(granted) => Some(Event::NotificationPermission(granted)),
+        SdlEvent::RemoteNotificationToken(bytes) => Some(Event::RemoteNotificationToken(bytes)),
+        SdlEvent::RemoteNotificationError(err) => Some(Event::RemoteNotificationError(err)),
     }
 }
 
@@ -202,5 +205,8 @@ mod tests {
         assert_eq!(translate(moved), Some(Event::PointerMoved((4., 3.))));
         assert_eq!(translate(SdlEvent::OpenUrl("agentpack://a".into())), Some(Event::OpenUrl("agentpack://a".into())));
         assert_eq!(translate(SdlEvent::MenuAction(9)), Some(Event::MenuAction(9)));
+        assert_eq!(translate(SdlEvent::NotificationPermission(true)), Some(Event::NotificationPermission(true)));
+        assert_eq!(translate(SdlEvent::RemoteNotificationToken(vec![0, 1, 255])), Some(Event::RemoteNotificationToken(vec![0, 1, 255])));
+        assert_eq!(translate(SdlEvent::RemoteNotificationError("denied".into())), Some(Event::RemoteNotificationError("denied".into())));
     }
 }

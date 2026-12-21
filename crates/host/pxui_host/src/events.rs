@@ -98,6 +98,9 @@ pub(crate) mod tests {
             },
             Event::OpenUrl("agentpack://sessions/mac/9".into()),
             Event::MenuAction(42),
+            Event::NotificationPermission(true),
+            Event::RemoteNotificationToken(vec![0x00, 0xab, 0xcd, 0xef]),
+            Event::RemoteNotificationError("apns error".into()),
         ];
         let expected = source.clone();
         let mut encoded = Events::default();

@@ -57,6 +57,8 @@ unsafe extern "C" {
         body: *const c_char,
         url: *const c_char,
     ) -> bool;
+    fn pxui_sdl3_request_notification_permission() -> bool;
+    fn pxui_sdl3_register_remote_notifications() -> bool;
     fn pxui_sdl3_set_menu_bar(
         menus: *const RawMenuBarMenu,
         menu_count: usize,
@@ -219,5 +221,27 @@ pub fn post_notification(id: &str, title: &str, body: &str, url: Option<&str>) -
         Ok(())
     } else {
         Err(sdl_error(ErrorKind::Sdl, "could not post notification"))
+    }
+}
+
+/// Requests user authorization for notifications; delivers `Event::NotificationPermission`.
+pub fn request_notification_permission() -> Result<(), Error> {
+    clear_error();
+    // SAFETY: calls into the platform notification center on the main thread.
+    if unsafe { pxui_sdl3_request_notification_permission() } {
+        Ok(())
+    } else {
+        Err(sdl_error(ErrorKind::Sdl, "could not request notification permission"))
+    }
+}
+
+/// Registers for remote push notifications on iOS; delivers `Event::RemoteNotificationToken` or `Event::RemoteNotificationError`.
+pub fn register_remote_notifications() -> Result<(), Error> {
+    clear_error();
+    // SAFETY: calls UIApplication registerForRemoteNotifications on the main thread.
+    if unsafe { pxui_sdl3_register_remote_notifications() } {
+        Ok(())
+    } else {
+        Err(sdl_error(ErrorKind::Unsupported, "could not register for remote notifications"))
     }
 }

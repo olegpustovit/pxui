@@ -164,6 +164,17 @@ impl Platform {
         pxui_sdl::post_notification(id, title, body, url)
             .map_err(|_| Error::Host("could not post notification"))
     }
+    /// Requests user authorization for notifications; delivers `input::Event::NotificationPermission`.
+    pub fn request_notification_permission(&self) -> Result<(), Error> {
+        pxui_sdl::request_notification_permission()
+            .map_err(|_| Error::Host("could not request notification permission"))
+    }
+    /// Registers for iOS remote push notifications; delivers `input::Event::RemoteNotificationToken`
+    /// or `input::Event::RemoteNotificationError`.
+    pub fn register_remote_notifications(&self) -> Result<(), Error> {
+        pxui_sdl::register_remote_notifications()
+            .map_err(|_| Error::Host("could not register for remote notifications"))
+    }
     /// Applies the UI's text input, cursor, background and clipboard output to its window.
     ///
     /// Call after every frame, including frames with unchanged draw output. Native

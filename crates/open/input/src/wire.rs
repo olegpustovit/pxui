@@ -73,6 +73,30 @@ pub const TOUCH: u32 = 25;
 pub const FILES_DROPPED: u32 = 26;
 pub const OPEN_URL: u32 = 27;
 pub const MENU_ACTION: u32 = 28;
+pub const NOTIFICATION_PERMISSION: u32 = 29;
+pub const REMOTE_NOTIFICATION_TOKEN: u32 = 30;
+pub const REMOTE_NOTIFICATION_ERROR: u32 = 31;
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_token(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 || bytes.len() > 4096 { return None; }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
+    }
+    Some(out)
+}
 
 /// Semantic wire fields. Touch carries a typed borrow; other payloads use UTF-8 text.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,6 +155,16 @@ impl Event {
             Event::OpenUrl(url) => raw(OPEN_URL, 0, 0.0, 0.0, 0.0, url),
             // shortcut: MenuAction id crosses as f64 (exact to 2^53), matching FILE_DIALOG.
             Event::MenuAction(id) => raw(MENU_ACTION, 0, 0.0, 0.0, *id as f64, ""),
+            Event::NotificationPermission(granted) => raw(NOTIFICATION_PERMISSION, 0, 0.0, 0.0, u8::from(*granted) as f64, ""),
+            Event::RemoteNotificationToken(bytes) => {
+                scratch.clear();
+                for &b in bytes {
+                    scratch.push(HEX_DIGITS[(b >> 4) as usize] as char);
+                    scratch.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+                }
+                raw(REMOTE_NOTIFICATION_TOKEN, 0, 0.0, 0.0, 0.0, scratch)
+            }
+            Event::RemoteNotificationError(err) => raw(REMOTE_NOTIFICATION_ERROR, 0, 0.0, 0.0, 0.0, err),
         }
     }
 
@@ -185,6 +219,18 @@ impl Event {
                 if e.code != 0 || !e.value.is_finite() { return None; }
                 Event::MenuAction(e.value as i64)
             }
+            NOTIFICATION_PERMISSION => {
+                if e.code != 0 || !matches!(e.value, 0.0 | 1.0) { return None; }
+                Event::NotificationPermission(e.value != 0.0)
+            }
+            REMOTE_NOTIFICATION_TOKEN => {
+                if e.code != 0 { return None; }
+                Event::RemoteNotificationToken(decode_hex_token(s?)?)
+            }
+            REMOTE_NOTIFICATION_ERROR => {
+                if e.code != 0 { return None; }
+                Event::RemoteNotificationError(s?.to_owned())
+            }
             _ => return None,
         })
     }
@@ -229,6 +275,10 @@ mod tests {
             Event::OpenUrl("agentpack://sessions/mac/1".into()),
             Event::MenuAction(42),
             Event::MenuAction(-7),
+            Event::NotificationPermission(true),
+            Event::NotificationPermission(false),
+            Event::RemoteNotificationToken(vec![0x00, 0xde, 0xad, 0xbe, 0xef]),
+            Event::RemoteNotificationError("remote notifications denied".into()),
         ];
         for event in events {
             let mut scratch = String::new();

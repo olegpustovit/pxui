@@ -850,6 +850,18 @@ fn native_app_chrome_menu_url_and_notifications() {
     assert!(platform.open_url("https://a b").is_err());
     assert!(platform.post_notification("id", "", "body", None).is_err());
     assert!(platform.post_notification("id", "Title", "Body", Some("agentpack://sessions/mac/1")).is_err());
+    assert!(platform.request_notification_permission().is_err());
+    assert!(platform.register_remote_notifications().is_err());
+
+    // Notification permission, binary remote token (including 0x00) and remote error events pump cleanly.
+    assert!(pxui_sdl::test_util::deliver_notification_permission(true));
+    assert!(pxui_sdl::test_util::deliver_remote_token(&[0x00, 0x12, 0xab, 0xff]));
+    assert!(pxui_sdl::test_util::deliver_remote_error("registration failed"));
+    events.clear();
+    assert!(platform.pump(&mut window, &mut events).unwrap());
+    assert!(events.contains(&input::Event::NotificationPermission(true)));
+    assert!(events.contains(&input::Event::RemoteNotificationToken(vec![0x00, 0x12, 0xab, 0xff])));
+    assert!(events.contains(&input::Event::RemoteNotificationError("registration failed".into())));
 
     window.destroy().unwrap();
 }

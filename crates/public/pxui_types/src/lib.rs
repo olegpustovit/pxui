@@ -573,6 +573,12 @@ impl Event {
     pub const OPEN_URL: u32 = 27;
     /// Native menu-bar item activation carrying its id in `value`.
     pub const MENU_ACTION: u32 = 28;
+    /// Notification permission result carrying `1.0` (granted) or `0.0` (denied) in `value`.
+    pub const NOTIFICATION_PERMISSION: u32 = 29;
+    /// Remote notification device token carrying lowercase hex bytes in `text`.
+    pub const REMOTE_NOTIFICATION_TOKEN: u32 = 30;
+    /// Remote notification registration failure carrying its UTF-8 error message in `text`.
+    pub const REMOTE_NOTIFICATION_ERROR: u32 = 31;
 }
 
 /// Host geometry in logical window points. Rectangles are [x, y, width, height].
@@ -1121,7 +1127,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 21;
+pub const ABI_BUILT: u32 = (2 << 16) | 22;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]

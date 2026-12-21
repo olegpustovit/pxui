@@ -74,6 +74,41 @@ void pxui_sdl3_app_event_push_menu(int64_t id)
   push_event(item);
 }
 
+void pxui_sdl3_app_event_push_notification_permission(bool granted)
+{
+  pxui_sdl3_app_event item;
+  memset(&item, 0, sizeof(item));
+  item.kind = PXUI_APP_EVENT_NOTIFICATION_PERMISSION;
+  item.value = granted ? 1 : 0;
+  push_event(item);
+}
+
+void pxui_sdl3_app_event_push_remote_token(const uint8_t *bytes, size_t len)
+{
+  pxui_sdl3_app_event item;
+  memset(&item, 0, sizeof(item));
+  if (len > 2048 || (len > 0 && bytes == NULL)) return;
+  item.kind = PXUI_APP_EVENT_REMOTE_TOKEN;
+  if (len > 0) {
+    item.text = (char *)malloc(len);
+    if (item.text == NULL) return;
+    memcpy(item.text, bytes, len);
+    item.text_len = len;
+  }
+  push_event(item);
+}
+
+void pxui_sdl3_app_event_push_remote_error(const char *message)
+{
+  pxui_sdl3_app_event item;
+  memset(&item, 0, sizeof(item));
+  item.kind = PXUI_APP_EVENT_REMOTE_ERROR;
+  if (message == NULL) message = "remote notification registration failed";
+  item.text = dup_bounded(message, &item.text_len);
+  if (item.text == NULL) return;
+  push_event(item);
+}
+
 bool pxui_sdl3_app_event_take(pxui_sdl3_app_event *out)
 {
   if (out == NULL) return false;
@@ -127,6 +162,18 @@ bool pxui_sdl3_post_notification(const char *id, const char *title, const char *
   return false;
 }
 
+bool pxui_sdl3_request_notification_permission(void)
+{
+  SDL_SetError("notifications are not supported on this platform");
+  return false;
+}
+
+bool pxui_sdl3_register_remote_notifications(void)
+{
+  SDL_SetError("remote notifications are only supported on iOS");
+  return false;
+}
+
 bool pxui_sdl3_set_menu_bar(const PxuiSDL3MenuBarMenu *menus, size_t menu_count,
     const PxuiSDL3MenuItem *items, size_t item_count)
 {
@@ -145,6 +192,24 @@ bool pxui_sdl3_test_deliver_notification_tap(const char *url)
 {
   return pxui_sdl3_test_deliver_url(url);
 }
+bool pxui_sdl3_test_deliver_notification_permission(bool granted)
+{
+  pxui_sdl3_app_event_push_notification_permission(granted);
+  return true;
+}
+bool pxui_sdl3_test_deliver_remote_token(const uint8_t *bytes, size_t len)
+{
+  pxui_sdl3_app_event_push_remote_token(bytes, len);
+  return true;
+}
+bool pxui_sdl3_test_deliver_remote_error(const char *message)
+{
+  pxui_sdl3_app_event_push_remote_error(message);
+  return true;
+}
+bool pxui_sdl3_test_notification_delegate_active(void) { return false; }
+uint32_t pxui_sdl3_test_foreground_banners(void) { return 0; }
+bool pxui_sdl3_test_tap_last_presented_notification(void) { return false; }
 bool pxui_sdl3_test_trigger_menu_action(int64_t id)
 {
   pxui_sdl3_app_event_push_menu(id);

@@ -135,6 +135,20 @@ pub fn post_notification(id: &str, title: &str, body: &str, url: Option<&str>) -
     sys::app_chrome::post_notification(id, title, body, url).map_err(|failure| native_error(OPERATION, failure))
 }
 
+/// Requests user authorization for notifications; delivers `Event::NotificationPermission`.
+pub fn request_notification_permission() -> std::result::Result<(), Error> {
+    const OPERATION: &str = "SDL3.request_notification_permission";
+    before_main(OPERATION)?;
+    sys::app_chrome::request_notification_permission().map_err(|failure| native_error(OPERATION, failure))
+}
+
+/// Registers for remote notifications on iOS; delivers `Event::RemoteNotificationToken` or `Event::RemoteNotificationError`.
+pub fn register_remote_notifications() -> std::result::Result<(), Error> {
+    const OPERATION: &str = "SDL3.register_remote_notifications";
+    before_main(OPERATION)?;
+    sys::app_chrome::register_remote_notifications().map_err(|failure| native_error(OPERATION, failure))
+}
+
 pub fn validate_version_for(
     library: &str,
     compiled: Version,

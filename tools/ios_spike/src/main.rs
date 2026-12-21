@@ -4,6 +4,8 @@ mod picker;
 mod touch;
 #[cfg(target_os = "ios")]
 mod text;
+#[cfg(target_os = "ios")]
+mod push;
 
 #[cfg(target_os = "ios")]
 use pxui_host::Graphics;
@@ -52,6 +54,7 @@ mod ios {
         picker: Option<super::picker::Probe>,
         touch: Option<super::touch::Probe>,
         text: Option<super::text::Probe>,
+        push: Option<super::push::Probe>,
     }
     impl Probe {
         fn open(window: &mut pxui_sdl::Window) -> Result<Self, String> {
@@ -115,6 +118,7 @@ mod ios {
                 picker: std::env::var_os("PXUI_IOS_PICKER_CHECK").map(|_| super::picker::Probe::new(window.time())),
                 touch: std::env::var_os("PXUI_IOS_TOUCH_CHECK").map(|_| super::touch::Probe::new()),
                 text: std::env::var_os("PXUI_IOS_TEXT_CHECK").map(|_| super::text::Probe::new()),
+                push: std::env::var_os("PXUI_IOS_PUSH_CHECK").map(|_| super::push::Probe::new(window.time())),
             })
         }
         fn sample_keyboard(&mut self, window: &pxui_sdl::Window) -> Result<sdl3_sys::ios::Environment, String> {
@@ -238,6 +242,12 @@ mod ios {
             }
             if let Some(picker) = self.picker.as_mut() {
                 if picker.step(window)? { self.picker = None; }
+                return Ok(Schedule::NextFrame);
+            }
+            if let Some(push) = self.push.as_mut() {
+                if push.step(window, &mut self.platform, &mut self.ui, &mut self.gallery)? {
+                    self.push = None;
+                }
                 return Ok(Schedule::NextFrame);
             }
             mem_sys::local_reset();
@@ -484,6 +494,7 @@ mod ios {
         fn finish(self, window: &mut pxui_sdl::Window) -> Result<(), String> {
             let complete = self.frames == 182
                 && self.picker.is_none()
+                && self.push.is_none()
                 && self.idle_callbacks > 0
                 && self.worker_woke
                 && self.text.as_ref().is_none_or(|text|text.complete())
