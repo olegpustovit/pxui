@@ -154,3 +154,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.22 | Added `PXUI_NOTIFICATION_PERMISSION` (29), `PXUI_REMOTE_NOTIFICATION_TOKEN` (30) and `PXUI_REMOTE_NOTIFICATION_ERROR` (31) input event kinds for notification authorization and iOS remote push registration. |
 | 2.23 | Added `pxui_ui_request_clipboard_write` and `pxui_ui_request_paste` for custom views and copy actions. |
 | 2.24 | Added `pxui_ui_toasts_at` with an upper-right anchor. |
+| 2.25 | Added `pxui_ui_request_text_input` for custom focusable nodes. |

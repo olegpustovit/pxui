@@ -31,6 +31,7 @@ library!(lib {
     fn pxui_ui_dismiss_popup(ui: *mut PxuiUi) -> i32;
     fn pxui_ui_request_clipboard_write(ui: *mut PxuiUi, text: pxui_types::Str) -> i32;
     fn pxui_ui_request_paste(ui: *mut PxuiUi) -> i32;
+    fn pxui_ui_request_text_input(ui: *mut PxuiUi, box_: *const crate::Handle, area: *const crate::Rect, caret: f32) -> i32;
     fn pxui_ui_request_cursor(ui: *mut PxuiUi, shape: u32) -> i32;
     fn pxui_ui_repaint_after(ui: *mut PxuiUi, seconds: f64) -> i32;
     fn pxui_ui_verify_views(ui: *mut PxuiUi, on: u8) -> i32;
@@ -98,6 +99,30 @@ impl Ui {
     /// ```
     pub fn request_paste(&mut self) -> Result<(), crate::Error> {
         let rc = unsafe { lib::pxui_ui_request_paste(self.0.as_ptr()) };
+        if rc == 0 { Ok(()) } else { Err(crate::Error::from_code(rc)) }
+    }
+
+    /// Enables native text input at a focused custom view's caret.
+    ///
+    /// Call while building the view. `area` is relative to the node's top-left in logical points.
+    /// Its sides must be positive and `caret` must be a horizontal offset within it. Unfocused nodes
+    /// leave the request alone. Read `Event::TEXT_EDITING` (marked text, selection start and length
+    /// in characters) and `Event::TEXT_INPUT` (committed text) with `signal_keys`.
+    /// Allocates: never.
+    /// Identity: the current build's focusable node.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui::{Flags, Node, Rect};
+    /// let ui = pxui::doc::frames(1, &mut |ui| {
+    ///     let grid = ui.node("terminal", Node::DEFAULT.flags(Flags::FOCUSABLE).w_px(100.0).h_px(40.0));
+    ///     ui.focus_box(&grid);
+    ///     ui.request_text_input(&grid, Rect::new(4.0, 0.0, 8.0, 18.0), 0.0).unwrap();
+    /// });
+    /// assert_eq!(ui.ime().unwrap().rect.w, 8.0);
+    /// ```
+    pub fn request_text_input(&mut self, box_: &crate::Handle, area: crate::Rect, caret: f32) -> Result<(), crate::Error> {
+        let rc = unsafe { lib::pxui_ui_request_text_input(self.0.as_ptr(), box_, &area, caret) };
         if rc == 0 { Ok(()) } else { Err(crate::Error::from_code(rc)) }
     }
 
@@ -580,6 +605,43 @@ impl Ui {
         out != 0
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn custom_text_input_routes_marked_text_and_releases_the_candidate_area() {
+    use crate::{Event, Flags, Node, Rect};
+    let area = Rect::new(4.0, 3.0, 8.0, 18.0);
+    let node = Node::DEFAULT.flags(Flags::FOCUSABLE).w_px(100.0).h_px(40.0);
+    let mut ui = crate::doc::frames(1, &mut |ui| {
+        let terminal = ui.node("terminal", node);
+        ui.focus_box(&terminal);
+        ui.request_text_input(&terminal, area, 2.0).unwrap();
+    });
+    assert_eq!(ui.ime(), Some(Ime { rect: area, caret: 2.0 }));
+    let events = [
+        Event { kind: Event::TEXT_EDITING, text: crate::as_text("é"), x: 1.0, ..Event::default() },
+        Event { kind: Event::TEXT_INPUT, text: crate::as_text("é"), ..Event::default() },
+    ];
+    let mut seen = 0;
+    crate::testing::frame(&mut ui, &events, &mut |ui| {
+        let terminal = ui.node("terminal", node);
+        let other = ui.node("other", node);
+        ui.request_text_input(&other, area, 0.0).unwrap();
+        assert!(ui.signal_keys(&other).is_empty());
+        ui.request_text_input(&terminal, area, 2.0).unwrap();
+        for (i, event) in ui.signal_keys(&terminal).iter().enumerate() {
+            assert_eq!(event.kind, events[i].kind);
+            assert_eq!(crate::event_text(event), "é");
+            seen += 1;
+        }
+        assert_eq!(ui.request_text_input(&terminal, area, 9.0), Err(crate::Error::InvalidInput));
+    });
+    assert_eq!(seen, 2);
+    assert_eq!(ui.ime(), Some(Ime { rect: area, caret: 2.0 }));
+    crate::testing::frame(&mut ui, &[], &mut |ui| { ui.node("terminal", node); });
+    assert!(ui.ime().is_none());
+    assert!(!ui.text_input_focused());
 }
 
 #[cfg(test)]

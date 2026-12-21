@@ -176,6 +176,14 @@ use crate::a11y::{actions as a11y_actions, state as a11y_state, Action as A11yKi
 pub use crate::layout::{place_anchored, Align, Along, Anchor, Cell, Direction, Grid, Justify, Placement, Side, Track};
 
 
+#[derive(Clone, Copy)]
+struct CustomTextInput {
+    node: Handle,
+    area: Rect,
+    caret: f32,
+    frame: i64,
+}
+
 /// One box of this frame's build: its place in the tree, its hit shape and its canvases. What
 /// outlives the frame is in the node's slot.
 struct BoxRec {
@@ -1428,6 +1436,7 @@ pub struct Ui {
     default_focus: i64,
     pub(crate) edit_owner: i64,
     pub(crate) text_input_options: pxui_types::TextTraits,
+    custom_text_input: Option<CustomTextInput>,
     pub edit_value: String,
     pub(crate) edit_work: String,
     edit_paint_text: String,
@@ -1772,6 +1781,7 @@ impl Ui {
             default_focus: 0,
             edit_owner: 0,
             text_input_options: pxui_types::TextTraits::default(),
+            custom_text_input: None,
             edit_value: String::new(),
             edit_work: String::new(),
             edit_paint_text: String::new(),
@@ -3220,8 +3230,7 @@ impl Ui {
                 if self.hit_within(key, modal) {
                     return true;
                 }
-                let extra = self.modal_extra.clone();
-                extra.iter().any(|e| self.hit_within(key, *e))
+                (0..self.modal_extra.len()).any(|i| self.hit_within(key, self.modal_extra[i]))
             }
         }
     }
@@ -3634,7 +3643,7 @@ impl Ui {
                         // shortcut: "left untaken" holds when the focused widget builds before the default target (a sidebar before
                         // its content); a target built first sees the press first. Upgrade if a window builds its default target first.
                         if self.focus == 0 { self.focus = holder; }
-                        let fall = if holder != self.focus && self.focus != self.edit_focus { holder } else { 0 };
+                        let fall = if holder != self.focus && !self.text_input_focused() { holder } else { 0 };
                         for target in [self.focus, fall] {
                             if target == 0 { continue; }
                             // Empty release buffers must not displace warmed press capacity.
@@ -3655,7 +3664,7 @@ impl Ui {
                         if self.focus != 0 {
                             let focus = self.focus;
                             // a focused control (not a text editor) presses on Enter and Space: those keys are the control's
-                            let control = step == 0 && focus != self.edit_focus && self.flags_of_key(focus).any(Flags::CLICKABLE);
+                            let control = step == 0 && !self.text_input_focused() && self.flags_of_key(focus).any(Flags::CLICKABLE);
                             let value = self.accumulator(focus);
                             if let Event::KeyPressed(Key::Enter) | Event::KeyPressed(Key::Space) | Event::KeyPressed(Key::KeyChar(' ')) = event {
                                 if !command {
@@ -3716,9 +3725,40 @@ impl Ui {
         self.out.cursor = Some(shape);
     }
 
-    /// A text editor holds the keyboard focus: the focus is the box whose edit was loaded since the focus came to it.
+    /// A text editor or a custom text input view holds keyboard focus.
     pub fn text_input_focused(&self) -> bool {
-        self.focus != 0 && self.focus == self.edit_focus
+        self.focus != 0 && (self.focus == self.edit_focus
+            || self.custom_text_input.as_ref().is_some_and(|request| self.focused(&request.node)))
+    }
+
+    /// Records a focused custom view's local input-method rectangle.
+    pub fn request_text_input(&mut self, node: &Handle, area: Rect, caret: f32) {
+        if self.focused(node) {
+            self.custom_text_input = Some(CustomTextInput { node: *node, area, caret, frame: self.frame_number });
+        }
+    }
+
+    fn refresh_custom_text_input(&mut self) {
+        let Some(request) = self.custom_text_input else { return; };
+        if !self.live(&request.node) || !self.focused(&request.node)
+            || !self.hit_index(self.focus).is_some_and(|index| self.eligible(index))
+        {
+            self.custom_text_input = None;
+            return;
+        }
+        let slot = &self.slots[request.node.box_slot];
+        let owner = &self.views[slot.owner as usize];
+        if owner.built > request.frame {
+            self.custom_text_input = None;
+            return;
+        }
+        let view = &self.views[owner.xf as usize];
+        let Rect { x, y, w, h } = request.area;
+        let (x, y) = (x + slot.rx + view.shift.0, y + slot.ry + view.shift.1);
+        let rect = view.cover(Rect::new(x, y, w, h));
+        let caret = view.map((x + request.caret, y)).0 - rect.x;
+        let round = |value: f32| i64::from(value.round() as i32);
+        self.out.ime = Some(((round(rect.x), round(rect.y), round(rect.w).max(1), round(rect.h).max(1)), round(caret)));
     }
 
     /// A focused widget handled a press of `key` this frame: the first press of it not taken yet is no longer reported by
@@ -7542,6 +7582,7 @@ impl Ui {
         self.edit_scroll_x = paint.edit_scroll_x;
         let len = paint.layer + 1;
         let mut layers = self.paint_end(paint);
+        self.refresh_custom_text_input();
         if self.verify {
             self.verify_runs(&layers);
         }

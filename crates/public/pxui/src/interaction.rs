@@ -141,7 +141,18 @@ impl Ui {
     /// pxui::doc::frames(1, &mut |ui| { let b = ui.node("sample", pxui::Node::DEFAULT.flags(pxui::Flags::FOCUSABLE)); ui.focus_default(&b); });
     /// ```
     #[inline] #[track_caller] pub fn focus_default(&mut self,box_:&Handle) {check(self, unsafe{sys::pxui_ui_focus_default(self.0.as_ptr(),box_)})}
-    #[inline] #[track_caller] pub(crate) fn focused(&self,box_:&Handle)-> bool {let mut out=0;check(self, unsafe{sys::pxui_ui_focused(self.0.as_ptr(),box_,&mut out)});out!=0}
+    /// Reports whether a live node holds keyboard focus.
+    /// Allocates: never.
+    /// Panics: when the handle is stale or the library refuses the call.
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let grid = ui.node("terminal", pxui::Node::DEFAULT.flags(pxui::Flags::FOCUSABLE));
+    ///     ui.focus_box(&grid);
+    ///     assert!(ui.focused(&grid));
+    /// });
+    /// ```
+    #[inline] #[track_caller] pub fn focused(&self,box_:&Handle)-> bool {let mut out=0;check(self, unsafe{sys::pxui_ui_focused(self.0.as_ptr(),box_,&mut out)});out!=0}
     /// `box_`'s state slot, or `default` while it was never set: the one per-node value a build keeps across frames.
     ///
     /// The slot is an `i64`; store a bool as `0`/`1` and an `f32`/`f64` as its bits (`value.to_bits() as i64`). Its text counterpart

@@ -15,6 +15,23 @@ export!(pub unsafe fn pxui_ui_focus_box(ui: *mut PxuiUi, box_: *const PxuiBox) -
     0
 });
 
+export!(build pub unsafe fn pxui_ui_request_text_input(ui: *mut PxuiUi, box_: *const PxuiBox, area: *const pxui_types::geom::Rect, caret: f32) -> i32 {
+    let Some(state) = (unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    if box_.is_null() || area.is_null() { return unsafe { fail(ui, "null text input argument") }; }
+    let area = unsafe { *area };
+    if ![area.x, area.y, area.w, area.h, caret].iter().all(|value| value.is_finite())
+        || area.w <= 0.0 || area.h <= 0.0 || caret < 0.0 || caret > area.w
+    {
+        return unsafe { fail(ui, "invalid text input geometry") };
+    }
+    let engine = unsafe { &mut *state.engine };
+    let Some(box_) = live_box(engine, unsafe { *box_ }).filter(|box_| engine.is_current_build_box(box_)) else {
+        return unsafe { crate::state::fail_code(ui, "stale text input box", crate::PXUI_ERR_STALE) };
+    };
+    engine.request_text_input(&box_, area, caret);
+    0
+});
+
 export!(pub unsafe fn pxui_ui_focus_default(ui: *mut PxuiUi, box_: *const PxuiBox) -> i32 {
     let Some(state) = (unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
     if box_.is_null() { return unsafe { fail(ui, "null default focus box") }; }
