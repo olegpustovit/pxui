@@ -43,16 +43,14 @@ static PXUIFramePipelines compileFramePipelines(id<MTLDevice> device) {
 }
 
 static pthread_mutex_t framePipelineLock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t cachedPipelineDeviceID = 0;
 static PXUIFramePipelines cachedPipelines = {};
-static uint64_t pendingPipelineDeviceID = 0;
+static id<MTLDevice> pendingPipelineDevice = nil;
 static dispatch_group_t pendingPipelineGroup = nil;
 
 static bool loadCachedFramePipelines(id<MTLDevice> device, PXUIFramePipelines *out) {
     if (!device) return false;
-    const uint64_t reg = device.registryID;
     pthread_mutex_lock(&framePipelineLock);
-    bool hit = (cachedPipelineDeviceID == reg && cachedPipelines.fill && cachedPipelines.copy);
+    bool hit = (cachedPipelines.fill.device == device && cachedPipelines.copy);
     if (hit && out) *out = cachedPipelines;
     pthread_mutex_unlock(&framePipelineLock);
     return hit;
@@ -60,46 +58,45 @@ static bool loadCachedFramePipelines(id<MTLDevice> device, PXUIFramePipelines *o
 
 static void startFramePipelinesCompile(id<MTLDevice> device) {
     if (!device) return;
-    const uint64_t reg = device.registryID;
     pthread_mutex_lock(&framePipelineLock);
-    if ((cachedPipelineDeviceID == reg && cachedPipelines.fill && cachedPipelines.copy) ||
-        (pendingPipelineGroup != nil && pendingPipelineDeviceID == reg)) {
+    if ((cachedPipelines.fill.device == device && cachedPipelines.copy) ||
+        (pendingPipelineDevice == device)) {
         pthread_mutex_unlock(&framePipelineLock);
         return;
     }
     dispatch_group_t group = dispatch_group_create();
-    pendingPipelineDeviceID = reg;
+    dispatch_group_enter(group);
+    pendingPipelineDevice = device;
     pendingPipelineGroup = group;
     pthread_mutex_unlock(&framePipelineLock);
-    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             PXUIFramePipelines compiled = compileFramePipelines(device);
             pthread_mutex_lock(&framePipelineLock);
             if (compiled.fill && compiled.copy) {
-                cachedPipelineDeviceID = reg;
                 cachedPipelines = compiled;
             }
             if (pendingPipelineGroup == group) {
                 pendingPipelineGroup = nil;
-                pendingPipelineDeviceID = 0;
+                pendingPipelineDevice = nil;
             }
             pthread_mutex_unlock(&framePipelineLock);
         }
+        dispatch_group_leave(group);
     });
 }
 
 static PXUIFramePipelines resolveFramePipelines(id<MTLDevice> device) {
     if (!device) return {};
-    const uint64_t reg = device.registryID;
     PXUIFramePipelines out = {};
     dispatch_group_t waitGroup = nil;
     pthread_mutex_lock(&framePipelineLock);
-    if (cachedPipelineDeviceID == reg && cachedPipelines.fill && cachedPipelines.copy) {
+    if (cachedPipelines.fill.device == device && cachedPipelines.copy) {
         out = cachedPipelines;
         pthread_mutex_unlock(&framePipelineLock);
         return out;
     }
-    if (pendingPipelineGroup != nil && pendingPipelineDeviceID == reg) {
+    if (pendingPipelineDevice == device) {
         waitGroup = pendingPipelineGroup;
     }
     pthread_mutex_unlock(&framePipelineLock);
@@ -110,7 +107,6 @@ static PXUIFramePipelines resolveFramePipelines(id<MTLDevice> device) {
     out = compileFramePipelines(device);
     if (out.fill && out.copy) {
         pthread_mutex_lock(&framePipelineLock);
-        cachedPipelineDeviceID = reg;
         cachedPipelines = out;
         pthread_mutex_unlock(&framePipelineLock);
     }
@@ -215,16 +211,8 @@ void *rays_metal_frames_create(void *layerPointer, void *devicePointer, void *qu
         frames->present = [MTLRenderPassDescriptor new];
         frames->present.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         frames->present.colorAttachments[0].storeAction = MTLStoreActionStore;
-        if (!direct) {
-            PXUIFramePipelines pipelines = {};
-            if (loadCachedFramePipelines(frames->device, &pipelines)) {
-                frames->fill = pipelines.fill;
-                frames->copy = pipelines.copy;
-            } else {
-                // Overlap Metal shader compilation with Renderer::new and first UI frame build.
-                startFramePipelinesCompile(frames->device);
-            }
-        }
+        // Overlap Metal shader compilation with Renderer::new and the first UI build.
+        if (!direct) startFramePipelinesCompile(frames->device);
 #if TARGET_OS_IOS
         frames->suspended = UIApplication.sharedApplication.applicationState != UIApplicationStateActive;
         frames->pauseObserver = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *) {
@@ -250,6 +238,12 @@ int rays_metal_frames_begin(void *raw, uint32_t width, uint32_t height) {
         if (frames->failed) return -1;
         if (!rays_metal_frames_can_draw(frames)) return 0;
 #endif
+        if (!frames->direct && !frames->fill) {
+            auto pipelines = resolveFramePipelines(frames->device);
+            if (!pipelines.fill || !pipelines.copy) return -1;
+            frames->fill = pipelines.fill;
+            frames->copy = pipelines.copy;
+        }
         const NSUInteger slot = frames->serial % 3;
         [frames->pending[slot] waitUntilCompleted];
         for (NSUInteger i = 0; i < 3; ++i) {
@@ -356,12 +350,6 @@ void rays_metal_frames_scissor(void *raw, const uint32_t rect[4]) {
         (uint64_t)rect[0] + rect[2] > frames->canvas.width || (uint64_t)rect[1] + rect[3] > frames->canvas.height) return;
     const MTLClearColor color = frames->pass.colorAttachments[0].clearColor;
     const float panel[4] = {(float)color.red, (float)color.green, (float)color.blue, 1};
-    if (!frames->fill) {
-        auto pipelines = resolveFramePipelines(frames->device);
-        frames->fill = pipelines.fill;
-        frames->copy = pipelines.copy;
-        if (!frames->fill) return;
-    }
     [frames->encoder setScissorRect:(MTLScissorRect){rect[0], rect[1], rect[2], rect[3]}];
     [frames->encoder setRenderPipelineState:frames->fill];
     [frames->encoder setFragmentBytes:panel length:sizeof panel atIndex:0];
@@ -448,16 +436,6 @@ void *rays_metal_frames_present(void *raw, bool compositeOnly, const uint32_t (*
         color.texture = frames->drawable.texture;
         frames->encoder = [frames->commands renderCommandEncoderWithDescriptor:frames->present];
         color.texture = nil;
-        if (!frames->copy) {
-            auto pipelines = resolveFramePipelines(frames->device);
-            frames->fill = pipelines.fill;
-            frames->copy = pipelines.copy;
-            if (!frames->copy) {
-                [frames->encoder endEncoding];
-                frames->encoder = nil;
-                return NULL;
-            }
-        }
         frames->encoder.label = compositeOnly ? @"Render Command 1 pxui composite only" : @"Render Command 1 pxui present full";
         [frames->encoder setRenderPipelineState:frames->copy];
         [frames->encoder setFragmentTexture:frames->canvas atIndex:0];

@@ -374,17 +374,22 @@ fn native_startup_requires_initial_domain() {
 }
 
 #[cfg(target_os = "macos")]
-fn app_loop_opens_a_point_sized_drawable_when_requested() {
+fn app_loop_opens_with_first_frame_geometry() {
     use pxui_sdl::app::{Schedule, Signal, run_with_density};
-    run_with_density("point-sized drawable", 320, 240, false, Box::new(|window, signal| {
-        if signal == Signal::Initialize {
-            let extent = window.extent();
-            assert_eq!(extent.logical, (320, 240));
-            assert_eq!(extent.drawable, extent.logical);
-            assert_eq!(window.scale(), 1.0);
-        }
-        Ok(Schedule::Exit)
-    })).unwrap();
+    for high_density in [false, true] {
+        run_with_density("first frame geometry", 320, 240, high_density, Box::new(move |window, signal| {
+            if matches!(signal, Signal::Initialize | Signal::Frame) {
+                let mut events = Vec::new();
+                if signal == Signal::Frame { assert!(window.pump(&mut events)); }
+                let extent = window.extent();
+                assert_eq!(extent.logical, (320, 240));
+                let density = if high_density { window.pixel_density().unwrap() } else { 1.0 };
+                assert_eq!(extent.drawable, ((320.0 * density).round() as i64, (240.0 * density).round() as i64));
+                assert_eq!(window.scale(), density);
+            }
+            Ok(if signal == Signal::Initialize { Schedule::NextFrame } else { Schedule::Exit })
+        })).unwrap();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -614,7 +619,7 @@ fn main() {
         ("native_abort_exits", native_abort_exits),
         ("native_startup_requires_initial_domain", native_startup_requires_initial_domain),
         #[cfg(target_os = "macos")]
-        ("app_loop_opens_a_point_sized_drawable_when_requested", app_loop_opens_a_point_sized_drawable_when_requested),
+        ("app_loop_opens_with_first_frame_geometry", app_loop_opens_with_first_frame_geometry),
         #[cfg(target_os = "macos")]
         ("app_loop_draws_at_each_held_size_inside_appkit_tracking", app_loop_draws_at_each_held_size_inside_appkit_tracking),
         #[cfg(target_os = "macos")]

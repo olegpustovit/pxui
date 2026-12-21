@@ -40,11 +40,11 @@ unsafe extern "C" {
     fn rays_metal_frames_destroy(host: *mut c_void);
 }
 
-/// A pending default Metal device load. Dropping it joins the short-lived Metal work.
+/// A pending default Metal device load. Dropping it joins the device load; pipeline warmup may finish later.
 pub struct MetalWarmup(*mut c_void);
 
 impl MetalWarmup {
-    /// Opens the Metal device while the main thread sets up AppKit. No UI is accessed on the worker.
+    /// Opens the Metal device and starts compiling retained-canvas pipelines while the main thread sets up AppKit.
     #[cfg(target_os = "macos")]
     pub fn start() -> Option<Self> {
         let warmup = unsafe { rays_metal_frames_warmup() };
@@ -91,6 +91,7 @@ impl Frames {
             _thread: PhantomData,
         })
     }
+    /// Starts a frame and reports preparation or GPU failures, including first-frame pipeline compilation.
     pub fn begin(&mut self, width: u32, height: u32) -> Result<bool, String> {
         if !self.layer.alive() {
             return Err("Window layer was invalidated".into());
