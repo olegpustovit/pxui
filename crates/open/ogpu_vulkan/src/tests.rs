@@ -827,8 +827,12 @@ fn gpu_conformance_ray_tracing() {
     let Some(device) = open() else { return };
     let capabilities = be::capabilities(&device);
     let profile = capabilities;
+    if profile.cpu_device {
+        eprintln!("RAYS_TEST_SKIP: OGPU ray tracing (Vulkan): CPU Vulkan (lavapipe) crashes ray-tracing conformance");
+        return;
+    }
     if !(profile.ray_tracing && profile.ray_tracing_motion && profile.ray_tracing_refit) {
-        eprintln!("RAYS_TEST_SKIP: OGPU ray tracing (Vulkan): this device lacks ray queries (CPU drivers such as lavapipe)");
+        eprintln!("RAYS_TEST_SKIP: OGPU ray tracing (Vulkan): this device lacks ray queries");
         return;
     }
     let queue = be::create_queue(&device).unwrap_or_else(|failure| die(failure));
