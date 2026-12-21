@@ -10186,7 +10186,8 @@ impl Ui {
         let mut w = 0u32;
         // Decide whether all pieces fit before touching the old layer. Compaction needs the
         // original instances for damage, and a late failure would copy the fresh prefix twice.
-        let mut fits = old_len <= budget;
+        // With no retained runs to move, shrinking in place keeps the layer’s reserved buffers.
+        let mut fits = kept == 0 || old_len <= budget;
         for p in &mut s.pieces {
             if !fits { break; }
             if p.view == NO_VIEW {

@@ -143,9 +143,7 @@ fn growing_wrapped_label_reuses_prepared_layout() {
     });
     eprintln!("prepared wrapped growth: {allocs} UI allocations, {layouts} UI layouts over 100 frames");
     assert_eq!(layouts, 0);
-    // The full-height output doubles its retained instance and clip storage as the label grows.
-    let buffer_growth = if cfg!(feature = "static") { 4 } else { 2 };
-    assert!(allocs <= buffer_growth, "wrapped frames allocated {allocs} times");
+    assert_eq!(allocs, 0);
 }
 
 #[test]
