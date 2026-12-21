@@ -10114,6 +10114,8 @@ impl Ui {
             last.b = n;
         }
         let mut d = std::mem::take(&mut self.draw[at]);
+        // A run added by an edit must fit the scratch buffer after it trades places with this one.
+        d.mono.reserve(s.mono.capacity().saturating_sub(d.mono.len()));
         let old_len = d.instances.len();
         let mut changed = false;
         let mut kept = 0usize;

@@ -444,7 +444,7 @@ impl Ui {
     pub(crate)     fn load_text_edit_into(&mut self, key: i64, text: &str, mut buffer: String) -> TextEdit {
         // Headroom so a typed character does not realloc the recycled edit_work buffer.
         if buffer.capacity() < text.len() + 64 {
-            buffer.reserve(text.len() + 64 - buffer.capacity());
+            buffer.reserve(text.len() + 64 - buffer.len());
         }
         if self.edit_owner != key || self.edit_value != text {
             let matching = self.edit_shelf.iter().position(|entry| entry.key == key && entry.value == text);
@@ -1781,7 +1781,6 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
         this.focus_box(&body);
     }
     this.set_role(&body, Role::TextArea, crate::a11y::state::EDITABLE | crate::a11y::state::MULTILINE);
-    this.a11y_value(&body, text, (0, 0));
     let char_w = this.text_width(None, "0");
     // the sheet's code area: a 36-point gutter (wider only past 999 lines), the text at its
     // edge, 6 points of padding above the first row
@@ -2092,7 +2091,9 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
     let final_text = this.text_rows_seen.iter().find(|(_, _, cached)| Rc::ptr_eq(cached, &rows))
         .map_or_else(|| Rc::<str>::from(displayed), |(_, text, _)| Rc::clone(text));
     let count = rows.len();
+    this.a11y_value(&body, &final_text, (0, 0));
     let notes = this.area_notes(area_key, &o.messages, &rows);
+    this.node_mut(&content).h = Size::Px((count + notes.len()) as f32 * row + pad);
     // `reveal` scrolls once per (offset, length, nonce): the content box remembers it, and
     // forgets it while there is nothing to reveal
     let revealed = match o.reveal {
@@ -2269,6 +2270,8 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
     this.draw(&body, move |paint, rect| painted.paint(paint, rect));
     if changed {
         std::mem::swap(&mut this.returned, &mut edit.text);
+        // The returned buffer becomes the edit scratch on the next frame.
+        edit.text.reserve(this.returned.len().saturating_add(64).saturating_sub(edit.text.len()));
     }
     if focused {
         this.edit_work = edit.text;

@@ -97,6 +97,41 @@ fn growing_wrapped_label_reuses_completed_paragraphs() {
     assert!(allocations < ceiling, "the growing label reshaped its finished paragraphs");
 }
 
+#[test]
+fn text_area_settles_without_allocating_after_typing() {
+    use crate::{AreaCallbacks, Event, Node, TextArea, UiDesc};
+    mem_sys::set_peer(crate::library_counter);
+    let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+    ui.set_a11y(true);
+    let mut value = String::with_capacity(510);
+    let mut next = String::with_capacity(510);
+    let mut input = Event::new(Event::TEXT_INPUT);
+    input.text = crate::as_text("hello rust");
+    let mut allocs = 0;
+    for index in 0..182 {
+        let editing = index == 3 || index >= 82 && index % 2 == 0;
+        let events = if editing { std::slice::from_ref(&input) } else { &[] };
+        let frame = FrameIn::new(320.0, 240.0).time(index as f64 / 60.0).events(events);
+        let style = TextArea::DEFAULT.wrap(true).name("Message");
+        let style = if index == 1 { style.select(0, 0) } else { style };
+        mem_sys::local_reset();
+        ui.frame(&frame, &mut |ui| {
+            ui.column(Node::column().w_px(300.0), |ui| {
+                let area = ui.text_area("message", &value, Node::DEFAULT.w(crate::Size::Grow).h_px(66.0), &style, &AreaCallbacks::DEFAULT);
+                if let Some(text) = area.changed { next.clear(); next.push_str(text); }
+            });
+        }).unwrap();
+        if editing { std::mem::swap(&mut value, &mut next); }
+        if index >= 82 && !editing {
+            let count = mem_sys::local_alloc_count();
+            allocs += count;
+        }
+    }
+    assert_eq!(value.len(), 510);
+    eprintln!("text area settling: {allocs} allocations over 50 frames");
+    assert_eq!(allocs, 0);
+}
+
 #[cfg(any(target_os="macos",target_os="ios"))]
 #[test]
 fn phase_cpu_timing_is_opt_in_and_zero_warm_allocation() {
