@@ -724,7 +724,7 @@ impl<'a> Language<'a> {
     /// Panics: never.
     ///
     /// ```
-    /// let f = |text: &str, caret: usize| (text.to_owned(), caret);
+    /// let f = |text: &str, caret: usize| (Some(text.to_owned()), caret);
     /// let _ = pxui::Language::DEFAULT.rewrite(&f);
     /// ```
     pub const fn rewrite(mut self, f: &'a RewriteFn<'a>) -> Language<'a> { self.rewrite = Some(f); self }

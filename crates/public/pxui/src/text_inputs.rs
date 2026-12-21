@@ -495,7 +495,9 @@ mod tests {
         assert_eq!(field.selection, [0, 4]);
         assert_eq!(ui.a11y_value_of(field), Some("café"));
         let text = "新";
-        let events = [Event { text: crate::as_text(text), ..Event::new(Event::TEXT_INPUT) }];
+        let mut event = Event::new(Event::TEXT_INPUT);
+        event.text = crate::as_text(text);
+        let events = [event];
         ui.frame(&FrameIn::new(300., 200.).events(&events), &mut |ui| {
             assert_eq!(ui.text_field("address", "café", &style).changed, Some(text));
         }).unwrap();

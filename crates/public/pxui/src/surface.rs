@@ -2487,7 +2487,7 @@ fn custom_text_field_font_sizes_keep_glyphs_caret_hit_selection_and_ime_without_
         ui.set_node_layout(&c.row, &row);
         ui.style(&c.row, &crate::theme::States::of(Look::NONE), State::default());
         let editor = ui.part(Part::EDITOR, Node::DEFAULT.flags(crate::Flags::KEEP_TAB).at(18.0, 0.0).w_px(280.0).h_px(59.0).inset(Edges::ZERO.l(2.0))
-            .look(Look::NONE.text(ui.theme().tokens.foreground).font(Font { family: FAMILY.get(), tracking: 0.02, ..Font::BODY.size(SIZE.get() as f32) })));
+            .look(Look::NONE.text(ui.theme().tokens.foreground).font(Font::BODY.size(SIZE.get() as f32).family(FAMILY.get()).tracking(0.02))));
         if c.state.focused == 0 { ui.text(&editor, c.text_of(&c.value)); }
     }
     mem_sys::set_peer(crate::library_counter);

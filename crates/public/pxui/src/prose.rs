@@ -242,11 +242,10 @@ mod tests {
         let frame = FrameIn::new(240.0, 100.0);
         ui.frame(&frame, &mut build).unwrap();
         let pointer = Event::pointer(Event::POINTER_MOVED, 0, 12.0, 12.0);
-        let trackpad = |code, y, value| Event {
-            code,
-            y,
-            value,
-            ..Event::new(Event::TRACKPAD_SCROLLED)
+        let trackpad = |code, y, value| {
+            let mut event = Event::pointer(Event::TRACKPAD_SCROLLED, code, 0.0, y);
+            event.value = value;
+            event
         };
         ui.frame(
             &frame
@@ -373,13 +372,10 @@ mod tests {
         assert_eq!(ui.a11y_value_of(node), Some(value.as_str()));
         assert_eq!(node.selection, [14, 6]);
         let ime = as_text("片");
-        let marked = [Event {
-            y: 1.0,
-            text: ime,
-            ..Event::new(Event::TEXT_EDITING)
-        }];
+        let mut marked = Event::pointer(Event::TEXT_EDITING, 0, 0.0, 1.0);
+        marked.text = ime;
         assert_eq!(
-            frame(&mut ui, &value, &mut selection, &marked, None, false),
+            frame(&mut ui, &value, &mut selection, &[marked], None, false),
             None
         );
         assert_eq!(ui.output().platform.has_ime, 1);
@@ -389,11 +385,9 @@ mod tests {
                 None
             );
         }
-        let commit = [Event {
-            text: ime,
-            ..Event::new(Event::TEXT_INPUT)
-        }];
-        value = frame(&mut ui, &value, &mut selection, &commit, None, false).unwrap();
+        let mut commit = Event::new(Event::TEXT_INPUT);
+        commit.text = ime;
+        value = frame(&mut ui, &value, &mut selection, &[commit], None, false).unwrap();
         assert_eq!(value, "Title\n片\nBody");
         assert_eq!(selection, [9, 9]);
         let primary = if ui.platform() == crate::Platform::Apple {
