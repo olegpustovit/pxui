@@ -307,7 +307,14 @@ impl Window {
             if unit != 1. {
                 handle.set_size(to_window(unit, width), to_window(unit, height)).map_err(fail)?;
             }
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(target_os = "macos")]
+            if !hidden {
+                // SDL_CreateWindow already shows a non-hidden macOS window; center and raise
+                // without restore() or SDL_SyncWindow (which spins in SDL_Delay(10) for 30-150 ms).
+                handle.center().map_err(fail)?;
+                handle.raise_window().map_err(fail)?;
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             if !hidden {
                 reveal(&handle).map_err(fail)?;
             }
