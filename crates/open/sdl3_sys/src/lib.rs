@@ -10,6 +10,8 @@ pub mod chrome;
 pub mod ax;
 #[cfg(target_os = "ios")]
 pub mod ios;
+pub mod app_chrome;
+pub use app_chrome::{NativeMenu, NativeMenuItem};
 
 pub use file_access_sys::FileSelection;
 /// Native single-line keyboard traits; capitalization none/sentences/words/letters, action Return/Done/Search.
@@ -675,6 +677,8 @@ pub enum Event {
     Drop { change: DropChange, x: f64, y: f64 },
     Dialog { id: i32, outcome: DialogOutcome },
     Scroll { x: f64, y: f64, phase: ScrollPhase, seconds: f64 },
+    OpenUrl(String),
+    MenuAction(i64),
 }
 
 #[repr(C)]
@@ -791,6 +795,8 @@ unsafe fn decode(event: &mut RawEvent) -> Option<Event> {
             phase: match event.a { 0 => ScrollPhase::Began, 1 => ScrollPhase::Changed,
                 2 => ScrollPhase::Ended, 3 => ScrollPhase::Momentum, _ => return None }, seconds: event.z },
         12=>Event::Touch {device:event.touch_id,finger:event.finger_id,phase:match event.a {0=>TouchPhase::Began,1=>TouchPhase::Moved,2=>TouchPhase::Ended,3=>TouchPhase::Cancelled,_=>return None},x:event.x,y:event.y,pressure:event.w as f32,seconds:event.z},
+        13 => Event::OpenUrl(unsafe { event_text(event) }),
+        14 => Event::MenuAction(event.touch_id as i64),
         _ => return None,
     })
 }
@@ -950,6 +956,25 @@ mod ffi {
         pub fn pxui_sdl3_ios_test_text_step(step:c_int)->bool;
         #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_post_scroll(points: c_int, phase: c_int);
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_clear_app_events();
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_deliver_url(url: *const c_char) -> bool;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_deliver_notification_tap(url: *const c_char) -> bool;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_trigger_menu_action(id: i64) -> bool;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_menu_item_state(
+            id: i64,
+            enabled: *mut c_int,
+            checked: *mut c_int,
+            title_buf: *mut c_char,
+            title_cap: usize,
+            key_buf: *mut c_char,
+            key_cap: usize,
+            mods: *mut u64,
+        ) -> bool;
     }
 }
 

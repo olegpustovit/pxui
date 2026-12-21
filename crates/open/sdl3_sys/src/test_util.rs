@@ -121,3 +121,47 @@ pub fn push_touch_trace(window:u32)->bool {
     // SAFETY: the helper posts numeric SDL events for a checked live window ID.
     unsafe {super::ffi::pxui_sdl3_test_push_touch_trace(window)}
 }
+
+pub fn clear_app_events() {
+    unsafe { super::ffi::pxui_sdl3_test_clear_app_events() }
+}
+
+pub fn deliver_url(url: &str) -> bool {
+    let Ok(url) = CString::new(url) else { return false; };
+    unsafe { super::ffi::pxui_sdl3_test_deliver_url(url.as_ptr()) }
+}
+
+pub fn deliver_notification_tap(url: &str) -> bool {
+    let Ok(url) = CString::new(url) else { return false; };
+    unsafe { super::ffi::pxui_sdl3_test_deliver_notification_tap(url.as_ptr()) }
+}
+
+pub fn trigger_menu_action(id: i64) -> bool {
+    unsafe { super::ffi::pxui_sdl3_test_trigger_menu_action(id) }
+}
+
+pub fn menu_item_state(id: i64) -> Option<(bool, bool, String, String, u64)> {
+    let (mut enabled, mut checked, mut mods) = (0, 0, 0u64);
+    let mut title = [0u8; 256];
+    let mut key = [0u8; 64];
+    let ok = unsafe {
+        super::ffi::pxui_sdl3_test_menu_item_state(
+            id,
+            &mut enabled,
+            &mut checked,
+            title.as_mut_ptr().cast(),
+            title.len(),
+            key.as_mut_ptr().cast(),
+            key.len(),
+            &mut mods,
+        )
+    };
+    if !ok {
+        return None;
+    }
+    let cstr = |buf: &[u8]| {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..len]).into_owned()
+    };
+    Some((enabled != 0, checked != 0, cstr(&title), cstr(&key), mods))
+}

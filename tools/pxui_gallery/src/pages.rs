@@ -16,9 +16,29 @@ pub const WINDOW_W: i64 = PAGE_W;
 pub const CHROME_H: f32 = 48.0;
 pub const WINDOW_H: i64 = 24 + CHROME_H as i64 + PAGE_H + 24;
 pub const PAGES: [&str; 6] = ["Kit", "Controls", "Collections", "Overlays", "Layout", "Lists"];
-const FILE_ITEMS: [pxui::MenuItem; 3] = [pxui::MenuItem::new("Reload theme"), pxui::MenuItem::new("Toast"), pxui::MenuItem::new("Quit")];
+pub const MENU_RELOAD: i64 = 1;
+pub const MENU_TOAST: i64 = 2;
+pub const MENU_OPEN_URL: i64 = 3;
+pub const MENU_NOTIFY: i64 = 4;
+pub const MENU_QUIT: i64 = 5;
+pub const MENU_PAGE_BASE: i64 = 100;
+
+const FILE_ITEMS: [pxui::MenuItem; 5] = [
+    pxui::MenuItem::new("Reload theme").shortcut("Cmd+R").id(MENU_RELOAD),
+    pxui::MenuItem::new("Toast").id(MENU_TOAST),
+    pxui::MenuItem::new("Open URL").id(MENU_OPEN_URL),
+    pxui::MenuItem::new("Send Notification").id(MENU_NOTIFY),
+    pxui::MenuItem::new("Quit").shortcut("Cmd+Q").id(MENU_QUIT),
+];
 const PAGE_TABS: [pxui::Segment; 6] = [pxui::Segment::new(PAGES[0]), pxui::Segment::new(PAGES[1]), pxui::Segment::new(PAGES[2]), pxui::Segment::new(PAGES[3]), pxui::Segment::new(PAGES[4]), pxui::Segment::new(PAGES[5])];
-const PAGE_ITEMS: [pxui::MenuItem; 6] = [pxui::MenuItem::new(PAGES[0]), pxui::MenuItem::new(PAGES[1]), pxui::MenuItem::new(PAGES[2]), pxui::MenuItem::new(PAGES[3]), pxui::MenuItem::new(PAGES[4]), pxui::MenuItem::new(PAGES[5])];
+const PAGE_ITEMS: [pxui::MenuItem; 6] = [
+    pxui::MenuItem::new(PAGES[0]).shortcut("Cmd+1").id(MENU_PAGE_BASE),
+    pxui::MenuItem::new(PAGES[1]).shortcut("Cmd+2").id(MENU_PAGE_BASE + 1),
+    pxui::MenuItem::new(PAGES[2]).shortcut("Cmd+3").id(MENU_PAGE_BASE + 2),
+    pxui::MenuItem::new(PAGES[3]).shortcut("Cmd+4").id(MENU_PAGE_BASE + 3),
+    pxui::MenuItem::new(PAGES[4]).shortcut("Cmd+5").id(MENU_PAGE_BASE + 4),
+    pxui::MenuItem::new(PAGES[5]).shortcut("Cmd+6").id(MENU_PAGE_BASE + 5),
+];
 pub const MENUS: [pxui::MenuBarMenu; 2] = [pxui::MenuBarMenu::new("File", &FILE_ITEMS), pxui::MenuBarMenu::new("View", &PAGE_ITEMS)];
 const NAMES: [&str; 12] = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"];
 pub const ROWS: usize = 100_000;
@@ -43,6 +63,8 @@ pub struct Gallery {
     pub page_rev: u64,
     pub quit: bool,
     pub reload: bool,
+    pub open_url_request: Option<&'static str>,
+    pub notify_request: bool,
     // kit page
     pub animate: bool,
     pub wire: bool,
@@ -103,7 +125,7 @@ impl Gallery {
 
     pub fn new() -> Gallery {
         Gallery {
-            page: 0, dusk: false, compact: false, rtl: false, reduced: false, host_dirty: false, chrome_rev: 0, page_rev: 0, quit: false, reload: false,
+            page: 0, dusk: false, compact: false, rtl: false, reduced: false, host_dirty: false, chrome_rev: 0, page_rev: 0, quit: false, reload: false, open_url_request: None, notify_request: false,
             animate: true, wire: false, caption: "Functional UI".to_owned(), snap: true, scale: "1.5".to_owned(), notes: "(circle 4)\n(grid 8 8)".to_owned(),
             hints: &[("enter", "apply"), ("esc", "close")],
             check: true, radio: 1, slider: 0.4, tab: 0, segment: 1, choice: 2, search: String::new(), adds: 0, image: None,
@@ -121,6 +143,39 @@ impl Gallery {
         }
         self.toasted += 1;
         self.toasts.push(pxui::Toast::new(self.toasted, text));
+    }
+
+    /// Dispatches a menu-bar action id from either the in-window bar or the native menu bar.
+    pub fn handle_menu_action(&mut self, id: i64) {
+        match id {
+            MENU_RELOAD => self.reload = true,
+            MENU_TOAST => self.toast("Hello from the menu"),
+            MENU_OPEN_URL => self.open_url_request = Some("https://example.com"),
+            MENU_NOTIFY => self.notify_request = true,
+            MENU_QUIT => self.quit = true,
+            page if (MENU_PAGE_BASE..MENU_PAGE_BASE + PAGES.len() as i64).contains(&page) => {
+                let target = (page - MENU_PAGE_BASE) as usize;
+                if target != self.page {
+                    (self.page, self.page_rev, self.chrome_rev) = (target, self.page_rev + 1, self.chrome_rev + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles a URL-scheme open or notification tap event.
+    pub fn handle_open_url(&mut self, url: &str) {
+        if let Some(rest) = url.strip_prefix("pxui-gallery://page/")
+            && let Ok(page) = rest.parse::<usize>()
+        {
+            let target = page % PAGES.len();
+            if target != self.page {
+                (self.page, self.page_rev, self.chrome_rev) = (target, self.page_rev + 1, self.chrome_rev + 1);
+            }
+            self.toast("Opened URL route");
+        } else {
+            self.toast("Opened external URL");
+        }
     }
 }
 
@@ -583,12 +638,8 @@ pub fn app(ui: &mut Ui, s: &mut Gallery) {
     let window = node(ui, "window", Node::DEFAULT.w(Size::Px(w)).h(Size::Px(h)).role(Role::Window));
     ui.a11y_name(&window, "PXUI kit gallery");
     ui.within(&window, &mut |ui: &mut Ui| {
-        match ui.menu_bar("menus", &MENUS, &pxui::MenuBar::DEFAULT).chosen {
-            Some(0) => s.reload = true,
-            Some(1) => s.toast("Hello from the menu"),
-            Some(2) => s.quit = true,
-            Some(i) if i - FILE_ITEMS.len() != s.page => (s.page, s.page_rev, s.chrome_rev) = (i - FILE_ITEMS.len(), s.page_rev + 1, s.chrome_rev + 1),
-            _ => {}
+        if let Some(id) = ui.menu_bar("menus", &MENUS, &pxui::MenuBar::DEFAULT).chosen_id {
+            s.handle_menu_action(id);
         }
         let body = node(ui, "body", Node::DEFAULT.w(Size::Px(w)).h(Size::Px(h - 24.0)).at(0.0, 24.0));
         ui.within(&body, &mut |ui: &mut Ui| {

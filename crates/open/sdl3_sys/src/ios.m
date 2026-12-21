@@ -7,6 +7,7 @@
 #include "ios.h"
 #include "metal_link.h"
 #include "text_ios.h"
+#include "app_chrome.h"
 
 enum { PENDING_PAUSE = 1, PENDING_RESUME = 2, PENDING_MEMORY = 4, PENDING_EXIT = 8 };
 enum { SCROLL_TO_TOP = 1, EDGE_BACK = 2 };
@@ -209,6 +210,7 @@ static void ios_source(void *context);
     out->keyboard_visible = keyboardVisible ? 1 : 0;
 }
 - (void)begin {
+    pxui_sdl3_app_hooks_install();
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboard:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardVisibility:) name:UIKeyboardDidShowNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardVisibility:) name:UIKeyboardDidHideNotification object:nil];

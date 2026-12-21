@@ -39,6 +39,30 @@ mod host {
         events.insert(0, input::Event::Paste(pxui_sdl::clipboard_get_text().unwrap_or_default()));
     }
     pub fn background(win: &mut Window, c: (f64, f64, f64)) { let _ = win.set_background(c); }
+    pub fn set_menu_bar(menus: &[pxui::MenuBarMenu<'_>]) {
+        let mut flat = 0i64;
+        let native: Vec<pxui_sdl::NativeMenu> = menus.iter().map(|menu| pxui_sdl::NativeMenu {
+            title: menu.title().to_owned(),
+            items: menu.items().iter().map(|item| {
+                let id = item.id.unwrap_or(flat);
+                flat += 1;
+                pxui_sdl::NativeMenuItem {
+                    title: item.text.to_owned(),
+                    shortcut: item.shortcut.to_owned(),
+                    id,
+                    enabled: item.enabled,
+                    checked: item.checked == Some(true) || item.selected,
+                    separator: item.text.is_empty(),
+                    submenu: Vec::new(),
+                }
+            }).collect(),
+        }).collect();
+        let _ = pxui_sdl::set_menu_bar(&native);
+    }
+    pub fn open_url(url: &str) -> Result<(), String> { pxui_sdl::open_url(url) }
+    pub fn post_notification(id: &str, title: &str, body: &str, url: Option<&str>) -> Result<(), String> {
+        pxui_sdl::post_notification(id, title, body, url)
+    }
 
     use pxui_types::ffi::{A11yAction, A11yTree};
     pub struct A11y;
@@ -67,6 +91,11 @@ mod host {
     pub fn clipboard(win: &mut Window, text: &str) { let _ = win.clipboard_set_text(text); }
     pub fn paste(win: &mut Window, _: &mut Vec<input::Event>) { let _ = win.request_paste(); }
     pub fn background(_: &mut Window, _: (f64, f64, f64)) {}
+    pub fn set_menu_bar(_: &[pxui::MenuBarMenu<'_>]) {}
+    pub fn open_url(_: &str) -> Result<(), String> { Err("open_url not wired on Wayland gallery".into()) }
+    pub fn post_notification(_: &str, _: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+        Err("notifications not wired on Wayland gallery".into())
+    }
 
     use pxui_types::ffi::{A11yAction, A11yTree};
     pub use pxui::A11yBridge as A11y;
@@ -172,6 +201,15 @@ fn main() {
         Ok(w) => w,
         Err(e) => { eprintln!("pxui_gallery: no window: {e}"); std::process::exit(1) }
     };
+    if !hidden && !label_only {
+        const APP_ITEMS: [pxui::MenuItem; 1] = [pxui::MenuItem::new("Quit PXUI Gallery").shortcut("Cmd+Q").id(MENU_QUIT)];
+        const NATIVE_MENUS: [pxui::MenuBarMenu; 3] = [
+            pxui::MenuBarMenu::new("PXUI Gallery", &APP_ITEMS),
+            MENUS[0],
+            MENUS[1],
+        ];
+        host::set_menu_bar(&NATIVE_MENUS);
+    }
     let mut gpu = Gpu::open().unwrap_or_else(|e| { eprintln!("pxui_gallery: no GPU: {e}"); std::process::exit(1) });
     let surface: Option<Surface> = if hidden { None } else { Some(be::create_surface(&gpu.device, configuration(&mut win)).unwrap_or_else(|e| fail(e))) };
     // the window system's share of the start (identical in both link modes): the A7 start-up gate subtracts it from main's span
@@ -293,6 +331,8 @@ fn main() {
                     HostEvent::KeyPressed(k @ (Key::Shift | Key::Ctrl | Key::Alt | Key::Meta)) if !f.keys.contains(k) => f.keys.push(*k),
                     HostEvent::KeyReleased(k) => f.keys.retain(|x| x != k),
                     HostEvent::FocusLost => { f.keys.clear(); f.buttons.clear(); }
+                    HostEvent::MenuAction(id) => s.handle_menu_action(*id),
+                    HostEvent::OpenUrl(url) => s.handle_open_url(url),
                     _ => {}
                 }
             }
@@ -333,6 +373,20 @@ fn main() {
             }
             readout(&mut text, &cost);
             if let Some(h) = s.readout { ui.patch_text(&h, &text); }
+            if let Some(url) = s.open_url_request.take() {
+                if let Err(err) = host::open_url(url) {
+                    eprintln!("pxui_gallery: open_url: {err}");
+                    s.toast("Open URL failed");
+                }
+            }
+            if std::mem::take(&mut s.notify_request) {
+                if let Err(err) = host::post_notification("pxui-gallery-demo", "PXUI Gallery", "Local notification from gallery", Some("pxui-gallery://page/1")) {
+                    eprintln!("pxui_gallery: notification: {err}");
+                    s.toast("Notification unavailable");
+                } else {
+                    s.toast("Notification posted");
+                }
+            }
             if s.quit { break; }
         }
         let animating = s.page == 1 && !s.reduced;

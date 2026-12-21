@@ -65,12 +65,16 @@ impl Router {
             }
             return;
         }
+        let app_event = matches!(event, sdl3::Event::OpenUrl(_) | sdl3::Event::MenuAction(_));
         let target = if window != 0 {
             window
         } else if self.focused != 0 {
             self.focused
         } else if let [only] = self.routes.as_slice() {
             only.window
+        } else if app_event {
+            let Some(first) = self.routes.first() else { return };
+            first.window
         } else {
             for route in &mut self.routes {
                 route.unrouted += 1;

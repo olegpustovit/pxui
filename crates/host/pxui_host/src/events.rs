@@ -96,6 +96,8 @@ pub(crate) mod tests {
                 id: 7,
                 result: Err("failed".into()),
             },
+            Event::OpenUrl("agentpack://sessions/mac/9".into()),
+            Event::MenuAction(42),
         ];
         let expected = source.clone();
         let mut encoded = Events::default();

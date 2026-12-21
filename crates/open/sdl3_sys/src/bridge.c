@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "app_chrome.h"
 #include "sdl3_abi.h"
 #ifdef PXUI_SDL3_IOS
 #include "ios.h"
@@ -18,7 +19,8 @@ enum {
 enum {
   EVENT_QUIT, EVENT_WINDOW, EVENT_KEY, EVENT_TEXT_INPUT, EVENT_TEXT_EDITING,
   EVENT_MOUSE_MOTION, EVENT_MOUSE_BUTTON, EVENT_MOUSE_WHEEL, EVENT_PINCH,
-  EVENT_DROP, EVENT_DIALOG, EVENT_SCROLL, EVENT_TOUCH
+  EVENT_DROP, EVENT_DIALOG, EVENT_SCROLL, EVENT_TOUCH,
+  EVENT_OPEN_URL, EVENT_MENU_ACTION
 };
 
 enum {
@@ -65,7 +67,9 @@ bool pxui_sdl3_init_subsystem(uint32_t bits)
   SDL_InitFlags flags = 0;
   if ((bits & INIT_VIDEO) != 0) flags |= SDL_INIT_VIDEO;
   if ((bits & INIT_EVENTS) != 0) flags |= SDL_INIT_EVENTS;
-  return SDL_InitSubSystem(flags);
+  bool ok = SDL_InitSubSystem(flags);
+  if (ok && (bits & INIT_VIDEO) != 0) pxui_sdl3_app_hooks_install();
+  return ok;
 }
 
 void pxui_sdl3_quit_subsystem(uint32_t bits)
@@ -87,6 +91,7 @@ SDL_Window *pxui_sdl3_create_window(const char *title, int width, int height, ui
   SDL_Window *window = SDL_CreateWindow(title, width, height, flags);
   pxui_sdl3_window_plain_titlebar(window);
   pxui_sdl3_scroll_monitor_install();
+  if (window != NULL) pxui_sdl3_app_hooks_install();
   return window;
 }
 
@@ -533,9 +538,32 @@ static void begin_pump(void)
   }
 }
 
+static bool take_app_event(pxui_sdl3_event *event)
+{
+  pxui_sdl3_app_event item;
+  if (!pxui_sdl3_app_event_take(&item)) return false;
+  memset(event, 0, sizeof(*event));
+  event->window = 0;
+  if (item.kind == PXUI_APP_EVENT_OPEN_URL) {
+    event->tag = EVENT_OPEN_URL;
+    event->text = item.text;
+    event->text_len = item.text_len;
+    return true;
+  }
+  if (item.kind == PXUI_APP_EVENT_MENU_ACTION) {
+    event->tag = EVENT_MENU_ACTION;
+    event->touch_id = (uint64_t)item.value;
+    free(item.text);
+    return true;
+  }
+  free(item.text);
+  return false;
+}
+
 bool pxui_sdl3_poll_event(pxui_sdl3_event *event)
 {
   SDL_Event native_event;
+  if (take_app_event(event)) return true;
   if (take_dialog_event(event)) return true;
   if (take_scroll_event(event)) return true;
   begin_pump();

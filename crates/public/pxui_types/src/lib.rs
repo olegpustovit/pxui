@@ -569,6 +569,10 @@ impl Event {
     pub const TOUCH: u32 = 25;
     /// External drop carrying one or more file paths.
     pub const FILES_DROPPED: u32 = 26;
+    /// URL-scheme open or notification link carrying its UTF-8 URL in `text`.
+    pub const OPEN_URL: u32 = 27;
+    /// Native menu-bar item activation carrying its id in `value`.
+    pub const MENU_ACTION: u32 = 28;
 }
 
 /// Host geometry in logical window points. Rectangles are [x, y, width, height].
@@ -1117,7 +1121,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 20;
+pub const ABI_BUILT: u32 = (2 << 16) | 21;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]

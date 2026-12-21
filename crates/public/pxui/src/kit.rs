@@ -193,6 +193,28 @@ impl<'a> MenuBarMenu<'a> {
     /// const FILE: pxui::MenuBarMenu = pxui::MenuBarMenu::new("File", &[pxui::MenuItem::new("Open").id(1)]);
     /// ```
     pub const fn new(title: &'a str, items: &'a [crate::MenuItem<'a>]) -> MenuBarMenu<'a> { MenuBarMenu { title, items } }
+
+    /// Returns the menu's title.
+    ///
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// const FILE: pxui::MenuBarMenu = pxui::MenuBarMenu::new("File", &[pxui::MenuItem::new("Open").id(1)]);
+    /// assert_eq!(FILE.title(), "File");
+    /// ```
+    pub const fn title(&self) -> &'a str { self.title }
+
+    /// Returns the menu's borrowed items in display order.
+    ///
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// const FILE: pxui::MenuBarMenu = pxui::MenuBarMenu::new("File", &[pxui::MenuItem::new("Open").id(1)]);
+    /// assert_eq!(FILE.items().len(), 1);
+    /// ```
+    pub const fn items(&self) -> &'a [crate::MenuItem<'a>] { self.items }
 }
 
 impl Ui {

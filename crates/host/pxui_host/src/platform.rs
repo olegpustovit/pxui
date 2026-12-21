@@ -6,11 +6,66 @@ use pxui::Error;
 #[derive(Default)]
 pub struct Platform {
     applied: Option<(usize, u64)>,
+    menu_hash: Option<u64>,
     pending: Vec<input::Event>,
     environment: pxui::Environment,
     keyboard: pxui::Keyboard,
     #[cfg(target_os = "ios")]
     ios_clock: Option<f64>,
+}
+
+fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash ^ 0xff
+}
+
+fn hash_menu_items(mut hash: u64, items: &[pxui::MenuItem<'_>], flat_index: &mut i64) -> u64 {
+    hash = fnv_bytes(hash, &(items.len() as u64).to_le_bytes());
+    for item in items {
+        let id = item.id.unwrap_or(*flat_index);
+        *flat_index += 1;
+        hash = fnv_bytes(hash, item.text.as_bytes());
+        hash = fnv_bytes(hash, item.shortcut.as_bytes());
+        hash = fnv_bytes(hash, &id.to_le_bytes());
+        let checked = item.checked == Some(true) || item.selected;
+        let flags = u8::from(item.enabled) | (u8::from(checked) << 1) | (u8::from(item.text.is_empty()) << 2);
+        hash = fnv_bytes(hash, &[flags]);
+        hash = hash_menu_items(hash, item.submenu, flat_index);
+    }
+    hash
+}
+
+fn hash_menu_bar(menus: &[pxui::MenuBarMenu<'_>]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut flat_index = 0i64;
+    hash = fnv_bytes(hash, &(menus.len() as u64).to_le_bytes());
+    for menu in menus {
+        hash = fnv_bytes(hash, menu.title().as_bytes());
+        hash = hash_menu_items(hash, menu.items(), &mut flat_index);
+    }
+    hash
+}
+
+fn convert_menu_items(items: &[pxui::MenuItem<'_>], flat_index: &mut i64) -> Vec<pxui_sdl::NativeMenuItem> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item.id.unwrap_or(*flat_index);
+        *flat_index += 1;
+        let submenu = convert_menu_items(item.submenu, flat_index);
+        out.push(pxui_sdl::NativeMenuItem {
+            title: item.text.to_owned(),
+            shortcut: item.shortcut.to_owned(),
+            id,
+            enabled: item.enabled,
+            checked: item.checked == Some(true) || item.selected,
+            separator: item.text.is_empty(),
+            submenu,
+        });
+    }
+    out
 }
 impl Platform {
     /// Appends pending paste input before the window's next batch.
@@ -69,6 +124,46 @@ impl Platform {
     }
     /// Current keyboard geometry sampled by pxui; pass to FrameIn::keyboard with the environment.
     pub fn keyboard(&self) -> pxui::Keyboard { self.keyboard }
+    /// Installs or updates the native menu bar from the same `pxui::MenuBarMenu` description.
+    ///
+    /// Unchanged descriptions return immediately without allocating or calling AppKit.
+    /// Activating an item delivers `input::Event::MenuAction` with its explicit `MenuItem::id`
+    /// (or its flat 0-based index when omitted). No-op on iOS.
+    pub fn set_menu_bar(&mut self, menus: &[pxui::MenuBarMenu<'_>]) -> Result<(), Error> {
+        let hash = hash_menu_bar(menus);
+        if self.menu_hash == Some(hash) {
+            return Ok(());
+        }
+        let mut flat_index = 0i64;
+        let native: Vec<pxui_sdl::NativeMenu> = menus
+            .iter()
+            .map(|menu| pxui_sdl::NativeMenu {
+                title: menu.title().to_owned(),
+                items: convert_menu_items(menu.items(), &mut flat_index),
+            })
+            .collect();
+        pxui_sdl::set_menu_bar(&native).map_err(|_| Error::Host("could not set native menu bar"))?;
+        self.menu_hash = Some(hash);
+        Ok(())
+    }
+    /// Opens `url` through the operating system's default handler (NSWorkspace on macOS,
+    /// UIApplication on iOS, SDL_OpenURL elsewhere).
+    pub fn open_url(&self, url: &str) -> Result<(), Error> {
+        pxui_sdl::open_url(url).map_err(|_| Error::Host("could not open URL"))
+    }
+    /// Posts a local notification through the platform notification center.
+    ///
+    /// When tapped, a non-empty `url` is delivered as `input::Event::OpenUrl`.
+    pub fn post_notification(
+        &self,
+        id: &str,
+        title: &str,
+        body: &str,
+        url: Option<&str>,
+    ) -> Result<(), Error> {
+        pxui_sdl::post_notification(id, title, body, url)
+            .map_err(|_| Error::Host("could not post notification"))
+    }
     /// Applies the UI's text input, cursor, background and clipboard output to its window.
     ///
     /// Call after every frame, including frames with unchanged draw output. Native

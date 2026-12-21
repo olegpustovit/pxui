@@ -190,6 +190,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dialog.h");
     println!("cargo:rerun-if-changed=src/test_helpers.c");
     println!("cargo:rerun-if-changed=src/platform.c");
+    println!("cargo:rerun-if-changed=src/app_chrome.h");
+    println!("cargo:rerun-if-changed=src/app_chrome_queue.c");
 
     let lock = fs::read_to_string(&lock_path).expect("read packaging/sdl3.lock");
     let entry = lock.lines()
@@ -257,13 +259,16 @@ fn main() {
         preferences.compile("pxui_sdl3_preferences");
     }
     let mut c = cc::Build::new();
-    c.files(["src/bridge.c", "src/dialog.c", "src/platform.c", "src/test_helpers.c"])
+    c.files(["src/bridge.c", "src/dialog.c", "src/platform.c", "src/app_chrome_queue.c", "src/test_helpers.c"])
         .include("src")
         .include(&out)
         .std("c11")
         .warnings(true)
         .flag_if_supported("-Werror");
     apply_cflags(&mut c, &run_pkg_config("sdl3", "SDL3", "--cflags"));
+    if env::var_os("CARGO_FEATURE_TEST_UTIL").is_some() {
+        c.define("PXUI_SDL3_TEST_UTIL", None);
+    }
     if target == "macos" {
         c.define("PXUI_SDL3_MACOS", None).flag_if_supported("-fblocks");
     } else if target == "ios" {
@@ -284,8 +289,9 @@ fn main() {
         println!("cargo:rerun-if-changed=src/pointing.m");
         println!("cargo:rerun-if-changed=src/ax.m");
         println!("cargo:rerun-if-changed=src/ax.h");
+        println!("cargo:rerun-if-changed=src/app_chrome_mac.m");
         let mut chrome = cc::Build::new();
-        chrome.files(["src/chrome.m", "src/ax.m", "src/pacing_mac.m", "src/pointing.m"]).flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
+        chrome.files(["src/chrome.m", "src/ax.m", "src/pacing_mac.m", "src/pointing.m", "src/app_chrome_mac.m"]).define("PXUI_SDL3_MACOS", None).flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
         if env::var_os("CARGO_FEATURE_TEST_UTIL").is_some() {
             chrome.define("PXUI_SDL3_TEST_UTIL", None);
             println!("cargo:rustc-link-lib=framework=Metal");
@@ -297,6 +303,7 @@ fn main() {
         println!("cargo:rustc-link-lib=objc");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
     } else if target == "ios" {
         println!("cargo:rerun-if-changed=src/dialog_ios.m");
         println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
@@ -304,8 +311,10 @@ fn main() {
         println!("cargo:rerun-if-changed=src/text_ios.m");
         println!("cargo:rerun-if-changed=src/text_ios.h");
         println!("cargo:rerun-if-changed=src/ios.h");
+        println!("cargo:rerun-if-changed=src/app_chrome_ios.m");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
         let mut native = cc::Build::new();
-        native.file("src/ios.m").file("src/dialog_ios.m").file("src/text_ios.m").include("src").define("PXUI_SDL3_IOS", None)
+        native.file("src/ios.m").file("src/dialog_ios.m").file("src/text_ios.m").file("src/app_chrome_ios.m").include("src").define("PXUI_SDL3_IOS", None)
             .flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
         if env::var_os("CARGO_FEATURE_TEST_UTIL").is_some() { native.define("PXUI_SDL3_TEST_UTIL", None); }
         apply_cflags(&mut native, &run_pkg_config("sdl3", "SDL3", "--cflags"));

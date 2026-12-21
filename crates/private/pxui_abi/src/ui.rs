@@ -1277,6 +1277,52 @@ mod tests {
         assert_eq!(unsafe { super::pxui_ui_destroy(ui) },0);
     }
 
+    #[test]
+    fn open_url_and_menu_action_events_validate_route_and_keep_warm_storage() {
+        use super::*;
+        use pxui_types::Event as Wire;
+        let ui = unsafe { crate::ui::create_test_ui() };
+        let mut out = FrameOut::default();
+        let url = "agentpack://sessions/mac/42?review=1";
+        let events = [
+            { let mut e = Wire::new(Wire::OPEN_URL); e.text = crate::state::pair(url); e },
+            { let mut e = Wire::new(Wire::MENU_ACTION); e.value = 107.0; e },
+        ];
+        let frame = { let mut f = FrameIn::new(320.0, 240.0); f.events = pxui_types::ffi::Strided::of(&events); f };
+        assert_eq!(unsafe { pxui_frame(ui, &frame, None, core::ptr::null_mut(), &mut out) }, 0);
+        let mut routed = Input::default();
+        assert_eq!(unsafe { pxui_ui_input(ui, 0, 0, &mut routed) }, 0);
+        assert_eq!(routed.events.len, 2);
+        let first = unsafe { routed.events.ptr.read() };
+        let second = unsafe { routed.events.ptr.add(1).read() };
+        assert_eq!((first.kind, first.code), (Wire::OPEN_URL, 0));
+        assert_eq!(unsafe { text(first.text) }, Some(url));
+        assert_eq!((second.kind, second.code, second.value), (Wire::MENU_ACTION, 0, 107.0));
+
+        let bad_utf8 = [0xffu8];
+        for invalid in [
+            { let mut e = Wire::new(Wire::OPEN_URL); e.code = 1; e },
+            { let mut e = Wire::new(Wire::OPEN_URL); e.text = { let mut s = Str::default(); s.ptr = bad_utf8.as_ptr(); s.len = 1; s }; e },
+            { let mut e = Wire::new(Wire::MENU_ACTION); e.code = 1; e },
+            { let mut e = Wire::new(Wire::MENU_ACTION); e.value = f64::NAN; e },
+        ] {
+            let bad_frame = { let mut f = FrameIn::new(320.0, 240.0); f.events = pxui_types::ffi::Strided::of(&[invalid]); f };
+            assert_eq!(unsafe { pxui_frame(ui, &bad_frame, None, core::ptr::null_mut(), &mut out) }, PXUI_ERR_ARGUMENT);
+        }
+
+        let warm_event = [Wire::new(Wire::MENU_ACTION)];
+        let warm_frame = { let mut f = FrameIn::new(320.0, 240.0); f.events = pxui_types::ffi::Strided::of(&warm_event); f };
+        for round in 0..20 {
+            mem_sys::local_reset();
+            assert_eq!(unsafe { pxui_frame(ui, &warm_frame, None, core::ptr::null_mut(), &mut out) }, 0);
+            let mut routed = Input::default();
+            assert_eq!(unsafe { pxui_ui_input(ui, 0, 0, &mut routed) }, 0);
+            assert_eq!(routed.events.len, 1);
+            if round > 2 { assert_eq!(mem_sys::local_alloc_count(), 0); }
+        }
+        assert_eq!(unsafe { pxui_ui_destroy(ui) }, 0);
+    }
+
     /// The numbering `input` encodes with is the one the C header and `pxui_types` document.
     #[test]
     fn wire_numbers_are_the_abi_numbers() {
@@ -1287,7 +1333,7 @@ mod tests {
             (w::PASTE, C::PASTE), (w::TEXT_EDITING, C::TEXT_EDITING), (w::FILE_DRAG_MOVED, C::FILE_DRAG_MOVED),
             (w::FILE_DRAG_ENDED, C::FILE_DRAG_ENDED), (w::PINCHED, C::PINCHED), (w::FILE_DIALOG, C::FILE_DIALOG), (w::DIALOG_OPENED, C::DIALOG_OPENED),
             (w::RESIZED, C::RESIZED), (w::FOCUS_LOST, C::FOCUS_LOST), (w::FOCUS_GAINED, C::FOCUS_GAINED), (w::CLOSED, C::CLOSED),
-            (w::PIXEL_SIZE_CHANGED, C::PIXEL_SIZE_CHANGED), (w::VISIBILITY_CHANGED, C::VISIBILITY_CHANGED), (w::TRACKPAD_SCROLLED, C::TRACKPAD_SCROLLED), (w::ENVIRONMENT_CHANGED, C::ENVIRONMENT_CHANGED), (w::TOUCH, C::TOUCH), (w::FILES_DROPPED,C::FILES_DROPPED)];
+            (w::PIXEL_SIZE_CHANGED, C::PIXEL_SIZE_CHANGED), (w::VISIBILITY_CHANGED, C::VISIBILITY_CHANGED), (w::TRACKPAD_SCROLLED, C::TRACKPAD_SCROLLED), (w::ENVIRONMENT_CHANGED, C::ENVIRONMENT_CHANGED), (w::TOUCH, C::TOUCH), (w::FILES_DROPPED,C::FILES_DROPPED), (w::OPEN_URL, C::OPEN_URL), (w::MENU_ACTION, C::MENU_ACTION)];
         for (wire, abi) in pairs { assert_eq!(wire, abi); }
     }
 }

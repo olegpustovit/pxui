@@ -100,6 +100,10 @@ pub enum Event {
     /// Host safe-area or keyboard geometry changed.
     EnvironmentChanged,
     TrackpadScrolled { delta: (f64, f64), phase: ScrollPhase, time: f64 },
+    /// The host opened a URL scheme or notification link for this application.
+    OpenUrl(String),
+    /// The user chose an item in the native menu bar (its explicit id or flat index).
+    MenuAction(i64),
 }
 
 /// Initial capacity for retained focus/visibility/environment batches; larger batches still grow.
@@ -410,6 +414,8 @@ fn put_event(out: &mut String, event: &Event) {
             put_byte(out, match phase { ScrollPhase::Touched => 0, ScrollPhase::Moved => 1, ScrollPhase::Lifted => 2, ScrollPhase::Momentum => 3 });
             put_f64(out, *time);
         }
+        Event::OpenUrl(url) => { put_byte(out, 26); put_str(out, url); }
+        Event::MenuAction(id) => { put_byte(out, 27); put_int(out, *id); }
     }
 }
 
@@ -427,13 +433,13 @@ fn event_eq(a: &Event, b: &Event) -> bool {
         (PointerMoved(a), PointerMoved(b)) | (Scrolled(a), Scrolled(b)) | (FileDragMoved(a), FileDragMoved(b)) => pair_eq(*a, *b),
         (PointerPressed(ab, ap), PointerPressed(bb, bp)) | (PointerReleased(ab, ap), PointerReleased(bb, bp)) => ab == bb && pair_eq(*ap, *bp),
         (PointerCancelled(a), PointerCancelled(b)) => a == b,
-        (TextInput(a), TextInput(b)) | (Paste(a), Paste(b)) => a == b,
+        (TextInput(a), TextInput(b)) | (Paste(a), Paste(b)) | (OpenUrl(a), OpenUrl(b)) => a == b,
         (TextEditing { text: at, start: as_, length: al }, TextEditing { text: bt, start: bs, length: bl }) => at == bt && as_ == bs && al == bl,
         (EnvironmentChanged, EnvironmentChanged) | (FileDragEnded, FileDragEnded) | (FocusLost, FocusLost) | (FocusGained, FocusGained) | (Closed, Closed) => true,
         (Pinched(a), Pinched(b)) => float_eq(*a, *b),
         (FileDialog { id: ai, result: ar }, FileDialog { id: bi, result: br }) => ai == bi && ar == br,
         (FilesDropped { position: a, paths: ap }, FilesDropped { position: b, paths: bp }) => pair_eq(*a, *b) && ap == bp,
-        (DialogOpened(a), DialogOpened(b)) => a == b,
+        (DialogOpened(a), DialogOpened(b)) | (MenuAction(a), MenuAction(b)) => a == b,
         (Resized(a), Resized(b)) | (PixelSizeChanged(a), PixelSizeChanged(b)) => a == b,
         (VisibilityChanged(a), VisibilityChanged(b)) => a == b,
         (TrackpadScrolled { delta: ad, phase: ap, time: at }, TrackpadScrolled { delta: bd, phase: bp, time: bt }) => pair_eq(*ad, *bd) && ap == bp && float_eq(*at, *bt),
@@ -797,6 +803,8 @@ mod tests {
             (Event::Resized((10, 20)), Event::Resized((10, 21))),
             (Event::VisibilityChanged(false), Event::VisibilityChanged(true)),
             (Event::TrackpadScrolled { delta: (1.0, 2.0), phase: ScrollPhase::Moved, time: 3.0 }, Event::TrackpadScrolled { delta: (1.0, 2.0), phase: ScrollPhase::Lifted, time: 3.0 }),
+            (Event::OpenUrl("agentpack://a".into()), Event::OpenUrl("agentpack://b".into())),
+            (Event::MenuAction(1), Event::MenuAction(2)),
         ];
         for (before, after) in payload_changes {
             let mut a = at_time(0.0);

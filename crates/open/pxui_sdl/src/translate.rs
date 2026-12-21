@@ -136,6 +136,8 @@ pub fn translate(event: SdlEvent) -> Option<Event> {
         SdlEvent::Dialog { id, outcome: DialogOutcome::Failed(message) } => {
             Some(Event::FileDialog { id: i64::from(id), result: Err(message) })
         }
+        SdlEvent::OpenUrl(url) => Some(Event::OpenUrl(url)),
+        SdlEvent::MenuAction(id) => Some(Event::MenuAction(id)),
     }
 }
 
@@ -198,5 +200,7 @@ mod tests {
         assert_eq!(translate(resized), Some(Event::Resized((20, 15))));
         let moved = in_points(2., SdlEvent::MouseMotion { x: 8., y: 6., dx: 2., dy: 2. });
         assert_eq!(translate(moved), Some(Event::PointerMoved((4., 3.))));
+        assert_eq!(translate(SdlEvent::OpenUrl("agentpack://a".into())), Some(Event::OpenUrl("agentpack://a".into())));
+        assert_eq!(translate(SdlEvent::MenuAction(9)), Some(Event::MenuAction(9)));
     }
 }

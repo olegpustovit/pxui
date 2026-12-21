@@ -54,7 +54,7 @@ export!(pub unsafe fn pxui_ui_set_state(ui: *mut PxuiUi, box_: *const PxuiBox, v
 /// The bytes of the text `event` carries; a file dialog's paths are joined by NUL.
 fn text_len(event: &Event) -> usize {
     match event {
-        Event::TextInput(s) | Event::Paste(s) | Event::TextEditing { text: s, .. } | Event::FileDialog { result: Err(s), .. } | Event::FilesDropped { paths: Err(s), .. } => s.len(),
+        Event::TextInput(s) | Event::Paste(s) | Event::OpenUrl(s) | Event::TextEditing { text: s, .. } | Event::FileDialog { result: Err(s), .. } | Event::FilesDropped { paths: Err(s), .. } => s.len(),
         Event::FileDialog { result: Ok(paths), .. } | Event::FilesDropped { paths: Ok(paths), .. } => paths.iter().map(String::len).sum::<usize>() + paths.len().saturating_sub(1),
         _ => 0,
     }
@@ -111,6 +111,8 @@ fn encode(value: &Event, text: &mut String, touches:&mut Vec<pxui_types::Touch>)
             out.code = match phase { ScrollPhase::Touched => 0, ScrollPhase::Moved => 1, ScrollPhase::Lifted => 2, ScrollPhase::Momentum => 3 };
             out.value = *time;
         }
+        Event::OpenUrl(url) => { out.kind = FfiEvent::OPEN_URL; text.push_str(url); }
+        Event::MenuAction(id) => { out.kind = FfiEvent::MENU_ACTION; out.value = *id as f64; }
     }
     out
 }

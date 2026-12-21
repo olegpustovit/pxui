@@ -20,7 +20,7 @@
 //!
 //! Threading: SDL, every `Window` and the router belong to the initial thread; only `wake` may be
 //! called from others.
-pub use sdl3::{FileSelection, TextInputOptions};
+pub use sdl3::{FileSelection, NativeMenu, NativeMenuItem, TextInputOptions};
 
 use sdl3::cursor::{Cursor, Shape};
 use sdl3::window::{Flag, Window as SdlWindow};
@@ -35,6 +35,9 @@ pub use sdl3::pointing;
 pub use sdl3::ax;
 #[cfg(all(target_os = "macos", feature = "test-util"))]
 pub use sdl3::pacing::test_order_front;
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub use sdl3::test_util;
 
 pub mod translate;
 pub mod gesture;
@@ -174,6 +177,21 @@ pub fn clipboard_set_text(text: &str) -> Result<(), Error> {
 /// The system clipboard's text (the seat's, shared by every window).
 pub fn clipboard_get_text() -> Result<String, Error> {
     sdl3::clipboard::get_text().map_err(fail)
+}
+
+/// Replaces the native application menu bar (macOS NSMenu; no-op on other platforms).
+pub fn set_menu_bar(menus: &[NativeMenu]) -> Result<(), Error> {
+    sdl3::set_menu_bar(menus).map_err(fail)
+}
+
+/// Opens a URL through the operating system's default handler.
+pub fn open_url(url: &str) -> Result<(), Error> {
+    sdl3::open_url(url).map_err(fail)
+}
+
+/// Posts a local notification through the platform notification center.
+pub fn post_notification(id: &str, title: &str, body: &str, url: Option<&str>) -> Result<(), Error> {
+    sdl3::post_notification(id, title, body, url).map_err(fail)
 }
 
 // macOS reports window coordinates in points (display scale 2 over density 2: one coordinate a

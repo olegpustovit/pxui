@@ -786,6 +786,75 @@ fn voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchange
 }
 
 #[cfg(target_os = "macos")]
+fn native_app_chrome_menu_url_and_notifications() {
+    let mut window = crate::Window::open_with("chrome-app", 240, 160, false, true, false).unwrap();
+    let mut platform = crate::Platform::default();
+    let mut events = Vec::with_capacity(16);
+    pxui_sdl::test_util::clear_app_events();
+
+    const SUB_ITEMS: [pxui::MenuItem<'static>; 1] = [pxui::MenuItem::new("Nested").id(30)];
+    const APP_ITEMS: [pxui::MenuItem<'static>; 2] = [
+        pxui::MenuItem::new("About Agentpack").id(10),
+        pxui::MenuItem::new("Quit").shortcut("Cmd+Q").id(11),
+    ];
+    const GW_ITEMS: [pxui::MenuItem<'static>; 4] = [
+        pxui::MenuItem::new("Reconnect").shortcut("Cmd+R").id(20),
+        pxui::MenuItem::new("Start Gateway").disabled(true).id(21),
+        pxui::MenuItem::new(""),
+        pxui::MenuItem::new("More").submenu(&SUB_ITEMS),
+    ];
+    const MENUS: [pxui::MenuBarMenu<'static>; 2] = [
+        pxui::MenuBarMenu::new("Agentpack", &APP_ITEMS),
+        pxui::MenuBarMenu::new("Gateway", &GW_ITEMS),
+    ];
+    platform.set_menu_bar(&MENUS).unwrap();
+    // Unchanged menu bar must allocate zero Rust heap objects.
+    for _ in 0..8 {
+        mem_sys::local_reset();
+        platform.set_menu_bar(&MENUS).unwrap();
+        assert_eq!(mem_sys::local_alloc_count(), 0, "unchanged set_menu_bar allocated");
+    }
+
+    let (enabled, checked, title, key, mods) = pxui_sdl::test_util::menu_item_state(20).unwrap();
+    assert!(enabled && !checked && title == "Reconnect" && key == "r" && mods != 0);
+    let (enabled21, _, title21, _, _) = pxui_sdl::test_util::menu_item_state(21).unwrap();
+    assert!(!enabled21 && title21 == "Start Gateway");
+    assert!(!pxui_sdl::test_util::trigger_menu_action(21), "disabled item must not trigger");
+    assert!(pxui_sdl::test_util::trigger_menu_action(20));
+    assert!(pxui_sdl::test_util::trigger_menu_action(30));
+
+    // URL-scheme open via NSApplicationDelegate hook and notification tap.
+    assert!(pxui_sdl::test_util::deliver_url("agentpack://sessions/mac/1"));
+    assert!(pxui_sdl::test_util::deliver_notification_tap("agentpack://sessions/mac/2"));
+    events.clear();
+    assert!(platform.pump(&mut window, &mut events).unwrap());
+    assert!(events.contains(&input::Event::MenuAction(20)));
+    assert!(events.contains(&input::Event::MenuAction(30)));
+    assert!(events.contains(&input::Event::OpenUrl("agentpack://sessions/mac/1".into())));
+    assert!(events.contains(&input::Event::OpenUrl("agentpack://sessions/mac/2".into())));
+
+    // Warm empty pumps allocate zero Rust heap objects with hooks installed.
+    for round in 0..16 {
+        events.clear();
+        mem_sys::local_reset();
+        assert!(platform.pump(&mut window, &mut events).unwrap());
+        if round > 2 {
+            assert_eq!(mem_sys::local_alloc_count(), 0, "warm pump allocated with app chrome hooks");
+        }
+    }
+
+    // Invalid URLs and unbundled notifications fail cleanly without panicking or throwing ObjC exceptions.
+    assert!(platform.open_url("").is_err());
+    assert!(platform.open_url("not-a-url").is_err());
+    assert!(platform.open_url("123bad://x").is_err());
+    assert!(platform.open_url("https://a b").is_err());
+    assert!(platform.post_notification("id", "", "body", None).is_err());
+    assert!(platform.post_notification("id", "Title", "Body", Some("agentpack://sessions/mac/1")).is_err());
+
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn main() {
     harness::run(&[
         ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage",crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
@@ -808,6 +877,7 @@ pub(crate) fn main() {
         ("window_promoted_drawable_damage_keeps_canvas_and_clears_old_poses",window_promoted_drawable_damage_keeps_canvas_and_clears_old_poses),
         ("window_backdrop_blur_reads_the_canvas_and_preserves_undamaged_pixels",backdrop_blur_reads_the_canvas_and_preserves_undamaged_pixels),
         ("damage_rounds_out_pads_and_clamps_to_the_drawable",crate::graphics::damage_rounds_out_pads_and_clamps_to_the_drawable),
+        ("window_native_app_chrome_menu_url_and_notifications",native_app_chrome_menu_url_and_notifications),
     ]);
 }
 

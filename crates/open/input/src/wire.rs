@@ -71,6 +71,8 @@ pub const TRACKPAD_SCROLLED: u32 = 23;
 pub const ENVIRONMENT_CHANGED: u32 = 24;
 pub const TOUCH: u32 = 25;
 pub const FILES_DROPPED: u32 = 26;
+pub const OPEN_URL: u32 = 27;
+pub const MENU_ACTION: u32 = 28;
 
 /// Semantic wire fields. Touch carries a typed borrow; other payloads use UTF-8 text.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,6 +128,9 @@ impl Event {
                 let code = match phase { ScrollPhase::Touched => 0, ScrollPhase::Moved => 1, ScrollPhase::Lifted => 2, ScrollPhase::Momentum => 3 };
                 raw(TRACKPAD_SCROLLED, code, *x, *y, *time, "")
             }
+            Event::OpenUrl(url) => raw(OPEN_URL, 0, 0.0, 0.0, 0.0, url),
+            // shortcut: MenuAction id crosses as f64 (exact to 2^53), matching FILE_DIALOG.
+            Event::MenuAction(id) => raw(MENU_ACTION, 0, 0.0, 0.0, *id as f64, ""),
         }
     }
 
@@ -172,6 +177,14 @@ impl Event {
                 delta: (e.x, e.y), time: e.value,
                 phase: match e.code { 0 => ScrollPhase::Touched, 1 => ScrollPhase::Moved, 2 => ScrollPhase::Lifted, 3 => ScrollPhase::Momentum, _ => return None },
             },
+            OPEN_URL => {
+                if e.code != 0 { return None; }
+                Event::OpenUrl(s?.to_owned())
+            }
+            MENU_ACTION => {
+                if e.code != 0 || !e.value.is_finite() { return None; }
+                Event::MenuAction(e.value as i64)
+            }
             _ => return None,
         })
     }
@@ -213,6 +226,9 @@ mod tests {
             Event::Touch(crate::Touch {device:u64::MAX,finger:0xfedcba9876543210,point:(-1.0,900.0),time:4.0,pressure:1.0,phase:crate::TouchPhase::Cancelled}),
             Event::EnvironmentChanged, Event::FocusGained, Event::Closed, Event::PixelSizeChanged((30, 40)), Event::VisibilityChanged(true),
             Event::TrackpadScrolled { delta: (1.0, 2.0), phase: ScrollPhase::Momentum, time: 3.0 },
+            Event::OpenUrl("agentpack://sessions/mac/1".into()),
+            Event::MenuAction(42),
+            Event::MenuAction(-7),
         ];
         for event in events {
             let mut scratch = String::new();

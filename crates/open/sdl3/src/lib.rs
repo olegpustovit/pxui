@@ -26,7 +26,7 @@ use native_layer_token_sys::portable::Token as NativeLayerToken;
 use sdl3_sys as sys;
 
 pub use sdl3_sys::{
-    TextInputOptions,
+    TextInputOptions, NativeMenu, NativeMenuItem,
     DialogFilter, DialogKind, DialogOutcome, FileSelection, DropChange, Event, Key, KeyModifier, MouseButton,
     PinchPhase, Rect, ScrollPhase, TouchPhase, Version, WheelDirection, WindowChange, WindowState,
 };
@@ -112,6 +112,27 @@ pub fn pref_path(org: &str, app: &str) -> std::result::Result<Option<String>, Er
     sys::pref_path(org, app)
         .map(|path| path.filter(|path| !path.is_empty()))
         .map_err(|failure| native_error("SDL3.pref_path", failure))
+}
+
+/// Replaces the native application menu bar (macOS NSMenu; no-op on other platforms).
+pub fn set_menu_bar(menus: &[NativeMenu]) -> std::result::Result<(), Error> {
+    const OPERATION: &str = "SDL3.set_menu_bar";
+    before_main(OPERATION)?;
+    sys::app_chrome::set_menu_bar(menus).map_err(|failure| native_error(OPERATION, failure))
+}
+
+/// Opens a URL through the operating system's default handler.
+pub fn open_url(url: &str) -> std::result::Result<(), Error> {
+    const OPERATION: &str = "SDL3.open_url";
+    before_main(OPERATION)?;
+    sys::app_chrome::open_url(url).map_err(|failure| native_error(OPERATION, failure))
+}
+
+/// Posts a local notification through the platform notification center.
+pub fn post_notification(id: &str, title: &str, body: &str, url: Option<&str>) -> std::result::Result<(), Error> {
+    const OPERATION: &str = "SDL3.post_notification";
+    before_main(OPERATION)?;
+    sys::app_chrome::post_notification(id, title, body, url).map_err(|failure| native_error(OPERATION, failure))
 }
 
 pub fn validate_version_for(
@@ -391,6 +412,9 @@ pub use window::{Flag as WindowFlag, Window};
 pub mod image;
 #[cfg(feature = "mixer")]
 pub mod mixer;
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub use sdl3_sys::test_util;
 
 pub mod cursor {
     use super::{Error, ErrorKind, before_main, error, native_error, sys};
