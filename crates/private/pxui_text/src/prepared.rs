@@ -205,6 +205,33 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_ltr_layouts_reuse_worker_shaping_but_rtl_needs_the_new_width() {
+        let fonts: &[&[u8]] = &[PRAGMASEVKA, include_bytes!("../../../../assets/fonts/NotoSansArabic.ttf")];
+        let mut ui = Text::new(fonts);
+        let mut reference = Text::new(fonts);
+        let mut worker = ui.preparer();
+        let style = Style { wrap: Wrap::None, ..Style::default() };
+        let width = 25.0;
+        for (value, reusable) in [("abc العربية e\u{301}", true), ("العربية abc", false)] {
+            let mut record = worker.prepare(value, &style, 0.0, &[]).unwrap();
+            assert!(record.metrics().w > width);
+            let key = record.key;
+            assert!(ui.install(&mut record));
+            let metrics = ui.reusable_layout(key, value, &style, width);
+            assert_eq!(metrics.is_some(), reusable);
+            if let Some(metrics) = metrics {
+                let expected_key = content_key(&style, width, value, &[]);
+                assert_eq!(metrics, reference.layout(expected_key, value, &style, width));
+                let mut actual = Vec::new();
+                let mut expected = Vec::new();
+                ui.glyphs(key, (0.0, 0.0), 2.0, &mut |glyph| actual.push(glyph));
+                reference.glyphs(expected_key, (0.0, 0.0), 2.0, &mut |glyph| expected.push(glyph));
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
     fn worker_layouts_install_without_shaping_or_allocating_and_return_old_storage() {
         let style = Style { size: 13.0, features: Style::FEATURE_TABULAR_NUMBERS, ..Style::default() };
         let mut ui = Text::new(&[PRAGMASEVKA]);

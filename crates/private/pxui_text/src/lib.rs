@@ -1052,15 +1052,19 @@ impl Text {
     /// word that did not fit W does not fit a narrower width, while every line that fit W and is no wider than `max_width` still fits: the
     /// breaks, and so the glyphs of left-aligned text, are identical. Other alignments place glyphs by the width: only an unbounded layout at
     /// exactly its natural width, or the width it was laid out at. An ellipsizing style reuses a bounded layout only when it has fewer lines
-    /// than its limit, so nothing was cut. `None` for any other width, style, text, or an uncached key.
+    /// than its limit, so nothing was cut. An unwrapped, unellipsized left-aligned layout whose lines run left to right can also
+    /// overflow a narrower width without moving its glyphs. None for any other width, style, text, or an uncached key.
     /// Allocates: never.
     pub fn reusable_layout(&mut self, key: u64, text: &str, style: &Style, max_width: f32) -> Option<Metrics> {
         if !(max_width.is_finite() && max_width > 0.0) { return None; }
         let frame = self.frame;
         let e = self.entries.get_mut(&key)?;
-        if e.style != *style || e.text != text || e.is_rich || e.m.w > max_width { return None; }
+        if e.style != *style || e.text != text || e.is_rich { return None; }
         let built = f32::from_bits(e.width);
-        let fits = if built.is_infinite() { style.align == Align::Left || e.m.w == max_width }
+        let fits = if e.m.w > max_width {
+            style.wrap == Wrap::None && style.ellipsis == Ellipsis::None && style.align == Align::Left
+                && e.buf.lines.iter().all(|line| line.shape_opt().is_some_and(|shape| !shape.rtl))
+        } else if built.is_infinite() { style.align == Align::Left || e.m.w == max_width }
             else {
                 max_width <= built && (max_width == built || (style.align == Align::Left
                     && (style.ellipsis == Ellipsis::None || (e.m.lines as u32) < style.max_lines.max(1) as u32)))
