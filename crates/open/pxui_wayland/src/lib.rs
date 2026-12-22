@@ -11,7 +11,7 @@
 use native_layer_token_sys::WaylandLayer;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::ErrorKind;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -119,10 +119,11 @@ pub fn configure_native_process() -> Result<(), Error> {
     Ok(())
 }
 
-fn clipboard_set(raw: *mut c_void, text: &str) -> Result<(), Error> {
-    let text = CString::new(text).map_err(|_| "clipboard text contains a NUL byte".to_owned())?;
-    // SAFETY: a live window; the shim copies the text.
-    match unsafe { rw_clipboard_set(raw, text.as_ptr()) } {
+fn clipboard_set(raw: *mut c_void, bytes: &[u8], image: Option<&str>) -> Result<(), Error> {
+    if image.is_none() && bytes.contains(&0) { return Err("clipboard text contains a NUL byte".to_owned()); }
+    let image = image.map(CString::new).transpose().map_err(|_| "an image type contains a NUL byte".to_owned())?;
+    // SAFETY: a live window; the shim copies the bytes and the type.
+    match unsafe { rw_clipboard_set(raw, bytes.as_ptr().cast(), bytes.len(), image.as_ref().map_or(std::ptr::null(), |i| i.as_ptr())) } {
         0 => Ok(()),
         1 => Err("the compositor offers no wl_data_device_manager".to_owned()),
         _ => Err("out of memory".to_owned()),
@@ -200,7 +201,11 @@ unsafe extern "C" {
     fn rw_set_cursor(window: *mut c_void, shape: i32) -> i32;
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
-    fn rw_clipboard_set(window: *mut c_void, text: *const c_char) -> i32;
+    fn rw_clipboard_set(window: *mut c_void, bytes: *const c_char, len: usize, mime: *const c_char) -> i32;
+    fn rw_forward_selection(window: *mut c_void, mimes: *const c_char) -> i32;
+    fn rw_take_request(window: *mut c_void, mime: *mut *mut c_char) -> i32;
+    fn rw_take_selection(window: *mut c_void, mimes: *mut *const c_char) -> i32;
+    fn rw_receive_selection(window: *mut c_void, mime: *const c_char, fd: i32);
     fn rw_clipboard_has_text(window: *mut c_void) -> i32;
     fn rw_request_paste(window: *mut c_void, media: i32) -> i32;
     fn rw_clipboard_get(window: *mut c_void, timeout_ms: i32) -> *mut c_char;
@@ -783,7 +788,54 @@ impl Window {
 
     /// Offers `text` as the clipboard selection. Fails without a data device.
     pub fn clipboard_set_text(&mut self, text: &str) -> Result<(), Error> {
-        clipboard_set(self.live()?, text)
+        clipboard_set(self.live()?, text.as_bytes(), None)
+    }
+
+    /// Offers an encoded image as the clipboard selection, of the type `mime` ("image/png").
+    pub fn clipboard_set_image(&mut self, mime: &str, bytes: &[u8]) -> Result<(), Error> {
+        clipboard_set(self.live()?, bytes, Some(mime))
+    }
+
+    /// The clipboard's types when it changed since the last call: another client copied, or this window did. For a host of
+    /// other programs, which passes them on; a selection it forwards itself is not reported.
+    pub fn take_selection(&mut self) -> Option<Vec<String>> {
+        let raw = self.live().ok()?;
+        let mut mimes = std::ptr::null();
+        // SAFETY: a live window; the types are copied before the next call into the shim.
+        if unsafe { rw_take_selection(raw, &mut mimes) } == 0 { return None; }
+        let mimes = unsafe { CStr::from_ptr(mimes) }.to_string_lossy();
+        Some(mimes.lines().map(str::to_owned).collect())
+    }
+
+    /// Has the clipboard's owner write it as `mime` into `fd`, which closes at the end. Nothing is written when the
+    /// clipboard is empty or is one this window forwards.
+    pub fn receive_selection(&mut self, mime: &str, fd: OwnedFd) {
+        let (Ok(raw), Ok(mime)) = (self.live(), CString::new(mime)) else { return };
+        // SAFETY: a live window; the shim takes the descriptor.
+        unsafe { rw_receive_selection(raw, mime.as_ptr(), fd.into_raw_fd()) }
+    }
+
+    /// Offers a hosted program's clipboard to the other clients. What they read arrives through
+    /// `take_selection_request`. No types withdraw it.
+    pub fn forward_selection(&mut self, mimes: &[String]) -> Result<(), Error> {
+        let mimes = CString::new(mimes.join("\n")).map_err(|_| "a clipboard type contains a NUL byte".to_owned())?;
+        // SAFETY: a live window; the shim copies the types.
+        match unsafe { rw_forward_selection(self.live()?, mimes.as_ptr()) } {
+            0 => Ok(()),
+            _ => Err("the compositor offers no wl_data_device_manager".to_owned()),
+        }
+    }
+
+    /// The oldest unanswered read of the forwarded selection: write it as that type into the descriptor.
+    pub fn take_selection_request(&mut self) -> Option<(String, OwnedFd)> {
+        let raw = self.live().ok()?;
+        let mut mime = std::ptr::null_mut();
+        // SAFETY: a live window; the shim hands over the descriptor and the type.
+        let fd = unsafe { rw_take_request(raw, &mut mime) };
+        if fd < 0 { return None; }
+        let copied = unsafe { CStr::from_ptr(mime) }.to_string_lossy().into_owned();
+        unsafe { rw_event_free(mime) };
+        Some((copied, unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     /// The clipboard's text read synchronously through this window's seat, waiting at most a second for the

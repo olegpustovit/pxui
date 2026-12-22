@@ -45,6 +45,8 @@ typedef struct {
 #define MAX_OUTPUTS 16
 #define MAX_WRITES 8
 #define TEXT_MIMES 3
+#define MAX_READS 8
+#define MAX_MIMES 16384
 static const char *text_mimes[TEXT_MIMES] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"};
 #define URI_LIST (1 << TEXT_MIMES)
 #define CLIPBOARD_IMAGES 3
@@ -124,6 +126,13 @@ typedef struct rw {
 
   struct wl_data_offer *selection;
   struct wl_data_source *source;
+  int source_forwards;    /* the source stands for another program's clipboard: its reads become requests */
+  char *source_image;     /* the image type of source_text, or NULL for text */
+  size_t source_len;
+  char *selection_mimes; /* newline-separated types of the clipboard outside, or of what this window copied */
+  int selection_changed;
+  struct { char *mime; int fd; } reads[MAX_READS]; /* unanswered reads of a forwarded selection */
+  int read_count;
   char *source_text;
   int paste_fd;
   int paste_media; /* 0 text, otherwise one-based media_mimes index */
@@ -606,20 +615,38 @@ static const struct zwp_text_input_v3_listener text_listener = {
 
 /* ---- clipboard ---- */
 
+/* What an offer holds: the types this window reads as bits, and every type as newline-separated names. */
+typedef struct { intptr_t bits; char *names; } offered;
+static intptr_t offer_bits(struct wl_data_offer *offer) {
+  offered *o = offer ? wl_data_offer_get_user_data(offer) : NULL;
+  return o ? o->bits : 0;
+}
+static void offer_free(struct wl_data_offer *offer) {
+  offered *o = wl_data_offer_get_user_data(offer);
+  if (o) free(o->names);
+  free(o);
+  wl_data_offer_destroy(offer);
+}
 static void offer_offer(void *data, struct wl_data_offer *offer, const char *mime) {
-  (void)data;
-  intptr_t mimes = (intptr_t)wl_data_offer_get_user_data(offer);
-  for (int i = 0; i < TEXT_MIMES; ++i) if (!strcmp(mime, text_mimes[i])) mimes |= 1 << i;
-  for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) if (!strcmp(mime, media_mimes[i])) mimes |= URI_LIST << i;
-  wl_data_offer_set_user_data(offer, (void *)mimes);
+  (void)offer;
+  offered *o = data;
+  if (!o) return;
+  for (int i = 0; i < TEXT_MIMES; ++i) if (!strcmp(mime, text_mimes[i])) o->bits |= 1 << i;
+  for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) if (!strcmp(mime, media_mimes[i])) o->bits |= URI_LIST << i;
+  size_t had = o->names ? strlen(o->names) : 0, more = strlen(mime);
+  if (strchr(mime, '\n') || had + more >= MAX_MIMES) return;
+  char *grown = realloc(o->names, had + more + 2);
+  if (!grown) return;
+  memcpy(grown + had, mime, more);
+  memcpy(grown + had + more, "\n", 2);
+  o->names = grown;
 }
 static void offer_actions(void *data, struct wl_data_offer *o, uint32_t a) { (void)data; (void)o; (void)a; }
 static const struct wl_data_offer_listener offer_listener = {.offer = offer_offer, .source_actions = offer_actions, .action = offer_actions};
 
 static void device_offer(void *data, struct wl_data_device *d, struct wl_data_offer *offer) {
-  (void)d;
-  wl_data_offer_add_listener(offer, &offer_listener, data);
-  wl_data_offer_set_user_data(offer, (void *)0);
+  (void)data; (void)d;
+  wl_data_offer_add_listener(offer, &offer_listener, calloc(1, sizeof(offered)));
 }
 /* Drag and drop of files: a drag offering text/uri-list is accepted (copy) and followed (RW_DRAG); a drop reads
  * the list through a pipe in service() and becomes RW_DROP (the Rust side turns it into FileDropped events and
@@ -627,17 +654,17 @@ static void device_offer(void *data, struct wl_data_device *d, struct wl_data_of
 static void drag_done(rw *w) {
   if (!w->drag) return;
   if (w->dropping && wl_data_offer_get_version(w->drag) >= 3) wl_data_offer_finish(w->drag);
-  wl_data_offer_destroy(w->drag);
+  offer_free(w->drag);
   w->drag = NULL;
   w->dropping = 0;
 }
 static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer) {
   rw *w = data;
   (void)d; (void)s;
-  if (w->dropping) { if (offer) wl_data_offer_destroy(offer); return; } /* the last drop is still being read */
+  if (w->dropping) { if (offer) offer_free(offer); return; } /* the last drop is still being read */
   drag_done(w);
   if (!offer) return;
-  if (!((intptr_t)wl_data_offer_get_user_data(offer) & URI_LIST)) { wl_data_offer_accept(offer, serial, NULL); wl_data_offer_destroy(offer); return; }
+  if (!(offer_bits(offer) & URI_LIST)) { wl_data_offer_accept(offer, serial, NULL); offer_free(offer); return; }
   w->drag = offer;
   wl_data_offer_accept(offer, serial, "text/uri-list");
   if (wl_data_offer_get_version(offer) >= 3)
@@ -669,8 +696,13 @@ static void device_drop(void *data, struct wl_data_device *d) {
 static void device_selection(void *data, struct wl_data_device *d, struct wl_data_offer *offer) {
   rw *w = data;
   (void)d;
-  if (w->selection) wl_data_offer_destroy(w->selection);
+  if (w->selection) offer_free(w->selection);
   w->selection = offer;
+  if (w->source) return; /* this window's own clipboard coming back */
+  free(w->selection_mimes);
+  offered *o = offer ? wl_data_offer_get_user_data(offer) : NULL;
+  w->selection_mimes = o ? copy(o->names) : NULL;
+  w->selection_changed = 1;
 }
 static const struct wl_data_device_listener device_listener = {
   .data_offer = device_offer, .enter = device_enter, .leave = device_leave, .motion = device_motion, .drop = device_drop,
@@ -678,20 +710,42 @@ static const struct wl_data_device_listener device_listener = {
 
 static void source_target(void *data, struct wl_data_source *s, const char *mime) { (void)data; (void)s; (void)mime; }
 /* The write is queued and finished by service(): this process may be the reader too, and a blocking write would deadlock. */
-static void source_send(void *data, struct wl_data_source *s, const char *mime, int32_t fd) {
-  rw *w = data;
-  (void)s; (void)mime;
-  if (w->write_count == MAX_WRITES || !w->source_text) { close(fd); return; }
+static void write_source(rw *w, int fd) {
+  char *data = w->write_count < MAX_WRITES && w->source_text ? malloc(w->source_len + 1) : NULL;
+  if (!data) { close(fd); return; }
+  memcpy(data, w->source_text, w->source_len + 1);
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
   w->writes[w->write_count].fd = fd;
-  w->writes[w->write_count].text = copy(w->source_text);
+  w->writes[w->write_count].text = data;
   w->writes[w->write_count].at = 0;
-  w->writes[w->write_count].len = strlen(w->source_text);
+  w->writes[w->write_count].len = w->source_len;
   w->write_count++;
+}
+static void source_send(void *data, struct wl_data_source *s, const char *mime, int32_t fd) {
+  rw *w = data;
+  if (s != w->source) { close(fd); return; }
+  if (!w->source_forwards) { write_source(w, fd); return; }
+  char *owned = w->read_count < MAX_READS ? strdup(mime) : NULL;
+  if (!owned) { close(fd); return; }
+  w->reads[w->read_count].mime = owned;
+  w->reads[w->read_count++].fd = fd;
+}
+static void drop_source_data(rw *w) {
+  free(w->source_text);
+  free(w->source_image);
+  w->source_text = w->source_image = NULL;
+  w->source_len = 0;
+  w->source_forwards = 0;
 }
 static void source_cancelled(void *data, struct wl_data_source *s) {
   rw *w = data;
-  if (w->source == s) { w->source = NULL; free(w->source_text); w->source_text = NULL; }
+  if (w->source == s) {
+    w->source = NULL;
+    drop_source_data(w);
+    free(w->selection_mimes); /* the new owner's offer comes with the keyboard focus */
+    w->selection_mimes = NULL;
+    w->selection_changed = 1;
+  }
   wl_data_source_destroy(s);
 }
 static void source_unused(void *data, struct wl_data_source *s) { (void)data; (void)s; }
@@ -911,11 +965,13 @@ void rw_close(rw *w) {
   if (w->paste_fd >= 0) close(w->paste_fd);
   if (w->drop_fd >= 0) close(w->drop_fd);
   free(w->drop_buf);
-  if (w->drag) wl_data_offer_destroy(w->drag);
+  if (w->drag) offer_free(w->drag);
   free(w->paste_buf);
   if (w->source) wl_data_source_destroy(w->source);
-  free(w->source_text);
-  if (w->selection) wl_data_offer_destroy(w->selection);
+  drop_source_data(w);
+  for (int i = 0; i < w->read_count; ++i) { close(w->reads[i].fd); free(w->reads[i].mime); }
+  free(w->selection_mimes);
+  if (w->selection) offer_free(w->selection);
   if (w->data_device) wl_data_device_destroy(w->data_device);
   if (w->text_input) zwp_text_input_v3_destroy(w->text_input);
   if (w->locked_pointer) zwp_locked_pointer_v1_destroy(w->locked_pointer);
@@ -1095,30 +1151,92 @@ int32_t rw_set_text_input(rw *w, int32_t enabled, int32_t x, int32_t y, int32_t 
   text_sync(w);
   return w->text_input ? 0 : 1;
 }
-/* 0 offered as the selection; 1 no data device; 4 out of memory. */
-int32_t rw_clipboard_set(rw *w, const char *text) {
-  if (!w->data_device) return 1;
-  char *owned = strdup(text);
-  if (!owned) return 4;
+static void new_source(rw *w) {
   if (w->source) wl_data_source_destroy(w->source);
-  free(w->source_text);
-  w->source_text = owned;
+  drop_source_data(w);
   w->source = wl_data_device_manager_create_data_source(w->data_manager);
   wl_data_source_add_listener(w->source, &source_listener, w);
-  for (int i = 0; i < TEXT_MIMES; ++i) wl_data_source_offer(w->source, text_mimes[i]);
+}
+/* Offers len bytes: text (mime NULL) or an image. 0 offered as the selection; 1 no data device; 4 out of memory. */
+int32_t rw_clipboard_set(rw *w, const char *bytes, size_t len, const char *mime) {
+  if (!w->data_device) return 1;
+  char *owned = malloc(len + 1), *image = mime ? strdup(mime) : NULL, *mimes = NULL;
+  if (!owned || (mime && !image) || asprintf(&mimes, mime ? "%s\n" : "%s\n%s\n%s\n", mime ? mime : text_mimes[0], text_mimes[1], text_mimes[2]) < 0) {
+    free(owned);
+    free(image);
+    return 4;
+  }
+  memcpy(owned, bytes, len);
+  owned[len] = 0;
+  new_source(w);
+  w->source_text = owned;
+  w->source_len = len;
+  w->source_image = image;
+  free(w->selection_mimes);
+  w->selection_mimes = mimes;
+  w->selection_changed = 1;
+  if (mime) wl_data_source_offer(w->source, mime);
+  else for (int i = 0; i < TEXT_MIMES; ++i) wl_data_source_offer(w->source, text_mimes[i]);
   wl_data_device_set_selection(w->data_device, w->source, w->serial);
   wl_display_flush(w->display);
   return 0;
 }
+/* Offers another program's clipboard: newline-separated types whose reads arrive through rw_take_request. None (an empty
+ * string) withdraws it. 0, or 1 without a data device. */
+int32_t rw_forward_selection(rw *w, const char *mimes) {
+  if (!w->data_device) return 1;
+  if (!*mimes) {
+    if (!w->source || !w->source_forwards) return 0;
+    wl_data_source_destroy(w->source);
+    w->source = NULL;
+    drop_source_data(w);
+    wl_display_flush(w->display);
+    return 0;
+  }
+  new_source(w);
+  w->source_forwards = 1;
+  w->selection_changed = 0;
+  while (*mimes) {
+    size_t len = strcspn(mimes, "\n");
+    char *mime = strndup(mimes, len);
+    if (mime && len) wl_data_source_offer(w->source, mime);
+    free(mime);
+    mimes += len + (mimes[len] == '\n');
+  }
+  wl_data_device_set_selection(w->data_device, w->source, w->serial);
+  wl_display_flush(w->display);
+  return 0;
+}
+/* The oldest read of a forwarded selection: its fd, with the type in *mime for rw_event_free. -1 when there is none. */
+int32_t rw_take_request(rw *w, char **mime) {
+  if (!w->read_count) return -1;
+  int fd = w->reads[0].fd;
+  *mime = w->reads[0].mime;
+  memmove(w->reads, w->reads + 1, sizeof w->reads[0] * (size_t)--w->read_count);
+  return fd;
+}
+/* Whether the clipboard outside, or what this window copied, changed since the last call; its types in *mimes. */
+int32_t rw_take_selection(rw *w, const char **mimes) {
+  *mimes = w->selection_mimes ? w->selection_mimes : "";
+  int changed = w->selection_changed;
+  w->selection_changed = 0;
+  return changed;
+}
+/* Has the clipboard written as mime into fd, which is consumed. */
+void rw_receive_selection(rw *w, const char *mime, int32_t fd) {
+  if (w->source_text) { write_source(w, fd); return; }
+  if (w->selection && !w->source) { wl_data_offer_receive(w->selection, mime, fd); wl_display_flush(w->display); }
+  close(fd);
+}
 int32_t rw_clipboard_has_text(rw *w) {
-  if (!w->selection) return w->source_text != NULL;
-  return ((intptr_t)wl_data_offer_get_user_data(w->selection) & (URI_LIST - 1)) != 0;
+  if (!w->selection) return w->source_text != NULL && !w->source_image;
+  return (offer_bits(w->selection) & (URI_LIST - 1)) != 0;
 }
 /* Starts reading the selection; an RW_PASTE event follows (empty text when there is none). Returns where the text
  * comes from: 0 the compositor's selection offer, 1 this window's own source (no offer was sent to it), 2 none. */
 int32_t rw_request_paste(rw *w, int32_t media) {
   if (w->paste_fd >= 0) return 0;
-  intptr_t mimes = w->selection ? (intptr_t)wl_data_offer_get_user_data(w->selection) : 0;
+  intptr_t mimes = offer_bits(w->selection);
   int fds[2];
   if (media) for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) {
     if (!(mimes & (URI_LIST << i)) || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) continue;
@@ -1137,14 +1255,15 @@ int32_t rw_request_paste(rw *w, int32_t media) {
     wl_display_flush(w->display);
     return 0;
   }
-  push(w, (rw_event){.kind = RW_PASTE, .text = copy(w->source_text)});
-  return w->source_text ? 1 : 2;
+  int own = w->source_text && !w->source_image;
+  push(w, (rw_event){.kind = RW_PASTE, .text = own ? copy(w->source_text) : NULL});
+  return own ? 1 : 2;
 }
 /* Synchronous clipboard text: this window's own selection, else the offer read through a pipe until EOF or timeout_ms.
  * NULL when there is no text. The writer is another client, so nothing here needs this connection dispatched. */
 char *rw_clipboard_get(rw *w, int32_t timeout_ms) {
-  if (w->source_text) return copy(w->source_text);
-  intptr_t mimes = w->selection ? (intptr_t)wl_data_offer_get_user_data(w->selection) : 0;
+  if (w->source_text && !w->source_image) return copy(w->source_text);
+  intptr_t mimes = offer_bits(w->selection);
   for (int i = 0; i < TEXT_MIMES; ++i) {
     int fds[2];
     if (!(mimes & (1 << i)) || pipe2(fds, O_CLOEXEC) != 0) continue;
