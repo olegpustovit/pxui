@@ -1798,7 +1798,7 @@ impl Ui {
         w
     }
 
-    /// A floating menu of `items` at `at`, as wide as its longest row and at least `menu.w` (150) wide, capped to the frame.
+    /// A floating menu of `items` at `at`, as wide as its longest row and at least `menu.w` (150) wide, capped to the safe content bounds.
     /// Empty text is a separator line (never chosen). `key` names it (identity, and its accessible name). The host keeps it open
     /// while `dismissed` is false; a row commits on press and release inside it (or Enter on the focused row) and `chosen` is its
     /// index, the menu then closed; Escape, focus loss, or a press outside set `dismissed`. Build it before content it shields; it
@@ -2956,28 +2956,25 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
     let key_size = 8.max(this.font_px() - 2);
     let has_submenus = items.iter().any(|i| !i.submenu.is_empty());
     let swatch_pad = if items.iter().chain(items.iter().flat_map(|i| i.submenu)).any(|i| i.swatch.is_some()) { 14.0 } else { 0.0 };
-    let (view_w, view_h) = this.view_size();
-    let width = view_w.min(this.menu_measure(menu.w.unwrap_or(150.0), items, true, swatch_pad, key_size));
+    let bounds = this.content_rect();
+    // Keep the usual panel minimum unless the visible width is narrower.
+    let width = this.menu_measure(menu.w.unwrap_or(150.0), items, true, swatch_pad, key_size).max(180.0).min(bounds.w);
     let height_of = |items: &[MenuItem]| items.iter().fold(2.0 * pad + 2.0, |h, i| h + if i.text.is_empty() { gap } else { row_height });
     // past `max_rows` rows or `max_h` points (the smaller) the sheet scrolls, as tall as the first `max_rows` rows or `max_h`
     let shown_rows = menu.max_rows.map_or(items.len(), |rows| rows.min(items.len()));
     let rows_h = height_of(&items[..shown_rows]);
-    let height = menu.max_h.filter(|h| *h > 0.0).map_or(rows_h, |h| rows_h.min(h));
+    let height = menu.max_h.filter(|h| *h > 0.0).map_or(rows_h, |h| rows_h.min(h)).min(bounds.h);
     let scrolls = shown_rows < items.len() || height < rows_h;
-    // a menu opens at the point, moved inside the window
-    let bounds = Rect::new(0.0, 0.0, view_w, view_h);
-    // the sheet is at least a panel's 180 points wide (`panel_enter`): placed at that width, it stays inside the window
-    let Rect { x, y, .. } = place_anchored(Rect::new(x, y, 0.0, 0.0), (width.max(180.0), height), Placement { flip: false, ..Placement::BELOW }, bounds);
+    let Rect { x, y, .. } = place_anchored(Rect::new(x, y, 0.0, 0.0), (width, height), Placement { flip: false, ..Placement::BELOW }, bounds);
     // the submenu of a row: a second menu overlapping this one by a point, level with its row
     let row_top = |index: usize| y + pad + 1.0 + items.iter().take(index).fold(0.0, |top, i| top + if i.text.is_empty() { gap } else { row_height });
     let sub_geometry = |ui: &mut Ui, row: usize| -> Rect {
         let sub = items[row].submenu;
-        let sub_width = view_w.min(ui.menu_measure(0.0, sub, false, swatch_pad, key_size));
-        let sub_height = height_of(sub);
-        // beside the sheet as laid out (a panel's 180 points at least, as the sheet and the submenu are), overlapping it by a point,
-        // level with its row; left when no room right
+        let sub_width = ui.menu_measure(0.0, sub, false, swatch_pad, key_size).max(180.0).min(bounds.w);
+        let sub_height = height_of(sub).min(bounds.h);
+        // Beside the sheet, overlapping it by a point, level with its row. Use the left when there's no room on the right.
         let beside = Placement { side: Side::Right, align: Along::Start, gap: -1.0, margin: 0.0, flip: true };
-        place_anchored(Rect::new(x, row_top(row) - pad - 1.0, width.max(180.0), 0.0), (sub_width.max(180.0), sub_height), beside, bounds)
+        place_anchored(Rect::new(x, row_top(row) - pad - 1.0, width, 0.0), (sub_width, sub_height), beside, bounds)
     };
     // the rows of the submenus are numbered after those of this menu, in order
     let base_of = |row: usize| items.len() + items[..row].iter().map(|i| i.submenu.len()).sum::<usize>();
@@ -3000,7 +2997,7 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
     // the sheet is named by `Menu::name` (none without), never by its key
     let name = Some(menu.name.unwrap_or(""));
     // past `max_rows` or `max_h` the sheet itself scrolls (its spacers with the rows): no scroll view of its own inside it
-    let popts = PopupOpts { look: Some(sheet), role: Role::Menu, max_height: scrolls.then_some(height), ..PopupOpts::default() };
+    let popts = PopupOpts { look: Some(sheet), role: Role::Menu, max_height: Some(if scrolls { height } else { bounds.h }), ..PopupOpts::default() };
     let mut opened: Option<i64> = None;
     let mut picked: Option<i64> = None;
     let shown = this.popup_with_related(popts, (x, y), width, height, label, name, &keep[..keep_len], &related[..usize::from(has_submenus)], &mut |ui: &mut Ui| {
@@ -3033,7 +3030,7 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
     let sub = items[row].submenu;
     let Rect { x: sx, y: sy, w: sw, h: sh } = sub_geometry(this, row);
     let mut sub_picked: Option<i64> = None;
-    let sub_opts = PopupOpts { look: Some(sheet), attached: true, role: Role::Menu, ..PopupOpts::default() };
+    let sub_opts = PopupOpts { look: Some(sheet), attached: true, role: Role::Menu, max_height: Some(bounds.h), ..PopupOpts::default() };
     this.popup_with_related(sub_opts, (sx, sy), sw, sh, sub_label, Some(""), &[], &[], &mut |ui: &mut Ui| {
         ui.box_("menu-top", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
         let m = MenuLook { opened: None, top: false, swatch_pad, gap, row_h: row_height, focus_on_click: menu.focus_on_click, contextual: false, highlighted: None, focus_highlight: false };

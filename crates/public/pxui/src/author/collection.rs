@@ -1899,6 +1899,26 @@ mod tests {
     }
 
     #[test]
+    fn measured_section_in_a_retained_view_places_rows_by_their_first_measured_heights() {
+        // The rows differ from the estimate and all fit, so nothing but the measurement asks for the second build.
+        let tail = Cell::new(None);
+        let mut build = |ui: &mut Ui| {
+            ui.view_of("page", &1, |ui| {
+                let section = SectionList::new(3).row_h(40.0).measured().trail(2.0);
+                ui.section_list("log", &section, &|i| i as i64, &mut |ui, part, _| match part {
+                    SectionPart::Row(_) => { ui.node("row", Node::DEFAULT.h_px(24.0)); }
+                    SectionPart::Trailing => tail.set(Some(ui.node("tail", Node::DEFAULT.h_px(2.0)))),
+                    _ => {}
+                });
+            });
+        };
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.verify_views(false);
+        testing::frame(&mut ui, &[], &mut build);
+        assert_eq!(ui.rect(&tail.get().unwrap()).y, 72.0);
+    }
+
+    #[test]
     fn measured_section_does_not_rebuild_when_all_rows_can_be_scrolled_into_view() {
         let height = Cell::new(160.0);
         let jump = Cell::new(false);
