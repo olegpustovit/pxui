@@ -36,7 +36,7 @@ nothing may reach outside this repository (no `../../..` paths past the root).
 
 ## Contracts
 
-- Dependencies are std and `cc`. Only `pxui_text` uses cosmic-text and its Swash rasterizer directly.
+- Dependencies are std and `cc`. Only `pxui_text` uses cosmic-text, its Swash rasterizer and the skrifa version Swash locks (colour emoji) directly.
 - A warm frame allocates nothing; `mem_sys`'s counting allocator is what the tests assert against. One named exception: shaping a string the text cache has never seen during a fast fling may
   allocate inside the shaping library; it has its own measured workload whose ceiling may only go down (pxui_core
   `window_pxui_fling_shaping_stays_under_its_ceiling`, `FLING_CEILING`). The prepare queue (a host-owned `TextWorker` attached to

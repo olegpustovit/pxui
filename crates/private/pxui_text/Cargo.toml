@@ -10,6 +10,8 @@ pxui_types = { path = "../../public/pxui_types" }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 # Already used by cosmic-text. Render directly into the glyph atlas writer's reused bitmap.
 swash = "0.2.6"
+# Already used by swash, which reads COLR version 0 only. Walks the version 1 paint graphs of colour emoji.
+skrifa = { version = "0.40", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 mem_sys = { path = "../../open/mem_sys", features = ["counting"] }

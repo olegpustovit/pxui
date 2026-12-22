@@ -1,7 +1,7 @@
 //! Native font discovery. Paths come from the OS cascade; no directory scan or font registration.
 use std::path::PathBuf;
 
-pub const SUPPORTED: bool=cfg!(target_vendor="apple");
+pub const SUPPORTED: bool=cfg!(any(target_vendor="apple",target_os="linux"));
 
 /// A local font covering a missing UTF-8 shaping cluster, selected for the user's locale.
 /// The caller caches the result and maps the file through its existing font database.
@@ -9,7 +9,9 @@ pub fn fallback_path(cluster:&str,locale:&str)->Option<PathBuf> {
     if cluster.is_empty() { return None; }
     #[cfg(target_vendor="apple")]
     { apple::fallback_path(cluster,locale) }
-    #[cfg(not(target_vendor="apple"))]
+    #[cfg(target_os="linux")]
+    { linux::fallback_path(cluster,locale) }
+    #[cfg(not(any(target_vendor="apple",target_os="linux")))]
     { let _=locale; None }
 }
 
@@ -146,7 +148,99 @@ mod apple {
     }
 }
 
-#[cfg(all(test,target_os="macos"))]
+/// Fontconfig's sorted list for the user's sans-serif, the order every other Linux client falls back in.
+#[cfg(target_os="linux")]
+mod linux {
+    use std::ffi::{CStr,CString,OsStr,c_char,c_int,c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::ptr::{self,NonNull};
+
+    type Ref=*mut c_void;
+    #[repr(C)]
+    struct FontSet { count:c_int,capacity:c_int,fonts:*mut Ref }
+
+    #[link(name="fontconfig")]
+    unsafe extern "C" {
+        fn FcInit()->c_int;
+        fn FcPatternCreate()->Ref;
+        fn FcPatternDestroy(pattern:Ref);
+        fn FcPatternAddString(pattern:Ref,object:*const c_char,value:*const c_char)->c_int;
+        fn FcPatternAddCharSet(pattern:Ref,object:*const c_char,value:Ref)->c_int;
+        fn FcPatternGetString(pattern:Ref,object:*const c_char,index:c_int,value:*mut *const c_char)->c_int;
+        fn FcPatternGetCharSet(pattern:Ref,object:*const c_char,index:c_int,value:*mut Ref)->c_int;
+        fn FcCharSetCreate()->Ref;
+        fn FcCharSetDestroy(set:Ref);
+        fn FcCharSetAddChar(set:Ref,value:u32)->c_int;
+        fn FcCharSetHasChar(set:Ref,value:u32)->c_int;
+        fn FcConfigSubstitute(config:Ref,pattern:Ref,kind:c_int)->c_int;
+        fn FcDefaultSubstitute(pattern:Ref);
+        fn FcFontSort(config:Ref,pattern:Ref,trim:c_int,charset:*mut Ref,result:*mut c_int)->*mut FontSet;
+        fn FcFontSetDestroy(set:*mut FontSet);
+    }
+
+    struct Pattern(NonNull<c_void>);
+    impl Drop for Pattern { fn drop(&mut self) { unsafe { FcPatternDestroy(self.0.as_ptr()); } } }
+    struct CharSet(NonNull<c_void>);
+    impl Drop for CharSet { fn drop(&mut self) { unsafe { FcCharSetDestroy(self.0.as_ptr()); } } }
+    struct Sorted(NonNull<FontSet>);
+    impl Drop for Sorted { fn drop(&mut self) { unsafe { FcFontSetDestroy(self.0.as_ptr()); } } }
+
+    /// Whether a font must have the character: joiners and variation selectors only steer shaping.
+    fn needed(c:&char)->bool { !matches!(*c,'\u{200d}'|'\u{fe00}'..='\u{fe0f}'|'\u{e0100}'..='\u{e01ef}') }
+
+    /// The pattern's string, borrowed until the pattern is destroyed.
+    fn string(font:Ref,object:&CStr)->Option<&CStr> {
+        let mut value=ptr::null();
+        if unsafe { FcPatternGetString(font,object.as_ptr(),0,&mut value) }!=0 || value.is_null() { return None; }
+        Some(unsafe { CStr::from_ptr(value) })
+    }
+
+    fn path(font:Ref,cluster:&str)->Option<PathBuf> {
+        // Swash reads OpenType outlines and bitmaps; PCF and Type 1 files are in the same list.
+        if !matches!(string(font,c"fontformat")?.to_bytes(),b"TrueType"|b"CFF") { return None; }
+        let mut set=ptr::null_mut();
+        if unsafe { FcPatternGetCharSet(font,c"charset".as_ptr(),0,&mut set) }!=0 || set.is_null() { return None; }
+        if !cluster.chars().filter(needed).all(|c|unsafe { FcCharSetHasChar(set,u32::from(c)) }!=0) { return None; }
+        let path=PathBuf::from(OsStr::from_bytes(string(font,c"file")?.to_bytes()));
+        path.is_absolute().then_some(path)
+    }
+
+    /// Whether the cluster is drawn as emoji by default (Unicode's Emoji_Presentation) or asks for it with U+FE0F.
+    fn emoji(cluster:&str)->bool {
+        !cluster.contains('\u{fe0e}') && cluster.chars().any(|c|matches!(c,'\u{fe0f}'|'\u{1f000}'..='\u{1faff}'
+            |'\u{231a}'..='\u{231b}'|'\u{23e9}'..='\u{23ec}'|'\u{23f0}'|'\u{23f3}'|'\u{25fd}'..='\u{25fe}'|'\u{2614}'..='\u{2615}'
+            |'\u{2648}'..='\u{2653}'|'\u{267f}'|'\u{2693}'|'\u{26a1}'|'\u{26aa}'..='\u{26ab}'|'\u{26bd}'..='\u{26be}'|'\u{26c4}'..='\u{26c5}'
+            |'\u{26ce}'|'\u{26d4}'|'\u{26ea}'|'\u{26f2}'..='\u{26f3}'|'\u{26f5}'|'\u{26fa}'|'\u{26fd}'|'\u{2705}'|'\u{270a}'..='\u{270b}'
+            |'\u{2728}'|'\u{274c}'|'\u{274e}'|'\u{2753}'..='\u{2755}'|'\u{2757}'|'\u{2795}'..='\u{2797}'|'\u{27b0}'|'\u{27bf}'
+            |'\u{2b1b}'..='\u{2b1c}'|'\u{2b50}'|'\u{2b55}'))
+    }
+
+    pub fn fallback_path(cluster:&str,locale:&str)->Option<PathBuf> {
+        if !cluster.chars().any(|c|needed(&c)) || unsafe { FcInit() }==0 { return None; }
+        let set=CharSet(NonNull::new(unsafe { FcCharSetCreate() })?);
+        let pattern=Pattern(NonNull::new(unsafe { FcPatternCreate() })?);
+        let raw=pattern.0.as_ptr();
+        let language=CString::new(locale).ok()?;
+        for c in cluster.chars().filter(needed) { unsafe { FcCharSetAddChar(set.0.as_ptr(),u32::from(c)); } }
+        // the pattern copies the strings and takes its own reference to the set
+        unsafe {
+            // the sans-serif order may list a monochrome symbol face before the colour one
+            if emoji(cluster) { FcPatternAddString(raw,c"family".as_ptr(),c"emoji".as_ptr()); }
+            FcPatternAddString(raw,c"family".as_ptr(),c"sans-serif".as_ptr());
+            FcPatternAddString(raw,c"lang".as_ptr(),language.as_ptr());
+            FcPatternAddCharSet(raw,c"charset".as_ptr(),set.0.as_ptr());
+            FcConfigSubstitute(ptr::null_mut(),raw,0);
+            FcDefaultSubstitute(raw);
+        }
+        let mut result=0;
+        let sorted=Sorted(NonNull::new(unsafe { FcFontSort(ptr::null_mut(),raw,0,ptr::null_mut(),&mut result) })?);
+        let fonts=unsafe { sorted.0.as_ref() };
+        (0..usize::try_from(fonts.count).ok()?).find_map(|i|path(unsafe { *fonts.fonts.add(i) },cluster))
+    }
+}
+
+#[cfg(all(test,any(target_os="macos",target_os="linux")))]
 mod tests {
     #[test]
     fn native_cascade_returns_local_fonts_for_scripts_and_emoji() {

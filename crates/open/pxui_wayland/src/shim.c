@@ -24,11 +24,12 @@
 #include "../protocol/relative-pointer-unstable-v1.h"
 #include "../protocol/pointer-constraints-unstable-v1.h"
 #include "../protocol/xdg-foreign-unstable-v2.h"
+#include "../protocol/keyboard-shortcuts-inhibit-unstable-v1.h"
 
 /* Mirrors translate::Raw on the Rust side. */
 enum { RW_KEY = 1, RW_MOTION, RW_BUTTON, RW_AXIS, RW_AXIS_DISCRETE, RW_AXIS_SOURCE, RW_AXIS_STOP, RW_FRAME,
        RW_FOCUS, RW_CLOSE, RW_PREEDIT, RW_COMMIT, RW_PASTE, RW_VISIBLE, RW_RELATIVE, RW_DRAG, RW_DRAG_END, RW_DROP,
-       RW_DELETE, RW_PASTE_MEDIA };
+       RW_DELETE, RW_PASTE_MEDIA, RW_MODIFIERS };
 /* Protocol bits reported by rw_protocols. */
 enum { HAS_VIEWPORTER = 1, HAS_FRACTIONAL = 2, HAS_CURSOR_SHAPE = 4, HAS_DECORATION = 8, HAS_TEXT_INPUT = 16,
        HAS_DATA_DEVICE = 32, HAS_SEAT = 64, HAS_POINTER = 128, HAS_KEYBOARD = 256, SERVER_DECORATED = 512,
@@ -75,6 +76,7 @@ typedef struct rw {
   struct zwp_relative_pointer_manager_v1 *relative_manager;
   struct zwp_pointer_constraints_v1 *constraints;
   struct zxdg_exporter_v2 *exporter;
+  struct zwp_keyboard_shortcuts_inhibit_manager_v1 *inhibit_manager;
   uint32_t compositor_version, seat_version;
 
   struct wl_surface *surface;
@@ -88,6 +90,7 @@ typedef struct rw {
   struct zwp_relative_pointer_v1 *relative_pointer;
   struct zwp_locked_pointer_v1 *locked_pointer;
   struct zxdg_exported_v2 *exported;
+  struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor;
   char *exported_handle; /* the toplevel's xdg-foreign handle: a portal dialog's parent */
   int relative;
 
@@ -105,6 +108,9 @@ typedef struct rw {
   struct xkb_context *xkb;
   struct xkb_keymap *keymap;
   struct xkb_state *xkb_state;
+  char *keymap_text; /* the compositor's keymap, for a client that serves keyboards of its own */
+  size_t keymap_length;
+  int keymap_changed;
   int32_t repeat_rate, repeat_delay;
 
   int text_wanted, text_entered, text_enabled, text_secure;
@@ -127,6 +133,7 @@ typedef struct rw {
   char *drop_buf;
   size_t drop_len, drop_cap;
   int wake_fd; /* a descriptor the host also sleeps on (the accessibility bus), or -1 */
+  int watch_fd; /* one more, the app's own (a compositor's client socket), or -1 */
   int portal_fd; /* the desktop portal's bus while a file dialog is open, or -1 */
   char *paste_buf;
   size_t paste_len, paste_cap;
@@ -333,7 +340,7 @@ static const struct wl_output_listener output_listener = {
 /* The XCursor theme's cursor for the current shape (XCURSOR_THEME/XCURSOR_SIZE, at the outputs' integer scale), or
  * NULL: no wl_shm, no theme, or none of the shape's names in it. */
 static struct wl_cursor *theme_cursor(rw *w) {
-  if (!w->shm) return NULL;
+  if (!w->shm || !w->cursor_shape) return NULL;
   int32_t scale = integer_scale(w);
   if (!w->cursor_theme || w->theme_scale != scale) {
     if (w->cursor_theme) wl_cursor_theme_destroy(w->cursor_theme);
@@ -343,19 +350,24 @@ static struct wl_cursor *theme_cursor(rw *w) {
     w->theme_scale = scale;
   }
   if (!w->cursor_theme) return NULL;
-  /* cursor-shape-v1 codes to the CSS names, then the X11 core names older themes use */
-  const char *names[3] = {"default", "left_ptr", NULL};
-  if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT) { names[0] = "text"; names[1] = "xterm"; }
-  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE) { names[0] = "ew-resize"; names[1] = "sb_h_double_arrow"; names[2] = "col-resize"; }
-  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE) { names[0] = "ns-resize"; names[1] = "sb_v_double_arrow"; names[2] = "row-resize"; }
-  for (int i = 0; i < 3 && names[i]; ++i) {
+  /* cursor-shape-v1 codes to the CSS names, then the X11 core names older themes use, then the arrow */
+  static const char *const css[] = {NULL, "default", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair",
+    "text", "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize", "n-resize",
+    "ne-resize", "nw-resize", "s-resize", "se-resize", "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize",
+    "nwse-resize", "col-resize", "row-resize", "all-scroll", "zoom-in", "zoom-out"};
+  const char *names[4] = {css[w->cursor_shape], css[w->cursor_shape], "default", "left_ptr"};
+  if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT) names[1] = "xterm";
+  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE) names[1] = "sb_h_double_arrow";
+  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE) names[1] = "sb_v_double_arrow";
+  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER) names[1] = "hand2";
+  for (int i = 0; i < 4; ++i) {
     struct wl_cursor *c = wl_cursor_theme_get_cursor(w->cursor_theme, names[i]);
     if (c && c->image_count) return c;
   }
   return NULL;
 }
 static void set_cursor_now(rw *w) {
-  if (w->relative && w->pointer && w->pointer_serial) { wl_pointer_set_cursor(w->pointer, w->pointer_serial, NULL, 0, 0); return; }
+  if ((w->relative || !w->cursor_shape) && w->pointer && w->pointer_serial) { wl_pointer_set_cursor(w->pointer, w->pointer_serial, NULL, 0, 0); return; }
   if (!w->pointer || !w->pointer_serial) return;
   if (w->cursor_manager) {
     if (!w->cursor_device) w->cursor_device = wp_cursor_shape_manager_v1_get_pointer(w->cursor_manager, w->pointer);
@@ -428,10 +440,18 @@ static void keyboard_keymap(void *data, struct wl_keyboard *k, uint32_t format, 
   close(fd);
   if (map == MAP_FAILED) return;
   struct xkb_keymap *keymap = xkb_keymap_new_from_string(w->xkb, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+  struct xkb_state *state = keymap ? xkb_state_new(keymap) : NULL;
+  size_t length = strnlen(map, size);
+  char *text = state ? malloc(length) : NULL;
+  if (text) memcpy(text, map, length);
   munmap(map, size);
-  if (!keymap) return;
-  struct xkb_state *state = xkb_state_new(keymap);
   if (!state) { xkb_keymap_unref(keymap); return; }
+  if (text) {
+    free(w->keymap_text);
+    w->keymap_text = text;
+    w->keymap_length = length;
+    w->keymap_changed = 1;
+  }
   xkb_state_unref(w->xkb_state);
   xkb_keymap_unref(w->keymap);
   w->keymap = keymap;
@@ -466,12 +486,13 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 4;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 8;
   push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = xkb_keymap_key_repeats(w->keymap, code),
-                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down ? copy(text) : NULL});
+                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && w->text_wanted && *text ? copy(text) : NULL});
 }
 static void keyboard_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
   rw *w = data;
   (void)k; (void)serial;
   if (w->xkb_state) xkb_state_update_mask(w->xkb_state, depressed, latched, locked, 0, 0, group);
+  push(w, (rw_event){.kind = RW_MODIFIERS, .a = (int32_t)depressed, .b = (int32_t)latched, .c = (int32_t)locked, .d = (int32_t)group});
 }
 static void keyboard_repeat(void *data, struct wl_keyboard *k, int32_t rate, int32_t delay) {
   rw *w = data;
@@ -796,6 +817,8 @@ static void registry_global(void *data, struct wl_registry *r, uint32_t name, co
     w->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
   } else if (!strcmp(interface, zxdg_exporter_v2_interface.name)) {
     w->exporter = wl_registry_bind(r, name, &zxdg_exporter_v2_interface, 1);
+  } else if (!strcmp(interface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name)) {
+    w->inhibit_manager = wl_registry_bind(r, name, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
   }
 }
 static void registry_remove(void *data, struct wl_registry *r, uint32_t name) {
@@ -830,6 +853,7 @@ rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
   w->paste_fd = -1;
   w->drop_fd = -1;
   w->wake_fd = -1;
+  w->watch_fd = -1;
   w->portal_fd = -1;
   w->width = width;
   w->height = height;
@@ -900,6 +924,7 @@ void rw_close(rw *w) {
   if (w->cursor_device) wp_cursor_shape_device_v1_destroy(w->cursor_device);
   if (w->decoration) zxdg_toplevel_decoration_v1_destroy(w->decoration);
   if (w->exported) zxdg_exported_v2_destroy(w->exported);
+  if (w->inhibitor) zwp_keyboard_shortcuts_inhibitor_v1_destroy(w->inhibitor);
   free(w->exported_handle);
   if (w->toplevel) xdg_toplevel_destroy(w->toplevel);
   if (w->xdg_surface) xdg_surface_destroy(w->xdg_surface);
@@ -914,6 +939,7 @@ void rw_close(rw *w) {
   if (w->relative_manager) zwp_relative_pointer_manager_v1_destroy(w->relative_manager);
   if (w->constraints) zwp_pointer_constraints_v1_destroy(w->constraints);
   if (w->exporter) zxdg_exporter_v2_destroy(w->exporter);
+  if (w->inhibit_manager) zwp_keyboard_shortcuts_inhibit_manager_v1_destroy(w->inhibit_manager);
   if (w->decoration_manager) zxdg_decoration_manager_v1_destroy(w->decoration_manager);
   if (w->cursor_manager) wp_cursor_shape_manager_v1_destroy(w->cursor_manager);
   if (w->cursor_surface) wl_surface_destroy(w->cursor_surface);
@@ -930,6 +956,7 @@ void rw_close(rw *w) {
   if (w->display) { wl_display_flush(w->display); wl_display_disconnect(w->display); }
   xkb_state_unref(w->xkb_state);
   xkb_keymap_unref(w->keymap);
+  free(w->keymap_text);
   xkb_context_unref(w->xkb);
   for (int i = w->queue_head; i < w->queue_len; ++i) free(w->queue[i].text);
   free(w->queue);
@@ -962,13 +989,14 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   while (wl_display_prepare_read(d) != 0)
     if (wl_display_dispatch_pending(d) < 0) return -1;
   if (wl_display_flush(d) < 0 && errno != EAGAIN) { wl_display_cancel_read(d); return -1; }
-  struct pollfd fds[6 + MAX_WRITES];
+  struct pollfd fds[7 + MAX_WRITES];
   int count = 0;
   fds[count++] = (struct pollfd){.fd = wl_display_get_fd(d), .events = POLLIN};
   if (w->paste_fd >= 0) fds[count++] = (struct pollfd){.fd = w->paste_fd, .events = POLLIN};
   if (w->drop_fd >= 0) fds[count++] = (struct pollfd){.fd = w->drop_fd, .events = POLLIN};
   /* readable until the host serves it: waking is all poll has to do */
   if (w->wake_fd >= 0) fds[count++] = (struct pollfd){.fd = w->wake_fd, .events = POLLIN};
+  if (w->watch_fd >= 0) fds[count++] = (struct pollfd){.fd = w->watch_fd, .events = POLLIN};
   if (worker_fd >= 0) fds[count++] = (struct pollfd){.fd = worker_fd, .events = POLLIN};
   if (w->portal_fd >= 0) fds[count++] = (struct pollfd){.fd = w->portal_fd, .events = POLLIN};
   for (int i = 0; i < w->write_count; ++i) fds[count++] = (struct pollfd){.fd = w->writes[i].fd, .events = POLLOUT};
@@ -989,6 +1017,15 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
 
 /* Also wake rw_dispatch when fd is readable (-1: no such descriptor). */
 void rw_set_wake_fd(rw *w, int32_t fd) { w->wake_fd = fd; }
+/* The same for the app's own descriptor. */
+void rw_set_watch_fd(rw *w, int32_t fd) { w->watch_fd = fd; }
+/* The keymap's bytes when a new one came since the last call, else 0. They live until the next dispatch. */
+size_t rw_take_keymap(rw *w, const char **text) {
+  if (!w->keymap_changed) return 0;
+  w->keymap_changed = 0;
+  *text = w->keymap_text;
+  return w->keymap_length;
+}
 /* The same for the desktop portal's bus connection. */
 void rw_set_portal_fd(rw *w, int32_t fd) { w->portal_fd = fd; }
 /* The toplevel's xdg-foreign-unstable-v2 handle, or NULL (no exporter, or its handle has not arrived). */
@@ -1009,12 +1046,25 @@ void rw_resize(rw *w, int32_t width, int32_t height) {
 }
 /* Asks the compositor to minimise the window; it then gets no frame callbacks until shown again. */
 void rw_minimize(rw *w) { xdg_toplevel_set_minimized(w->toplevel); wl_display_flush(w->display); }
+void rw_set_fullscreen(rw *w, int32_t enabled) {
+  if (enabled) xdg_toplevel_set_fullscreen(w->toplevel, NULL); else xdg_toplevel_unset_fullscreen(w->toplevel);
+  wl_display_flush(w->display);
+}
+/* Whether the compositor can leave its own shortcuts to this window; asks for it while enabled. */
+int32_t rw_inhibit_shortcuts(rw *w, int32_t enabled) {
+  if (!w->inhibit_manager || !w->seat) return 0;
+  if (enabled && !w->inhibitor) w->inhibitor = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(w->inhibit_manager, w->surface, w->seat);
+  else if (!enabled && w->inhibitor) { zwp_keyboard_shortcuts_inhibitor_v1_destroy(w->inhibitor); w->inhibitor = NULL; }
+  wl_display_flush(w->display);
+  return 1;
+}
 void rw_set_resizable(rw *w, int32_t enabled) {
   xdg_toplevel_set_min_size(w->toplevel, enabled ? 0 : w->width, enabled ? 0 : w->height);
   xdg_toplevel_set_max_size(w->toplevel, enabled ? 0 : w->width, enabled ? 0 : w->height);
   wl_surface_commit(w->surface);
 }
-/* 0 set by cursor-shape-v1, 2 from the XCursor theme (or remembered for the next pointer enter); 1 neither. */
+/* shape is a cursor-shape-v1 code, or 0 to hide the cursor.
+ * 0 set by cursor-shape-v1, 2 from the XCursor theme (or remembered for the next pointer enter); 1 neither. */
 int32_t rw_set_cursor(rw *w, int32_t shape) {
   w->cursor_shape = shape;
   set_cursor_now(w);
@@ -1059,6 +1109,10 @@ int32_t rw_clipboard_set(rw *w, const char *text) {
   wl_data_device_set_selection(w->data_device, w->source, w->serial);
   wl_display_flush(w->display);
   return 0;
+}
+int32_t rw_clipboard_has_text(rw *w) {
+  if (!w->selection) return w->source_text != NULL;
+  return ((intptr_t)wl_data_offer_get_user_data(w->selection) & (URI_LIST - 1)) != 0;
 }
 /* Starts reading the selection; an RW_PASTE event follows (empty text when there is none). Returns where the text
  * comes from: 0 the compositor's selection offer, 1 this window's own source (no offer was sent to it), 2 none. */

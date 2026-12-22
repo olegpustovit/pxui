@@ -5,6 +5,8 @@ use pxui::Error;
 #[derive(Default)]
 pub struct Platform {
     applied: Option<(usize, u64)>,
+    #[cfg(target_os = "linux")]
+    cursor: Option<crate::CursorShape>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     menu_hash: Option<u64>,
     pending: Vec<input::Event>,
@@ -159,9 +161,29 @@ impl Platform {
         window: &mut Window,
         events: &mut Vec<input::Event>,
     ) -> Result<bool, Error> {
+        self.pump_window(window, events, &mut |window, events| window.pump(events))
+    }
+
+    /// As `pump`, also handing each seat event to `seat` as the device sent it, with the length `events` had once it
+    /// was translated. A compositor forwards these to its clients.
+    /// Allocates: only when `events` grows.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn forward(platform: &mut pxui_host::Platform, window: &mut pxui_host::Window, events: &mut Vec<input::Event>) {
+    ///     let _ = platform.pump_with(window, events, &mut |_translated, _seat| {});
+    /// }
+    /// let _ = forward;
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub fn pump_with(&mut self, window: &mut Window, events: &mut Vec<input::Event>, seat: &mut dyn FnMut(usize, input::seat::Input)) -> Result<bool, Error> {
+        self.pump_window(window, events, &mut |window, events| window.pump_with(events, seat))
+    }
+
+    fn pump_window(&mut self, window: &mut Window, events: &mut Vec<input::Event>, pump: &mut dyn FnMut(&mut Window, &mut Vec<input::Event>) -> bool) -> Result<bool, Error> {
         self.clipboard = None;
         events.append(&mut self.pending);
-        let open = window.pump(events);
+        let open = pump(window, events);
         if open {
             let (appearance, reduced_motion) = window.system_preferences();
             self.update_preferences(appearance, reduced_motion, events);
@@ -396,6 +418,17 @@ impl Platform {
         }
     }
 
+    /// A cursor the host itself wants, shown by the next `apply` in place of the UI's; `None` follows the UI again.
+    /// For chrome the UI does not know, or a compositor's client that set its own.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// pxui_host::Platform::default().set_cursor(Some(pxui_host::CursorShape::Grab));
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub fn set_cursor(&mut self, cursor: Option<crate::CursorShape>) { self.cursor = cursor; }
+
     /// Applies the UI text input, cursor, background and clipboard output to its window.
     ///
     /// Call after every frame, including frames with unchanged draw output. Native
@@ -420,6 +453,16 @@ impl Platform {
             window.set_text_input_with_privacy(ime, ime.is_some() && ui.secure_text_input()).map_err(|_| Error::Host("could not set native text input"))?;
             // shortcut: pxui has no host-facing surrounding-text API yet; clear stale IME context when unfocused.
             window.set_surrounding_text(None).map_err(|_| Error::Host("could not clear surrounding text"))?;
+            use pxui_wayland::CursorShape;
+            let cursor = self.cursor.unwrap_or(if out.has_cursor == 0 { CursorShape::Default } else {
+                match out.cursor {
+                    1 => CursorShape::HorizontalResize,
+                    2 => CursorShape::VerticalResize,
+                    3 => CursorShape::Text,
+                    _ => CursorShape::Default,
+                }
+            });
+            window.set_cursor(cursor).map_err(|_| Error::Host("could not set window cursor"))?;
         }
 
         let frame = (ui.instance_id(), ui.frame_index());
@@ -438,20 +481,6 @@ impl Platform {
             };
             window.set_cursor(cursor).map_err(|_| Error::Host("could not set window cursor"))?;
         }
-        #[cfg(target_os = "linux")]
-        {
-            use pxui_wayland::CursorShape;
-            let cursor = if out.has_cursor == 0 { CursorShape::Default } else {
-                match out.cursor {
-                    1 => CursorShape::HorizontalResize,
-                    2 => CursorShape::VerticalResize,
-                    3 => CursorShape::Text,
-                    _ => CursorShape::Default,
-                }
-            };
-            window.set_cursor(cursor).map_err(|_| Error::Host("could not set window cursor"))?;
-        }
-
         #[cfg(not(target_os = "linux"))]
         if out.has_background != 0 {
             let color = out.background;
