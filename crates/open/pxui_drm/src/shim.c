@@ -29,7 +29,7 @@
 
 // Count only this shim's heap requests. System libraries own their internal allocations.
 static _Thread_local uint64_t allocations;
-uint64_t pd_allocations(void) { return allocations; }
+uint64_t pxui_drm_allocations(void) { return allocations; }
 #define calloc(n,size) (allocations++, calloc((n),(size)))
 #define malloc(size) (allocations++, malloc(size))
 #define realloc(ptr,size) (allocations++, realloc((ptr),(size)))
@@ -162,7 +162,7 @@ static struct gbm_bo *allocate(struct gbm_device *dev, const struct output *o) {
     return gbm_bo_create(dev,w,h,GBM_FORMAT_XRGB8888,flags);
 }
 
-int pd_probe(int card,int render,uint32_t *info,uint64_t *modifier) {
+int pxui_drm_probe(int card,int render,uint32_t *info,uint64_t *modifier) {
     struct output o={0};
     if (card<0) { o.timing.hdisplay=3840; o.timing.vdisplay=2160; }
     else if (!discover(card,&o,false)) return -1;
@@ -199,7 +199,7 @@ int pd_probe(int card,int render,uint32_t *info,uint64_t *modifier) {
     return handle;
 }
 
-int pd_choices(void) {
+int pxui_drm_choices(void) {
     drmModeModeInfo modes[2]={{0},{.type=DRM_MODE_TYPE_PREFERRED}};
     struct output o={.crtc=5};
     struct plane p={.id=1};
@@ -327,7 +327,7 @@ static void cursor(struct host *s,struct batch *b) {
     int hot=s->shape?12:0;
     place(b,&o->cursor,o->crtc,s->cursors[s->shape].fb,s->x-hot,s->y-hot,64,64);
 }
-int pd_cursor(struct host *s,unsigned shape,int x,int y) {
+int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
     if (shape>=4 || !s->output.cursor.id) return -1;
     s->x=x; s->y=y; s->shape=shape; s->dirty=true;
     if (!s->started || s->pending) return 0;
@@ -421,11 +421,11 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; s->dirty=false; }
     return rc;
 }
-int pd_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
+int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
     if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
     return commit(s,s->frames[index].fb,fence,damage,count,out,client,submit);
 }
-int pd_export(struct host *s,unsigned index,uint32_t *pitch,uint32_t *offset,uint64_t *modifier) {
+int pxui_drm_export(struct host *s,unsigned index,uint32_t *pitch,uint32_t *offset,uint64_t *modifier) {
     if (index>=2 || !s->frames[index].bo) return -1;
     struct gbm_bo *bo=s->frames[index].bo;
     *pitch=gbm_bo_get_stride(bo); *offset=gbm_bo_get_offset(bo,0); *modifier=gbm_bo_get_modifier(bo);
@@ -558,7 +558,7 @@ static void disable(struct libseat *seat,void *data) {
 }
 // The session owner can also signal PrepareForSleep. Reopen devices on the first awake pump,
 // including a fresh mode and modifier query after GPU power loss.
-void pd_suspend(struct host *s,int suspend) {
+void pxui_drm_suspend(struct host *s,int suspend) {
     s->suspended=suspend;
     if (!suspend) return;
     deactivate(s);
@@ -570,7 +570,7 @@ static bool activate(struct host *s) {
     s->input=libinput_udev_create_context(&interface,s,s->udev);
     return s->keys && s->input && !libinput_udev_assign_seat(s->input,libseat_seat_name(s->seat));
 }
-void pd_close(struct host *s) {
+void pxui_drm_close(struct host *s) {
     deactivate(s);
     if (s->seat) libseat_close_seat(s->seat);
     if (s->keys) xkb_state_unref(s->keys);
@@ -580,7 +580,7 @@ void pd_close(struct host *s) {
     if (s->udev) udev_unref(s->udev);
     free(s);
 }
-struct host *pd_open(void) {
+struct host *pxui_drm_open(void) {
     struct host *s=calloc(1,sizeof(*s));
     if (!s) return NULL;
     s->card.fd=-1;
@@ -598,14 +598,14 @@ struct host *pd_open(void) {
     if (!s->enabled || !activate(s) || !connect_output(s)) goto fail;
     return s;
 fail:
-    pd_close(s); return NULL;
+    pxui_drm_close(s); return NULL;
 }
-uint64_t pd_now(void) {
+uint64_t pxui_drm_now(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC,&now);
     return (uint64_t)now.tv_sec*1000000000+now.tv_nsec;
 }
-int pd_vrr(struct host *s,int on) {
+int pxui_drm_vrr(struct host *s,int on) {
     if (!s->output.capable || !s->output.vrr || s->pending) return -1;
     struct batch b={0};
     add(&b,s->output.crtc,s->output.vrr,on);
@@ -627,7 +627,7 @@ static bool hotplug(struct host *s) {
     return changed;
 }
 struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,active; };
-int pd_pump(struct host *s,struct snapshot *state) {
+int pxui_drm_pump(struct host *s,struct snapshot *state) {
     if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
     bool changed=hotplug(s);
     if (s->enabled && !s->suspended && !s->input) {
@@ -641,7 +641,7 @@ int pd_pump(struct host *s,struct snapshot *state) {
     }
     if (s->input && libinput_dispatch(s->input)) return -1;
     if (s->card.fd>=0 && readable(s->card.fd,0)) events(s);
-    if (s->dirty && s->started && !s->pending) pd_cursor(s,s->shape,s->x,s->y);
+    if (s->dirty && s->started && !s->pending) pxui_drm_cursor(s,s->shape,s->x,s->y);
     drmModeModeInfo *m=&s->output.timing;
     uint64_t ns=m->clock? (uint64_t)m->htotal*m->vtotal*1000000/m->clock : 0;
     if (m->flags&DRM_MODE_FLAG_INTERLACE) ns/=2;
@@ -650,7 +650,7 @@ int pd_pump(struct host *s,struct snapshot *state) {
     *state=(struct snapshot){s->flips,s->stamp,ns,s->generation,m->hdisplay,m->vdisplay,s->card.fd>=0};
     return 0;
 }
-void pd_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
+void pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
     if (s->enabled && !s->suspended && !s->input) return;
     if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return;
     struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->card.fd,POLLIN,0},
@@ -714,7 +714,7 @@ static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
     }
     return true;
 }
-int pd_next(struct host *s,struct raw *r) {
+int pxui_drm_next(struct host *s,struct raw *r) {
     struct libinput_event *e;
     while (s->input && (e=libinput_get_event(s->input))) {
         bool got=translate(s,e,r);
@@ -737,7 +737,7 @@ static int fake_submit(int fd,struct batch *b,unsigned flags,uint64_t tag) {
     if (b->n==4 && (b->values[14]!=41 || b->values[20]!=4)) return -1;
     return 0;
 }
-int pd_fake_client(int fd) {
+int pxui_drm_fake_client(int fd) {
     struct stat st;
     if (fstat(fd,&st)) return 0;
     struct host s={.card.fd=fd,.mode=1};
@@ -763,7 +763,7 @@ int pd_fake_client(int fd) {
     return !eligible(o,&c);
 }
 // Exercise the real event decoder and atomic property layout without opening a device.
-int pd_fake(int fd) {
+int pxui_drm_fake(int fd) {
     struct host s={.card.fd=fd,.tag=9,.pending=true};
     struct batch b={0};
     struct plane p={.id=2};
@@ -777,14 +777,14 @@ int pd_fake(int fd) {
 
 // Used only by the diagnostic supervisor. Refuse ptys, inactive VTs and graphical sessions.
 struct console { int fd, keyboard; sigset_t saved; };
-void pd_restore(struct console *c) {
+void pxui_drm_restore(struct console *c) {
     ioctl(c->fd,KDSETMODE,KD_TEXT);
     ioctl(c->fd,KDSKBMODE,c->keyboard);
     close(c->fd);
     sigprocmask(SIG_SETMASK,&c->saved,NULL);
     free(c);
 }
-struct console *pd_console(void) {
+struct console *pxui_drm_console(void) {
     struct vt_stat vt;
     struct stat st;
     int mode,keyboard;
@@ -801,7 +801,7 @@ struct console *pd_console(void) {
     sigaddset(&blocked,SIGQUIT); sigaddset(&blocked,SIGTSTP);
     if (sigprocmask(SIG_BLOCK,&blocked,&c->saved)) { close(c->fd); free(c); return NULL; }
     if (ioctl(c->fd,KDSKBMODE,K_OFF) || ioctl(c->fd,KDSETMODE,KD_GRAPHICS)) {
-        pd_restore(c); return NULL;
+        pxui_drm_restore(c); return NULL;
     }
     return c;
 }
