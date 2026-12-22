@@ -496,6 +496,7 @@ impl Graphics {
         self.submission = self.submission.saturating_add(1);
         renderer.prepare(&ui_commands, self.submission, self.completed)?;
         prepared();
+        self.surfaces.convert(&self.device, commands, &mut self.passes.target)?;
 
         let mut changed = DamageList::default();
         if let Some(held) = self.held.as_ref().filter(|held| !held.is_full()) {
@@ -720,11 +721,11 @@ fn pixels(r: Rect, scale: f32, [width, height]: [u32; 2]) -> Rect {
     Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
-fn color_attachment(texture: &be::Texture, load: Load, clear: (f64, f64, f64, f64)) -> ColorAttachment {
+pub(crate) fn color_attachment(texture: &be::Texture, load: Load, clear: (f64, f64, f64, f64)) -> ColorAttachment {
     ColorAttachment { texture: texture.clone(), resolve: None, load, store: Store::Store, clear }
 }
 
-fn open_pass(
+pub(crate) fn open_pass(
     device: &be::Device, commands: &be::Commands, target: &mut RenderTarget,
     cached: &mut Option<be::PreparedRenderTarget>, color: ColorAttachment,
 ) -> Result<RenderEncoder, Error> {

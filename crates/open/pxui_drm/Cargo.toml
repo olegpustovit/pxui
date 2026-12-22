@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-device = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 input = { path = "../input" }
 ogpu_core = { path = "../ogpu_core" }

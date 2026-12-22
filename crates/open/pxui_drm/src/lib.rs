@@ -39,6 +39,11 @@ pub enum CursorShape {
     HorizontalResize,
     VerticalResize,
     Text,
+    Grab,
+    Grabbing,
+    NwseResize,
+    NeswResize,
+    Hidden,
 }
 /// The fd is a new reference. Import each index once per output generation.
 #[derive(Debug)]
@@ -77,46 +82,14 @@ struct Raw {
     utf32: u32,
     mods: [u32; 4],
     steps: [i32; 2],
+    text: u32,
 }
 
-/// One seat event. Motion keeps accelerated deltas, unaccelerated deltas and screen coordinates together.
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum Input {
-    Key {
-        time: u32,
-        key: u32,
-        pressed: bool,
-        modifiers: [u32; 4],
-    },
-    Motion {
-        time_us: u64,
-        position: (f64, f64),
-        delta: (f64, f64),
-        unaccelerated: (f64, f64),
-    },
-    Button {
-        time: u32,
-        button: u32,
-        pressed: bool,
-    },
-    Scroll {
-        time: u32,
-        dx: f64,
-        dy: f64,
-        discrete120: (i32, i32),
-        axis: Axis,
-        stop: bool,
-    },
-}
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum Axis {
-    Wheel,
-    Finger,
-    Continuous,
-}
+pub use input::seat::{Axis, Input};
 
 // The window owns the opaque pointer. Native calls borrow it synchronously on the opening thread.
 unsafe extern "C" {
+    fn pxui_drm_switch(host: *mut c_void, vt: i32) -> i32;
     fn pxui_drm_now() -> u64;
     fn pxui_drm_vrr(host: *mut c_void, on: i32) -> i32;
     fn pxui_drm_open() -> *mut c_void;
@@ -145,13 +118,33 @@ unsafe extern "C" {
 }
 
 #[derive(Default)]
-struct Pointer {
+struct Seat {
+    modifiers: [u32; 4],
     pos: (f64, f64),
     motion: (f64, f64),
     touching: bool,
     relative: bool,
 }
-impl Pointer {
+impl Seat {
+    fn dispatch(
+        &mut self,
+        r: Raw,
+        size: (i64, i64),
+        events: &mut Vec<Event>,
+        raw: &mut dyn FnMut(usize, Input, Option<char>),
+    ) {
+        let event = self.event(r, size, events);
+        raw(
+            events.len(),
+            event,
+            char::from_u32(r.text).filter(|c| !c.is_control()),
+        );
+        // Forward the key with its previous state, then any change to the modifiers or group.
+        if r.kind == 1 && self.modifiers != r.mods {
+            self.modifiers = r.mods;
+            raw(events.len(), Input::Modifiers(r.mods), None);
+        }
+    }
     fn event(&mut self, r: Raw, size: (i64, i64), events: &mut Vec<Event>) -> Input {
         let time = (r.us / 1000) as u32;
         let pressed = r.down != 0;
@@ -167,7 +160,7 @@ impl Pointer {
                     time,
                     key: r.code,
                     pressed,
-                    modifiers: r.mods,
+                    modifiers: self.modifiers,
                 }
             }
             2 | 3 => {
@@ -343,7 +336,7 @@ pub struct Window {
     extra: i32,
     watch: i32,
     frames: Frames,
-    pointer: Pointer,
+    pointer: Seat,
     cursor: CursorShape,
 }
 impl Drop for Window {
@@ -364,12 +357,23 @@ impl Window {
         _hidden: bool,
         _high_density: bool,
     ) -> Result<Self, Error> {
+        Self::create(pxui_drm_open)
+    }
+    /// A synthetic 4K connector backed by renderD128. No seat, VT or primary node is opened.
+    #[cfg(feature = "test-device")]
+    pub fn test_device() -> Result<Self, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_test_device() -> *mut c_void;
+        }
+        Self::create(pxui_drm_test_device)
+    }
+    fn create(open: unsafe extern "C" fn() -> *mut c_void) -> Result<Self, Error> {
         let (sender, receiver) = UnixDatagram::pair().map_err(|_| "wake pair")?;
         sender.set_nonblocking(true).map_err(|_| "wake sender")?;
         receiver
             .set_nonblocking(true)
             .map_err(|_| "wake receiver")?;
-        let host = unsafe { pxui_drm_open() };
+        let host = unsafe { open() };
         if host.is_null() {
             return Err("open seat, input or atomic output");
         }
@@ -381,7 +385,7 @@ impl Window {
             extra: -1,
             watch: -1,
             frames: Frames::default(),
-            pointer: Pointer::default(),
+            pointer: Seat::default(),
             cursor: CursorShape::Default,
         };
         window.refresh()?;
@@ -420,6 +424,14 @@ impl Window {
         events: &mut Vec<Event>,
         raw: &mut dyn FnMut(usize, Input),
     ) -> bool {
+        self.pump_with_text(events, &mut |end, event, _| raw(end, event))
+    }
+    /// As pump_with, also lending the printable xkb character for each key press without an owned string.
+    pub fn pump_with_text(
+        &mut self,
+        events: &mut Vec<Event>,
+        raw: &mut dyn FnMut(usize, Input, Option<char>),
+    ) -> bool {
         if events.capacity() - events.len() < 4 {
             events.reserve(256);
         }
@@ -439,18 +451,42 @@ impl Window {
                 events.push(Event::PixelSizeChanged(self.size()));
             }
             self.pointer.touching = false;
+            self.pointer.modifiers = [0; 4];
         }
         let mut r = Raw::default();
         let pos = self.pointer.pos;
         // At most one portable event per raw packet. Leave a burst in libinput until the next pump.
-        while events.len() < events.capacity() && unsafe { pxui_drm_next(self.host, &mut r) } != 0 {
-            let event = self.pointer.event(r, self.size(), events);
-            raw(events.len(), event);
+        // Untranslated packets also consume a slot in the caller's seat queue.
+        for _ in events.len()..events.capacity() {
+            if unsafe { pxui_drm_next(self.host, &mut r) } == 0 {
+                break;
+            }
+            self.pointer.dispatch(r, self.size(), events, raw);
         }
         if pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
         }
         true
+    }
+    /// The seat's XKB text, once, excluding the terminating zero. Layout changes travel as modifiers.
+    pub fn take_keymap(&mut self) -> Option<&[u8]> {
+        unsafe extern "C" {
+            fn pxui_drm_take_keymap(host: *mut c_void) -> *const std::ffi::c_char;
+        }
+        let map = unsafe { pxui_drm_take_keymap(self.live().ok()?) };
+        // The serialized keymap survives until close. The borrow prevents close while it is in use.
+        if map.is_null() {
+            None
+        } else {
+            Some(unsafe { std::ffi::CStr::from_ptr(map) }.to_bytes())
+        }
+    }
+    /// Ask the seat manager to change VT. Keep pumping until it reports the session disabled.
+    pub fn switch_session(&mut self, vt: u8) -> Result<(), Error> {
+        if unsafe { pxui_drm_switch(self.live()?, vt.into()) } != 0 {
+            return Err("seat switch failed");
+        }
+        Ok(())
     }
     /// Forward PrepareForSleep notifications. Pump after waking and reimport on generation change.
     pub fn set_suspended(&mut self, suspended: bool) -> Result<(), Error> {
@@ -757,6 +793,62 @@ mod tests {
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
     #[test]
+    fn modifiers_follow_the_key_at_the_same_translation_boundary() {
+        let mut seat = Seat::default();
+        let mut events = Vec::with_capacity(2);
+        let mut packets = [None; 3];
+        let mut n = 0;
+        mem_sys::local_reset();
+        for code in [42, 30] {
+            seat.dispatch(
+                Raw {
+                    kind: 1,
+                    code,
+                    down: 1,
+                    mods: [1, 0, 0, 0],
+                    ..Raw::default()
+                },
+                (1, 1),
+                &mut events,
+                &mut |end, event, _| {
+                    packets[n] = Some((end, event));
+                    n += 1;
+                },
+            );
+        }
+        assert!(matches!(
+            packets[0],
+            Some((
+                1,
+                Input::Key {
+                    key: 42,
+                    modifiers: [0, 0, 0, 0],
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(packets[1], Some((1, Input::Modifiers([1, 0, 0, 0]))));
+        assert!(matches!(
+            packets[2],
+            Some((
+                2,
+                Input::Key {
+                    key: 30,
+                    modifiers: [1, 0, 0, 0],
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    #[test]
+    fn keyboard_group_and_shift() {
+        unsafe extern "C" {
+            fn pxui_drm_test_layout() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_layout() }, 1);
+    }
+    #[test]
     fn mode_and_plane_selection() {
         assert_eq!(unsafe { pxui_drm_choices() }, 1);
     }
@@ -779,7 +871,7 @@ mod tests {
         }
         let (writer, reader) = UnixDatagram::pair().unwrap();
         let mut events = Vec::with_capacity(8);
-        let mut ptr = Pointer::default();
+        let mut ptr = Seat::default();
         let mut frames = Frames::default();
         let mut snapshot = Snapshot {
             active: 1,
@@ -928,15 +1020,22 @@ pub fn probe(card: Option<BorrowedFd<'_>>) -> Result<Dmabuf, Error> {
         fourcc: ogpu_core::dmabuf::XRGB8888,
     })
 }
-/// Holds the diagnostic VT in graphics mode until its supervisor drops the guard.
+/// Restores a foreground text VT when the guard drops.
 pub struct Console(*mut c_void);
 unsafe extern "C" {
-    fn pxui_drm_console() -> *mut c_void;
+    fn pxui_drm_console(supervised: i32) -> *mut c_void;
     fn pxui_drm_restore(guard: *mut c_void);
 }
 impl Console {
+    /// Guard a direct text-console launch without masking signals. Display-manager sessions
+    /// without a foreground text VT rely on the seat manager for VT modes.
+    pub fn session() -> Option<Self> {
+        let mode = unsafe { pxui_drm_console(0) };
+        (!mode.is_null()).then(|| Self(mode))
+    }
+    /// A diagnostic supervisor holds the guard and blocks termination signals until restoration.
     pub fn acquire() -> Result<Self, Error> {
-        let mode = unsafe { pxui_drm_console() };
+        let mode = unsafe { pxui_drm_console(1) };
         if mode.is_null() {
             Err("requires a foreground Linux text console")
         } else {

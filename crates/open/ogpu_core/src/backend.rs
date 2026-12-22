@@ -1098,7 +1098,7 @@ pub fn wrap_texture(device: &Device, native: NativeTexture) -> Result<Texture, E
         0 => TextureFormat::R8Unorm, 1 => TextureFormat::Rgba8Unorm, 2 => TextureFormat::Bgra8Unorm,
         3 => TextureFormat::Bgra8UnormSrgb, 4 => TextureFormat::Rgba16Float,
         5 => TextureFormat::Rgba32Float, 6 => TextureFormat::Depth32Float,
-        7 => TextureFormat::R16Float, 8 => TextureFormat::Rg16Float, 9 => TextureFormat::R32Float,
+        7 => TextureFormat::R16Float, 8 => TextureFormat::Rg16Float, 9 => TextureFormat::R32Float, 10 => TextureFormat::Rg8Unorm,
         _ => return Err(make_error(OP, ErrorKind::InvalidArgument, "unknown native texture format")),
     };
     if matches!(format, TextureFormat::Depth32Float) {
@@ -1190,7 +1190,7 @@ pub fn create_queue(device: &Device) -> Result<Queue, Error> {
     live(OP, device)?;
     let raw = device.0.raw().create_queue()?;
     device.0.children.set(device.0.children.get() + 1);
-    let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(Some(raw)), device: device.clone(), dead: false, submitted: 0, completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default(), durations: Vec::new() })));
+    let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(Some(raw)), device: device.clone(), dead: false, submitted: 0, completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default(), durations: Vec::with_capacity(DURATION_CAPACITY + 1) })));
     device.0.queues.borrow_mut().push(Rc::downgrade(&queue.0));
     Ok(queue)
 }
@@ -1348,9 +1348,9 @@ fn completed(queue: &Queue, epoch: i64) {
         if let Some(d) = duration {
             q.gpu_timing.gpu_seconds += d;
             q.durations.insert(0, (e, d));
+            q.durations.truncate(DURATION_CAPACITY);
         }
     }
-    q.durations.truncate(DURATION_CAPACITY);
 }
 pub fn complete_through(queue: &Queue, epoch: i64) -> Result<(), Error> {
     if bound_epoch("Backend.complete_through", queue, epoch)? { return Err(make_error("Backend.complete_through", ErrorKind::InvalidArgument, "completion epoch is invalid")); }
