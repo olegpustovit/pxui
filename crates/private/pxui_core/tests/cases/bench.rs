@@ -312,7 +312,46 @@ fn covered_glyph_damage_preserves_instances_and_uploads() {
     ui.destroy();
 }
 
+fn growing_measured_row_paints_its_settled_glyphs() {
+    let mut ui = new_ui(None);
+    let mut frame = frame_at(vec![], 2.0, 0.0, vec![]);
+    frame.input.size = (1000, 1400);
+    let text = "a".repeat(2000);
+    let mut previous = Vec::new();
+    for tick in 0..10 {
+        let variant = tick % 2;
+        let len = 1500 + variant * 500;
+        frame.input.t = tick as f64 / 60.0;
+        let mut builds = 0;
+        mem_sys::local_reset();
+        ui.frame(&frame, &mut |ui| {
+            builds += 1;
+            ui.list_measured("transcript", 1, 24.0, &mut |ui, _| {
+                ui.node("offset".into(), Node::DEFAULT.h(Size::Px(36.0 + variant as f32 * 4.0)));
+                let label = ui.node("reply".into(), Node::DEFAULT.w(Size::Px(880.0)).h(Size::Fit));
+                let style = Style { line_height: 18.0, wrap: pxui_core::text::Wrap::Word, ..Style::default() };
+                assert!(ui.text_line_box(&label, &text[..len], &style, &[]));
+            });
+        });
+        if tick >= 4 {
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+            assert!(builds > 1, "the growing row should settle within the frame");
+        }
+        let out = ui.output();
+        let glyphs: Vec<_> = out.draw[0].instances.iter().filter(|i| i.kind == pxui_core::draw::kind::MASK)
+            .map(|i| pxui_core::geom::Rect::new(i.rect[0], i.rect[1], i.rect[2] - i.rect[0], i.rect[3] - i.rect[1])).collect();
+        assert_eq!(glyphs.len(), len);
+        for glyph in previous.iter().chain(&glyphs) {
+            assert!(out.damage.covers(*glyph), "missed glyph {glyph:?}");
+        }
+        previous = glyphs;
+        ui.drawn(0);
+    }
+    ui.destroy();
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("growing_measured_row_paints_its_settled_glyphs", growing_measured_row_paints_its_settled_glyphs),
     ("covered_glyph_damage_preserves_instances_and_uploads", covered_glyph_damage_preserves_instances_and_uploads),
     ("pxui_bench", pxui_bench),
     ("cpu_phase_clock_counts_settling_and_rejects_failed_or_regressing_reads",cpu_phase_clock_counts_settling_and_rejects_failed_or_regressing_reads),

@@ -1566,16 +1566,69 @@ impl Text {
         let mut translates_x = (1.0..=16.0).contains(&scale) && scale.to_bits() & 0x007f_ffff == 0;
         let spans=&e.rich[..];
         let (mut line,mut base)=(0,0);
+        let ox = origin.0 * scale;
+        let plain_masks = spans.is_empty() && draw.as_ref().is_some_and(|(_, inv, _, _)| inv.is_some());
+        let mut hot_slots = [None; 4];
+        let mut slot_epoch = start;
+        let mut last_shelf = None;
         for run in e.buf.layout_runs() {
             while line<run.line_i { base+=e.buf.lines[line].text().len()+e.buf.lines[line].ending().as_str().len(); line+=1; }
+            let oy = (origin.1 + run.line_y) * scale;
             for lg in run.glyphs {
                 let p={
                     let ppem=lg.font_size*scale;
-                    let (x,x_bin)=glyph_x((lg.x+lg.font_size*lg.x_offset).mul_add(scale,origin.0*scale));
-                    let y=(lg.y-lg.font_size*lg.y_offset).mul_add(scale,(origin.1+run.line_y)*scale).round() as i32;
+                    let (x,x_bin)=glyph_x((lg.x+lg.font_size*lg.x_offset).mul_add(scale,ox));
+                    let y=(lg.y-lg.font_size*lg.y_offset).mul_add(scale,oy).round() as i32;
                     let cache_key=CacheKey { font_id:lg.font_id, glyph_id:lg.glyph_id, font_size_bits:ppem.to_bits(), x_bin, y_bin:SubpixelBin::Zero, font_weight:lg.font_weight, flags:lg.cache_key_flags };
                     cosmic_text::PhysicalGlyph { cache_key, x, y }
                 };
+                if plain_masks && let Some((paint, Some(inverse), out, _)) = draw.as_mut() {
+                    let bin = p.cache_key.x_bin as usize;
+                    let atlas = if let Some((_, atlas)) = hot_slots[bin].filter(|(key, _)| *key == p.cache_key) {
+                        Some(atlas)
+                    } else {
+                        let atlas = g.slot(p.cache_key).map(|slot| {
+                            let uv = g.uv(&slot);
+                            (slot, uv, packed_uv(uv))
+                        });
+                        if slot_epoch != g.evictions {
+                            hot_slots = [None; 4];
+                            slot_epoch = g.evictions;
+                            last_shelf = None;
+                        }
+                        hot_slots[bin] = atlas.map(|atlas| (p.cache_key, atlas));
+                        atlas
+                    };
+                    let Some((slot, uv, atlas_uv)) = atlas else { e.cached = false; continue; };
+                    if keep {
+                        let x = lg.x + lg.font_size * lg.x_offset;
+                        let y = lg.y - lg.font_size * lg.y_offset;
+                        translates_x = translates_x && glyph_x_translates(x * scale);
+                        e.glyphs.push(CachedGlyph { key: p.cache_key, x, y, line_y: run.line_y, physical: (p.x, p.y), slot, uv, atlas_uv, color: None, clip: UNCLIPPED });
+                    }
+                    if slot.w != 0 && slot.h != 0 {
+                        let (word, bit) = shelf_bit(slot.kind, slot.shelf);
+                        if keep { e.shelves[word] |= bit; }
+                        let shelf = (slot.kind, slot.shelf);
+                        if last_shelf != Some(shelf) {
+                            g.marks[word] |= bit;
+                            g.atlases[idx(slot.kind)].shelves[slot.shelf as usize].used = g.frame;
+                            last_shelf = Some(shelf);
+                        }
+                        let x = (p.x + slot.left) as f32;
+                        let y = (p.y - slot.top) as f32;
+                        let rect = [x, y, x + slot.w as f32, y + slot.h as f32].map(|p| p * *inverse);
+                        if slot.kind.is_mask() {
+                            let flags = if slot.kind == AtlasKind::Mask2 { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
+                            out.push(Instance { rect, aux: atlas_uv, flags, clip: paint.clip, view: paint.view,
+                                color: paint.color, kind: draw::kind::MASK, ..Instance::DEFAULT });
+                        } else {
+                            let glyph = Glyph { rect: Rect { x, y, w: slot.w as f32, h: slot.h as f32 }, uv, atlas_uv, atlas: slot.kind, color: None };
+                            emit_glyph(glyph, scale, &mut draw, f);
+                        }
+                    }
+                    continue;
+                }
                 let Some(slot)=g.slot(p.cache_key) else { e.cached=false; continue; };
                 glyph_parts(&run,lg,base,spans,&mut |clip,color| {
                     if keep {

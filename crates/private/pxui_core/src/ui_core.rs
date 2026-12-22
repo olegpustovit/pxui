@@ -1578,7 +1578,7 @@ pub struct Ui {
     /// layout found kept output stale: `frame` builds again (`settle`), with this quiet input
     settle: bool,
     quiet: Option<rframe::Frame>,
-    /// `list_measured`'s heights per list, and the rows this frame built (list, row, slot)
+    /// `list_measured`'s heights per list, and the rows this frame built (list, row, box index)
     list_heights: HashMap<i64, RowHeights>,
     list_rows: Vec<(i64, usize, usize)>,
     descendant_reveals: Vec<(usize, usize)>,
@@ -6493,6 +6493,7 @@ pub struct Paint {
     now: f64,
     thumbs: Vec<[(f32, f64); 2]>,
     shown: Vec<(usize, f64)>,
+    provisional: bool,
     /// the node being painted is in a list row past the viewport and out of view: text the cache has not seen goes to the
     /// prepare queue (`Text::defer`) and draws nothing
     ahead: bool,
@@ -7348,7 +7349,19 @@ impl Ui {
             &faded
         };
         if s.node.template != NodeTemplate::View || animated.is_some() || !s.text.is_empty() || s.rich.is_some() {
-            paint.look(Rect::new(r.x + dx, r.y + dy, r.w, r.h), &s.node, look, &s.text, s.rich.as_ref(), &self.span_arena, &s.text_layout, focused, steady);
+            // Root labels are built again before this provisional layout can be drawn.
+            let skip = paint.provisional && s.owner == 0 && s.rich.as_ref().is_some_and(|text| text.style.wrap != pxui_text::Wrap::None);
+            if skip && s.painted == self.painted - 1 && s.range_layer == paint.layers[paint.layer].key
+                && let Some(previous) = self.draw[..self.draw_len].iter().find(|layer| layer.key == s.range_layer)
+                && let Some(glyphs) = previous.instances.get(s.range.0 as usize..s.range.1 as usize)
+                && glyphs.iter().all(|i| i.kind == crate::draw::kind::MASK && i.view == 0)
+            {
+                // Preserve the last visible run so the final pass computes damage against it.
+                paint.layers[paint.layer].instances.extend_from_slice(glyphs);
+                return;
+            }
+            let (text, rich) = if skip { ("", None) } else { (s.text.as_str(), s.rich.as_ref()) };
+            paint.look(Rect::new(r.x + dx, r.y + dy, r.w, r.h), &s.node, look, text, rich, &self.span_arena, &s.text_layout, focused, steady);
         }
     }
 
@@ -7585,7 +7598,7 @@ impl Ui {
         }
     }
 
-    fn paint_all(&mut self, frame: &rframe::Frame) {
+    fn paint_all(&mut self, frame: &rframe::Frame, provisional: bool) {
         assert!(!self.painting, "Ui: painting re-entered");
         self.painting = true;
         self.hit_count = 0;
@@ -7600,6 +7613,7 @@ impl Ui {
         self.damage = if self.full_damage { DamageList::full(clip) } else { between };
         let scratch = std::mem::take(&mut self.spare);
         let mut paint = self.paint_begin(scratch, clip);
+        paint.provisional = provisional;
         self.painted = self.frame_number;
         self.views[0].visited = self.painted;
         self.visit(&mut paint, 0, clip, 0);
@@ -7658,6 +7672,7 @@ impl Ui {
             thumbs: std::mem::take(&mut self.thumbs),
             shown: std::mem::take(&mut self.thumb_shown),
             ahead: false,
+            provisional: false,
         };
         paint.next_layer(0, LayerRole::Base, Rect::default());
         paint
@@ -8054,8 +8069,8 @@ impl Ui {
         self.first_build = self.frame_number + 1;
         self.begin_frame_with_routing(frame, routing);
         f(self);
-        self.end_frame(frame);
-        for _ in 0..2 {
+        self.finish_frame(frame, true);
+        for pass in 0..2 {
             if !std::mem::take(&mut self.settle) {
                 break;
             }
@@ -8071,7 +8086,7 @@ impl Ui {
             let (paste, clipboard) = (self.out.paste, self.out.clipboard.take());
             self.begin_frame_with_routing(&quiet, FrameRouting::Settle);
             f(self);
-            self.end_frame(&quiet);
+            self.finish_frame(&quiet, pass == 0);
             self.out.paste = self.out.paste.max(paste);
             if self.out.clipboard.is_none() { self.out.clipboard = clipboard; }
             self.quiet = Some(quiet);
@@ -8215,6 +8230,10 @@ impl Ui {
     }
 
     pub fn end_frame(&mut self, frame: &rframe::Frame) {
+        self.finish_frame(frame, false);
+    }
+
+    fn finish_frame(&mut self, frame: &rframe::Frame, can_settle: bool) {
         self.carry_ghost();
         self.building = false;
         let root = &mut self.views[0];
@@ -8257,7 +8276,9 @@ impl Ui {
         self.finish_descendant_reveals();
         self.phase(3);
         self.layout_time = self.phases[2] + self.phases[3];
-        self.paint_all(frame);
+        let measured = self.update_measured_rows();
+        self.settle |= measured;
+        self.paint_all(frame, can_settle && self.settle);
         // a size the build read before layout (last frame's) that layout changed: build again
         let mut expected = self.expected.take();
         for ExpectedSize { slot, w, h, grid } in &expected {
@@ -8279,18 +8300,6 @@ impl Ui {
         }
         expected.clear();
         self.expected.set(expected);
-        // measured rows of `list_measured`: a new height goes into the cache and the frame settles
-        for k in 0..self.list_rows.len() {
-            let (key, i, slot) = self.list_rows[k];
-            let h = self.slots[slot].rh;
-            if let Some(cache) = self.list_heights.get_mut(&key) {
-                if i < cache.heights.len() && (cache.heights[i] - h).abs() > 0.01 && self.slots[slot].key != 0 {
-                    (cache.heights[i], cache.dirty) = (h, true);
-                    self.settle = true;
-                }
-            }
-        }
-        self.list_rows.clear();
         self.finish_reveals();
         let frame_number = self.frame_number;
         self.list_heights.retain(|key, c| frame_number - c.frame < 600 || self.table.find(*key).is_some());
@@ -8348,6 +8357,25 @@ impl Ui {
         // whole document versions, so keep them only while building.
         self.clear_frame_callbacks();
         self.phase(6);
+    }
+
+    fn update_measured_rows(&mut self) -> bool {
+        let mut changed = false;
+        for k in 0..self.list_rows.len() {
+            let (key, row, index) = self.list_rows[k];
+            let height = self.screen(index).h;
+            let slot = self.boxes[index].slot;
+            if let Some(cache) = self.list_heights.get_mut(&key)
+                && let Some(old) = cache.heights.get_mut(row)
+                && (*old - height).abs() > 0.01 && self.slots[slot].key != 0
+            {
+                *old = height;
+                cache.dirty = true;
+                changed = true;
+            }
+        }
+        self.list_rows.clear();
+        changed
     }
 
     // ------------------------------------------------------ layout helpers
@@ -9347,7 +9375,7 @@ impl Ui {
             let node=Node {w:Size::Grow,h:Size::Fit,at:Some((0.0,at)).into(),role:Role::ListItem,..Node::DEFAULT};
             let row=self.list_row(body.box_key,index,row_key,node);
             self.slots[row.box_slot].row_of = (body.box_key, index as u32);
-            self.list_rows.push((body.box_key,index,row.box_slot));
+            self.list_rows.push((body.box_key,index,row.index));
             self.build_row_part(&row,moves.as_mut(),section.reorder,index,at,cache.heights[index],&mut |ui| f(ui,index,before+at));
             if section.reorder { line=line.or(self.row_insertion(&row,index,at,cache.heights[index])); }
         }
@@ -9399,7 +9427,7 @@ impl Ui {
             self.ahead_row(outer, &(top..bottom), true, i);
             let row = self.node_keyed(int_key(body.box_key, i as i64), Node { h: Size::Fit, at: Some((0.0, cache.tops[i])).into(), role: Role::ListItem, ..Node::DEFAULT });
             self.slots[row.box_slot].row_of = (body.box_key, i as u32);
-            self.list_rows.push((body.box_key, i, row.box_slot));
+            self.list_rows.push((body.box_key, i, row.index));
             let saved = self.enter(&row);
             f(self, i);
             self.leave(saved);
@@ -9905,10 +9933,12 @@ impl Ui {
         }
     }
 
-    /// Accumulate consecutive dense root fills before inserting them into the damage list.
+    /// Accumulate consecutive dense root fills or glyph masks before inserting them into the damage list.
     fn damage_dense_fill(&mut self, pending: &mut Option<Rect>, old: &Instance, new: &Instance) {
         if self.damage.is_full() { return; }
-        if old.view != 0 || new.view != 0 || old.kind != crate::draw::kind::RECT || new.kind != crate::draw::kind::RECT {
+        if old.view != 0 || new.view != 0 || old.kind != new.kind
+            || !matches!(new.kind, crate::draw::kind::RECT | crate::draw::kind::MASK)
+        {
             if let Some(r) = pending.take() { self.add_damage(r); }
             self.damage_change(old, new);
             return;
@@ -10301,7 +10331,7 @@ impl Ui {
                         }
                     } else {
                         let mut closest = None;
-                        let dense = !track_gaps && kept == 0 && len >= 1024 && end <= old_len;
+                        let dense = !track_gaps && kept == 0 && len >= 1024;
                         let mut changes = 0;
                         let mut pending = None;
                         for (x, new) in s.instances[p.a as usize..p.b as usize].iter().enumerate() {

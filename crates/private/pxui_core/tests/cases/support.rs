@@ -31,7 +31,7 @@ pub mod clipboard {
 /// Run a frame as a host does: the clipboard text the last frame asked for arrives first as
 /// `Event::Paste`, the clipboard write the frame asked for applies after.
 pub fn host_frame(ui: &mut Ui, frame: &frame::Frame, f: &mut dyn FnMut(&mut Ui)) {
-    if ui.output().platform.paste {
+    if ui.output().platform.paste != 0 {
         let mut with = frame.clone();
         with.input.events.insert(0, Event::Paste(clipboard::get_text().unwrap()));
         ui.frame(&with, f);
