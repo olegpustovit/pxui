@@ -513,7 +513,7 @@ pub struct TextSpan {
     pub weight: u16,
     /// Mask of colour, background, decoration and font overrides.
     pub flags: u16,
-    /// Text colour used when the colour bit is set.
+    /// Text colour used when the colour bit is set. A node's text takes an app colour token (`Rgba::token`) here and in the two below.
     pub color: crate::geom::Rgba,
     /// Background colour used when the background bit is set.
     pub background: crate::geom::Rgba,

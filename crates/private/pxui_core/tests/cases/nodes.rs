@@ -70,12 +70,13 @@ pub fn window_pxui_retired_rich_text_donates_before_slot_reassignment() {
             } else if phase == 2 {
                 check(!ui.live(&retired.unwrap()), "donor identity must already be retired");
                 mem_sys::local_reset();
-                check(ui.text_spans(&target, "label", &style, &[{ let mut record = span; record.color = replacement; record }]), "target rich text");
+                check(ui.text_spans(&target, "label", &style, &[{ let mut record = span.background(Rgba::token(pxui_types::theme::ColorToken::ACCENT)); record.color = replacement; record }]), "target rich text");
                 check(mem_sys::local_alloc_count() == 0, "retired rich storage must donate before its slot is reassigned");
             }
         });
         assert_eq!(has_color(&ui, ink), phase == 0, "the reused record must forget the old span");
         assert_eq!(has_color(&ui, replacement), phase == 2);
+        assert_eq!(has_color(&ui, ui.theme().tokens.accent), phase == 2, "a span's colour token takes the theme's entry");
     }
     ui.destroy();
 }
