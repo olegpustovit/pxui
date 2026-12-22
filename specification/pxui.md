@@ -531,7 +531,7 @@ not fit there, and keeps it inside; `ui.anchored(key, rect, &Overlay::DEFAULT.pl
 popup at the root (the kit's menus, submenus, completions and tooltips use `place_anchored`).
 `SCROLL` scrolls down, `SCROLL_X` sideways (wheel and trackpad with the same stretch, coast and bounce;
 a thumb from the node's `bar` on each axis; `ui.scroll_offset_x`); a `STICKY` flow child of a scroll box stops at its top and paints over
-its siblings. `CLIP | ROUND_CLIP` rounds the children's clip by the node look's radius (the instance
+its siblings, and one deeper inside stops there until its parent's end carries it out. `CLIP | ROUND_CLIP` rounds the children's clip by the node look's radius (the instance
 `clip_radius`: one radius, the largest corner's, by design: the 64-byte instance has room for one
 f16, so per-corner clip radii are left out; square `CLIP` stays the default). `ui.set_dir(Direction::Rtl)` mirrors flow children
 inside their parents (start padding and `Justify::Start` at the right; text direction is
