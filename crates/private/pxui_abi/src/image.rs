@@ -66,11 +66,6 @@ pub(crate) type HandleKey = (usize, usize);
 
 pub(crate) fn handle_key(raw: &pxui_types::Image) -> HandleKey { (raw.vk_image_view as usize, raw.mtl_texture as usize) }
 
-pub(crate) fn texture_key(image: &CoreImage) -> Option<TextureKey> {
-    let raw = image.handle.downcast_ref::<ForeignImage>()?.0;
-    Some(image_key(&raw))
-}
-
 pub(crate) fn adopt_texture(device: &Device, image: &CoreImage) -> Result<Texture, ()> {
     let raw = image.handle.downcast_ref::<ForeignImage>().ok_or(())?.0;
     backend::wrap_texture(device, NativeTexture {

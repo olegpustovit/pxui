@@ -241,7 +241,7 @@ impl Graphics {
         Ok(Shown { rebuild, visible: ui.damage_image(&image, rects)? })
     }
 
-    /// The window is gone: the picture shows nothing from now on and its id is dead. Its buffer is released like a replaced one.
+    /// The window is gone: the picture shows nothing (black where it was opaque) until the Ui is built without it, and its id is dead. Its buffer is released like a replaced one.
     /// Allocates: the first time, an empty texel.
     pub fn remove_picture(&mut self, ui: &mut Ui, id: PictureId) -> Result<(), Error> {
         let blank = match self.surfaces.blank {

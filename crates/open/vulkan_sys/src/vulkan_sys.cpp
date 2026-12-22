@@ -163,6 +163,7 @@ struct Device {
   std::recursive_mutex qlock;
   Queue *upload_queue{};
   Command *upload{};
+  uint64_t upload_bytes{};
   // The adopted command buffer (outside a pass) the app is recording now: a texture made while it is open takes its
   // layout transition there, since the secondary upload buffer only runs at the next adoption.
   Command *adopted_open{};
@@ -634,7 +635,7 @@ VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaph
   VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2}; si.waitSemaphoreInfoCount = wn; si.pWaitSemaphoreInfos = wi;
   si.commandBufferInfoCount = cbn; si.pCommandBufferInfos = cbs; si.signalSemaphoreInfoCount = sn; si.pSignalSemaphoreInfos = sigs;
   VkResult r = vkQueueSubmit2(d->main_queue, 1, &si, VK_NULL_HANDLE);
-  if (r == VK_SUCCESS) { *tick = d->next_tick++; d->wait_count = 0; if (fenced) { d->fence_wanted = false; r = fence_fd(d, d->fence, &d->fence_fd); } if (upload) { d->upload = nullptr; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } } }
+  if (r == VK_SUCCESS) { *tick = d->next_tick++; d->wait_count = 0; if (fenced) { d->fence_wanted = false; r = fence_fd(d, d->fence, &d->fence_fd); } if (upload) { d->upload = nullptr; d->upload_bytes = 0; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } } }
   return r;
 }
 void queue_free(Queue *q) {
@@ -1248,7 +1249,7 @@ static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, c
   // Rows are staged tight: a narrow damaged column of a wide buffer costs its own texels, not whole rows.
   const VkDeviceSize row = static_cast<VkDeviceSize>(a->width) * a->texel, rows = static_cast<VkDeviceSize>(a->height) * a->depth, total = row * rows;
   VkBuffer chunk{}; VkDeviceSize at{}; char *room = u ? arena(u, total, 16, &chunk, &at) : nullptr;
-  if (!room) return VK_ERROR_OUT_OF_DEVICE_MEMORY; 
+  if (!room) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   if (a->bytes_per_row == row) memcpy(room, bytes, total);
   else for (VkDeviceSize y = 0; y < rows; ++y) memcpy(room + y * row, static_cast<const char *>(bytes) + y * a->bytes_per_row, row);
   VkBufferImageCopy r{}; r.bufferOffset = at; r.bufferRowLength = a->width; r.imageSubresource = {t->aspect,a->mip,0,1};
@@ -1257,7 +1258,11 @@ static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, c
 }
 int32_t rv_texture_write(void *texture, const void *bytes, const rv_blit_desc *a) {
   auto *t = static_cast<Texture *>(texture); Device *d = t->device; std::lock_guard<std::recursive_mutex> lock(d->qlock);
-  return record_texture_write(upload_cmd(d), t, bytes, a);
+  int32_t r = record_texture_write(upload_cmd(d), t, bytes, a);
+  // Uploads ride along with the next frame; without one (a covered video window) their memory must not pile up.
+  d->upload_bytes += static_cast<uint64_t>(a->width) * a->height * a->texel;
+  if (r == VK_SUCCESS && d->upload_bytes > (64u << 20) && !d->borrowed_device) { uint64_t tick{}; r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); }
+  return r;
 }
 // The same staged write recorded into `commands` (an adopted app command buffer outside a pass).
 int32_t rv_cmd_write_texture(void *commands, void *texture, const void *bytes, const rv_blit_desc *a) {

@@ -315,13 +315,11 @@ fn admit_ordinary_kind(capabilities: &Caps, mut descriptor: TextureDescriptor, d
     let operation = OP;
     if matches!(
         descriptor.format,
-        TextureFormat::Bgra8Unorm
-            | TextureFormat::Bgra8UnormSrgb
-            | TextureFormat::Depth32Float
+        TextureFormat::Bgra8UnormSrgb | TextureFormat::Depth32Float
     ) {
         return Err(invalid(
             operation,
-            "OGPU texture descriptors require an RGBA color format",
+            "OGPU texture descriptors require a linear color format",
         ));
     }
     if descriptor.format != TextureFormat::Rgba8Unorm

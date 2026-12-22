@@ -385,6 +385,9 @@ impl Graphics {
         Ok(Some(Drawn { fence: self.fence_for(self.submission)?, damage: self.drawn_px }))
     }
 
+    /// Draws the whole canvas again with the next frame, whatever changed.
+    pub fn damage_all(&mut self) { self.held = Some(DamageList::full(Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32))); }
+
     /// Whether a frame would draw anything.
     pub fn wants_render(&mut self, ui: &Ui) -> bool {
         self.hold(ui);
