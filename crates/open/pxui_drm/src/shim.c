@@ -435,11 +435,44 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; s->dirty=false; }
     return rc;
 }
+#ifdef PXUI_DRM_TEST_DEVICE
+// No seat or card. Export real render-node buffers and acknowledge each commit on the next pump.
+struct host *pxui_drm_test_device(void) {
+    struct host *s=calloc(1,sizeof(*s));
+    if (s) {
+        s->card.fd=-1;
+        s->enabled=true;
+        s->generation=1;
+        s->frames[0].fb=1; s->frames[1].fb=2;
+        s->output=(struct output){.conn=1,.route=2,.crtc=3,.mode=4,.active=5,.primary.id=7,
+            .timing={.hdisplay=3840,.vdisplay=2160}};
+        for (int i=0;i<=H;i++) s->output.primary.prop[i]=i+1;
+    }
+    return s;
+}
+static int simulated_flip(int fd,struct batch *b,unsigned flags,uint64_t tag) {
+    return fd==-1 && tag && b->used>=10 && (flags&DRM_MODE_PAGE_FLIP_EVENT) ? 0 : -1;
+}
+#endif
 int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
     if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) return client ? -1 : commit(s,s->frames[index].fb,fence,damage,count,out,NULL,simulated_flip);
+#endif
     return commit(s,s->frames[index].fb,fence,damage,count,out,client,submit);
 }
 int pxui_drm_export(struct host *s,unsigned index,uint32_t *pitch,uint32_t *offset,uint64_t *modifier) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat && index<2) {
+        int render=open("/dev/dri/renderD128",O_RDWR|O_CLOEXEC);
+        if (render<0) return -1;
+        uint32_t info[4]={0};
+        int result=pxui_drm_probe(-1,render,info,modifier);
+        close(render);
+        *pitch=info[2]; *offset=info[3];
+        return result;
+    }
+#endif
     if (index>=2 || !s->frames[index].bo) return -1;
     struct gbm_bo *bo=s->frames[index].bo;
     *pitch=gbm_bo_get_stride(bo); *offset=gbm_bo_get_offset(bo,0); *modifier=gbm_bo_get_modifier(bo);
@@ -646,6 +679,13 @@ static bool hotplug(struct host *s) {
 }
 struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,active; };
 int pxui_drm_pump(struct host *s,struct snapshot *state) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) {
+        if (s->pending) { s->flips++; s->stamp=pxui_drm_now(); s->pending=false; }
+        *state=(struct snapshot){s->flips,s->stamp,16666667,s->generation,3840,2160,!s->suspended};
+        return 0;
+    }
+#endif
     if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
     bool changed=hotplug(s);
     if (s->enabled && !s->suspended && !s->input) {
@@ -669,6 +709,15 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
     return 0;
 }
 void pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) {
+        if (s->pending) return;
+        struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0}};
+        struct timespec limit={ns/1000000000,ns%1000000000};
+        ppoll(pollers,COUNT(pollers),ns<0?NULL:&limit,NULL);
+        return;
+    }
+#endif
     if (s->enabled && !s->suspended && !s->input) return;
     if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return;
     struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->card.fd,POLLIN,0},
@@ -819,7 +868,7 @@ int pxui_drm_fake(int fd) {
 }
 
 
-// Used only by the diagnostic supervisor. Refuse ptys, inactive VTs and graphical sessions.
+// Refuse ptys, inactive VTs and graphical sessions. Only modetest blocks signals in its supervisor.
 struct console { int fd, keyboard; sigset_t saved; };
 void pxui_drm_restore(struct console *c) {
     ioctl(c->fd,KDSETMODE,KD_TEXT);
@@ -828,7 +877,7 @@ void pxui_drm_restore(struct console *c) {
     sigprocmask(SIG_SETMASK,&c->saved,NULL);
     free(c);
 }
-struct console *pxui_drm_console(void) {
+struct console *pxui_drm_console(int supervised) {
     struct vt_stat vt;
     struct stat st;
     int mode,keyboard;
@@ -843,7 +892,7 @@ struct console *pxui_drm_console(void) {
     sigemptyset(&blocked);
     sigaddset(&blocked,SIGINT); sigaddset(&blocked,SIGHUP); sigaddset(&blocked,SIGTERM);
     sigaddset(&blocked,SIGQUIT); sigaddset(&blocked,SIGTSTP);
-    if (sigprocmask(SIG_BLOCK,&blocked,&c->saved)) { close(c->fd); free(c); return NULL; }
+    if (sigprocmask(SIG_BLOCK,supervised?&blocked:NULL,&c->saved)) { close(c->fd); free(c); return NULL; }
     if (ioctl(c->fd,KDSKBMODE,K_OFF) || ioctl(c->fd,KDSETMODE,KD_GRAPHICS)) {
         pxui_drm_restore(c); return NULL;
     }

@@ -371,12 +371,23 @@ impl Window {
         _hidden: bool,
         _high_density: bool,
     ) -> Result<Self, Error> {
+        Self::create(pxui_drm_open)
+    }
+    /// A synthetic 4K connector backed by renderD128. No seat, VT or primary node is opened.
+    #[cfg(feature = "test-device")]
+    pub fn test_device() -> Result<Self, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_test_device() -> *mut c_void;
+        }
+        Self::create(pxui_drm_test_device)
+    }
+    fn create(open: unsafe extern "C" fn() -> *mut c_void) -> Result<Self, Error> {
         let (sender, receiver) = UnixDatagram::pair().map_err(|_| "wake pair")?;
         sender.set_nonblocking(true).map_err(|_| "wake sender")?;
         receiver
             .set_nonblocking(true)
             .map_err(|_| "wake receiver")?;
-        let host = unsafe { pxui_drm_open() };
+        let host = unsafe { open() };
         if host.is_null() {
             return Err("open seat, input or atomic output");
         }
@@ -965,15 +976,22 @@ pub fn probe(card: Option<BorrowedFd<'_>>) -> Result<Dmabuf, Error> {
         fourcc: ogpu_core::dmabuf::XRGB8888,
     })
 }
-/// Holds the diagnostic VT in graphics mode until its supervisor drops the guard.
+/// Restores a foreground text VT when the guard drops.
 pub struct Console(*mut c_void);
 unsafe extern "C" {
-    fn pxui_drm_console() -> *mut c_void;
+    fn pxui_drm_console(supervised: i32) -> *mut c_void;
     fn pxui_drm_restore(guard: *mut c_void);
 }
 impl Console {
+    /// Guard a direct text-console launch without masking signals. Display-manager sessions
+    /// without a foreground text VT rely on the seat manager for VT modes.
+    pub fn session() -> Option<Self> {
+        let mode = unsafe { pxui_drm_console(0) };
+        (!mode.is_null()).then(|| Self(mode))
+    }
+    /// A diagnostic supervisor holds the guard and blocks termination signals until restoration.
     pub fn acquire() -> Result<Self, Error> {
-        let mode = unsafe { pxui_drm_console() };
+        let mode = unsafe { pxui_drm_console(1) };
         if mode.is_null() {
             Err("requires a foreground Linux text console")
         } else {
