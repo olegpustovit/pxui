@@ -1,5 +1,5 @@
 use ogpu_core::{
-    backend as gpu, dmabuf,
+    backend as gpu,
     render_pass::{Load, Store},
 };
 use pxui_drm::{Console, Dmabuf, Window};
@@ -17,17 +17,7 @@ fn paint(buffers: [Dmabuf; 2]) -> Result<(), ogpu_core::error::Error> {
     let device = gpu::create_device(ogpu_vulkan::backend::create())?;
     let queue = gpu::create_queue(&device)?;
     for (i, b) in buffers.iter().enumerate() {
-        let target = gpu::import_dmabuf(
-            &device,
-            &dmabuf::Dmabuf {
-                width: b.width,
-                height: b.height,
-                fourcc: b.fourcc,
-                modifier: b.modifier,
-                planes: &[b.plane()],
-            },
-            true,
-        )?;
+        let target = gpu::import_dmabuf(&device, &b.descriptor(&b.plane()), true)?;
         let commands = gpu::begin_commands(&queue)?;
         let encoder = gpu::render_encoder(
             &commands,

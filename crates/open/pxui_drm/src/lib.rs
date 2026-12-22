@@ -124,7 +124,7 @@ unsafe extern "C" {
     fn pd_close(host: *mut c_void);
     fn pd_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
     fn pd_next(host: *mut c_void, event: *mut Raw) -> i32;
-    fn pd_wait(host: *mut c_void, wake: i32, extra: i32, ns: i64);
+    fn pd_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64);
     fn pd_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
     fn pd_export(
         host: *mut c_void,
@@ -341,6 +341,7 @@ pub struct Window {
     wake: Waker,
     receiver: UnixDatagram,
     extra: i32,
+    watch: i32,
     frames: Frames,
     pointer: Pointer,
     cursor: CursorShape,
@@ -378,6 +379,7 @@ impl Window {
             wake: Waker(Arc::new(sender)),
             receiver,
             extra: -1,
+            watch: -1,
             frames: Frames::default(),
             pointer: Pointer::default(),
             cursor: CursorShape::Default,
@@ -409,11 +411,15 @@ impl Window {
         Ok(())
     }
     pub fn pump(&mut self, events: &mut Vec<Event>) -> bool {
-        self.pump_with(events, &mut |_| {})
+        self.pump_with(events, &mut |_, _| {})
     }
-    /// Deliver evdev codes and relative motion in libinput order. Clear events between pumps.
+    /// Deliver the translated event count and seat packet in libinput order. Clear events between pumps.
     /// A burst beyond the caller's capacity remains queued. Reserve at least four slots to avoid startup growth.
-    pub fn pump_with(&mut self, events: &mut Vec<Event>, raw: &mut dyn FnMut(Input)) -> bool {
+    pub fn pump_with(
+        &mut self,
+        events: &mut Vec<Event>,
+        raw: &mut dyn FnMut(usize, Input),
+    ) -> bool {
         if events.capacity() - events.len() < 4 {
             events.reserve(256);
         }
@@ -438,7 +444,8 @@ impl Window {
         let pos = self.pointer.pos;
         // At most one portable event per raw packet. Leave a burst in libinput until the next pump.
         while events.len() < events.capacity() && unsafe { pd_next(self.host, &mut r) } != 0 {
-            raw(self.pointer.event(r, self.size(), events));
+            let event = self.pointer.event(r, self.size(), events);
+            raw(events.len(), event);
         }
         if pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
@@ -479,10 +486,14 @@ impl Window {
     pub fn set_wake_fd(&mut self, fd: i32) {
         self.extra = fd;
     }
+    /// Also watch the compositor's server fd without reading it. Pass -1 to stop.
+    pub fn set_watch_fd(&mut self, fd: i32) {
+        self.watch = fd;
+    }
     pub fn wait(&mut self, deadline: Option<f64>) {
         let Ok(host) = self.live() else { return };
         let ns = deadline.map_or(-1, |d| ((d - self.time()).max(0.) * 1e9) as i64);
-        unsafe { pd_wait(host, self.receiver.as_raw_fd(), self.extra, ns) };
+        unsafe { pd_wait(host, self.receiver.as_raw_fd(), self.extra, self.watch, ns) };
         while self.receiver.recv(&mut [0]).is_ok() {}
     }
     /// Enable variable refresh on the next flip if connector and driver accept it.
@@ -584,6 +595,23 @@ impl Window {
         damage: Option<&[Rect]>,
     ) -> Result<Option<OwnedFd>, Error> {
         self.submit(fence, damage, None)
+    }
+    /// Present Graphics::render_to output. Pass drawn.fence and an iterator of [x,y,w,h] pixels
+    /// over drawn.damage.rects(). The open host cannot depend on the public DamageList type.
+    pub fn present_drawn(
+        &mut self,
+        fence: Option<OwnedFd>,
+        pixels: &mut dyn Iterator<Item = [f32; 4]>,
+    ) -> Result<Option<OwnedFd>, Error> {
+        use std::os::fd::AsFd;
+        let mut rects = [Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }; damage::MAX_RECTS];
+        let count = pixel_rects(pixels, &mut rects);
+        self.present(fence.as_ref().map(AsFd::as_fd), count.map(|n| &rects[..n]))
     }
     /// Try a fullscreen opaque client directly. On rejection render normally and call present.
     /// Retain the client until a subsequent commit replaces it and that flip or its out-fence completes.
@@ -692,6 +720,31 @@ mod tests {
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
     #[test]
+    fn drawn_damage_rounds_out_and_never_truncates() {
+        let mut rects = [Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }; 8];
+        mem_sys::local_reset();
+        assert_eq!(
+            pixel_rects(&mut [[0.5, 1.25, 4., 5.]].into_iter(), &mut rects),
+            Some(1)
+        );
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 0,
+                y: 1,
+                width: 5,
+                height: 6
+            }
+        );
+        assert_eq!(pixel_rects(&mut [[1.; 4]; 9].into_iter(), &mut rects), None);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    #[test]
     fn mode_and_plane_selection() {
         assert_eq!(unsafe { pd_choices() }, 1);
     }
@@ -787,7 +840,39 @@ mod tests {
     }
 }
 
+fn pixel_rects(pixels: &mut dyn Iterator<Item = [f32; 4]>, rects: &mut [Rect]) -> Option<usize> {
+    let mut count = 0;
+    for [x, y, w, h] in pixels {
+        if ![x, y, w, h].into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let left = x.floor() as i64;
+        let top = y.floor() as i64;
+        *rects.get_mut(count)? = Rect {
+            x: left,
+            y: top,
+            width: ((x + w).ceil() as i64).saturating_sub(left),
+            height: ((y + h).ceil() as i64).saturating_sub(top),
+        };
+        count += 1;
+    }
+    Some(count)
+}
+
 impl Dmabuf {
+    /// Import once per generation with graphics.add_target(&buffer.descriptor(&buffer.plane())).
+    pub fn descriptor<'a>(
+        &self,
+        plane: &'a ogpu_core::dmabuf::Plane<'a>,
+    ) -> ogpu_core::dmabuf::Dmabuf<'a> {
+        ogpu_core::dmabuf::Dmabuf {
+            width: self.width,
+            height: self.height,
+            fourcc: self.fourcc,
+            modifier: self.modifier,
+            planes: std::slice::from_ref(plane),
+        }
+    }
     pub fn plane(&self) -> ogpu_core::dmabuf::Plane<'_> {
         use std::os::fd::AsFd;
         ogpu_core::dmabuf::Plane {

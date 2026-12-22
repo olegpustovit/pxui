@@ -650,10 +650,10 @@ int pd_pump(struct host *s,struct snapshot *state) {
     *state=(struct snapshot){s->flips,s->stamp,ns,s->generation,m->hdisplay,m->vdisplay,s->card.fd>=0};
     return 0;
 }
-void pd_wait(struct host *s,int wake,int extra,int64_t ns) {
+void pd_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
     if (s->enabled && !s->suspended && !s->input) return;
     if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return;
-    struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{s->card.fd,POLLIN,0},
+    struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->card.fd,POLLIN,0},
         {libseat_get_fd(s->seat),POLLIN,0},{s->input?libinput_get_fd(s->input):-1,POLLIN,0}};
     struct timespec timeout={ns/1000000000,ns%1000000000};
     ppoll(fds,COUNT(fds),ns<0?NULL:&timeout,NULL);
