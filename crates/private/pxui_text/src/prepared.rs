@@ -39,6 +39,7 @@ impl Text {
         let mut worker = Text::new_with_locale(&[], self.g.fs.locale(), self.atlas_size(AtlasKind::Mask), self.atlas_size(AtlasKind::Color));
         worker.g.fs = FontSystem::new_with_locale_and_db(self.g.fs.locale().into(), self.g.fs.db().clone());
         worker.names.clone_from(&self.names);
+        worker.code_font = self.code_font;
         worker.font_metrics.clone_from(&self.font_metrics);
         worker.system = self.system.clone();
         worker.font_generation = self.font_generation.clone();

@@ -294,6 +294,8 @@ typedef struct { uint32_t size, reserved; const PxuiTextSpan *ptr; size_t len; s
 #define PXUI_TEXT_SPAN_ITALIC 8u
 #define PXUI_TEXT_SPAN_MONOSPACE 16u
 #define PXUI_TEXT_SPAN_STRIKETHROUGH 32u
+/* Bits 8-15: the span's font size in half points, 0 for the surrounding text's. */
+#define PXUI_TEXT_SPAN_SIZE 65280u
 /* size-prefixed (20 bytes): an out record's size must cover it (the call writes it whole), else PXUI_ERR_ARGUMENT; pxui_paint_label returns it by value. */
 typedef struct { uint32_t size; float width,height,baseline; uint32_t lines; } PxuiTextMetrics;
 typedef struct { float rect[4],uv[4]; uint32_t atlas,reserved; } PxuiTextGlyph;
