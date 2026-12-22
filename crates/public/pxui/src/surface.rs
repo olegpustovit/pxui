@@ -809,6 +809,7 @@ fn repeating_keyframes_keep_instances_and_builds_idle_when_hidden_and_stop_witho
         for tick in 0..61 {
             let time = start + tick as f64 / 60.0;
             let sample_tick = tick / 2;
+            if tick == 20 { assert!(ui.animate_keys(&view, &keys, &Keyframes::DEFAULT.repeat(Repeat::Forever).autoreverse().offset(0.25)), "declared again, the run goes on"); }
             ui.frame(&input().time(time), &mut build).unwrap();
             let phase = (sample_tick as f64 / 30.0 + 0.25) % 1.0;
             let progress = if phase < 0.5 { phase * 2.0 } else { 2.0 - phase * 2.0 };

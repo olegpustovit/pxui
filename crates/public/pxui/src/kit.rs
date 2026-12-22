@@ -343,6 +343,7 @@ impl Ui {
         out != 0
     }
     /// Runs the keyframes `keys` (1 to 8, times ascending from 0) on the box `box_` as `play` says: how often they repeat (a count includes the reverse legs), whether each cycle plays back, and how far into the first cycle they start.
+    /// A `Repeat::Forever` run declared again with the same keys goes on; any other call starts its run.
     /// The run uses the repaint cadence in `play`. Hidden runs request no frames. Call `animate_keys` with another run, or `animate`, to stop it. True while it runs; false for a stale handle.
     /// Allocates: never.
     /// Panics: when `keys` is empty or over 8, the count is `Repeat::Count(0)`, or the library refuses the run.
