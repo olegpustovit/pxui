@@ -9936,6 +9936,17 @@ impl Ui {
     /// Accumulate consecutive dense root fills or glyph masks before inserting them into the damage list.
     fn damage_dense_fill(&mut self, pending: &mut Option<Rect>, old: &Instance, new: &Instance) {
         if self.damage.is_full() { return; }
+        if old.view == 0 && new.view == 0 && old.kind == crate::draw::kind::MASK
+            && new.kind == old.kind && old.clip == new.clip
+        {
+            // Dense text changes share a clip, so damage it once instead of merging every mask.
+            let [x, y, right, bottom] = new.clip.map(f32::from);
+            let clip = Rect::new(x, y, right - x, bottom - y);
+            if *pending != Some(clip) {
+                if let Some(r) = pending.replace(clip) { self.add_damage(r); }
+            }
+            return;
+        }
         if old.view != 0 || new.view != 0 || old.kind != new.kind
             || !matches!(new.kind, crate::draw::kind::RECT | crate::draw::kind::MASK)
         {
@@ -10539,7 +10550,11 @@ impl Ui {
             else if *y == EMPTY { b.end -= 1; }
             else { break; }
         }
+        let dense = a.len().min(b.len()) >= 1024;
+        let mut changes = 0;
+        let mut pending = None;
         while !a.is_empty() || !b.is_empty() {
+            if self.damage.is_full() { break; }
             while old_runs.first().is_some_and(|r| r.start < a.start) { old_runs = &old_runs[1..]; }
             while new_runs.first().is_some_and(|r| r.start < b.start) { new_runs = &new_runs[1..]; }
             if let (Some(x), Some(y)) = (old_runs.first(), new_runs.first()) {
@@ -10552,10 +10567,18 @@ impl Ui {
             let y = (!b.is_empty()).then(|| &new[b.start]);
             if x == Some(&EMPTY) { a.start += 1; continue; }
             if y == Some(&EMPTY) { b.start += 1; continue; }
-            if x != y { self.damage_paint_change(x, y); }
+            if x != y {
+                if dense && changes >= 256 && let (Some(x), Some(y)) = (x, y) {
+                    self.damage_dense_fill(&mut pending, x, y);
+                } else {
+                    changes += usize::from(dense);
+                    self.damage_paint_change(x, y);
+                }
+            }
             a.start += usize::from(x.is_some());
             b.start += usize::from(y.is_some());
         }
+        if let Some(r) = pending { self.add_damage(r); }
     }
 
     fn damage_paint_change(&mut self, before: Option<&Instance>, after: Option<&Instance>) {

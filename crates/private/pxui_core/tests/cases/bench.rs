@@ -318,6 +318,7 @@ fn growing_measured_row_paints_its_settled_glyphs() {
     frame.input.size = (1000, 1400);
     let text = "a".repeat(2000);
     let mut previous = Vec::new();
+    let mut rail_builds = 0;
     for tick in 0..10 {
         let variant = tick % 2;
         let len = 1500 + variant * 500;
@@ -326,6 +327,11 @@ fn growing_measured_row_paints_its_settled_glyphs() {
         mem_sys::local_reset();
         ui.frame(&frame, &mut |ui| {
             builds += 1;
+            ui.view("rail", 0, Size::Px(30.0), Size::Px(24.0), &mut |ui| {
+                rail_builds += 1;
+                ui.node("marker".into(), Node::DEFAULT.w(Size::Px(16.0)).h(Size::Px(16.0))
+                    .look(Look::NONE.fill(pxui_core::geom::Rgba::rgb(20, 20, 20))));
+            });
             ui.list_measured("transcript", 1, 24.0, &mut |ui, _| {
                 ui.node("offset".into(), Node::DEFAULT.h(Size::Px(36.0 + variant as f32 * 4.0)));
                 let label = ui.node("reply".into(), Node::DEFAULT.w(Size::Px(880.0)).h(Size::Fit));
@@ -347,6 +353,7 @@ fn growing_measured_row_paints_its_settled_glyphs() {
         previous = glyphs;
         ui.drawn(0);
     }
+    assert_eq!(rail_builds, 1);
     ui.destroy();
 }
 
