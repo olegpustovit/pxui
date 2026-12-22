@@ -186,10 +186,8 @@ mod linux {
     struct Sorted(NonNull<FontSet>);
     impl Drop for Sorted { fn drop(&mut self) { unsafe { FcFontSetDestroy(self.0.as_ptr()); } } }
 
-    fn needed(cluster:&str)->impl Iterator<Item=u32> + '_ {
-        cluster.chars().filter(|&c|c!='\u{200d}' && !('\u{fe00}'..='\u{fe0f}').contains(&c) && !('\u{e0100}'..='\u{e01ef}').contains(&c))
-            .map(u32::from)
-    }
+    /// Whether a font must have the character: joiners and variation selectors only steer shaping.
+    fn needed(c:&char)->bool { !matches!(*c,'\u{200d}'|'\u{fe00}'..='\u{fe0f}'|'\u{e0100}'..='\u{e01ef}') }
 
     /// The pattern's string, borrowed until the pattern is destroyed.
     fn string(font:Ref,object:&CStr)->Option<&CStr> {
@@ -203,7 +201,7 @@ mod linux {
         if !matches!(string(font,c"fontformat")?.to_bytes(),b"TrueType"|b"CFF") { return None; }
         let mut set=ptr::null_mut();
         if unsafe { FcPatternGetCharSet(font,c"charset".as_ptr(),0,&mut set) }!=0 || set.is_null() { return None; }
-        if !needed(cluster).all(|c|unsafe { FcCharSetHasChar(set,c) }!=0) { return None; }
+        if !cluster.chars().filter(needed).all(|c|unsafe { FcCharSetHasChar(set,u32::from(c)) }!=0) { return None; }
         let path=PathBuf::from(OsStr::from_bytes(string(font,c"file")?.to_bytes()));
         path.is_absolute().then_some(path)
     }
@@ -219,12 +217,12 @@ mod linux {
     }
 
     pub fn fallback_path(cluster:&str,locale:&str)->Option<PathBuf> {
-        if needed(cluster).next().is_none() || unsafe { FcInit() }==0 { return None; }
+        if !cluster.chars().any(|c|needed(&c)) || unsafe { FcInit() }==0 { return None; }
         let set=CharSet(NonNull::new(unsafe { FcCharSetCreate() })?);
         let pattern=Pattern(NonNull::new(unsafe { FcPatternCreate() })?);
         let raw=pattern.0.as_ptr();
         let language=CString::new(locale).ok()?;
-        for c in needed(cluster) { unsafe { FcCharSetAddChar(set.0.as_ptr(),c); } }
+        for c in cluster.chars().filter(needed) { unsafe { FcCharSetAddChar(set.0.as_ptr(),u32::from(c)); } }
         // the pattern copies the strings and takes its own reference to the set
         unsafe {
             // the sans-serif order may list a monochrome symbol face before the colour one

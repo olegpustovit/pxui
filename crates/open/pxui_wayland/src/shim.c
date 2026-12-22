@@ -108,6 +108,9 @@ typedef struct rw {
   struct xkb_context *xkb;
   struct xkb_keymap *keymap;
   struct xkb_state *xkb_state;
+  char *keymap_text; /* the compositor's keymap, for a client that serves keyboards of its own */
+  size_t keymap_length;
+  int keymap_changed;
   int32_t repeat_rate, repeat_delay;
 
   int text_wanted, text_entered, text_enabled, text_secure;
@@ -437,10 +440,18 @@ static void keyboard_keymap(void *data, struct wl_keyboard *k, uint32_t format, 
   close(fd);
   if (map == MAP_FAILED) return;
   struct xkb_keymap *keymap = xkb_keymap_new_from_string(w->xkb, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+  struct xkb_state *state = keymap ? xkb_state_new(keymap) : NULL;
+  size_t length = strnlen(map, size);
+  char *text = state ? malloc(length) : NULL;
+  if (text) memcpy(text, map, length);
   munmap(map, size);
-  if (!keymap) return;
-  struct xkb_state *state = xkb_state_new(keymap);
   if (!state) { xkb_keymap_unref(keymap); return; }
+  if (text) {
+    free(w->keymap_text);
+    w->keymap_text = text;
+    w->keymap_length = length;
+    w->keymap_changed = 1;
+  }
   xkb_state_unref(w->xkb_state);
   xkb_keymap_unref(w->keymap);
   w->keymap = keymap;
@@ -945,6 +956,7 @@ void rw_close(rw *w) {
   if (w->display) { wl_display_flush(w->display); wl_display_disconnect(w->display); }
   xkb_state_unref(w->xkb_state);
   xkb_keymap_unref(w->keymap);
+  free(w->keymap_text);
   xkb_context_unref(w->xkb);
   for (int i = w->queue_head; i < w->queue_len; ++i) free(w->queue[i].text);
   free(w->queue);
@@ -1007,6 +1019,13 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
 void rw_set_wake_fd(rw *w, int32_t fd) { w->wake_fd = fd; }
 /* The same for the app's own descriptor. */
 void rw_set_watch_fd(rw *w, int32_t fd) { w->watch_fd = fd; }
+/* The keymap's bytes when a new one came since the last call, else 0. They live until the next dispatch. */
+size_t rw_take_keymap(rw *w, const char **text) {
+  if (!w->keymap_changed) return 0;
+  w->keymap_changed = 0;
+  *text = w->keymap_text;
+  return w->keymap_length;
+}
 /* The same for the desktop portal's bus connection. */
 void rw_set_portal_fd(rw *w, int32_t fd) { w->portal_fd = fd; }
 /* The toplevel's xdg-foreign-unstable-v2 handle, or NULL (no exporter, or its handle has not arrived). */

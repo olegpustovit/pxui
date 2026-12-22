@@ -32,13 +32,13 @@ pub(super) fn render(font: swash::FontRef, glyph: u16, size: f32, weight: f32, o
     let palette = palettes.get(0);
     let colors = palette.as_ref().map_or(&[][..], |p| p.colors());
 
+    let mut steps = Steps::default();
+    if paint.paint(&location, &mut steps).is_err() { return false; }
     let mut bounds = Bounds::default();
     if let Some(clip) = paint.bounding_box(&location, Size::unscaled()) {
         bounds.add_box(&base, &clip);
     } else {
-        let mut measure = Measure { font: &font, location: &location, transforms: vec![base], bounds };
-        if paint.paint(&location, &mut measure).is_err() { return false; }
-        bounds = measure.bounds;
+        measure(&steps.0, &font, &location, base, &mut bounds);
     }
     let (left, top) = (bounds.min.0.floor(), bounds.min.1.floor());
     let (w, h) = (bounds.max.0.ceil() - left, bounds.max.1.ceil() - top);
@@ -46,11 +46,8 @@ pub(super) fn render(font: swash::FontRef, glyph: u16, size: f32, weight: f32, o
     base.dx -= left;
     base.dy -= top;
     let (width, height) = (w as usize, h as usize);
-    let mut canvas = Canvas {
-        font: &font, location: &location, colors, width, height, transforms: vec![base], clips: Vec::new(),
-        layers: vec![vec![[0.0; 4]; width * height]],
-    };
-    if paint.paint(&location, &mut canvas).is_err() { return false; }
+    let mut canvas = Canvas { width, height, transforms: vec![base], clips: Vec::new(), layers: vec![vec![[0.0; 4]; width * height]] };
+    for step in &steps.0 { canvas.step(step, &font, &location, colors); }
 
     image.clear();
     image.content = Content::Color;
@@ -94,11 +91,11 @@ impl Bounds {
 fn corners(b: &BoundingBox<f32>) -> [(f32, f32); 4] { [(b.x_min, b.y_min), (b.x_max, b.y_min), (b.x_max, b.y_max), (b.x_min, b.y_max)] }
 
 /// An outline in device pixels.
-struct Pen<'a> { transform: &'a Transform, path: Vec<Command> }
-impl Pen<'_> {
-    fn at(&self, x: f32, y: f32) -> Vector { let (x, y) = apply(self.transform, x, y); Vector::new(x, y) }
+struct Pen { transform: Transform, path: Vec<Command> }
+impl Pen {
+    fn at(&self, x: f32, y: f32) -> Vector { let (x, y) = apply(&self.transform, x, y); Vector::new(x, y) }
 }
-impl OutlinePen for Pen<'_> {
+impl OutlinePen for Pen {
     fn move_to(&mut self, x: f32, y: f32) { self.path.push(Command::MoveTo(self.at(x, y))); }
     fn line_to(&mut self, x: f32, y: f32) { self.path.push(Command::LineTo(self.at(x, y))); }
     fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) { self.path.push(Command::QuadTo(self.at(cx, cy), self.at(x, y))); }
@@ -108,7 +105,7 @@ impl OutlinePen for Pen<'_> {
     fn close(&mut self) { self.path.push(Command::Close); }
 }
 
-fn outline(font: &FontRef, location: &Location, transform: &Transform, glyph: GlyphId) -> Vec<Command> {
+fn outline(font: &FontRef, location: &Location, transform: Transform, glyph: GlyphId) -> Vec<Command> {
     let mut pen = Pen { transform, path: Vec::new() };
     if let Some(outline) = font.outline_glyphs().get(glyph) {
         // a broken outline clips to what was read of it
@@ -117,32 +114,68 @@ fn outline(font: &FontRef, location: &Location, transform: &Transform, glyph: Gl
     pen.path
 }
 
-/// The extent of the glyphs a paint graph clips to, for a glyph without a clip box.
-struct Measure<'a> { font: &'a FontRef<'a>, location: &'a Location, transforms: Vec<Transform>, bounds: Bounds }
-impl ColorPainter for Measure<'_> {
-    fn push_transform(&mut self, t: Transform) { let last = self.transforms[self.transforms.len() - 1]; self.transforms.push(last * t); }
-    fn pop_transform(&mut self) { self.transforms.pop(); }
-    fn push_clip_glyph(&mut self, glyph: GlyphId) {
-        for command in outline(self.font, self.location, &self.transforms[self.transforms.len() - 1], glyph) {
-            let mut add = |p: Vector| self.bounds.add((p.x, p.y));
-            match command {
-                Command::MoveTo(a) | Command::LineTo(a) => add(a),
-                Command::QuadTo(a, b) => { add(a); add(b); }
-                Command::CurveTo(a, b, c) => { add(a); add(b); add(c); }
-                Command::Close => {}
-            }
-        }
-    }
-    fn push_clip_box(&mut self, _: BoundingBox<f32>) {}
-    fn pop_clip(&mut self) {}
-    fn fill(&mut self, _: Brush<'_>) {}
-    fn push_layer(&mut self, _: CompositeMode) {}
+/// One call of skrifa's walk, kept so that nothing has to borrow the font.
+enum Step {
+    Transform(Transform),
+    PopTransform,
+    ClipGlyph(GlyphId),
+    ClipBox(BoundingBox<f32>),
+    PopClip,
+    Solid(ColorStop),
+    Linear { p0: (f32, f32), p1: (f32, f32), stops: Vec<ColorStop>, extend: Extend },
+    Radial { c0: (f32, f32), r0: f32, c1: (f32, f32), r1: f32, stops: Vec<ColorStop>, extend: Extend },
+    Sweep { c0: (f32, f32), start: f32, end: f32, stops: Vec<ColorStop>, extend: Extend },
+    Layer,
+    PopLayer(CompositeMode),
 }
 
-struct Canvas<'a> {
-    font: &'a FontRef<'a>,
-    location: &'a Location,
-    colors: &'a [Color],
+#[derive(Default)]
+struct Steps(Vec<Step>);
+impl ColorPainter for Steps {
+    fn push_transform(&mut self, t: Transform) { self.0.push(Step::Transform(t)); }
+    fn pop_transform(&mut self) { self.0.push(Step::PopTransform); }
+    fn push_clip_glyph(&mut self, glyph: GlyphId) { self.0.push(Step::ClipGlyph(glyph)); }
+    fn push_clip_box(&mut self, clip: BoundingBox<f32>) { self.0.push(Step::ClipBox(clip)); }
+    fn pop_clip(&mut self) { self.0.push(Step::PopClip); }
+    fn push_layer(&mut self, _: CompositeMode) { self.0.push(Step::Layer); }
+    fn pop_layer_with_mode(&mut self, mode: CompositeMode) { self.0.push(Step::PopLayer(mode)); }
+    fn fill(&mut self, brush: Brush<'_>) {
+        self.0.push(match brush {
+            Brush::Solid { palette_index, alpha } => Step::Solid(ColorStop { offset: 0.0, palette_index, alpha }),
+            Brush::LinearGradient { p0, p1, color_stops, extend } => Step::Linear { p0: (p0.x, p0.y), p1: (p1.x, p1.y), stops: color_stops.to_vec(), extend },
+            Brush::RadialGradient { c0, r0, c1, r1, color_stops, extend } => {
+                Step::Radial { c0: (c0.x, c0.y), r0, c1: (c1.x, c1.y), r1, stops: color_stops.to_vec(), extend }
+            }
+            Brush::SweepGradient { c0, start_angle, end_angle, color_stops, extend } => {
+                Step::Sweep { c0: (c0.x, c0.y), start: start_angle, end: end_angle, stops: color_stops.to_vec(), extend }
+            }
+        });
+    }
+}
+
+/// The extent of the glyphs the steps clip to, for a glyph without a clip box.
+fn measure(steps: &[Step], font: &FontRef, location: &Location, base: Transform, bounds: &mut Bounds) {
+    let mut transforms = vec![base];
+    for step in steps {
+        let last = transforms[transforms.len() - 1];
+        match step {
+            Step::Transform(t) => transforms.push(last * *t),
+            Step::PopTransform => { transforms.pop(); }
+            Step::ClipGlyph(glyph) => for command in outline(font, location, last, *glyph) {
+                let points = match command {
+                    Command::MoveTo(a) | Command::LineTo(a) => [a, a, a],
+                    Command::QuadTo(a, b) => [a, b, b],
+                    Command::CurveTo(a, b, c) => [a, b, c],
+                    Command::Close => continue,
+                };
+                for p in points { bounds.add((p.x, p.y)); }
+            },
+            _ => {}
+        }
+    }
+}
+
+struct Canvas {
     width: usize,
     height: usize,
     transforms: Vec<Transform>,
@@ -153,7 +186,7 @@ struct Canvas<'a> {
     layers: Vec<Vec<Pixel>>,
 }
 
-impl Canvas<'_> {
+impl Canvas {
     fn transform(&self) -> Transform { self.transforms[self.transforms.len() - 1] }
 
     fn clip(&mut self, path: &[Command]) {
@@ -167,14 +200,8 @@ impl Canvas<'_> {
         self.clips.push(Some(mask));
     }
 
-    fn color(&self, index: u16, alpha: f32) -> Pixel {
-        let c = if index == 0xffff { FOREGROUND } else { self.colors.get(usize::from(index)).copied().unwrap_or(FOREGROUND) };
-        let a = f32::from(c.alpha) / 255.0 * alpha.clamp(0.0, 1.0);
-        [f32::from(c.red) / 255.0 * a, f32::from(c.green) / 255.0 * a, f32::from(c.blue) / 255.0 * a, a]
-    }
-
     /// Paints what `shade` returns for each pixel centre, given in the brush's own coordinates, through the current clip.
-    fn paint(&mut self, shade: impl Fn(f32, f32) -> Option<Pixel>) {
+    fn paint(&mut self, shade: &dyn Fn(f32, f32) -> Option<Pixel>) {
         let Some(inverse) = invert(&self.transform()) else { return };
         let clip = self.clips.last().and_then(Option::as_ref);
         let last = self.layers.len() - 1;
@@ -188,10 +215,75 @@ impl Canvas<'_> {
         }
     }
 
-    fn stops(&self, stops: &[ColorStop]) -> Vec<(f32, Pixel)> {
-        stops.iter().map(|s| (s.offset, self.color(s.palette_index, s.alpha))).collect()
+    fn step(&mut self, step: &Step, font: &FontRef, location: &Location, colors: &[Color]) {
+        match *step {
+            Step::Transform(t) => self.transforms.push(self.transform() * t),
+            Step::PopTransform => { self.transforms.pop(); }
+            Step::ClipGlyph(glyph) => {
+                let path = outline(font, location, self.transform(), glyph);
+                self.clip(&path);
+            }
+            Step::ClipBox(clip) => {
+                let t = self.transform();
+                let [a, b, c, d] = corners(&clip).map(|(x, y)| { let (x, y) = apply(&t, x, y); Vector::new(x, y) });
+                self.clip(&[Command::MoveTo(a), Command::LineTo(b), Command::LineTo(c), Command::LineTo(d), Command::Close]);
+            }
+            Step::PopClip => { self.clips.pop(); }
+            Step::Solid(ref stop) => {
+                let color = color(colors, stop);
+                self.paint(&|_, _| Some(color));
+            }
+            Step::Linear { p0, p1, ref stops, extend } => {
+                let stops = line(colors, stops);
+                let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+                let length = dx * dx + dy * dy;
+                if length == 0.0 { return; }
+                self.paint(&|x, y| along(&stops, extend, ((x - p0.0) * dx + (y - p0.1) * dy) / length));
+            }
+            Step::Radial { c0, r0, c1, r1, ref stops, extend } => {
+                let stops = line(colors, stops);
+                self.paint(&|x, y| radial(c0, r0, c1, r1, x, y).and_then(|t| along(&stops, extend, t)));
+            }
+            Step::Sweep { c0, start, end, ref stops, extend } => {
+                let stops = line(colors, stops);
+                let sector = end - start;
+                self.paint(&|x, y| {
+                    // skrifa's angles run clockwise; the brush's y axis points up
+                    let angle = (c0.1 - y).atan2(x - c0.0).to_degrees().rem_euclid(360.0);
+                    let t = if sector == 0.0 { if angle < start { 0.0 } else { 1.0 } } else { (angle - start) / sector };
+                    along(&stops, extend, t)
+                });
+            }
+            Step::Layer => {
+                self.layers.push(vec![[0.0; 4]; self.width * self.height]);
+                self.clips.push(None);
+            }
+            Step::PopLayer(mode) => self.merge(mode),
+        }
+    }
+
+    fn merge(&mut self, mode: CompositeMode) {
+        self.clips.pop();
+        if self.layers.len() < 2 { return; }
+        let Some(source) = self.layers.pop() else { return };
+        let clip = self.clips.last().and_then(Option::as_ref);
+        let last = self.layers.len() - 1;
+        for (i, (under, over)) in self.layers[last].iter_mut().zip(source).enumerate() {
+            let cover = clip.map_or(1.0, |c| f32::from(c[i]) / 255.0);
+            let merged = composite(mode, over, *under);
+            *under = std::array::from_fn(|c| under[c] + (merged[c] - under[c]) * cover);
+        }
     }
 }
+
+fn color(colors: &[Color], stop: &ColorStop) -> Pixel {
+    let index = stop.palette_index;
+    let c = if index == 0xffff { FOREGROUND } else { colors.get(usize::from(index)).copied().unwrap_or(FOREGROUND) };
+    let a = f32::from(c.alpha) / 255.0 * stop.alpha.clamp(0.0, 1.0);
+    [f32::from(c.red) / 255.0 * a, f32::from(c.green) / 255.0 * a, f32::from(c.blue) / 255.0 * a, a]
+}
+
+fn line(colors: &[Color], stops: &[ColorStop]) -> Vec<(f32, Pixel)> { stops.iter().map(|s| (s.offset, color(colors, s))).collect() }
 
 fn along(stops: &[(f32, Pixel)], extend: Extend, t: f32) -> Option<Pixel> {
     let t = match extend {
@@ -220,70 +312,6 @@ fn radial(c0: (f32, f32), r0: f32, c1: (f32, f32), r1: f32, x: f32, y: f32) -> O
     if root < 0.0 { return None; }
     let (one, two) = ((b + root.sqrt()) / a, (b - root.sqrt()) / a);
     Some(one.max(two)).filter(valid).or_else(|| Some(one.min(two)).filter(valid))
-}
-
-impl ColorPainter for Canvas<'_> {
-    fn push_transform(&mut self, t: Transform) { self.transforms.push(self.transform() * t); }
-    fn pop_transform(&mut self) { self.transforms.pop(); }
-    fn push_clip_glyph(&mut self, glyph: GlyphId) {
-        let path = outline(self.font, self.location, &self.transform(), glyph);
-        self.clip(&path);
-    }
-    fn push_clip_box(&mut self, clip: BoundingBox<f32>) {
-        let t = self.transform();
-        let at = |(x, y)| { let (x, y) = apply(&t, x, y); Vector::new(x, y) };
-        let [a, b, c, d] = corners(&clip).map(at);
-        self.clip(&[Command::MoveTo(a), Command::LineTo(b), Command::LineTo(c), Command::LineTo(d), Command::Close]);
-    }
-    fn pop_clip(&mut self) { self.clips.pop(); }
-
-    fn fill(&mut self, brush: Brush<'_>) {
-        match brush {
-            Brush::Solid { palette_index, alpha } => {
-                let color = self.color(palette_index, alpha);
-                self.paint(|_, _| Some(color));
-            }
-            Brush::LinearGradient { p0, p1, color_stops, extend } => {
-                let stops = self.stops(color_stops);
-                let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
-                let length = dx * dx + dy * dy;
-                if length == 0.0 { return; }
-                self.paint(|x, y| along(&stops, extend, ((x - p0.x) * dx + (y - p0.y) * dy) / length));
-            }
-            Brush::RadialGradient { c0, r0, c1, r1, color_stops, extend } => {
-                let stops = self.stops(color_stops);
-                self.paint(|x, y| radial((c0.x, c0.y), r0, (c1.x, c1.y), r1, x, y).and_then(|t| along(&stops, extend, t)));
-            }
-            Brush::SweepGradient { c0, start_angle, end_angle, color_stops, extend } => {
-                let stops = self.stops(color_stops);
-                let sector = end_angle - start_angle;
-                self.paint(|x, y| {
-                    // skrifa's angles run clockwise; the brush's y axis points up
-                    let angle = (c0.y - y).atan2(x - c0.x).to_degrees().rem_euclid(360.0);
-                    let t = if sector == 0.0 { if angle < start_angle { 0.0 } else { 1.0 } } else { (angle - start_angle) / sector };
-                    along(&stops, extend, t)
-                });
-            }
-        }
-    }
-
-    fn push_layer(&mut self, _: CompositeMode) {
-        self.layers.push(vec![[0.0; 4]; self.width * self.height]);
-        self.clips.push(None);
-    }
-
-    fn pop_layer_with_mode(&mut self, mode: CompositeMode) {
-        self.clips.pop();
-        if self.layers.len() < 2 { return; }
-        let Some(source) = self.layers.pop() else { return };
-        let clip = self.clips.last().and_then(Option::as_ref);
-        let last = self.layers.len() - 1;
-        for (i, (under, over)) in self.layers[last].iter_mut().zip(source).enumerate() {
-            let cover = clip.map_or(1.0, |c| f32::from(c[i]) / 255.0);
-            let merged = composite(mode, over, *under);
-            *under = std::array::from_fn(|c| under[c] + (merged[c] - under[c]) * cover);
-        }
-    }
 }
 
 /// W3C compositing of premultiplied pixels. The four HSL modes, which need all channels at once, draw as source over.

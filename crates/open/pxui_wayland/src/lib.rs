@@ -187,6 +187,7 @@ unsafe extern "C" {
     fn rw_dispatch(window: *mut c_void, timeout_ms: i32, worker_fd: i32) -> i32;
     fn rw_set_wake_fd(window: *mut c_void, fd: i32);
     fn rw_set_watch_fd(window: *mut c_void, fd: i32);
+    fn rw_take_keymap(window: *mut c_void, text: *mut *const c_char) -> usize;
     fn rw_set_fullscreen(window: *mut c_void, enabled: i32);
     fn rw_inhibit_shortcuts(window: *mut c_void, enabled: i32) -> i32;
     fn rw_buffer_scale(window: *mut c_void, scale: i32);
@@ -562,6 +563,18 @@ impl Window {
         if let Ok(raw) = self.live() {
             // SAFETY: a live window; the shim only polls the descriptor.
             unsafe { rw_set_watch_fd(raw, fd) };
+        }
+    }
+
+    /// The compositor's keymap (XKB text, without a terminating zero) when the last `pump` brought a new one: what a
+    /// compositor hands its own clients so that the evdev codes of `pump_with` mean the same to them.
+    /// Allocates: never.
+    pub fn take_keymap(&mut self) -> Option<&[u8]> {
+        let mut text = std::ptr::null();
+        // SAFETY: a live window; the shim keeps the text until a later dispatch, which needs the window again.
+        unsafe {
+            let length = rw_take_keymap(self.live().ok()?, &mut text);
+            (length > 0).then(|| std::slice::from_raw_parts(text.cast(), length))
         }
     }
 
