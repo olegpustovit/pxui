@@ -62,7 +62,7 @@ fn c_field<'a>(row: &str, field: &'a str) -> &'a str {
 
 fn c_assert(r: &Row) -> Option<String> {
     let c = c_name(&r.name)?;
-    let mut text = format!("_Static_assert({} == {}", c_size(&r.name, &c), r.size);
+    let mut text = format!("PXUI_STATIC_ASSERT({} == {}", c_size(&r.name, &c), r.size);
     for (field, offset) in &r.fields {
         write!(text, " && offsetof({c}, {}) == {offset}", c_field(&r.name, field)).unwrap();
     }

@@ -82,6 +82,10 @@ a DRM device. WSL has no `/dev/dri`.
 
 ## The PXUI gallery on each platform
 
+Run the installed-library smoke (`cargo run -p gate -- install-smoke`, also part of `gate -- all`) with a
+Wayland compositor such as headless Weston. The smoke compiles and runs C11 and C++17 clients
+against the installed library, then opens and draws the dynamically linked gallery.
+
 `tools/pxui_gallery` shows every PXUI widget on six pages (Kit, Controls, Collections, Overlays, Layout, Lists) under the Rays theme
 and `assets/themes/dusk.theme` (reloaded when the file changes). It builds a frame only for input, a due repaint,
 a toast's expiry or the once-a-second theme poll, and sleeps in the host's wait otherwise.

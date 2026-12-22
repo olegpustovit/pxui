@@ -26,6 +26,7 @@ case "$(uname -s)" in
         test -e "$prefix/lib/libpxui.dylib"
         test -e "$prefix/lib/libpxui.2.dylib"
         runtime_var=DYLD_LIBRARY_PATH
+        gallery_hidden=1
         ;;
     Linux)
         test -L "$prefix/lib/libpxui.so"
@@ -35,6 +36,8 @@ case "$(uname -s)" in
         test -e "$prefix/lib/libpxui.so"
         test -e "$prefix/lib/libpxui.so.2.0"
         runtime_var=LD_LIBRARY_PATH
+        # Wayland needs a mapped surface to draw, including under headless Weston.
+        gallery_hidden=
         ;;
     *)
         echo "install smoke supports macOS and Linux" >&2
@@ -45,6 +48,9 @@ esac
 "${CC:-cc}" -std=c11 -I"$prefix/include" "$repo/tools/install-smoke.c" \
     -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -lpxui -o "$tmp/install-smoke"
 env "$runtime_var=$prefix/lib" "$tmp/install-smoke"
+"${CXX:-c++}" -std=c++17 -x c++ -I"$prefix/include" "$repo/tools/install-smoke.c" \
+    -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -lpxui -o "$tmp/install-smoke-cpp"
+env "$runtime_var=$prefix/lib" "$tmp/install-smoke-cpp"
 
 # The gallery, linked dynamically against the installed prefix (PXUI_LIB_DIR) and started from a copy that finds the library only
 # through its own rpath (`<prefix>/lib/gallery/..` is `<prefix>/lib`): no path variable, and libpxui is the one PXUI library it loads.
@@ -60,6 +66,6 @@ esac
 grep -q libpxui <<< "$libs"
 # nothing else of PXUI's (an ogpu, sdl3 or pxui_* library of its own) is a library the app loads
 test "$(echo "$libs" | grep -ci 'pxui\|ogpu')" -eq 1 || { echo "install-smoke: the gallery loads PXUI libraries besides libpxui:"; echo "$libs"; exit 1; }
-out=$(env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH PXUI_GALLERY_HIDDEN=1 PXUI_GALLERY_EXIT_AFTER=1 PXUI_GALLERY_COUNT=1 "$prefix/lib/gallery/pxui_gallery")
+out=$(env -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH PXUI_GALLERY_HIDDEN="$gallery_hidden" PXUI_GALLERY_EXIT_AFTER=1 PXUI_GALLERY_COUNT=1 "$prefix/lib/gallery/pxui_gallery")
 grep -q 'draws [1-9]' <<< "$out" || { echo "install-smoke: the installed-prefix gallery drew no frame: $out"; exit 1; }
 echo "install-smoke: gallery from the installed prefix drew a frame; libpxui is its only PXUI library"
