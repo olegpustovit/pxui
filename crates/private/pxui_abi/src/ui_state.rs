@@ -51,6 +51,10 @@ export!(pub unsafe fn pxui_ui_secure_text_input(ui: *mut PxuiUi) -> u8 {
     unsafe { engine(ui) }.is_some_and(|e| e.secure_text_input()) as u8
 });
 
+export!(pub unsafe fn pxui_ui_email_text_input(ui: *mut PxuiUi) -> u8 {
+    unsafe { engine(ui) }.is_some_and(|e| e.text_input_options().uses_email_keyboard()) as u8
+});
+
 export!(pub unsafe fn pxui_ui_text_input_focused(ui: *mut PxuiUi) -> u8 { unsafe { engine(ui) }.is_some_and(|e| e.text_input_focused()) as u8 });
 export!(pub unsafe fn pxui_ui_verifying(ui: *mut PxuiUi) -> u8 { unsafe { engine(ui) }.is_some_and(|e| e.verifying()) as u8 });
 export!(pub unsafe fn pxui_ui_text_undo_bytes(ui: *mut PxuiUi) -> u64 { unsafe { engine(ui) }.map_or(0, |e| e.text_undo_bytes() as u64) });

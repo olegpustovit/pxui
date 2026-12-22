@@ -58,13 +58,14 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 35u)
+#define PXUI_ABI_BUILT ((2u << 16) | 37u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
 typedef struct { uint32_t size, autocorrect, capitalization, action; } PxuiTextInputOptions;
 /* Text input traits as bytes. reserved_variant[0] requests focus (1) or focus and select all (2).
-   reserved_variant[1] = 1 masks the value and requests secure text input. Other reserved bytes are zero. */
+   reserved_variant[1] = 1 masks the value and requests secure text input.
+   reserved_variant[2] = 1 requests the email keyboard layout when input is nonsecure. Other reserved bytes are zero. */
 #define PXUI_A11Y_SECURE (1u << 21)
 #define PXUI_A11Y_SELECTABLE_TEXT (1u << 22)
 typedef struct { uint32_t size; uint8_t autocorrect, capitalization, action, reserved; PxuiStr key, name, value; uint16_t variant; uint8_t reserved_variant[6]; } PxuiTextFieldDesc;
@@ -1114,6 +1115,7 @@ uint8_t pxui_ui_captured(PxuiUi *ui);
 uint8_t pxui_ui_reordering(PxuiUi *ui);
 /* 1 while a text editor holds the keyboard focus (a focused list or control is not one). */
 uint8_t pxui_ui_text_input_focused(PxuiUi *ui);
+uint8_t pxui_ui_email_text_input(PxuiUi *ui); /* focused input requests an email keyboard layout */
 uint8_t pxui_ui_secure_text_input(PxuiUi *ui); /* focused input requests secure native keyboard mode */
 uint8_t pxui_ui_verifying(PxuiUi *ui);
 uint64_t pxui_ui_text_undo_bytes(PxuiUi *ui);

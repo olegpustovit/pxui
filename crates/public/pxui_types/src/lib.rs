@@ -303,6 +303,7 @@ pub struct TextTraits {
     pub(crate) autocorrect: bool,
     pub(crate) capitalization: Capitalize,
     pub(crate) action: ReturnKey,
+    email_keyboard: bool,
 }
 impl Default for TextTraits {
     fn default() -> Self { Self::DEFAULT }
@@ -343,12 +344,12 @@ impl TextTraits {
         let capitalization = match capitalization { 0 => Capitalize::None, 1 => Capitalize::Sentences, 2 => Capitalize::Words, 3 => Capitalize::Letters, _ => return None };
         let action = match action { 0 => ReturnKey::Return, 1 => ReturnKey::Done, 2 => ReturnKey::Search, _ => return None };
         if autocorrect > 1 { return None; }
-        Some(TextTraits { autocorrect: autocorrect == 1, capitalization, action })
+        Some(TextTraits { autocorrect: autocorrect == 1, capitalization, action, email_keyboard: false })
     }
     /// The kit's text field: autocorrect on, sentence capitalization, Return.
-    pub const DEFAULT: Self = Self {autocorrect:true,capitalization:Capitalize::Sentences,action:ReturnKey::Return};
+    pub const DEFAULT: Self = Self {autocorrect:true,capitalization:Capitalize::Sentences,action:ReturnKey::Return,email_keyboard:false};
     /// A search box: no autocorrect, no capitalization, the Search key.
-    pub const SEARCH: Self = Self {autocorrect:false,capitalization:Capitalize::None,action:ReturnKey::Search};
+    pub const SEARCH: Self = Self {autocorrect:false,capitalization:Capitalize::None,action:ReturnKey::Search,email_keyboard:false};
     /// These traits with autocorrect on or off.
     ///
     /// Allocates: never.
@@ -379,6 +380,22 @@ impl TextTraits {
     /// assert_eq!(TextTraits::SEARCH.action(ReturnKey::Done).return_key(), ReturnKey::Done);
     /// ```
     pub const fn action(mut self, action: ReturnKey) -> Self { self.action = action; self }
+    /// Requests the email keyboard layout (off by default).
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(pxui_types::TextTraits::DEFAULT.email_keyboard(true).uses_email_keyboard());
+    /// ```
+    pub const fn email_keyboard(mut self, on: bool) -> Self { self.email_keyboard = on; self }
+    /// Whether these traits request the email keyboard layout.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(!pxui_types::TextTraits::DEFAULT.uses_email_keyboard());
+    /// ```
+    pub const fn uses_email_keyboard(&self) -> bool { self.email_keyboard }
     /// Whether the platform keyboard corrects words.
     /// Allocates: never.
     /// Panics: never.
@@ -1129,7 +1146,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 35;
+pub const ABI_BUILT: u32 = (2 << 16) | 37;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]

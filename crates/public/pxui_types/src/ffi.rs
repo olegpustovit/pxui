@@ -2248,7 +2248,8 @@ pub struct PxuiTextFieldDesc {
     /// The body variant the widget is built with (0: the theme's), read as its registered body's config `variant`.
     pub variant: u16,
     /// First byte: 0 normal focus routing, 1 request focus, 2 request focus and select all (ABI 2.18).
-    /// Second byte: 0 ordinary text, 1 secure masked input (ABI 2.28). Remaining bytes are zero.
+    /// Second byte: 0 ordinary text, 1 secure masked input (ABI 2.28).
+    /// Third byte: 0 default keyboard, 1 email keyboard (ABI 2.37). Remaining bytes are zero.
     pub reserved_variant: [u8; 6],
 }
 
