@@ -341,8 +341,8 @@ fn growing_measured_row_paints_its_settled_glyphs() {
                 assert!(ui.text_line_box(&label, &text[..len], &style, &[]));
             });
             ui.leave(parent);
-            ui.node("marker-after-text".into(), Node { at: Some((900.0 + variant as f32 * 8.0, 1200.0)).into(),
-                w: Size::Px(4.0), h: Size::Px(4.0), look: Look::NONE.fill(pxui_core::geom::Rgba::rgb(20, 20, 20)), ..Node::DEFAULT });
+            ui.node("marker-after-text".into(), Node::DEFAULT.at(900.0 + variant as f32 * 8.0, 1200.0).w(Size::Px(4.0)).h(Size::Px(4.0))
+                .look(Look::NONE.fill(pxui_core::geom::Rgba::rgb(20, 20, 20))));
         });
         if tick >= 4 {
             assert_eq!(mem_sys::local_alloc_count(), 0);
