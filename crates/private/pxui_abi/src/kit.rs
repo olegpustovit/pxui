@@ -172,6 +172,7 @@ unsafe fn decode_key(ui: *mut PxuiUi, key: &PxuiKeyframeDesc, previous: f32) -> 
         1 if (0.0..=1.0).contains(&key.values[0]) => Target::Opacity(key.values[0]),
         2 => { let Some(look) = decode_look(key.look) else { return Err(unsafe { fail(ui, "invalid animation look") }); }; Target::Look(look) },
         3 => Target::Scale { x: key.values[0], y: key.values[1], anchor: (key.values[2], key.values[3]) },
+        4 if key.values.iter().all(|cut| (0.0..=1.0).contains(cut)) => Target::Reveal(key.values),
         _ => return Err(unsafe { fail(ui, "invalid animation target") }),
     };
     let Some(curve) = curve(key.curve) else { return Err(unsafe { fail(ui, "invalid animation curve") }); };
@@ -180,6 +181,7 @@ unsafe fn decode_key(ui: *mut PxuiUi, key: &PxuiKeyframeDesc, previous: f32) -> 
         Target::Opacity(v) => Keyframe::opacity(key.time, v),
         Target::Look(look) => Keyframe::look(key.time, &look),
         Target::Scale { x, y, anchor } => Keyframe::scale(key.time, x, y).anchor(anchor.0, anchor.1),
+        Target::Reveal(cut) => Keyframe::reveal(key.time, cut),
     }.curve(curve))
 }
 

@@ -519,6 +519,10 @@ static bool SDLCALL live_resize_watch(void *userdata, SDL_Event *event)
 {
   pxui_sdl3_live_resize_callback callback;
   (void)userdata;
+#if defined(__APPLE__) && !defined(PXUI_SDL3_IOS)
+  /* SDL knows only modifiers pressed as keys; dictation tools post Cmd+V as one key with the flag. */
+  if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) event->key.mod |= pxui_sdl3_event_modifiers();
+#endif
   callback = atomic_load_explicit(&live_resize_callback, memory_order_acquire);
   /* Watches can run on the thread that pushed an event. Redraw only inside the
      host's window event pump, which the Rust layer restricts to the main thread. */
