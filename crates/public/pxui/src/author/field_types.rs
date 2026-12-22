@@ -51,6 +51,15 @@ impl<'a> TextField<'a> {
     /// let _ = STYLE;
     /// ```
     pub const fn action(mut self, action: ReturnKey) -> TextField<'a> { self.traits = self.traits.action(action); self }
+    /// Requests the email keyboard layout on iOS. Secure fields use the secure keyboard.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// const STYLE: pxui::TextField = pxui::TextField::DEFAULT.email_keyboard(true);
+    /// let _ = STYLE;
+    /// ```
+    pub const fn email_keyboard(mut self, on: bool) -> TextField<'a> { self.traits = self.traits.email_keyboard(on); self }
     /// Sets the variant a registered text field body reads from its config (0 by default): one body builds different structures by it. The built-in body ignores it.
     /// Allocates: never.
     /// Panics: never.

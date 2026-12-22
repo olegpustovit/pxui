@@ -2804,7 +2804,7 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
     let signal = this.signal(&row);
     let mut focused = this.focused(&row);
     if focused {
-        this.text_input_options = if secure { options.autocorrect(false).capitalization(pxui_types::Capitalize::None) } else { options };
+        this.text_input_options = if secure { options.autocorrect(false).capitalization(pxui_types::Capitalize::None).email_keyboard(false) } else { options };
     }
     let control_at = |ui: &Ui| ui.part_rect(row.box_key, Part::EDITOR).map_or_else(|| value_control_at(ints(ui.rect(&row)), side), |r| ints(r));
     // Pointer geometry and its font describe the editor the user saw last frame.

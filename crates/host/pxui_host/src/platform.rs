@@ -413,6 +413,7 @@ impl Platform {
                 capitalization: options.capitalizes() as u32,
                 action: options.return_key() as u32,
                 secure: ime.is_some() && ui.secure_text_input(),
+                email: cfg!(target_os = "ios") && ime.is_some() && ui.email_text_input(),
             }).map_err(|_| Error::Host("could not set native text input"))?;
         }
         #[cfg(target_os = "linux")] {

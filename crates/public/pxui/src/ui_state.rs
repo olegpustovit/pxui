@@ -19,6 +19,7 @@ library!(lib {
     fn pxui_ui_captured(ui: *mut PxuiUi) -> u8;
     fn pxui_ui_reordering(ui: *mut PxuiUi) -> u8;
     fn pxui_ui_text_input_focused(ui: *mut PxuiUi) -> u8;
+    fn pxui_ui_email_text_input(ui: *mut PxuiUi) -> u8;
     fn pxui_ui_secure_text_input(ui: *mut PxuiUi) -> u8;
     fn pxui_ui_verifying(ui: *mut PxuiUi) -> u8;
     fn pxui_ui_text_undo_bytes(ui: *mut PxuiUi) -> u64;
@@ -191,6 +192,20 @@ impl Ui {
     /// ```
     pub fn secure_text_input(&self) -> bool {
         unsafe { lib::pxui_ui_secure_text_input(self.0.as_ptr()) != 0 }
+    }
+
+    /// Reports whether the focused text input requests the email keyboard layout.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let ui = pxui::doc::frames(1, &mut |ui| {
+    ///     ui.text_field("email", "", &pxui::TextField::DEFAULT.email_keyboard(true).grab(false));
+    /// });
+    /// assert!(ui.email_text_input());
+    /// ```
+    pub fn email_text_input(&self) -> bool {
+        unsafe { lib::pxui_ui_email_text_input(self.0.as_ptr()) != 0 }
     }
 
     /// The window ground colour the last frame asked for.
