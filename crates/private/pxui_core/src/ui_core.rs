@@ -279,6 +279,11 @@ struct Keys {
 }
 
 impl Keys {
+    fn same_run(&self, other: &Keys) -> bool {
+        let play = |keys: &Keys| (keys.repeat, keys.autoreverse, keys.offset, keys.rate);
+        let n = self.n;
+        n == other.n && self.t[..n] == other.t[..n] && self.pose[..n] == other.pose[..n] && self.curve[..n] == other.curve[..n] && play(self) == play(other)
+    }
     fn cycle(&self) -> f64 { f64::from(self.t[self.n - 1]) * if self.autoreverse { 2.0 } else { 1.0 } }
     fn finished(&self, elapsed: f64) -> bool {
         // Preserve the existing single-run finish precision at authored f32 deadlines.
@@ -8613,7 +8618,10 @@ impl Ui {
             {
                 *old = height;
                 cache.invalidate_from(row);
-                changed |= cache.end.is_none();
+                let moved = cache.end.is_none();
+                changed |= moved;
+                // The view that keeps the list placed its rows by the old heights.
+                if moved { self.mark_view(self.slots[slot].owner); }
             }
         }
         self.list_rows.clear();
@@ -8995,6 +9003,8 @@ impl Ui {
             (k.t[j], k.pose[j], k.curve[j]) = (t, at, curve);
         }
         let last = if self.theme().tokens.reduced_motion { 0.0 } else { k.t[k.n - 1] };
+        // A widget declares its endless run every frame: the run under way goes on.
+        if repeat == 0 && last > 0.0 && self.tween_of(slot).is_some_and(|i| self.tweens[i].keys != NO_KEYS && self.keyframes[self.tweens[i].keys as usize].same_run(&k)) { return true; }
         if autoreverse { at = if k.t[0] == 0.0 { k.pose[0] } else { from }; }
         self.start_tween(slot, Curve::Bezier { duration: last, points: [0.0, 0.0, 1.0, 1.0] }, from, at);
         let tween = self.tween_of(slot).expect("the run just started");
