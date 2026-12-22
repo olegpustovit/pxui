@@ -1603,7 +1603,7 @@ impl Text {
         let (mut line,mut base)=(0,0);
         let ox = origin.0 * scale;
         let plain_masks = spans.is_empty() && draw.as_ref().is_some_and(|(_, inv, _, _)| inv.is_some());
-        let mut hot_slots = [None; 4];
+        let mut hot_slots = [None; 64];
         let mut slot_epoch = start;
         let mut last_shelf = None;
         for run in e.buf.layout_runs() {
@@ -1618,28 +1618,25 @@ impl Text {
                     cosmic_text::PhysicalGlyph { cache_key, x, y }
                 };
                 if plain_masks && let Some((paint, Some(inverse), out, _)) = draw.as_mut() {
-                    let bin = p.cache_key.x_bin as usize;
-                    let atlas = if let Some((_, atlas)) = hot_slots[bin].filter(|(key, _)| *key == p.cache_key) {
-                        Some(atlas)
-                    } else {
-                        let atlas = g.slot(p.cache_key).map(|slot| {
-                            let uv = g.uv(&slot);
-                            (slot, uv, packed_uv(uv))
-                        });
+                    // Keep common glyphs at the same subpixel phase from displacing one another.
+                    let hot = (7 * p.cache_key.glyph_id as usize + p.cache_key.x_bin as usize) & (hot_slots.len() - 1);
+                    if hot_slots[hot].as_ref().is_none_or(|(key, _)| *key != p.cache_key) {
+                        let slot = g.slot(p.cache_key);
                         if slot_epoch != g.evictions {
-                            hot_slots = [None; 4];
+                            hot_slots.fill(None);
                             slot_epoch = g.evictions;
                             last_shelf = None;
                         }
-                        hot_slots[bin] = atlas.map(|atlas| (p.cache_key, atlas));
-                        atlas
-                    };
-                    let Some((slot, uv, atlas_uv)) = atlas else { e.cached = false; continue; };
+                        let Some(slot) = slot else { e.cached = false; continue; };
+                        hot_slots[hot] = Some((p.cache_key, (slot, packed_uv(g.uv(&slot)))));
+                    }
+                    let (_, (slot, atlas_uv)) = hot_slots[hot].as_ref().expect("cached atlas slot");
+                    let atlas_uv = *atlas_uv;
                     if keep {
                         let x = lg.x + lg.font_size * lg.x_offset;
                         let y = lg.y - lg.font_size * lg.y_offset;
                         translates_x = translates_x && glyph_x_translates(x * scale);
-                        e.glyphs.push(CachedGlyph { key: p.cache_key, x, y, line_y: run.line_y, physical: (p.x, p.y), slot, uv, atlas_uv, color: None, clip: UNCLIPPED });
+                        e.glyphs.push(CachedGlyph { key: p.cache_key, x, y, line_y: run.line_y, physical: (p.x, p.y), slot: *slot, uv: g.uv(slot), atlas_uv, color: None, clip: UNCLIPPED });
                     }
                     if slot.w != 0 && slot.h != 0 {
                         let (word, bit) = shelf_bit(slot.kind, slot.shelf);
@@ -1659,7 +1656,7 @@ impl Text {
                             out.push(Instance { rect, aux: atlas_uv, flags, clip: paint.clip, view: paint.view,
                                 color: paint.color, kind: draw::kind::MASK, ..Instance::DEFAULT });
                         } else {
-                            let glyph = Glyph { rect: Rect { x, y, w: slot.w as f32, h: slot.h as f32 }, uv, atlas_uv, atlas: slot.kind, color: None };
+                            let glyph = Glyph { rect: Rect { x, y, w: slot.w as f32, h: slot.h as f32 }, uv: g.uv(slot), atlas_uv, atlas: slot.kind, color: None };
                             emit_glyph(glyph, scale, visible_y, &mut draw, f);
                         }
                     }
