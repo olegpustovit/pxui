@@ -266,7 +266,7 @@ struct host {
     drmModeCrtcPtr saved;
     struct gbm_device *gbm;
     uint32_t mode,generation;
-    struct buffer frames[2], cursors[4];
+    struct buffer frames[2], cursors[8];
     struct cached imports[4];
     unsigned victim;
     uint32_t front;
@@ -293,6 +293,16 @@ static bool make_frame(struct host *s,struct buffer *f) {
 static bool glyph(unsigned shape,int x,int y) {
     if (!shape) return x>=0 && y>=0 && y<22 && (x<=y/2 || (y>=14 && x<=y/2+2 && x>=y/2-1)) && (y<15 || x>=y/2-2);
     int a=abs(x-12), b=abs(y-12);
+    if (shape==4 || shape==5) {
+        int top=shape==4 ? 2 : 7;
+        return (a<7 && y>=10 && y<=20) || (x>=6 && x<=18 && x%4<=1 && y>=top+a/3 && y<12) ||
+            (x>=2 && x<=8 && abs(y-x-9)<2);
+    }
+    if (shape==6 || shape==7) {
+        if (shape==7) x=24-x;
+        return (abs(x-y)<=1 && a<=9) || (x>=3 && x<=9 && y>=3 && y<=9 && (x<=4 || y<=4)) ||
+            (x>=15 && x<=21 && y>=15 && y<=21 && (x>=20 || y>=20));
+    }
     if (shape==3) return (a<2 && b<11) || (a<6 && b>=9 && b<11);
     if (shape==2) { int t=a; a=b; b=t; }
     return (a<=11 && b<=1) || (a>=6 && a+b<=11);
@@ -324,11 +334,15 @@ static void release(int fd,struct buffer *f) {
 }
 static void cursor(struct host *s,struct batch *b) {
     struct output *o=&s->output;
+    if (s->shape==COUNT(s->cursors)) {
+        place(b,&o->cursor,0,0,0,0,0,0);
+        return;
+    }
     int hot=s->shape?12:0;
     place(b,&o->cursor,o->crtc,s->cursors[s->shape].fb,s->x-hot,s->y-hot,64,64);
 }
 int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
-    if (shape>=4 || !s->output.cursor.id) return -1;
+    if (shape>COUNT(s->cursors) || !s->output.cursor.id) return -1;
     s->x=x; s->y=y; s->shape=shape; s->dirty=true;
     if (!s->started || s->pending) return 0;
     struct batch b={0};
@@ -421,11 +435,44 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; s->dirty=false; }
     return rc;
 }
+#ifdef PXUI_DRM_TEST_DEVICE
+// No seat or card. Export real render-node buffers and acknowledge each commit on the next pump.
+struct host *pxui_drm_test_device(void) {
+    struct host *s=calloc(1,sizeof(*s));
+    if (s) {
+        s->card.fd=-1;
+        s->enabled=true;
+        s->generation=1;
+        s->frames[0].fb=1; s->frames[1].fb=2;
+        s->output=(struct output){.conn=1,.route=2,.crtc=3,.mode=4,.active=5,.primary.id=7,
+            .timing={.hdisplay=3840,.vdisplay=2160}};
+        for (int i=0;i<=H;i++) s->output.primary.prop[i]=i+1;
+    }
+    return s;
+}
+static int simulated_flip(int fd,struct batch *b,unsigned flags,uint64_t tag) {
+    return fd==-1 && tag && b->used>=10 && (flags&DRM_MODE_PAGE_FLIP_EVENT) ? 0 : -1;
+}
+#endif
 int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
     if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) return client ? -1 : commit(s,s->frames[index].fb,fence,damage,count,out,NULL,simulated_flip);
+#endif
     return commit(s,s->frames[index].fb,fence,damage,count,out,client,submit);
 }
 int pxui_drm_export(struct host *s,unsigned index,uint32_t *pitch,uint32_t *offset,uint64_t *modifier) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat && index<2) {
+        int render=open("/dev/dri/renderD128",O_RDWR|O_CLOEXEC);
+        if (render<0) return -1;
+        uint32_t info[4]={0};
+        int result=pxui_drm_probe(-1,render,info,modifier);
+        close(render);
+        *pitch=info[2]; *offset=info[3];
+        return result;
+    }
+#endif
     if (index>=2 || !s->frames[index].bo) return -1;
     struct gbm_bo *bo=s->frames[index].bo;
     *pitch=gbm_bo_get_stride(bo); *offset=gbm_bo_get_offset(bo,0); *modifier=gbm_bo_get_modifier(bo);
@@ -475,7 +522,7 @@ static void disconnect(struct host *s) {
     if (s->saved) drmModeFreeCrtc(s->saved);
     s->saved=NULL;
     for (unsigned i=0;i<2;i++) release(fd,&s->frames[i]);
-    for (unsigned i=0;i<4;i++) release(fd,&s->cursors[i]);
+    for (unsigned i=0;i<COUNT(s->cursors);i++) release(fd,&s->cursors[i]);
     for (unsigned i=0;i<COUNT(s->imports);i++) release(fd,&s->imports[i].buffer);
     s->front=0; s->overlay=false;
     if (s->gbm) gbm_device_destroy(s->gbm);
@@ -492,7 +539,7 @@ static bool setup(struct host *s) {
     s->gbm=gbm_create_device(fd);
     if (!s->saved || !s->gbm || drmModeCreatePropertyBlob(fd,&o->timing,sizeof(o->timing),&s->mode)) return false;
     for (unsigned i=0;i<2;i++) if (!make_frame(s,&s->frames[i])) return false;
-    if (o->cursor.id) for (unsigned i=0;i<4;i++) if (!make_cursor(fd,&s->cursors[i],i)) {
+    if (o->cursor.id) for (unsigned i=0;i<COUNT(s->cursors);i++) if (!make_cursor(fd,&s->cursors[i],i)) {
         o->cursor.id=0; break;
     }
     struct batch b={0};
@@ -605,6 +652,10 @@ uint64_t pxui_drm_now(void) {
     clock_gettime(CLOCK_MONOTONIC,&now);
     return (uint64_t)now.tv_sec*1000000000+now.tv_nsec;
 }
+int pxui_drm_switch(struct host *s,int vt) {
+    if (!s->seat || !s->enabled || s->suspended || vt<1 || vt>12) return -1;
+    return libseat_switch_session(s->seat,vt);
+}
 int pxui_drm_vrr(struct host *s,int on) {
     if (!s->output.capable || !s->output.vrr || s->pending) return -1;
     struct batch b={0};
@@ -628,6 +679,13 @@ static bool hotplug(struct host *s) {
 }
 struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,active; };
 int pxui_drm_pump(struct host *s,struct snapshot *state) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) {
+        if (s->pending) { s->flips++; s->stamp=pxui_drm_now(); s->pending=false; }
+        *state=(struct snapshot){s->flips,s->stamp,16666667,s->generation,3840,2160,!s->suspended};
+        return 0;
+    }
+#endif
     if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
     bool changed=hotplug(s);
     if (s->enabled && !s->suspended && !s->input) {
@@ -651,6 +709,15 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
     return 0;
 }
 void pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) {
+        if (s->pending) return;
+        struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0}};
+        struct timespec limit={ns/1000000000,ns%1000000000};
+        ppoll(pollers,COUNT(pollers),ns<0?NULL:&limit,NULL);
+        return;
+    }
+#endif
     if (s->enabled && !s->suspended && !s->input) return;
     if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return;
     struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->card.fd,POLLIN,0},
@@ -663,7 +730,41 @@ struct raw {
     double x,y,dx,dy;
     uint32_t kind,code,down,sym,utf32,mods[4];
     int32_t steps[2];
+    uint32_t text;
 };
+// xkbcommon resolves XKB_DEFAULT_RULES, MODEL, LAYOUT, VARIANT and OPTIONS when names are NULL.
+// Keep the level-zero shortcut key separate from the character produced with Shift/Caps/group.
+static void keyboard(struct host *s,struct raw *r) {
+    unsigned key=r->code+8;
+    const xkb_keysym_t *syms;
+    if (xkb_keymap_key_get_syms_by_level(s->map,key,xkb_state_key_get_layout(s->keys,key),0,&syms)>0) r->sym=syms[0];
+    r->utf32=xkb_keysym_to_utf32(r->sym);
+    if (r->down && xkb_state_mod_names_are_active(s->keys,XKB_STATE_MODS_EFFECTIVE,
+        XKB_STATE_MATCH_ANY|XKB_STATE_MATCH_NON_EXCLUSIVE,XKB_MOD_NAME_CTRL,XKB_MOD_NAME_ALT,XKB_MOD_NAME_LOGO,NULL)==0)
+        r->text=xkb_state_key_get_utf32(s->keys,key);
+    xkb_state_update_key(s->keys,key,r->down?XKB_KEY_DOWN:XKB_KEY_UP);
+    r->mods[0]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_DEPRESSED);
+    r->mods[1]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LATCHED);
+    r->mods[2]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LOCKED);
+    r->mods[3]=xkb_state_serialize_layout(s->keys,XKB_STATE_LAYOUT_EFFECTIVE);
+}
+int pxui_drm_test_layout(void) {
+    struct host s={0};
+    struct xkb_rule_names rules={.layout="us,ru",.options="grp:alt_shift_toggle"};
+    s.ctx=xkb_context_new(0);
+    if (!s.ctx) return 0;
+    s.map=xkb_keymap_new_from_names(s.ctx,&rules,0);
+    if (s.map) s.keys=xkb_state_new(s.map);
+    struct raw keys[]={{.code=30,.down=1},{.code=30},{.code=56,.down=1},{.code=42,.down=1},
+        {.code=42},{.code=56},{.code=30,.down=1},{.code=30},{.code=42,.down=1},{.code=30,.down=1}};
+    if (s.keys) {
+        for (unsigned i=0;i<COUNT(keys);i++) keyboard(&s,&keys[i]);
+        xkb_state_unref(s.keys);
+    }
+    if (s.map) xkb_keymap_unref(s.map);
+    xkb_context_unref(s.ctx);
+    return keys[0].text=='a' && !keys[1].text && keys[6].mods[3]==1 && keys[6].text==0x444 && keys[9].text==0x424;
+}
 static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
     enum libinput_event_type type=libinput_event_get_type(e);
     *r=(struct raw){0};
@@ -673,15 +774,7 @@ static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
         r->code=libinput_event_keyboard_get_key(k);
         r->down=libinput_event_keyboard_get_key_state(k)==LIBINPUT_KEY_STATE_PRESSED;
         if (libinput_event_keyboard_get_seat_key_count(k)!=r->down) return false;
-        unsigned key=r->code+8;
-        const xkb_keysym_t *syms;
-        if (xkb_keymap_key_get_syms_by_level(s->map,key,xkb_state_key_get_layout(s->keys,key),0,&syms)>0) r->sym=syms[0];
-        r->utf32=xkb_keysym_to_utf32(r->sym);
-        xkb_state_update_key(s->keys,key,r->down?XKB_KEY_DOWN:XKB_KEY_UP);
-        r->mods[0]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_DEPRESSED);
-        r->mods[1]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LATCHED);
-        r->mods[2]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LOCKED);
-        r->mods[3]=xkb_state_serialize_layout(s->keys,XKB_STATE_LAYOUT_EFFECTIVE);
+        keyboard(s,r);
         return true;
     }
     if (type<LIBINPUT_EVENT_POINTER_MOTION || type>LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS) return false;
@@ -775,7 +868,7 @@ int pxui_drm_fake(int fd) {
 }
 
 
-// Used only by the diagnostic supervisor. Refuse ptys, inactive VTs and graphical sessions.
+// Refuse ptys, inactive VTs and graphical sessions. Only modetest blocks signals in its supervisor.
 struct console { int fd, keyboard; sigset_t saved; };
 void pxui_drm_restore(struct console *c) {
     ioctl(c->fd,KDSETMODE,KD_TEXT);
@@ -784,7 +877,7 @@ void pxui_drm_restore(struct console *c) {
     sigprocmask(SIG_SETMASK,&c->saved,NULL);
     free(c);
 }
-struct console *pxui_drm_console(void) {
+struct console *pxui_drm_console(int supervised) {
     struct vt_stat vt;
     struct stat st;
     int mode,keyboard;
@@ -799,7 +892,7 @@ struct console *pxui_drm_console(void) {
     sigemptyset(&blocked);
     sigaddset(&blocked,SIGINT); sigaddset(&blocked,SIGHUP); sigaddset(&blocked,SIGTERM);
     sigaddset(&blocked,SIGQUIT); sigaddset(&blocked,SIGTSTP);
-    if (sigprocmask(SIG_BLOCK,&blocked,&c->saved)) { close(c->fd); free(c); return NULL; }
+    if (sigprocmask(SIG_BLOCK,supervised?&blocked:NULL,&c->saved)) { close(c->fd); free(c); return NULL; }
     if (ioctl(c->fd,KDSKBMODE,K_OFF) || ioctl(c->fd,KDSETMODE,KD_GRAPHICS)) {
         pxui_drm_restore(c); return NULL;
     }

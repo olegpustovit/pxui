@@ -12,6 +12,9 @@ fn main() {
         "xkbcommon",
     ];
     let mut build = cc::Build::new();
+    if cfg!(feature = "test-device") {
+        build.define("PXUI_DRM_TEST_DEVICE", None);
+    }
     if let Ok(flags) = std::process::Command::new("pkg-config")
         .args(["--cflags-only-I", "--libs-only-L"])
         .args(libs)
