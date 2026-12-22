@@ -513,7 +513,7 @@ pub struct TextSpan {
     pub weight: u16,
     /// Mask of colour, background, decoration and font overrides.
     pub flags: u16,
-    /// Text colour used when the colour bit is set.
+    /// Text colour used when the colour bit is set. A node's text takes an app colour token (`Rgba::token`) here and in the two below.
     pub color: crate::geom::Rgba,
     /// Background colour used when the background bit is set.
     pub background: crate::geom::Rgba,
@@ -589,7 +589,7 @@ impl TextSpan {
     /// ```
     pub const fn italic(self) -> TextSpan { TextSpan { flags: self.flags | Self::ITALIC, ..self } }
 
-    /// Uses the bundled monospace face over a background colour for inline code.
+    /// Uses the code face over a background colour for inline code: the first monospaced font the app loaded, else the bundled one.
     /// Allocates: never.
     /// Panics: never.
     ///
@@ -612,6 +612,36 @@ impl TextSpan {
     /// ```
     pub const fn strikethrough(self) -> TextSpan { TextSpan { flags: self.flags | Self::STRIKETHROUGH, ..self } }
 
+    /// Sets the font size of this span, in steps of half a point up to 127.5; the line keeps its height.
+    ///
+    /// A code span with its own size is boxed like CSS inline code: its background is as tall as the face, with 2 points at each end.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let span = pxui_types::TextSpan::new(0, 4).size(12.0);
+    /// assert_eq!(span.points(), Some(12.0));
+    /// ```
+    pub const fn size(self, points: f32) -> TextSpan {
+        TextSpan { flags: self.flags & !Self::SIZE | ((points * 2.0) as u8 as u16) << 8, ..self }
+    }
+
+    /// The font size `size` set, or `None` for the surrounding text's.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert_eq!(pxui_types::TextSpan::new(0, 4).points(), None);
+    /// ```
+    pub const fn points(self) -> Option<f32> {
+        let steps = self.flags >> 8;
+        if steps == 0 { None } else { Some(steps as f32 / 2.0) }
+    }
+
+    /// Whether this is code with its own size, whose background is a box around the face instead of the line.
+    #[doc(hidden)]
+    pub const fn boxed(self) -> bool { self.flags & Self::MONOSPACE != 0 && self.flags & Self::BACKGROUND != 0 && self.flags & Self::SIZE != 0 }
+
     /// Bit indicating a text colour override.
     pub const COLOR: u16=1;
     /// Bit indicating a background colour override.
@@ -620,12 +650,14 @@ impl TextSpan {
     pub const UNDERLINE: u16=4;
     /// Bit indicating italic type.
     pub const ITALIC: u16 = 8;
-    /// Bit selecting the bundled monospace face.
+    /// Bit selecting the code face.
     pub const MONOSPACE: u16 = 16;
     /// Bit indicating a line through the text.
     pub const STRIKETHROUGH: u16 = 32;
+    /// The bits holding the font size in half points, zero for the surrounding text's.
+    pub const SIZE: u16 = 0xff00;
     /// All recognised style flags.
-    pub const KNOWN_FLAGS: u16 = Self::COLOR | Self::BACKGROUND | Self::UNDERLINE | Self::ITALIC | Self::MONOSPACE | Self::STRIKETHROUGH;
+    pub const KNOWN_FLAGS: u16 = Self::COLOR | Self::BACKGROUND | Self::UNDERLINE | Self::ITALIC | Self::MONOSPACE | Self::STRIKETHROUGH | Self::SIZE;
 }
 
 /// The inline spans of one text call: a borrowed run of up to 256 `TextSpan`s (`TextSpans::MAX`), `{size, reserved, ptr, len, stride}` on the wire.

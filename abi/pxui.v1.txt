@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 37
+minor 38
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -133,6 +133,7 @@ function pxui_ui_label_at int32_t pxui_ui_label_at ( PxuiUi * ui , PxuiStr key ,
 function pxui_ui_label_measure int32_t pxui_ui_label_measure ( PxuiUi * ui , PxuiStr value , const PxuiLabelStyle * style , float max_width , const PxuiTextSpans * spans , PxuiTextMetrics * out ) ;
 function pxui_ui_label_prewarm int32_t pxui_ui_label_prewarm ( PxuiUi * ui , PxuiStr value , const PxuiLabelStyle * style , float max_width ) ;
 function pxui_ui_label_quads size_t pxui_ui_label_quads ( PxuiUi * ui , PxuiStr value , const PxuiLabelStyle * style , float max_width , float origin_x , float origin_y , float scale , PxuiTextGlyph * out , size_t capacity ) ;
+function pxui_ui_label_range_rects int32_t pxui_ui_label_range_rects ( PxuiUi * ui , const PxuiBox * box , size_t start , size_t end , PxuiRect * out , size_t capacity , size_t * count ) ;
 function pxui_ui_label_rasterize_rgba size_t pxui_ui_label_rasterize_rgba ( PxuiUi * ui , PxuiStr value , const PxuiLabelStyle * style , float max_width , float scale , uint8_t color_r , uint8_t color_g , uint8_t color_b , uint8_t color_a , uint32_t * width , uint32_t * height , uint8_t * out , size_t capacity ) ;
 function pxui_ui_layer_drawn int32_t pxui_ui_layer_drawn ( PxuiUi * ui , uint64_t layer ) ;
 function pxui_ui_layout_node int32_t pxui_ui_layout_node ( PxuiUi * ui , const PxuiNode * node , PxuiBox * out ) ;

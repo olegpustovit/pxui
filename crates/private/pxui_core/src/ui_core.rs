@@ -4709,6 +4709,11 @@ impl Ui {
             self.write_text(slot, text);
         }
         let spans = self.store_spans(slot, spans);
+        for at in spans.start as usize..(spans.start + spans.len as u32) as usize {
+            let span = self.span_arena[at];
+            let [color, background, underline] = [span.color, span.background, span.underline].map(|c| c.as_token().map_or(c, |token| token_ink(c, self.color(token.0))));
+            self.span_arena[at] = TextSpan { color, background, underline, ..span };
+        }
         self.slots[slot].rich = Some(NodeText { style: *style, spans, line_box, growing });
     }
 

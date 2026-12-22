@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 37u)
+#define PXUI_ABI_BUILT ((2u << 16) | 38u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -294,6 +294,8 @@ typedef struct { uint32_t size, reserved; const PxuiTextSpan *ptr; size_t len; s
 #define PXUI_TEXT_SPAN_ITALIC 8u
 #define PXUI_TEXT_SPAN_MONOSPACE 16u
 #define PXUI_TEXT_SPAN_STRIKETHROUGH 32u
+/* Bits 8-15: the span's font size in half points, 0 for the surrounding text's. */
+#define PXUI_TEXT_SPAN_SIZE 65280u
 /* size-prefixed (20 bytes): an out record's size must cover it (the call writes it whole), else PXUI_ERR_ARGUMENT; pxui_paint_label returns it by value. */
 typedef struct { uint32_t size; float width,height,baseline; uint32_t lines; } PxuiTextMetrics;
 typedef struct { float rect[4],uv[4]; uint32_t atlas,reserved; } PxuiTextGlyph;
@@ -1137,6 +1139,9 @@ int32_t pxui_ui_dismiss_popup(PxuiUi *ui);
 int32_t pxui_ui_request_clipboard_write(PxuiUi *ui, PxuiStr text); /* during build, at most 16 MiB, no NUL */
 /* In the build after setting a label's text, writes the selected UTF-8 byte range, or {0, 0}. */
 int32_t pxui_ui_selectable_text(PxuiUi *ui, const PxuiBox *box, size_t *out);
+/* Where a selectable label last drew the text between two UTF-8 byte offsets: one box per line, from the label's corner.
+   Writes at most capacity boxes and the number of lines. */
+int32_t pxui_ui_label_range_rects(PxuiUi *ui, const PxuiBox *box, size_t start, size_t end, PxuiRect *out, size_t capacity, size_t *count);
 /* Text pieces and captured output are consumed synchronously. Callbacks do not
    reenter the Ui or retain the writer and sink. Return 1 on success, 0 to cancel. A row
    or selection above 16 MiB, invalid UTF-8, or a NUL in any piece cancels the copy. */

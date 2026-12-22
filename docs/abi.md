@@ -167,3 +167,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.35 | Added `pxui_shaper_prepare_reusing` for worker reuse of retired text layouts. |
 | 2.36 | Added list selection with `pxui_ui_selectable_row_text` and `pxui_ui_copy_selected_rows`. |
 | 2.37 | Defined byte 2 of `PxuiTextFieldDesc.reserved_variant` and added `pxui_ui_email_text_input` for the iOS email keyboard. The descriptor layout is unchanged. |
+| 2.38 | Added a font size to `PxuiTextSpan` in half points (`PXUI_TEXT_SPAN_SIZE`) and `pxui_ui_label_range_rects` for links inside wrapped labels. |

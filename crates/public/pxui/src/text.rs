@@ -60,6 +60,7 @@ library!(lib {
     fn pxui_ui_selectable_row_text(ui:*mut PxuiUi,box_:*const Handle,start:usize,out:*mut usize)->i32;
     fn pxui_ui_copy_selected_rows(ui:*mut PxuiUi,scroll:*const Handle,count:usize,revision:u64,provide:Option<RowText>,user:*mut c_void,receive:Option<RowTextReceive>)->i32;
     fn pxui_ui_selectable_text(ui:*mut PxuiUi,box_:*const Handle,out:*mut usize)->i32;
+    fn pxui_ui_label_range_rects(ui:*mut PxuiUi,box_:*const Handle,start:usize,end:usize,out:*mut crate::geom::Rect,capacity:usize,count:*mut usize)->i32;
     fn pxui_ui_resolve_label(ui:*mut PxuiUi,style:*const pxui_types::ffi::PxuiLabelStyle,out:*mut PxuiTextStyle)->i32;
     fn pxui_ui_label_measure(ui:*mut PxuiUi,value:Str,style:*const PxuiLabelStyle,max_width:f32,spans:*const TextSpans,out:*mut TextMetrics)->i32;
     fn pxui_paint_label_measure(paint:*mut crate::sys::PxuiPaint,value:Str,style:*const PxuiLabelStyle,max_width:f32,spans:*const TextSpans,out:*mut TextMetrics)->i32;
@@ -95,6 +96,28 @@ impl Ui {
         let mut range = [0; 2];
         crate::check(self, unsafe { lib::pxui_ui_selectable_text(self.0.as_ptr(), label, range.as_mut_ptr()) });
         (range[0] != range[1]).then_some(range[0]..range[1])
+    }
+
+    /// Where a selectable label last drew the text between two of its byte offsets: one box per line, from the label's top left.
+    /// Put a link's own pressable over them so it wraps with its paragraph. Returns how many boxes were written to `out`.
+    /// Allocates: never.
+    /// Identity: reads an existing label.
+    /// Panics: when the handle has gone or the `Ui` has failed.
+    ///
+    /// ```
+    /// let mut lines = [pxui::Rect::default(); 4];
+    /// let mut count = 0;
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     let label = ui.label("Read the notes", pxui::Label::BODY);
+    ///     ui.selectable_text(&label);
+    ///     count = ui.label_range_rects(&label, 9..14, &mut lines);
+    /// });
+    /// assert!(count == 1 && lines[0].x > 0.0 && lines[0].w > 0.0);
+    /// ```
+    pub fn label_range_rects(&self, label: &Handle, range: core::ops::Range<usize>, out: &mut [crate::geom::Rect]) -> usize {
+        let mut count = 0;
+        crate::check(self, unsafe { lib::pxui_ui_label_range_rects(self.0.as_ptr(), label, range.start, range.end, out.as_mut_ptr(), out.len(), &mut count) });
+        count.min(out.len())
     }
 
     /// Includes a label in the selection of its enclosing vertical list.

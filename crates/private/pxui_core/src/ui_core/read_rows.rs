@@ -232,6 +232,24 @@ impl Ui {
         })
     }
 
+    /// Where a selectable label drew the text between two of its bytes: one box per line, from the label's own corner.
+    pub fn label_range_rects(&self, b: &UiBox, range: [usize; 2], f: &mut dyn FnMut(Rect)) {
+        let Some(slot) = self.slots.get(b.box_slot).filter(|slot| slot.key == b.box_key) else { return };
+        let (Some(hit), Some(text)) = (slot.text_hit.get(), self.text.as_ref()) else { return };
+        let [a, b] = range.map(|byte| slot.text.floor_char_boundary(byte.min(slot.text.len())));
+        if a >= b || !text.has_layout(hit.key) { return; }
+        let (dx, dy) = (hit.origin.0 - slot.rx, hit.origin.1 - slot.ry);
+        let mut line: Option<Rect> = None;
+        text.selection(hit.key, a, b, &mut |r| {
+            let r = Rect::new(r.x + dx, r.y + dy, r.w, r.h);
+            match &mut line {
+                Some(line) if line.y == r.y => line.w = line.w.max(r.x + r.w - line.x),
+                _ => if let Some(done) = line.replace(r) { f(done) },
+            }
+        });
+        if let Some(line) = line { f(line); }
+    }
+
     pub(super) fn selected_read_row(&self, key: i64, button: MouseButton) -> bool {
         button == MouseButton::RightButton
             && self.table.find(key).is_some_and(|slot| {

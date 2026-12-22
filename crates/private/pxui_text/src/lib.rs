@@ -392,6 +392,8 @@ impl ListWindow {
 }
 
 const CODE_FAMILY: &str = "Pragmasevka";
+/// The inset at each end of a code span with its own size, in points.
+const CODE_PAD: f32 = 2.0;
 
 /// The bundled UI face (the PXUI default theme's font).
 pub static PRAGMASEVKA: &[u8] = include_bytes!("../../../../assets/fonts/Pragmasevka-Regular.ttf");
@@ -827,6 +829,8 @@ pub struct Text {
     system:Option<Box<system::SystemFonts>>,
     names: Vec<String>,
     kit_ascii_cells: bool,
+    /// The first monospaced font added: the face of code spans, or the bundled one without it.
+    code_font: Option<usize>,
     /// bytes of the fonts `add_font` accepted, against `MAX_FONT_TOTAL_BYTES`
     font_bytes: usize,
     /// estimated bytes of the retained layouts (`layout_cost` of each text), against `LAYOUT_BYTES`
@@ -905,6 +909,7 @@ impl Text {
             },
             names: Vec::new(),
             kit_ascii_cells: false,
+            code_font: None,
             font_bytes: 0,
             layout_bytes: 0,
             system:None,
@@ -989,6 +994,9 @@ impl Text {
             self.kit_ascii_cells = is_kit();
         } else if self.names[0] == name && !is_kit() {
             self.kit_ascii_cells = false;
+        }
+        if self.code_font.is_none() && ids.first().and_then(|id| self.g.fs.db().face(*id)).is_some_and(|face| face.monospaced || name == CODE_FAMILY) {
+            self.code_font = Some(self.names.len());
         }
         self.names.push(name);
         self.font_metrics.push(metrics);
@@ -1251,20 +1259,35 @@ impl Text {
             e.text.push_str(text);
         }
         let changes_font = |span: &TextSpan| (span.weight != 0 && span.weight != style.weight)
-            || span.flags & (TextSpan::ITALIC | TextSpan::MONOSPACE) != 0;
+            || span.flags & (TextSpan::ITALIC | TextSpan::MONOSPACE | TextSpan::SIZE) != 0;
+        let code_family = self.code_font.map_or(CODE_FAMILY, |font| &self.names[font]);
         if spans.iter().any(changes_font) {
             let mut offset=0;
             for line in &mut b.lines {
                 let end=offset+line.text().len();
                 let mut list=AttrsList::new(&attrs);
+                // Shaping compares a word only with spans, so plain text needs one too or it takes the style its word starts with.
+                list.add_span(0..line.text().len(), &attrs);
                 for span in spans.iter().filter(|span| changes_font(span)) {
                     let (start,stop)=((span.start as usize).max(offset),(span.end as usize).min(end));
                     if start>=stop { continue; }
                     let mut custom = attrs.clone();
                     if span.weight != 0 { custom = custom.weight(Weight(span.weight)); }
                     if span.flags & TextSpan::ITALIC != 0 { custom = custom.style(CStyle::Italic); }
-                    if span.flags & TextSpan::MONOSPACE != 0 { custom = custom.family(Family::Name(CODE_FAMILY)); }
+                    if span.flags & TextSpan::MONOSPACE != 0 { custom = custom.family(Family::Name(code_family)); }
+                    if let Some(size) = span.points() { custom = custom.metrics(CMetrics::new(size, lh)); }
                     list.add_span(start-offset..stop-offset,&custom);
+                }
+                // The inset of sized code: room after the character before it and after its last one.
+                for span in spans.iter().filter(|span| span.boxed()) {
+                    for at in [span.start as usize, span.end as usize] {
+                        let Some((from, char)) = at.checked_sub(offset).and_then(|at| line.text().get(..at)).and_then(|text| text.char_indices().next_back()) else { continue };
+                        let attrs = list.get_span(from);
+                        let size = attrs.metrics_opt.map_or(style.size, |metrics| CMetrics::from(metrics).font_size);
+                        let padded = attrs.clone().letter_spacing(CODE_PAD / size);
+                        let padded = cosmic_text::AttrsOwned::new(&padded);
+                        list.add_span(from..from + char.len_utf8(), &padded.as_attrs());
+                    }
                 }
                 offset=end+line.ending().as_str().len();
                 line.set_attrs_list(list);
@@ -1357,7 +1380,13 @@ impl Text {
                 run_ranges(&run, start, end, &mut |range| {
                     let mut emit = |y, h, color| f(Decoration { rect: Rect { x: range[0], y, w: range[1] - range[0], h }, color });
                     let stroke = run.line_height.min(1.5);
-                    if !foreground {
+                    if let Some((ascent, descent)) = self.code_font.filter(|_| !foreground && span.boxed()).and_then(|font| self.font_metrics(font as u16)) {
+                        let size = span.points().unwrap_or(entry.style.size);
+                        let baseline = run.line_y + entry.m.baseline - entry.raw_baseline;
+                        let (up, down) = ((ascent * size).round(), (descent * size).round());
+                        let x = (range[0] - CODE_PAD).max(0.0);
+                        f(Decoration { rect: Rect { x, y: (baseline - up).round(), w: range[1] - x, h: up + down }, color: Some(rgba(span.background)) });
+                    } else if !foreground {
                         emit(run.line_top, run.line_height, Some(rgba(span.background)));
                     } else {
                         if span.flags & TextSpan::UNDERLINE != 0 {
@@ -1978,6 +2007,26 @@ impl Text {
 #[cfg(test)]
 mod layout_cache_tests {
     use super::*;
+
+    #[test]
+    fn sized_code_uses_the_apps_monospaced_face_in_a_box() {
+        let sans = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+        let mut text = Text::new(&[sans, PRAGMASEVKA]);
+        let style = Style { size: 15.0, line_height: 24.0, ..Style::default() };
+        let code = TextSpan::new(2, 5).code(pxui_types::geom::Rgba::BLACK);
+        let plain = text.layout_spans(1, "a foo b", &style, 200.0, &[code]).unwrap();
+        let sized = text.layout_spans(2, "a foo b", &style, 200.0, &[code.size(12.0)]).unwrap();
+        assert_eq!(plain.h, sized.h);
+        let glyphs: Vec<_> = text.entries[&2].buf.layout_runs().next().unwrap().glyphs.to_vec();
+        assert_eq!(glyphs[2].font_size, 12.0);
+        text.layout_spans(3, "foo.", &style, 200.0, &[TextSpan::new(0, 3).code(pxui_types::geom::Rgba::BLACK).size(12.0)]).unwrap();
+        assert_ne!(text.entries[&3].buf.layout_runs().next().unwrap().glyphs[3].font_id, glyphs[2].font_id, "the end of a word keeps its own face");
+        let mut boxes = Vec::new();
+        text.decorations(2, false, &mut |mark| boxes.push(mark.rect));
+        assert_eq!(boxes.len(), 1);
+        assert!((boxes[0].w - 3.0 * 6.0 - 2.0 * CODE_PAD).abs() < 0.1, "{:?}", boxes[0]);
+        assert!(boxes[0].h < 20.0 && boxes[0].y > 1.0, "{:?}", boxes[0]);
+    }
 
     #[test]
     fn inline_code_italic_and_strike_reuse_warm_layouts() {

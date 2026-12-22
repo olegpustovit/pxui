@@ -519,6 +519,9 @@ fn selectable_read_only_text_uses_wrapped_glyphs_and_editor_commands() {
         let before = visible(&ui);
         step(&mut ui, 0.5, secondary());
         assert!(row_context.get() && !text_context.get(), "unselected text let the row capture its context press");
+        let mut lines = Vec::new();
+        ui.label_range_rects(&handle.get().unwrap(), [2, 11], &mut |line| lines.push(line));
+        assert!(matches!(&lines[..], [first, second] if first.x > 0.0 && second.x == 0.0 && second.y - first.y == 16.0), "{lines:?}");
         step(&mut ui, 1.0, vec![press(start)]);
         assert_eq!(ui.output().platform.cursor, Some(Cursor::Text));
         step(&mut ui, 1.1, vec![move_to(end), release(end)]);
