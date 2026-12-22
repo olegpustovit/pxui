@@ -170,6 +170,32 @@ mod text_identity_cases {
     }
 
     #[test]
+    fn alternating_text_keeps_both_layouts_and_growing_text_moves_its_own() {
+        let style=Style::default();
+        // the second pair's longer text extends the shorter one, which moves the first layout once
+        for (a,b) in [("Keep offline","Remove"),("Play","Playing")] {
+            let mut text=Text::new(&[pxui_text::PRAGMASEVKA]);
+            let memo=std::cell::Cell::new(None);
+            let show=|text:&mut Text,value:&str| {
+                let (key,_)=lay_out_node(text,&memo,Flags::FIT_TEXT_PIXEL,&style,0.0,value,&[],false).unwrap();
+                text.end_frame();
+                key
+            };
+            for value in [a,b,a] { show(&mut text,value); }
+            let shaped=text.layout_count();
+            mem_sys::local_reset();
+            for value in [b,a,b,a] { show(&mut text,value); }
+            assert_eq!((text.layout_count(),mem_sys::local_alloc_count()),(shaped,0),"{a} / {b}");
+        }
+        let mut text=Text::new(&[pxui_text::PRAGMASEVKA]);
+        let memo=std::cell::Cell::new(None);
+        let (short,_)=lay_out_node(&mut text,&memo,Flags::FIT_TEXT_PIXEL,&style,0.0,"typ",&[],false).unwrap();
+        text.end_frame();
+        let (long,_)=lay_out_node(&mut text,&memo,Flags::FIT_TEXT_PIXEL,&style,0.0,"typing",&[],false).unwrap();
+        assert!(!text.has_layout(short) && text.has_layout(long),"appended text reuses the previous layout's storage");
+    }
+
+    #[test]
     fn retained_node_layout_validates_text_style_and_width() {
         let mut text=Text::new(&[pxui_text::PRAGMASEVKA]);
         let mut reference=Text::new(&[pxui_text::PRAGMASEVKA]);
