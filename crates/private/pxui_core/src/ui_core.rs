@@ -230,7 +230,7 @@ impl BoxRec {
 /// No running transition.
 const NO_TWEEN: u32 = u32::MAX;
 
-/// A node's look, offset/opacity, and the scale of its view's contents.
+/// A node's look, offset/opacity, and the scale and cut of its view's contents.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Pose {
     look: Look,
@@ -239,6 +239,7 @@ struct Pose {
     opacity: f32,
     scale: [f32; 2],
     anchor: [f32; 2],
+    reveal: [f32; 4],
 }
 
 /// A running transition of slot `slot` (while it has `generation`) from `from` to `to`, through
@@ -506,6 +507,8 @@ struct ViewRec {
     pivot_fixed: bool,
     /// Resting animated X/Y scale and fractional anchor, composed after the manual transform.
     scale_pose: [f32; 4],
+    /// Resting cut of its box: left, top, right, bottom fractions.
+    reveal: [f32; 4],
     blur: f32,
     saturation: f32,
     /// when its last build asked to be rebuilt (`Ui::repaint_after`; infinity: never)
@@ -585,6 +588,7 @@ impl ViewRec {
             pivot: (0.0, 0.0),
             pivot_fixed: false,
             scale_pose: [1.0, 1.0, 0.5, 0.5],
+            reveal: [0.0; 4],
             blur: 0.0,
             saturation: 1.0,
             wake: f64::INFINITY,
@@ -8837,8 +8841,8 @@ impl Ui {
     /// Where the node rests: its declared look, offset and opacity.
     fn rest(&self, slot: usize) -> Pose {
         let s = &self.slots[slot];
-        let [x, y, ax, ay] = if s.view == NO_VIEW { [1.0, 1.0, 0.5, 0.5] } else { self.views[s.view as usize].scale_pose };
-        Pose { look: s.node.look, dx: s.pose.0, dy: s.pose.1, opacity: s.pose.2, scale: [x, y], anchor: [ax, ay] }
+        let ([x, y, ax, ay], reveal) = if s.view == NO_VIEW { ([1.0, 1.0, 0.5, 0.5], [0.0; 4]) } else { let v = &self.views[s.view as usize]; (v.scale_pose, v.reveal) };
+        Pose { look: s.node.look, dx: s.pose.0, dy: s.pose.1, opacity: s.pose.2, scale: [x, y], anchor: [ax, ay], reveal }
     }
 
     /// What the node shows now, and a running transition's shadows that need steady instance room.
@@ -8854,7 +8858,7 @@ impl Ui {
                 let t = &self.tweens[i];
                 let (from, to, p) = self.tween_segment(i, at);
                 let f = |a: f32, b: f32| a + (b - a) * p;
-                let pose = Pose { look: from.look.lerp(&to.look, p), dx: f(from.dx, to.dx), dy: f(from.dy, to.dy), opacity: f(from.opacity, to.opacity), scale: [f(from.scale[0], to.scale[0]), f(from.scale[1], to.scale[1])], anchor: to.anchor };
+                let pose = Pose { look: from.look.lerp(&to.look, p), dx: f(from.dx, to.dx), dy: f(from.dy, to.dy), opacity: f(from.opacity, to.opacity), scale: [f(from.scale[0], to.scale[0]), f(from.scale[1], to.scale[1])], anchor: to.anchor, reveal: std::array::from_fn(|i| f(from.reveal[i], to.reveal[i])) };
                 // Invisible endpoint shadows stay invisible; keyframes retain room for every stop.
                 let shadows = std::array::from_fn(|i| t.keys != NO_KEYS || t.from.look.shadows[i].color.a > 0 || t.to.look.shadows[i].color.a > 0);
                 let body = |look: &Look| look.fill != Rgba::CLEAR || look.gradient.is_some() || look.border != Rgba::CLEAR || look.ring.color != Rgba::CLEAR || look.shadows.iter().any(|s| s.color.a > 0);
@@ -8930,7 +8934,9 @@ impl Ui {
             let moving = slot.view != NO_VIEW && tween.keys == NO_KEYS
                 && (tween.from.dx != tween.to.dx || tween.from.dy != tween.to.dy
                     || tween.from.scale != tween.to.scale);
-            if !moving || view.outer.w <= 0.0 || view.outer.h <= 0.0 { return false; }
+            // A wipe starts from nothing shown.
+            let wiping = slot.view != NO_VIEW && (tween.keys != NO_KEYS || tween.from.reveal != tween.to.reveal) && self.pose(tween.slot).0.reveal != [0.0; 4];
+            if !wiping && (!moving || view.outer.w <= 0.0 || view.outer.h <= 0.0) { return false; }
         }
         while v != 0 {
             if self.views[v as usize].opacity == 0.0 { return false; }
@@ -8959,7 +8965,7 @@ impl Ui {
                 let s = &mut self.slots[slot];
                 (s.node.look, s.pose) = (to.look, (to.dx, to.dy, to.opacity));
                 s.look_needs_snapshot = true;
-                if s.view != NO_VIEW { self.views[s.view as usize].scale_pose = [to.scale[0], to.scale[1], to.anchor[0], to.anchor[1]]; }
+                if s.view != NO_VIEW { self.views[s.view as usize].scale_pose = [to.scale[0], to.scale[1], to.anchor[0], to.anchor[1]]; self.views[s.view as usize].reveal = to.reveal; }
                 self.drop_tween(i);
             } else {
                 i += 1;
@@ -9021,7 +9027,7 @@ impl Ui {
         if !self.live(b) {
             return false;
         }
-        if matches!(target, Target::Scale { .. }) && !self.view_id(b).is_some_and(|v| self.views[v as usize].index != 0) { return false; }
+        if matches!(target, Target::Scale { .. } | Target::Reveal(_)) && !self.view_id(b).is_some_and(|v| self.views[v as usize].index != 0) { return false; }
         let slot = b.box_slot;
         let curve = if self.theme().tokens.reduced_motion { Curve::Bezier { duration: 0.0, points: [0.0, 0.0, 1.0, 1.0] } } else { curve };
         let from = self.pose(slot).0;
@@ -9034,6 +9040,7 @@ impl Ui {
             Target::Offset(dx, dy) => (to.dx, to.dy) = (dx, dy),
             Target::Opacity(o) => to.opacity = o.clamp(0.0, 1.0),
             Target::Scale { x, y, anchor } => { to.scale = [x, y]; to.anchor = [anchor.0, anchor.1]; },
+            Target::Reveal(cut) => to.reveal = cut,
         }
         self.start_tween(slot, curve, from, to);
         if !self.building {
@@ -9059,7 +9066,7 @@ impl Ui {
         if !self.live(b) {
             return false;
         }
-        if keys.iter().any(|key| matches!(key.target(), Target::Scale { .. })) && !self.view_id(b).is_some_and(|v| self.views[v as usize].index != 0) { return false; }
+        if keys.iter().any(|key| matches!(key.target(), Target::Scale { .. } | Target::Reveal(_))) && !self.view_id(b).is_some_and(|v| self.views[v as usize].index != 0) { return false; }
         let slot = b.box_slot;
         let from = self.pose(slot).0;
         let mut k = Keys { n: 0, t: [0.0; MAX_KEYS], pose: [from; MAX_KEYS], curve: [Curve::Bezier { duration: 0.0, points: [0.0, 0.0, 1.0, 1.0] }; MAX_KEYS], repeat, autoreverse, offset, rate: play.repaint_rate() };
@@ -9071,6 +9078,7 @@ impl Ui {
                 Target::Offset(dx, dy) => (at.dx, at.dy) = (dx, dy),
                 Target::Opacity(o) => at.opacity = o.clamp(0.0, 1.0),
                 Target::Scale { x, y, anchor } => { at.scale = [x, y]; at.anchor = [anchor.0, anchor.1]; },
+                Target::Reveal(cut) => at.reveal = cut,
             }
             // Channels at the same timestamp are one pose, so they interpolate together.
             let j = if k.n > 0 && k.t[k.n - 1] == t { k.n - 1 } else { k.n += 1; k.n - 1 };
@@ -10188,14 +10196,15 @@ impl Ui {
         let c = self.views[v as usize].box_clip;
         let box_clip = p.cover(Rect::new(c.x + pshift.0, c.y + pshift.1, c.w, c.h));
         let slot = self.views[v as usize].slot;
-        let (dx, dy, opacity, scale) = if let Some(i) = self.tween_of(slot) {
+        let (dx, dy, opacity, scale, reveal) = if let Some(i) = self.tween_of(slot) {
             let (from, to, p) = self.tween_segment(i, self.now);
             let tween = |a, b| a + (b - a) * p;
             (tween(from.dx, to.dx), tween(from.dy, to.dy), tween(from.opacity, to.opacity),
-                [tween(from.scale[0], to.scale[0]), tween(from.scale[1], to.scale[1]), to.anchor[0], to.anchor[1]])
+                [tween(from.scale[0], to.scale[0]), tween(from.scale[1], to.scale[1]), to.anchor[0], to.anchor[1]],
+                std::array::from_fn(|i| tween(from.reveal[i], to.reveal[i])))
         } else {
             let (dx, dy, opacity) = self.slots[slot].pose;
-            (dx, dy, opacity, self.views[v as usize].scale_pose)
+            (dx, dy, opacity, self.views[v as usize].scale_pose, self.views[v as usize].reveal)
         };
         let r = &mut self.views[v as usize];
         r.stamp = stamp;
@@ -10214,6 +10223,11 @@ impl Ui {
                 r.pb = [pb[0] + pa[0] * shift[0] + pa[1] * shift[1], pb[1] + pa[2] * shift[0] + pa[3] * shift[1]];
             }
             r.outer = box_clip.intersect(pouter).intersect(r.clip.unwrap_or(UNBOUNDED));
+            if reveal != [0.0f32; 4] {
+                let b = r.built_rect;
+                let cut = Rect::new(b.x + r.shift.0 + b.w * reveal[0], b.y + r.shift.1 + b.h * reveal[1], (b.w * (1.0 - reveal[0] - reveal[2])).max(0.0), (b.h * (1.0 - reveal[1] - reveal[3])).max(0.0));
+                r.outer = r.outer.intersect(cut);
+            }
         }
         r.flat = r.plain() && r.parent_plain();
         let b = r.built_rect;

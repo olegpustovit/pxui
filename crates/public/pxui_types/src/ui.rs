@@ -971,6 +971,9 @@ pub enum Target {
     /// A view's contents, after its manual transform, about a fractional point of its box.
     /// The anchor is fixed for the segment; (0, 0) is top-left, (0.5, 0.5) centre.
     Scale { #[doc = "Horizontal coordinate in logical points."] x: f32, #[doc = "Vertical coordinate in logical points."] y: f32, #[doc = "Anchor for positioning or selection, as specified by the operation."] anchor: (f32, f32) },
+    /// A view's contents, cut to its box less these fractions of its width and height: left, top, right, bottom.
+    /// All 0 shows it whole, its overflow included; the cut moves with the view.
+    Reveal([f32; 4]),
 }
 
 /// One stop of `Ui::animate_keys`: the node reaches a target `time` seconds after the start, the segment before it shaped by a curve.
@@ -1029,6 +1032,15 @@ impl Keyframe {
     /// let _ = Keyframe::scale(0.2, 1.2, 1.2).anchor(0.5, 1.0);
     /// ```
     pub const fn scale(time: f32, x: f32, y: f32) -> Keyframe { Keyframe::new(time, Target::Scale { x, y, anchor: (0.5, 0.5) }) }
+    /// A stop `time` seconds after the start that cuts the view by `[left, top, right, bottom]` fractions of its box: a wipe.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::ui::Keyframe;
+    /// let _ = [Keyframe::reveal(0.0, [0.0, 0.0, 1.0, 0.0]), Keyframe::reveal(0.2, [0.0; 4])];
+    /// ```
+    pub const fn reveal(time: f32, cut: [f32; 4]) -> Keyframe { Keyframe::new(time, Target::Reveal(cut)) }
     /// Scales about the fractional point `(x, y)` of the box ((0, 0) is top-left); a stop that does not scale is unchanged.
     /// Allocates: never.
     /// Panics: never.
