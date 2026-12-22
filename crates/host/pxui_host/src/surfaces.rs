@@ -7,6 +7,7 @@ use ogpu_core::dmabuf::{self, Dmabuf, Pixels};
 use ogpu_core::types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage};
 use pxui::{Error, Image, Rect, Ui};
 use std::os::fd::OwnedFd;
+use crate::video::Converter;
 
 /// A dmabuf imported by [`Graphics::import_buffer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -27,7 +28,10 @@ pub struct Shown {
 }
 
 struct Buffer {
+    /// the pixels, or the brightness plane of a video buffer
     texture: be::Texture,
+    /// the colour plane of a video buffer
+    chroma: Option<be::Texture>,
     image: Image,
     /// the last submission that may sample it
     used: u64,
@@ -40,10 +44,26 @@ struct Picture {
     handle: Box<u8>,
     image: Image,
     buffer: Option<usize>,
-    /// the buffer is the picture's own copy of shared memory
+    /// the buffer is the picture's own copy of shared memory or video
     copied: bool,
+    /// a video buffer to convert into that copy with the next frame
+    video: Option<usize>,
+    /// the pass that converts into it
+    pass: Option<be::PreparedRenderTarget>,
     /// the Ui's draw revision when it was removed: a Ui that has drawn since no longer paints it
     removed: Option<u64>,
+}
+
+impl Buffer {
+    fn new(texture: be::Texture, code: u32, forgotten: bool) -> Result<Self, Error> {
+        let image = image_of(&texture, code)?;
+        Ok(Self { texture, chroma: None, image, used: 0, forgotten })
+    }
+
+    fn destroy(&self) {
+        let _ = be::destroy_texture(&self.texture);
+        if let Some(chroma) = &self.chroma { let _ = be::destroy_texture(chroma); }
+    }
 }
 
 #[derive(Default)]
@@ -52,6 +72,7 @@ pub(crate) struct Surfaces {
     pictures: Vec<Picture>,
     /// what a removed picture shows until the Ui stops painting it
     blank: Option<usize>,
+    converter: Option<Converter>,
 }
 
 /// The texture format of a DRM format, and its PXUI code with how the alpha channel is read.
@@ -73,15 +94,27 @@ fn image_of(texture: &be::Texture, format: u32) -> Result<Image, Error> {
 }
 
 impl Surfaces {
+    /// Draws the video buffers shown since the last frame into their pictures.
+    pub(crate) fn convert(&mut self, device: &be::Device, commands: &be::Commands, scratch: &mut be::RenderTarget) -> Result<(), Error> {
+        for picture in &mut self.pictures {
+            let (Some(from), Some(to)) = (picture.video, picture.buffer) else { continue; };
+            let (Some(from), Some(to), Some(converter)) = (&self.buffers[from], &self.buffers[to], &self.converter) else { return Err(Error::State); };
+            let chroma = from.chroma.as_ref().ok_or(Error::State)?;
+            converter.convert(device, commands, scratch, &mut picture.pass, [&from.texture, chroma], &to.texture)?;
+        }
+        Ok(())
+    }
+
     /// Every buffer on show may be read by the frame just submitted.
     pub(crate) fn submitted(&mut self, serial: u64) {
-        for picture in &self.pictures {
+        for picture in &mut self.pictures {
+            if let Some(video) = picture.video.take().and_then(|at| self.buffers[at].as_mut()) { video.used = serial; }
             if let Some(buffer) = picture.buffer.and_then(|at| self.buffers[at].as_mut()) { buffer.used = serial; }
         }
     }
 
     /// Whether a frame should end in a fence for the buffers it reads.
-    pub(crate) fn shares(&self) -> bool { self.pictures.iter().any(|p| p.buffer.is_some() && !p.copied) }
+    pub(crate) fn shares(&self) -> bool { self.pictures.iter().any(|p| p.video.is_some() || p.buffer.is_some() && !p.copied) }
 
     fn add(&mut self, buffer: Buffer) -> usize {
         match self.buffers.iter().position(Option::is_none) {
@@ -93,34 +126,41 @@ impl Surfaces {
     pub(crate) fn retire(&mut self, completed: u64, renderer: &mut pxui::Renderer) -> Result<(), Error> {
         for at in 0..self.buffers.len() {
             let Some(buffer) = self.buffers[at].as_ref().filter(|b| b.forgotten && b.used <= completed) else { continue; };
-            if self.pictures.iter().any(|p| p.buffer == Some(at)) { continue; }
+            if self.pictures.iter().any(|p| p.buffer == Some(at) || p.video == Some(at)) { continue; }
             renderer.forget_image(&buffer.image, completed)?;
-            let _ = be::destroy_texture(&buffer.texture);
+            buffer.destroy();
             self.buffers[at] = None;
         }
         Ok(())
     }
 
     pub(crate) fn destroy(&mut self) {
-        for buffer in self.buffers.drain(..).flatten() { let _ = be::destroy_texture(&buffer.texture); }
         self.pictures.clear();
+        for buffer in self.buffers.drain(..).flatten() { buffer.destroy(); }
+        if let Some(converter) = self.converter.take() { converter.destroy(); }
     }
 }
 
 fn texture(device: &be::Device, format: TextureFormat, (width, height): (u32, u32)) -> Result<be::Texture, Error> {
     be::create_texture(device, TextureDescriptor {
         label: Some("pxui_host.picture".into()), width: width.into(), height: height.into(), depth: 1, mip_levels: 1, sample_count: 1,
-        format, usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
+        format, usage: if format == TextureFormat::Rgba8Unorm { vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst, TextureUsage::RenderAttachment] }
+            else { vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst] },
     }).map_err(|_| Error::Gpu)
 }
 
 impl Graphics {
     /// The DRM formats and modifiers [`Graphics::import_buffer`] and [`Graphics::add_target`] accept (`Modifier::texture` and
     /// `Modifier::render`): what a compositor advertises to its clients and picks its own buffers from.
+    /// [`dmabuf::NV12`] has two planes (`Modifier::planes`) and only shows.
     /// Allocates: the list.
     pub fn dmabuf_formats(&self) -> Vec<dmabuf::Format> {
         let mut formats = be::dmabuf_formats(&self.device);
+        let plain = |fourcc: u32| formats.iter().filter(move |f| f.fourcc == fourcc).flat_map(|f| &f.modifiers).filter(|m| m.texture && m.planes == 1);
+        let video: Vec<dmabuf::Modifier> = plain(dmabuf::R8).filter(|m| plain(dmabuf::GR88).any(|c| c.modifier == m.modifier))
+            .map(|m| dmabuf::Modifier { planes: 2, render: false, ..*m }).collect();
         formats.retain(|f| format(f.fourcc).is_some());
+        if !video.is_empty() { formats.push(dmabuf::Format { fourcc: dmabuf::NV12, modifiers: video }); }
         formats
     }
 
@@ -128,10 +168,23 @@ impl Graphics {
     /// Formats without alpha are opaque, the others premultiplied, as Wayland has them.
     /// Allocates: the import. Attaching it later allocates nothing.
     pub fn import_buffer(&mut self, dmabuf: &Dmabuf) -> Result<BufferId, Error> {
+        if dmabuf.fourcc == dmabuf::NV12 { return self.import_video(dmabuf); }
         let (_, code) = format(dmabuf.fourcc).ok_or(Error::InvalidInput)?;
         let texture = be::import_dmabuf(&self.device, dmabuf, false).map_err(|_| Error::Gpu)?;
-        let image = image_of(&texture, code)?;
-        Ok(BufferId(self.surfaces.add(Buffer { texture, image, used: 0, forgotten: false }) as u32))
+        Ok(BufferId(self.surfaces.add(Buffer::new(texture, code, false)?) as u32))
+    }
+
+    fn import_video(&mut self, dmabuf: &Dmabuf) -> Result<BufferId, Error> {
+        let [luma, chroma] = dmabuf.planes else { return Err(Error::InvalidInput); };
+        if self.surfaces.converter.is_none() { self.surfaces.converter = Some(Converter::new(&self.device).map_err(|_| Error::Gpu)?); }
+        let texture = be::import_dmabuf(&self.device, &Dmabuf { fourcc: dmabuf::R8, planes: std::slice::from_ref(luma), ..*dmabuf }, false).map_err(|_| Error::Gpu)?;
+        let mut buffer = Buffer::new(texture, Image::FORMAT_RGBA8 | Image::FORMAT_OPAQUE, false)?;
+        let half = Dmabuf { width: dmabuf.width.div_ceil(2), height: dmabuf.height.div_ceil(2), fourcc: dmabuf::GR88, planes: std::slice::from_ref(chroma), ..*dmabuf };
+        match be::import_dmabuf(&self.device, &half, false) {
+            Ok(chroma) => buffer.chroma = Some(chroma),
+            Err(_) => { buffer.destroy(); return Err(Error::Gpu); }
+        }
+        Ok(BufferId(self.surfaces.add(buffer) as u32))
     }
 
     /// The client destroyed the buffer: it goes once no picture shows it and the GPU has finished reading it. The id is dead now.
@@ -163,10 +216,10 @@ impl Graphics {
         // A slot whose image the Ui may still paint must not show another window.
         if let Some(at) = pictures.iter().position(|p| p.removed.is_some_and(|at| at != revision)) {
             let picture = &mut pictures[at];
-            (picture.image, picture.buffer, picture.removed) = (Image::default(), None, None);
+            (picture.image, picture.buffer, picture.video, picture.removed) = (Image::default(), None, None, None);
             return Ok(PictureId(at as u32));
         }
-        pictures.push(Picture { handle: Box::new(0), image: Image::default(), buffer: None, copied: false, removed: None });
+        pictures.push(Picture { handle: Box::new(0), image: Image::default(), buffer: None, copied: false, video: None, pass: None, removed: None });
         Ok(PictureId(pictures.len() as u32 - 1))
     }
 
@@ -178,11 +231,25 @@ impl Graphics {
 
     /// Shows `buffer` in a picture from the next frame on; `damage` is what differs from the buffer before it, in texels
     /// (`[x, y, width, height]`; none: all of it). The buffer it replaces is released: ask [`Graphics::release_fence`] for it.
-    /// Allocates: only the first time it sees a buffer.
+    /// Video is converted with the next frame, and may be written to again after that frame.
+    /// Allocates: only the first time it sees a buffer, and video when its size changes.
     pub fn show_buffer(&mut self, ui: &mut Ui, picture: PictureId, buffer: BufferId, damage: &[[i32; 4]]) -> Result<Shown, Error> {
         let at = buffer.0 as usize;
         if self.surfaces.buffers.get(at).and_then(Option::as_ref).is_none_or(|b| b.forgotten) { return Err(Error::InvalidInput); }
-        self.show(ui, picture, at, false, damage)
+        let Some(video) = self.surfaces.buffers[at].as_ref().filter(|b| b.chroma.is_some()).map(|b| b.image) else { return self.show(ui, picture, at, false, damage); };
+        let (own, _) = self.own(picture, TextureFormat::Rgba8Unorm, video.format, (video.width, video.height))?;
+        let shown = self.show(ui, picture, own, true, damage)?;
+        self.surfaces.pictures[picture.0 as usize].video = Some(at);
+        Ok(shown)
+    }
+
+    /// The picture's own texture of a size and format, and whether it is the one on show already.
+    fn own(&mut self, picture: PictureId, texels: TextureFormat, code: u32, (width, height): (u32, u32)) -> Result<(usize, bool), Error> {
+        let own = self.surfaces.pictures.get_mut(picture.0 as usize).filter(|p| p.removed.is_none()).ok_or(Error::InvalidInput)?;
+        if let Some(at) = own.buffer.filter(|_| own.copied && [own.image.width, own.image.height, own.image.format] == [width, height, code]) { return Ok((at, true)); }
+        own.pass = None;
+        let buffer = Buffer::new(texture(&self.device, texels, (width, height))?, code, true)?;
+        Ok((self.surfaces.add(buffer), false))
     }
 
     /// Shows pixels of host memory in a picture: copies the damaged rows to the GPU, so the memory is free again on return.
@@ -192,19 +259,10 @@ impl Graphics {
         let (texels, code) = format(pixels.fourcc).filter(|(format, _)| *format != TextureFormat::Rgba16Float).ok_or(Error::InvalidInput)?;
         let (width, height, stride) = (pixels.width as usize, pixels.height as usize, pixels.stride as usize);
         if width == 0 || height == 0 || stride % 4 != 0 || stride < width * 4 || pixels.bytes.len() < stride * (height - 1) + width * 4 { return Err(Error::InvalidInput); }
-        let own = self.surfaces.pictures.get(picture.0 as usize).filter(|p| p.removed.is_none()).ok_or(Error::InvalidInput)?;
-        let kept = own.buffer.filter(|_| own.copied && own.image.width == pixels.width && own.image.height == pixels.height && own.image.format == code);
-        let at = match kept {
-            Some(at) => at,
-            None => {
-                let texture = texture(&self.device, texels, (pixels.width, pixels.height))?;
-                let image = image_of(&texture, code)?;
-                self.surfaces.add(Buffer { texture, image, used: 0, forgotten: true })
-            }
-        };
+        let (at, kept) = self.own(picture, texels, code, (pixels.width, pixels.height))?;
         let target = &self.surfaces.buffers[at].as_ref().ok_or(Error::State)?.texture;
         let whole = [[0, 0, pixels.width as i32, pixels.height as i32]];
-        for &[x, y, w, h] in if damage.is_empty() || kept.is_none() { &whole[..] } else { damage } {
+        for &[x, y, w, h] in if damage.is_empty() || !kept { &whole[..] } else { damage } {
             let (x0, y0) = (x.clamp(0, width as i32), y.clamp(0, height as i32));
             let (x1, y1) = (x.saturating_add(w).clamp(x0, width as i32), y.saturating_add(h).clamp(y0, height as i32));
             if x0 == x1 || y0 == y1 { continue; }
@@ -221,7 +279,8 @@ impl Graphics {
         let image = Image { vk_image_view: std::ptr::from_mut(&mut *picture.handle).cast(), ..current };
         self.renderer.as_mut().ok_or(Error::State)?.redirect_image(&image, &current)?;
         let rebuild = [image.width, image.height, image.format] != [picture.image.width, picture.image.height, picture.image.format];
-        (picture.image, picture.buffer, picture.copied) = (image, Some(at), copied);
+        if picture.buffer != Some(at) { picture.pass = None; }
+        (picture.image, picture.buffer, picture.copied, picture.video) = (image, Some(at), copied, None);
         let mut rects = [Rect::default(); 16];
         // More rectangles than that, or none: the whole picture.
         let rects = if rebuild || damage.len() > rects.len() { &[][..] } else {
@@ -231,7 +290,8 @@ impl Graphics {
         Ok(Shown { rebuild, visible: ui.damage_image(&image, rects)? })
     }
 
-    /// The window is gone: the picture shows nothing (black where it was opaque) until the Ui is built without it, and its id is dead. Its buffer is released like a replaced one.
+    /// The window is gone: the picture shows nothing (black where it was opaque) until the Ui is built without it, and its id is dead.
+    /// Its buffer is released like a replaced one.
     /// Allocates: the first time, an empty texel.
     pub fn remove_picture(&mut self, ui: &mut Ui, id: PictureId) -> Result<(), Error> {
         let blank = match self.surfaces.blank {
@@ -239,8 +299,7 @@ impl Graphics {
             None => {
                 let texture = texture(&self.device, TextureFormat::Rgba8Unorm, (1, 1))?;
                 be::write_texture(&texture, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: 1, height: 1, depth: 1 }, 4, &[0; 4]).map_err(|_| Error::Gpu)?;
-                let image = image_of(&texture, Image::FORMAT_RGBA8 | Image::FORMAT_PREMULTIPLIED)?;
-                let at = self.surfaces.add(Buffer { texture, image, used: 0, forgotten: false });
+                let at = self.surfaces.add(Buffer::new(texture, Image::FORMAT_RGBA8 | Image::FORMAT_PREMULTIPLIED, false)?);
                 self.surfaces.blank = Some(at);
                 at
             }

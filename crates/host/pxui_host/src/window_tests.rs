@@ -1199,6 +1199,7 @@ pub(crate) fn main() {
         ("gpu_covered_windows_cost_no_frame", crate::headless_tests::gpu_covered_windows_cost_no_frame),
         ("gpu_client_dmabufs_show_and_release_by_fence", crate::headless_tests::gpu_client_dmabufs_show_and_release_by_fence),
         ("gpu_scanout_buffers_take_turns", crate::headless_tests::gpu_scanout_buffers_take_turns),
+        ("gpu_nv12_video_shows_in_rgb", crate::headless_tests::gpu_nv12_video_shows_in_rgb),
         ("gpu_twenty_windows_draw_without_warm_allocations", crate::headless_tests::gpu_twenty_windows_draw_without_warm_allocations),
         ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
         ("window_vulkan_presents_without_warm_allocations", window_vulkan_presents_without_warm_allocations),

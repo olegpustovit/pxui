@@ -79,6 +79,8 @@ pub use graphics_vulkan::{Drawn, Graphics, TargetId};
 #[cfg(target_os = "linux")]
 mod surfaces;
 #[cfg(target_os = "linux")]
+mod video;
+#[cfg(target_os = "linux")]
 pub use surfaces::{BufferId, PictureId, Shown};
 /// DRM formats, modifiers and buffer descriptions.
 #[cfg(target_os = "linux")]

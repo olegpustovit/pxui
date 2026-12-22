@@ -213,3 +213,58 @@ pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() {
     assert_eq!(mem_sys::local_alloc_count(), 0, "warm frames allocated");
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
 }
+
+/// A video frame as a decoder leaves it: brightness and colour in two block-linear planes, here filled through a device of its own.
+pub(crate) fn gpu_nv12_video_shows_in_rgb() {
+    use ogpu_core::backend as be;
+    use ogpu_core::types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage};
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let formats = graphics.dmabuf_formats();
+    let Some(video) = formats.iter().find(|f| f.fourcc == dmabuf::NV12) else { println!("RAYS_TEST_SKIP: pxui_host video: no layout for both planes"); return };
+    assert!(video.modifiers.iter().all(|m| m.planes == 2 && m.texture));
+    let planes = video.modifiers.iter().find_map(|m| {
+        let luma = gbm::allocate(32, 32, dmabuf::R8, &[m.modifier])?;
+        Some((luma, gbm::allocate(16, 16, dmabuf::GR88, &[m.modifier])?))
+    });
+    let Some((luma, chroma)) = planes else { println!("RAYS_TEST_SKIP: pxui_host video: GBM allocates no plane in a common layout"); return };
+
+    let device = be::create_device(ogpu_vulkan::backend::create()).unwrap();
+    let queue = be::create_queue(&device).unwrap();
+    // Red in limited BT.601, the matrix of a small picture; the right half is black.
+    for (buffer, left, right) in [(&luma, [81u8, 0, 0, 255], [16u8, 0, 0, 255]), (&chroma, [90, 240, 0, 255], [128, 128, 0, 255])] {
+        let size = buffer.width as usize;
+        let source = be::create_texture(&device, TextureDescriptor { label: None, width: size as i64, height: size as i64, depth: 1, mip_levels: 1, sample_count: 1,
+            format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureCopyDst, TextureUsage::TextureCopySrc] }).unwrap();
+        let bytes: Vec<u8> = (0..size * size).flat_map(|i| if i % size < size / 2 { left } else { right }).collect();
+        be::write_texture(&source, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: size as i64, height: size as i64, depth: 1 }, size as i64 * 4, &bytes).unwrap();
+        let plane = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+        let target = be::import_dmabuf(&device, &Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &plane }, true).unwrap();
+        let commands = be::begin_commands(&queue).unwrap();
+        be::blit_texture(&commands, &source, &target, None).unwrap();
+        let receipt = be::commit(&commands).unwrap();
+        be::complete_through(&queue, receipt.epoch).unwrap();
+        for texture in [&source, &target] { be::destroy_texture(texture).unwrap(); }
+    }
+
+    let planes = [&luma, &chroma].map(|b| Plane { fd: b.fd.as_fd(), offset: b.offset, stride: b.stride });
+    let buffer = graphics.import_buffer(&Dmabuf { width: 32, height: 32, fourcc: dmabuf::NV12, modifier: luma.modifier, planes: &planes }).unwrap();
+    let window = graphics.add_picture(&ui).unwrap();
+    assert!(graphics.show_buffer(&mut ui, window, buffer, &[]).unwrap().rebuild);
+    desk(&mut ui, (64., 64.), &[(graphics.picture(window).unwrap(), Rect::new(16., 16., 32., 32.))]);
+    assert!(graphics.render(&ui).unwrap());
+    let red = pixel(&mut graphics, 20, 20);
+    assert!(red[0] >= 250 && red[1] <= 4 && red[2] <= 4 && red[3] == 255, "{red:?}");
+    assert_eq!(pixel(&mut graphics, 44, 44), [0, 0, 0, 255]);
+    for round in 0..12 {
+        if round == 6 { mem_sys::local_reset(); }
+        assert!(graphics.show_buffer(&mut ui, window, buffer, &[]).unwrap().visible);
+        assert!(graphics.render(&ui).unwrap());
+    }
+    assert_eq!(mem_sys::local_alloc_count(), 0, "warm video allocated");
+    graphics.remove_picture(&mut ui, window).unwrap();
+    graphics.forget_buffer(buffer);
+    assert!(graphics.render(&ui).unwrap());
+    be::destroy_queue(&queue).unwrap();
+    be::destroy_device(&device).unwrap();
+}

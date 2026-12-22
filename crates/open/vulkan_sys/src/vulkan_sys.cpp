@@ -638,7 +638,7 @@ VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaph
   VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2}; si.waitSemaphoreInfoCount = wn; si.pWaitSemaphoreInfos = wi;
   si.commandBufferInfoCount = cbn; si.pCommandBufferInfos = cbs; si.signalSemaphoreInfoCount = sn; si.pSignalSemaphoreInfos = sigs;
   VkResult r = vkQueueSubmit2(d->main_queue, 1, &si, VK_NULL_HANDLE);
-  if (r == VK_SUCCESS) { *tick = d->next_tick++; d->wait_count = 0; if (fenced) { d->fence_wanted = false; r = fence_fd(d, d->fence, &d->fence_fd); } if (upload) { d->upload = nullptr; d->upload_bytes = 0; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } } }
+  if (r == VK_SUCCESS) { *tick = d->next_tick++; d->wait_count = 0; if (fenced) { d->fence_wanted = false; if (d->fence_fd >= 0) close(d->fence_fd); r = fence_fd(d, d->fence, &d->fence_fd); } if (upload) { d->upload = nullptr; d->upload_bytes = 0; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } } }
   return r;
 }
 void queue_free(Queue *q) {
@@ -970,7 +970,7 @@ static VkFormat rv_color_format(int format) {
   switch (format) { case 0: return VK_FORMAT_R8_UNORM; case 1: return VK_FORMAT_R8G8B8A8_UNORM;
     case 2: return VK_FORMAT_B8G8R8A8_UNORM; case 3: return VK_FORMAT_B8G8R8A8_SRGB;
     case 4: return VK_FORMAT_R16G16B16A16_SFLOAT; case 5: return VK_FORMAT_R32G32B32A32_SFLOAT;
-    case 7: return VK_FORMAT_R16_SFLOAT; case 8: return VK_FORMAT_R16G16_SFLOAT; case 9: return VK_FORMAT_R32_SFLOAT;
+    case 7: return VK_FORMAT_R16_SFLOAT; case 8: return VK_FORMAT_R16G16_SFLOAT; case 9: return VK_FORMAT_R32_SFLOAT; case 10: return VK_FORMAT_R8G8_UNORM;
     default: return VK_FORMAT_D32_SFLOAT; }
 }
 static VkResult rv_pipeline_layout(Pipeline *p, const rv_binding *interface, uint32_t count, uint32_t push_bytes = 0) {

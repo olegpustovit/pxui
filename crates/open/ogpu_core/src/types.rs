@@ -36,6 +36,7 @@ pub enum TextureUsage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureFormat {
     R8Unorm,
+    Rg8Unorm,
     Rgba8Unorm,
     Bgra8Unorm,
     Bgra8UnormSrgb,
@@ -62,7 +63,7 @@ pub struct TextureDescriptor {
 pub fn texel_bytes(format: TextureFormat) -> i64 {
     match format {
         TextureFormat::R8Unorm => 1,
-        TextureFormat::R16Float => 2,
+        TextureFormat::Rg8Unorm | TextureFormat::R16Float => 2,
         TextureFormat::Rg16Float | TextureFormat::R32Float => 4,
         TextureFormat::Rgba8Unorm
         | TextureFormat::Bgra8Unorm
