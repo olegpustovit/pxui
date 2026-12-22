@@ -417,6 +417,7 @@ struct RowHeights {
     anchor: Option<reveal::PrependAnchor>,
     end: Option<MeasuredEnd>,
     end_cancelled_at: Option<i64>,
+    all_rows_visible: bool,
 }
 
 struct MeasuredEnd {
@@ -4666,8 +4667,14 @@ impl Ui {
             // Keep a small reusable buffer only for a node that has started appending.
             let source = &mut self.slots[slot].text;
             source.reserve_exact((16 * 1024usize).saturating_sub(source.len()));
+            if let Some(tail) = text.strip_prefix(source.as_str()) {
+                source.push_str(tail);
+            } else {
+                self.write_text(slot, text);
+            }
+        } else {
+            self.write_text(slot, text);
         }
-        self.write_text(slot, text);
         let spans = self.store_spans(slot, spans);
         self.slots[slot].rich = Some(NodeText { style: *style, spans, line_box, growing });
     }
@@ -5503,9 +5510,9 @@ impl Ui {
                     self.label.as_str()
                 } else {stored.text.as_str()};
                 let grow_width = if line_box && matches!(n.h, Size::Fit) && n.w.is_grow() && stored.rw <= 0.0 {
-                    self.measured_end_width(index).unwrap_or(self.view_w)
+                    self.prior_column_width(index)
                 } else {
-                    self.view_w
+                    None
                 };
                 let text=self.text.as_mut().expect("Ui: the text engine is lent out");
                 let spans=rich.map_or(&[][..], |r|r.spans(&self.span_arena));
@@ -5521,11 +5528,11 @@ impl Ui {
                         Size::Px(w)=>clamp(w,n.min_w,n.max_w),
                         _ if stored.rw>0.0=>stored.rw,
                         Size::Fit=>clamp(natural,n.min_w,n.max_w),
-                        Size::Grow=>grow_width,
+                        Size::Grow=>grow_width.unwrap_or(self.view_w),
                         _=>self.view_w,
                     };
-                    // an ahead row's first layout guesses the width (the window's): nothing to prepare until it is placed
-                    let guess=ahead && text.queue_running() && !matches!(n.w,Size::Px(_)|Size::Fit) && stored.rw<=0.0;
+                    // A row outside the viewport needs a known width before it can queue text.
+                    let guess=ahead && text.queue_running() && !matches!(n.w,Size::Px(_)|Size::Fit) && stored.rw<=0.0 && grow_width.is_none();
                     let m=if guess {Metrics::default()} else {lay_out_node(text,&stored.text_layout,n.flags,&style,(width-inset.l-inset.r).max(0.0),value,spans,ahead).unwrap().1};
                     ch=ch.max(style.line_height*m.lines.max(1) as f32+inset.t+inset.b);
                     unmeasured=guess || text.queue_counts().0!=deferred;
@@ -5566,13 +5573,15 @@ impl Ui {
         }
     }
 
-    /// A newly appended wrapping label can measure against the previously arranged rows viewport.
-    /// Width-dependent layouts outside a column of unconstrained Grow nodes still settle normally.
-    fn measured_end_width(&self, mut index: usize) -> Option<f32> {
+    /// A new wrapping label can use a retained or fixed ancestor width through full-width columns.
+    fn prior_column_width(&self, mut index: usize) -> Option<f32> {
         let mut inset = 0.0;
         while index != 0 {
             let node = self.nd(index);
-            if !node.w.is_grow() || node.min_w != 0.0 || node.max_w != f32::INFINITY || !self.flow(index) {
+            let slot = &self.slots[self.boxes[index].slot];
+            if !node.w.is_grow() || node.min_w != 0.0 || node.max_w != f32::INFINITY
+                || (!self.flow(index) && slot.row_of.0 == 0)
+            {
                 return None;
             }
             let parent = self.boxes[index].parent;
@@ -5581,11 +5590,12 @@ impl Ui {
                 return None;
             }
             inset += node.margin.l + node.margin.r + pane.padding.l + pane.padding.r;
-            let (list, _) = self.slots[self.boxes[index].slot].row_of;
-            if list != 0 {
-                let width = self.slots[self.boxes[parent].slot].rw;
-                return (width > 0.0 && self.list_heights.get(&list).is_some_and(|cache| cache.end.is_some()))
-                    .then_some((width - inset).max(0.0));
+            let width = match pane.w {
+                Size::Px(w) => clamp(w, pane.min_w, pane.max_w),
+                _ => self.slots[self.boxes[parent].slot].rw,
+            };
+            if width > 0.0 {
+                return Some((width - inset).max(0.0));
             }
             index = parent;
         }
@@ -6881,7 +6891,7 @@ impl Paint {
                 let at=(x+if self.rtl { node.inset.r } else { node.inset.l },top);
                 if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
                 let from = self.layers[self.layer].instances.len();
-                self.text_laid(at,below,Some(look.text),key,metrics,o,!spans.is_empty());
+                self.paint_layout(at,below,Some(look.text),key,metrics,o,!spans.is_empty(),rich.growing);
                 if rich.growing && self.view == 0 {
                     let capacity = self.text.wrapped_draw_capacity(key, self.clip_rect.h);
                     let layer = &mut self.layers[self.layer];
@@ -7214,6 +7224,10 @@ impl Paint {
     /// Draws a layout already made (`lay_out`'s key and metrics) with its first baseline `below` points under `at.1`, on a device pixel:
     /// the font's ascent for text placed by its em box (`text_em`, node text), `Metrics::baseline` for text placed by its layout top.
     pub(crate) fn text_laid(&mut self, at: (f32, f32), below: f32, color: Option<Rgba>, key: u64, m: Metrics, opacity:f32, decorated:bool) -> Metrics {
+        self.paint_layout(at, below, color, key, m, opacity, decorated, false)
+    }
+
+    fn paint_layout(&mut self, at: (f32, f32), below: f32, color: Option<Rgba>, key: u64, m: Metrics, opacity: f32, decorated: bool, growing: bool) -> Metrics {
         let d = self.density as f32;
         let snap = |v: f32| (v * d).round() / d;
         let baseline = snap(at.1 + below);
@@ -7229,7 +7243,7 @@ impl Paint {
             layer.instances.push(Instance { clip,view,..Instance::rect([origin.0+r.x,origin.1+r.y,origin.0+r.x+r.w,origin.1+r.y+r.h],deco.color.map_or(color, fade)) });
         };
         if decorated { t.decorations(key,false,&mut |deco|decoration(deco,layer)); }
-        let glyph_paint = pxui_text::GlyphPaint { clip, view, color, opacity };
+        let glyph_paint = pxui_text::GlyphPaint { clip, view, color, opacity, growing };
         t.draw_at_baseline(key, (left, baseline), self.density, glyph_paint, &mut layer.instances, &mut layer.breaks);
         if decorated { t.decorations(key,true,&mut |deco|decoration(deco,layer)); }
         m
@@ -9544,7 +9558,6 @@ impl Ui {
         let flags=Flags::SCROLL|Flags::CLIP|if section.overlay_scrollbar {Flags::OVER_THUMB} else {Flags::NONE};
         let body=self.node_ref(label, &Node {flags,w:Size::Grow,h:Size::Grow,scroll_step:section.row_height,role:Role::List,..Node::DEFAULT});
         let height = self.section_height(&body).min(max_height);
-        self.expect(body.box_slot,f32::NAN,height);
         self.set_l_h(&body,height);
         self.set_l_content(&body,total+padding.t+padding.b);
         let follow = self.follow_measured_end(&body, &mut cache, section.follow_end && !section.reorder);
@@ -9552,10 +9565,16 @@ impl Ui {
         let offset=self.scroll_position(&body);
         let top=cache.tops.partition_point(|y| *y<=offset-before).saturating_sub(1).min(section.count);
         let bottom=cache.tops.partition_point(|y| *y<offset+height-before).min(section.count);
+        cache.all_rows_visible = top == 0 && bottom == section.count;
+        // A new viewport size needs another build only if the row window might change.
+        if !cache.all_rows_visible || cache.anchor.is_some() {
+            self.expect(body.box_slot,f32::NAN,height);
+        }
         // A picker is a short, capped popover. Shape its visible rows as the cursor or scroll
         // reveals them. The full-height measured lists still prepare rows outside the viewport.
         let (first, last) = if follow {
-            (top.saturating_sub(OVERSCAN), section.count)
+            // End-follow moves the viewport forward as the tail grows. Keep one earlier row for small shrinkage.
+            (top.saturating_sub(1), section.count)
         } else if max_height.is_finite() {
             (top, bottom)
         } else {
@@ -9621,6 +9640,7 @@ impl Ui {
         let mut cache = self.list_heights.remove(&body.box_key).unwrap_or_default();
         self.prepare_measured_rows(body.box_key, &mut cache, count, estimate_h);
         cache.end = None;
+        cache.all_rows_visible = false;
         cache.frame = self.frame_number;
         let seen = self.slots[body.box_slot].rh;
         // a list never laid out guesses the window's height; one laid out to no height stays so (no rebuild every frame)

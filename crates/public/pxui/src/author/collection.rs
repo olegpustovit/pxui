@@ -1899,6 +1899,61 @@ mod tests {
     }
 
     #[test]
+    fn measured_section_does_not_rebuild_when_all_rows_can_be_scrolled_into_view() {
+        let height = Cell::new(160.0);
+        let jump = Cell::new(false);
+        let builds = Cell::new(0);
+        let body = Cell::new(None);
+        let tail = Cell::new(None);
+        let mut build = |ui: &mut Ui| {
+            builds.set(builds.get() + 1);
+            ui.column(Node::column().h_px(height.get()), |ui| {
+                let section = SectionList::new(2).row_h(40.0).measured().trail(2.0);
+                let list = ui.section_list("log", &section, &|i| i as i64, &mut |ui, part, _| match part {
+                    SectionPart::Row(_) => { ui.node("row", Node::DEFAULT.h_px(40.0)); }
+                    SectionPart::Trailing => tail.set(Some(ui.node("tail", Node::DEFAULT.h_px(2.0)))),
+                    _ => {}
+                }).handle;
+                if jump.get() { ui.set_scroll_offset(&list, f32::MAX); }
+                body.set(Some(list));
+            });
+        };
+        let mut ui = crate::doc::frames(3, &mut build);
+        height.set(48.0);
+        jump.set(true);
+        builds.set(0);
+        testing::frame(&mut ui, &[], &mut build);
+        assert_eq!(builds.get(), 1);
+        let list = ui.rect(&body.get().unwrap());
+        let end = ui.rect(&tail.get().unwrap());
+        assert_eq!(end.y + end.h, list.y + list.h);
+    }
+
+    #[test]
+    fn measured_section_uses_the_retained_width_when_scrolling_to_new_labels() {
+        let builds = Cell::new(0);
+        let body = Cell::new(None);
+        let mut build = |ui: &mut Ui| {
+            builds.set(builds.get() + 1);
+            ui.column(Node::column().w_px(240.0).h_px(240.0), |ui| {
+                let section = SectionList::new(10_000).row_h(64.0).measured();
+                body.set(Some(ui.section_list("log", &section, &|i| i as i64, &mut |ui, part, _| {
+                    if let SectionPart::Row(_) = part {
+                        ui.column(Node::column().h_px(64.0), |ui| {
+                            ui.label("A wrapping label in a narrow measured list", crate::Label::BODY.wrap().grow());
+                        });
+                    }
+                }).handle));
+            });
+        };
+        let mut ui = crate::doc::frames(3, &mut build);
+        ui.set_scroll_offset(&body.get().unwrap(), 64.0 * 8_000.0);
+        builds.set(0);
+        testing::frame(&mut ui, &[], &mut build);
+        assert_eq!(builds.get(), 1);
+    }
+
+    #[test]
     fn empty_measured_section_yields_to_an_explicit_scroll() {
         let body = Cell::new(None);
         let mut build = |ui: &mut Ui| {

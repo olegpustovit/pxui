@@ -753,7 +753,7 @@ fn integral_origins_draw_the_same_quads_as_a_walk() {
     let mut cached = Text::new(&[&pragma()]);
     let mut walked = Text::new(&[&pragma()]);
     walked.set_glyph_cache(false);
-    let draw = GlyphPaint { clip: [0, 1, 40, 60], view: 7, color: [1, 2, 3, 99], opacity: 1.0 };
+    let draw = GlyphPaint { clip: [0, 1, 40, 60], view: 7, color: [1, 2, 3, 99], opacity: 1.0, growing: false };
     for text in [&mut cached, &mut walked] {
         text.layout(1, "Hamburg ilfo", &Style { size: 13.0, ..Style::default() }, 0.0);
     }
@@ -794,7 +794,7 @@ fn wrapped_root_text_only_emits_glyphs_near_the_vertical_clip() {
     let source = "Hamburg ilfo ".repeat(12);
     let style = Style { wrap: pxui_text::Wrap::Word, ..Style::default() };
     text.layout(1, &source, &style, 100.0);
-    let paint = GlyphPaint { clip: [0, 10, 100, 54], view: 0, color: [0, 0, 0, 255], opacity: 1.0 };
+    let paint = GlyphPaint { clip: [0, 10, 100, 54], view: 0, color: [0, 0, 0, 255], opacity: 1.0, growing: false };
     let mut actual = Vec::with_capacity(source.len());
     let mut reference = Vec::with_capacity(source.len());
     let mut breaks = Vec::new();

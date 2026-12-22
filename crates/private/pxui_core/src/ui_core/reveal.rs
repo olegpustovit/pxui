@@ -59,6 +59,7 @@ impl Ui {
         cache.geometry = geometry;
         cache.frame = self.frame_number;
         cache.end = None;
+        cache.all_rows_visible = false;
     }
 
     /// Applies the public scroll setter and rebuilds a virtual window already chosen this build.
@@ -71,7 +72,7 @@ impl Ui {
         }
         if changed && self.building && self.list_heights.get(&body.box_key).is_some_and(|cache| {
             cache.frame == self.frame_number && cache.geometry.slot == body.box_slot
-                && cache.geometry.generation == body.generation && !cache.geometry.horizontal
+                && cache.geometry.generation == body.generation && !cache.geometry.horizontal && !cache.all_rows_visible
         }) {
             self.build_again(body);
         }

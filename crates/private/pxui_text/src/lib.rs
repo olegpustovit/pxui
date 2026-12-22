@@ -169,6 +169,7 @@ pub struct GlyphPaint {
     pub view: u16,
     pub color: [u8; 4],
     pub opacity: f32,
+    pub growing: bool,
 }
 
 impl GlyphPaint {
@@ -787,6 +788,7 @@ struct Entry {
     cached_origin: (u32, u32),
     cached_translates_x: bool,
     cached_evictions: u64,
+    unpainted_prepared: bool,
     /// the shelves the list's glyphs sit on
     shelves: Shelves,
 }
@@ -802,6 +804,7 @@ impl Entry {
         self.m = Metrics::default();
         self.glyphs.clear();
         self.cached = false;
+        self.unpainted_prepared = false;
         self.cacheable = true;
         (self.cached_scale, self.cached_evictions) = (0, 0);
         self.shelves = [0; 8];
@@ -814,6 +817,7 @@ impl Entry {
             text: String::new(), style: *style, rich: Vec::new(), is_rich: false, width: 0, frame, list: 0, row: 0, view: 0,
             m: Metrics::default(), raw_baseline: 0.0, glyphs: Vec::new(), cached: false, cacheable: true,
             cached_scale: 0, cached_origin: (0, 0), cached_translates_x: false, cached_evictions: 0, shelves: [0; 8],
+            unpainted_prepared: false,
         }
     }
 }
@@ -1585,7 +1589,11 @@ impl Text {
         }
         *walks += 1;
         let start = g.evictions;
-        let keep = *cache_on && e.cacheable && *cache_bytes < CACHE_BYTES;
+        // A newly prepared growing layout usually paints once. Keep its reserved glyph storage
+        // and populate it if this exact layout paints again.
+        let growing = core::mem::take(&mut e.unpainted_prepared)
+            && draw.as_ref().is_some_and(|(paint, _, _, _)| paint.growing);
+        let keep = *cache_on && e.cacheable && *cache_bytes < CACHE_BYTES && !growing;
         *cache_bytes -= e.glyphs.capacity() * size_of::<CachedGlyph>();
         e.glyphs.clear();
         e.shelves = [0; 8];

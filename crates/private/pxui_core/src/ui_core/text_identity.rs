@@ -22,6 +22,7 @@ pub(super) fn lay_out_node(t:&mut Text,memo:&std::cell::Cell<Option<(u64,u64)>>,
     }
     let fingerprint=previous.filter(|(key,_)|keep && t.has_text(*key,value))
         .map_or_else(||pxui_text::text_hash(value),|(_,fingerprint)|fingerprint);
+    let key=pxui_text::layout_key(style,width,fingerprint,spans);
     if reuse {
         // the node's last layout (a measure at another width), or the cached natural one (prewarmed), when this width cannot change it
         let natural=pxui_text::layout_key(style,0.0,fingerprint,&[]);
@@ -29,14 +30,13 @@ pub(super) fn lay_out_node(t:&mut Text,memo:&std::cell::Cell<Option<(u64,u64)>>,
         // a node that never laid this text out: the widths it was last shaped at, e.g. by a measure (`Text::recent_widths`)
         let recent=t.recent_widths(natural).into_iter().filter(|w|*w>=width)
             .map(|w|pxui_text::layout_key(style,w,fingerprint,&[]));
-        for key in last.into_iter().chain(Some(natural)).chain(recent) {
+        for key in Some(key).into_iter().chain(last).chain(Some(natural)).chain(recent) {
             if let Some(metrics)=t.reusable_layout(key,value,style,width) {
                 if keep {memo.set(Some((key,fingerprint)));}
                 return Some((key,metrics));
             }
         }
     }
-    let key=pxui_text::layout_key(style,width,fingerprint,spans);
     // Text bytes changed: move the previous entry onto the new content key so shaping reuses the Buffer.
     let from=previous.filter(|(_,fp)|*fp!=fingerprint)
         .map(|(old,_)|old)

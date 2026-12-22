@@ -14,6 +14,7 @@ const MAX_INSTALLED: usize = 256;
 pub struct Prepared {
     font_generation: Arc<()>,
     key: u64,
+    hash: u64,
     replaces: Option<u64>,
     entry: Entry,
     spare: Vec<CachedGlyph>,
@@ -59,7 +60,8 @@ impl Text {
             || !style.tracking.is_finite() || style.features & !pxui_types::ffi::PxuiTextStyle::FEATURES_ALL != 0 {
             return None;
         }
-        let key = content_key(style, width, text, spans);
+        let hash = text_hash(text);
+        let key = layout_key(style, width, hash, spans);
         if let Some(record) = recycled.take() {
             if Arc::ptr_eq(&record.font_generation, &self.font_generation) && self.keys.len() < MAX_LAYOUTS && !self.entries.contains_key(&key) {
                 let mut entry = record.entry;
@@ -79,6 +81,7 @@ impl Text {
         self.keys.swap_remove(self.keys.iter().position(|&item| item == key)?);
         self.cache_bytes -= entry.glyphs.capacity() * size_of::<CachedGlyph>();
         entry.cached = false;
+        entry.unpainted_prepared = true;
         entry.glyphs.clear();
         entry.shelves = [0; 8];
         let glyphs = entry.buf.layout_runs().map(|run| run.glyphs.len()).sum::<usize>();
@@ -91,7 +94,7 @@ impl Text {
             entry.glyphs.try_reserve_exact(capacity.max(growth)).ok()?;
         }
         let replaces = previous.replace(key).filter(|old| replace_previous && *old != key);
-        Some(Prepared { font_generation: self.font_generation.clone(), key, replaces, entry, spare: Vec::new(), ready: true })
+        Some(Prepared { font_generation: self.font_generation.clone(), key, hash, replaces, entry, spare: Vec::new(), ready: true })
     }
 
     /// Between frames. On success the record owns retired storage and can only be destroyed.
@@ -146,7 +149,7 @@ impl Text {
         self.cache_bytes = retained + slot.glyphs.capacity() * size_of::<CachedGlyph>();
         #[cfg(debug_assertions)]
         if named && self.installed.capacity() >= MAX_INSTALLED {
-            let item = (text_hash(&slot.text), record.key, slot.style, f32::from_bits(slot.width));
+            let item = (record.hash, record.key, slot.style, f32::from_bits(slot.width));
             match self.installed.iter().position(|old| old.1 == record.key) {
                 Some(at) => self.installed[at] = item,
                 None if self.installed.len() < MAX_INSTALLED => self.installed.push(item),
@@ -154,13 +157,10 @@ impl Text {
             }
         }
         // a plain layout installed at a finite width is remembered like one shaped here (`recent_widths`), so a new node drawing
-        // text the worker prepared at that width finds it; one hash per install, off the frame's hot path
+        // text the worker prepared at that width finds it without hashing the source on the UI thread.
         let (style, width) = (slot.style, f32::from_bits(slot.width));
-        if width.is_finite() && width > 0.0 {
-            let hash = text_hash(&slot.text);
-            if layout_key(&style, width, hash, &[]) == record.key {
-                self.note_width(layout_key(&style, 0.0, hash, &[]), width);
-            }
+        if width.is_finite() && width > 0.0 && slot.rich.is_empty() {
+            self.note_width(layout_key(&style, 0.0, record.hash, &[]), width);
         }
         self.fit_budget(record.key, self.frame.wrapping_sub(1));
         record.ready = false;
@@ -178,6 +178,32 @@ mod tests {
         for x in [0.0, 0.125, 0.25, 0.375] {
             text.glyphs(key, (x, 0.0), 2.0, &mut |_| {});
         }
+    }
+
+    #[test]
+    fn prepared_growing_text_caches_glyphs_when_painted_again() {
+        let style = Style { size: 13.0, line_height: 16.0, ..Default::default() };
+        let mut text = Text::new(&[PRAGMASEVKA]);
+        let mut worker = text.preparer();
+        let value = "A prepared reply that wraps into several lines.";
+        let mut record = worker.prepare(value, &style, 100.0, &[]).unwrap();
+        let key = record.key;
+        assert!(text.install(&mut record));
+        let paint = GlyphPaint { clip: [0, 0, 100, 54], view: 0, color: [0, 0, 0, 255], opacity: 1.0, growing: true };
+        let mut fresh = Vec::new();
+        let mut reused = Vec::new();
+        let mut breaks = Vec::new();
+        text.draw_at_baseline(key, (0.0, 12.0), 2, paint, &mut fresh, &mut breaks);
+        assert!(!fresh.is_empty());
+        assert!(text.entries[&key].glyphs.is_empty());
+        text.draw_at_baseline(key, (0.0, 12.0), 2, paint, &mut reused, &mut breaks);
+        assert_eq!(fresh, reused);
+        assert!(text.entries[&key].cached);
+        let walks = text.glyph_walks();
+        reused.clear();
+        text.draw_at_baseline(key, (0.0, 12.0), 2, paint, &mut reused, &mut breaks);
+        assert_eq!(fresh, reused);
+        assert_eq!(text.glyph_walks(), walks);
     }
 
     #[cfg(any(target_os="macos",target_os="ios"))]
