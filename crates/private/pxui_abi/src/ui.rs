@@ -325,6 +325,18 @@ export!(build pub unsafe fn pxui_ui_selectable_text(ui: *mut PxuiUi, box_: *cons
     0
 });
 
+export!(pub unsafe fn pxui_ui_label_range_rects(ui: *mut PxuiUi, box_: *const PxuiBox, start: usize, end: usize, out: *mut pxui_types::geom::Rect, capacity: usize, count: *mut usize) -> i32 {
+    let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
+    if count.is_null() || (out.is_null() && capacity != 0) { return unsafe { fail(ui, "label range needs outputs") }; }
+    let mut lines = 0;
+    e.label_range_rects(&b, [start, end], &mut |rect| {
+        if lines < capacity { unsafe { out.add(lines).write(rect); } }
+        lines += 1;
+    });
+    unsafe { *count = lines; }
+    0
+});
+
 type RowTextWrite = extern "C" fn(*mut c_void, Str) -> u8;
 pub(crate) type RowTextReceiveFn = Option<extern "C" fn(*mut c_void, Str)>;
 pub(crate) type RowTextFn = Option<extern "C" fn(*mut c_void, usize, RowTextWrite, *mut c_void) -> u8>;
