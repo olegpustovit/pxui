@@ -88,6 +88,8 @@ pub fn window_pxui_keyboard() {
     step(&mut ui, &mut model, vec![], vec![key_down(Key::Tab)]);
     step(&mut ui, &mut model, vec![], vec![Event::FocusLost, key_down(Key::Enter)]);
     check(model.clicks == 2 && !ui.text_input_focused(), "focus loss did not cancel keyboard activation");
+    step(&mut ui, &mut model, vec![], vec![Event::FocusGained, key_down(Key::Enter)]);
+    check(model.clicks == 3, "the window came back without the focus it left with");
     const ITEMS: [MenuItem; 2] = [MenuItem::new("Disabled").disabled(true), MenuItem::new("Enabled")];
     let mut menu = Chosen::default();
     let mut background = false;

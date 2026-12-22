@@ -273,7 +273,8 @@ the title bar of a PXUI host is the ground its chrome is painted on.
   scroll, a menu over the panel does not.
 - `PointerCancelled` ends capture without a release (no click, drag commit,
   or context click) and keeps text focus. `WindowFocusLost` ends capture the
-  same way and clears hover, focus, and composition.
+  same way and clears hover, focus, and composition; `WindowFocusGained` gives the focus
+  back when its box is still there and nothing else took it.
 
 - A carry holds one payload on the handle: a `kind` and a `value`, both strings. `Ui.carry ~from`
   holds it once the pointer is 4 points from the left press of the capture owner (a widget calls it

@@ -1458,6 +1458,8 @@ pub struct Ui {
     active_press: (f32, f32),
     active_keys: Vec<Key>,
     focus: i64,
+    /// The focus the window took away with its own, given back when it returns.
+    away_focus: i64,
     keyboard_focus: bool,
     composition: String,
     composition_selection: (i64, i64),
@@ -1809,6 +1811,7 @@ impl Ui {
             active_press: (0.0, 0.0),
             active_keys: Vec::new(),
             focus: 0,
+            away_focus: 0,
             keyboard_focus: false,
             composition: String::new(),
             composition_selection: (0, 0),
@@ -3073,6 +3076,7 @@ impl Ui {
         s.a11y_value.clear();
         self.cleared_strings(slot);
         self.free.push(slot);
+        if self.away_focus == key { self.away_focus = 0; }
         if self.focus == key {
             self.focus = self.read_rows.retired_focus(key);
             self.composition.clear();
@@ -3682,7 +3686,12 @@ impl Ui {
                             }
                         }
                     }
+                    Event::FocusGained => {
+                        let away = std::mem::take(&mut self.away_focus);
+                        if self.focus == 0 { self.focus = away; }
+                    }
                     Event::FocusLost => {
+                        if self.focus != 0 { self.away_focus = self.focus; }
                         self.gesture_velocity = (0.0, 0.0);
                         self.lift();
                         self.retire_payload();
