@@ -1,4 +1,4 @@
-use crate::Window;
+use crate::{ClipboardMedia, Window};
 use pxui::Error;
 
 /// One UI/window pair's platform output and pending clipboard input: one per surface.
@@ -8,6 +8,10 @@ pub struct Platform {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     menu_hash: Option<u64>,
     pending: Vec<input::Event>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pending_clipboard: Option<ClipboardMedia>,
+    clipboard: Option<(u32, ClipboardMedia)>,
+    clipboard_id: u32,
     environment: pxui::Environment,
     keyboard: pxui::Keyboard,
     #[cfg(target_os = "ios")]
@@ -72,6 +76,17 @@ fn convert_menu_items(items: &[pxui::MenuItem<'_>], flat_index: &mut i64) -> Vec
     out
 }
 
+#[cfg(test)]
+pub(crate) fn clipboard_media_is_taken_only_by_its_token() {
+    let mut platform = Platform::default();
+    let bytes = vec![0x89, b'P', 0];
+    platform.clipboard = Some((4, ClipboardMedia::Image { mime: "image/png", bytes }));
+    assert!(platform.take_clipboard_media(3).is_none());
+    let media = platform.take_clipboard_media(4);
+    assert!(matches!(media, Some(ClipboardMedia::Image { mime: "image/png", bytes }) if bytes == [0x89, b'P', 0]));
+    assert!(platform.take_clipboard_media(4).is_none());
+}
+
 #[cfg(target_os = "linux")]
 fn valid_url_scheme(url: &str) -> bool {
     if url.is_empty() || url.as_bytes().contains(&0) {
@@ -94,8 +109,18 @@ impl Platform {
         window: &mut Window,
         events: &mut Vec<input::Event>,
     ) -> Result<bool, Error> {
+        self.clipboard = None;
         events.append(&mut self.pending);
         let open = window.pump(events);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let media = self.pending_clipboard.take();
+        #[cfg(target_os = "linux")]
+        let media = window.take_media_paste();
+        if open && let Some(media) = media {
+            self.clipboard_id = self.clipboard_id.wrapping_add(1).max(1);
+            self.clipboard = Some((self.clipboard_id, media));
+            events.push(input::Event::ClipboardMedia(self.clipboard_id));
+        }
         #[cfg(target_os = "ios")]
         if open {
             let raw = pxui_sdl::ios::environment(window).map_err(|_| Error::Host("could not read native environment"))?;
@@ -132,6 +157,45 @@ impl Platform {
             }
         }
         Ok(open)
+    }
+
+    /// Moves the image or file capabilities announced by `input::Event::ClipboardMedia(id)`.
+    /// A matching result can be taken once, before the next pump. Send it to the worker before
+    /// decoding an image or opening a file.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let mut platform = pxui_host::Platform::default();
+    /// assert!(platform.take_clipboard_media(1).is_none());
+    /// ```
+    pub fn take_clipboard_media(&mut self, id: u32) -> Option<ClipboardMedia> {
+        if self.clipboard.as_ref().is_some_and(|(available, _)| *available == id) {
+            return self.clipboard.take().map(|(_, media)| media);
+        }
+        None
+    }
+
+    /// Takes the native capability for a successful file picker event before the next pump.
+    /// On Linux the portal paths are the grants; Apple transfers the original URL objects.
+    /// Allocates: for the paths reported by the Linux portal.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn take(platform: &mut pxui_host::Platform, window: &mut pxui_host::Window, id: i64, paths: &[String]) {
+    ///     let _ = platform.take_dialog_files(window, id, paths);
+    /// }
+    /// let _ = take;
+    /// ```
+    pub fn take_dialog_files(&mut self, window: &mut Window, id: i64, paths: &[String]) -> Result<Vec<crate::FileSelection>, Error> {
+        if paths.is_empty() { return Ok(Vec::new()); }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        { window.take_dialog_selection(id).map_err(|_| Error::Host("could not take file picker selections")) }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (window, id);
+            Ok(paths.iter().map(|path| crate::FileSelection::from(path.as_str())).collect())
+        }
     }
 
     pub fn environment(&self) -> pxui::Environment { self.environment }
@@ -317,12 +381,17 @@ impl Platform {
 
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if out.paste != 0 {
-            self.pending.push(input::Event::Paste(pxui_sdl::clipboard_get_text().map_err(|_| Error::Host("could not read the clipboard"))?));
-            pxui_sdl::wake();
+            if ui.media_paste_requested() && !ui.secure_text_input() {
+                self.pending_clipboard = pxui_sdl::clipboard_media().map_err(|_| Error::Host("could not read clipboard media"))?;
+            }
+            if self.pending_clipboard.is_none() {
+                self.pending.push(input::Event::Paste(pxui_sdl::clipboard_get_text().map_err(|_| Error::Host("could not read the clipboard"))?));
+            }
+            window.waker().wake();
         }
         #[cfg(target_os = "linux")]
         if out.paste != 0 {
-            let _ = window.request_paste();
+            let _ = window.request_paste_with_media(ui.media_paste_requested() && !ui.secure_text_input());
         }
 
         self.applied = Some(frame);

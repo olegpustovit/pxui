@@ -7,10 +7,37 @@ pub struct FileSelection {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     url: Option<std::sync::Arc<apple::Url>>,
 }
+/// Rich clipboard data admitted by a native host. It can move to a file or image worker.
+pub enum ClipboardMedia {
+    /// Original picker or clipboard URLs on Apple, or portal-exported paths on Wayland.
+    Files(Vec<FileSelection>),
+    /// The encoded image and its MIME type. Decoding belongs on the worker.
+    Image { mime: &'static str, bytes: Vec<u8> },
+}
+
+/// Maximum encoded clipboard image size, in bytes.
+pub const MAX_CLIPBOARD_IMAGE: usize = 20 * 1024 * 1024;
+
 impl FileSelection {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    /// Reads a regular file using the original URL's access scope, up to `limit` bytes.
+    /// Call on the file worker. A file larger than the limit fails without returning partial data.
+    pub fn read_bytes(&self, limit: u64) -> std::io::Result<Vec<u8>> {
+        use std::io::{Error, ErrorKind, Read};
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let _scope = self.url.as_ref().and_then(apple::Url::access);
+        let file = std::fs::File::open(&self.path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() { return Err(Error::new(ErrorKind::InvalidInput, "expected a regular file")); }
+        if metadata.len() > limit { return Err(Error::new(ErrorKind::FileTooLarge, "selected file exceeds its limit")); }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit { return Err(Error::new(ErrorKind::FileTooLarge, "selected file exceeds its limit")); }
+        Ok(bytes)
+    }
+
     /// None for a plain path; Some creates a bookmark from the exact URL delivered by the picker.
     /// May contact the file provider. Call on the file worker, never while building a UI frame.
     pub fn bookmark(&self) -> std::io::Result<Option<Vec<u8>>> {
@@ -106,6 +133,16 @@ mod tests {
         drop(clone);
         std::fs::remove_dir_all(path).unwrap();
     }
+    #[test]
+    fn file_reads_obey_the_byte_limit() {
+        let path = std::env::temp_dir().join(format!("pxui-file-limit-{}", std::process::id()));
+        std::fs::write(&path, b"sample").unwrap();
+        let selected = FileSelection::from(path.clone());
+        assert_eq!(selected.read_bytes(6).unwrap(), b"sample");
+        assert_eq!(selected.read_bytes(5).unwrap_err().kind(), std::io::ErrorKind::FileTooLarge);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn plain_paths_do_not_claim_native_permissions_and_cloning_keeps_both_paths() {
         let selected = FileSelection::from("/tmp/music");

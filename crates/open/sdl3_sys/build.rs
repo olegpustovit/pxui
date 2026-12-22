@@ -282,6 +282,7 @@ fn main() {
             satellite(&root, &out, &lock, key, pkg, lib);
         }
     }
+    if target == "macos" || target == "ios" { println!("cargo:rerun-if-changed=src/clipboard_apple.m"); }
     if target == "macos" {
         println!("cargo:rerun-if-changed=src/chrome.m");
         println!("cargo:rerun-if-changed=src/chrome.h");
@@ -291,7 +292,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/ax.h");
         println!("cargo:rerun-if-changed=src/app_chrome_mac.m");
         let mut chrome = cc::Build::new();
-        chrome.files(["src/chrome.m", "src/ax.m", "src/pacing_mac.m", "src/pointing.m", "src/app_chrome_mac.m"]).define("PXUI_SDL3_MACOS", None).flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
+        chrome.files(["src/chrome.m", "src/ax.m", "src/pacing_mac.m", "src/pointing.m", "src/app_chrome_mac.m", "src/clipboard_apple.m"]).define("PXUI_SDL3_MACOS", None).flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
         if env::var_os("CARGO_FEATURE_TEST_UTIL").is_some() {
             chrome.define("PXUI_SDL3_TEST_UTIL", None);
             println!("cargo:rustc-link-lib=framework=Metal");
@@ -314,7 +315,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/app_chrome_ios.m");
         println!("cargo:rustc-link-lib=framework=UserNotifications");
         let mut native = cc::Build::new();
-        native.file("src/ios.m").file("src/dialog_ios.m").file("src/text_ios.m").file("src/app_chrome_ios.m").include("src").define("PXUI_SDL3_IOS", None)
+        native.file("src/ios.m").file("src/dialog_ios.m").file("src/text_ios.m").file("src/app_chrome_ios.m").file("src/clipboard_apple.m").include("src").define("PXUI_SDL3_IOS", None)
             .flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
         if env::var_os("CARGO_FEATURE_TEST_UTIL").is_some() { native.define("PXUI_SDL3_TEST_UTIL", None); }
         apply_cflags(&mut native, &run_pkg_config("sdl3", "SDL3", "--cflags"));

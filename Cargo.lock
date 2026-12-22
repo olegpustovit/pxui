@@ -341,6 +341,7 @@ dependencies = [
 name = "pxui_host"
 version = "0.1.0"
 dependencies = [
+ "file_access_sys",
  "input",
  "mem_sys",
  "metal_sys",
@@ -398,6 +399,7 @@ name = "pxui_wayland"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "file_access_sys",
  "input",
  "native_layer_token_sys",
  "ogpu_core",

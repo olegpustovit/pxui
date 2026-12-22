@@ -197,7 +197,7 @@ pub(crate) fn build_output(shared: &mut Shared, engine: &Ui, nodes: bool) {
         platform: PlatformOut {
             size: core::mem::size_of::<PlatformOut>() as u32, cursor, has_cursor: has_cursor as u8, has_ime: has_ime as u8,
             has_background: has_background as u8, has_clipboard: has_clipboard as u8, ime_rect, ime_caret, clipboard, background,
-            paste: platform.paste as u8, reserved: [0; 7],
+            paste: u8::from(platform.paste != 0), reserved: [u8::from(platform.paste == 2), 0, 0, 0, 0, 0, 0],
         },
         damage: output.damage.bounds().map_or_else(Damage::default, |r| Damage { has_damage: 1, reserved: [0; 3], rect: r }),
         a11y: A11yTree {
@@ -1367,7 +1367,7 @@ mod tests {
             (w::PASTE, C::PASTE), (w::TEXT_EDITING, C::TEXT_EDITING), (w::FILE_DRAG_MOVED, C::FILE_DRAG_MOVED),
             (w::FILE_DRAG_ENDED, C::FILE_DRAG_ENDED), (w::PINCHED, C::PINCHED), (w::FILE_DIALOG, C::FILE_DIALOG), (w::DIALOG_OPENED, C::DIALOG_OPENED),
             (w::RESIZED, C::RESIZED), (w::FOCUS_LOST, C::FOCUS_LOST), (w::FOCUS_GAINED, C::FOCUS_GAINED), (w::CLOSED, C::CLOSED),
-            (w::PIXEL_SIZE_CHANGED, C::PIXEL_SIZE_CHANGED), (w::VISIBILITY_CHANGED, C::VISIBILITY_CHANGED), (w::TRACKPAD_SCROLLED, C::TRACKPAD_SCROLLED), (w::ENVIRONMENT_CHANGED, C::ENVIRONMENT_CHANGED), (w::TOUCH, C::TOUCH), (w::FILES_DROPPED,C::FILES_DROPPED), (w::OPEN_URL, C::OPEN_URL), (w::MENU_ACTION, C::MENU_ACTION), (w::NOTIFICATION_PERMISSION, C::NOTIFICATION_PERMISSION), (w::REMOTE_NOTIFICATION_TOKEN, C::REMOTE_NOTIFICATION_TOKEN), (w::REMOTE_NOTIFICATION_ERROR, C::REMOTE_NOTIFICATION_ERROR)];
+            (w::PIXEL_SIZE_CHANGED, C::PIXEL_SIZE_CHANGED), (w::VISIBILITY_CHANGED, C::VISIBILITY_CHANGED), (w::TRACKPAD_SCROLLED, C::TRACKPAD_SCROLLED), (w::ENVIRONMENT_CHANGED, C::ENVIRONMENT_CHANGED), (w::TOUCH, C::TOUCH), (w::FILES_DROPPED,C::FILES_DROPPED), (w::OPEN_URL, C::OPEN_URL), (w::MENU_ACTION, C::MENU_ACTION), (w::NOTIFICATION_PERMISSION, C::NOTIFICATION_PERMISSION), (w::REMOTE_NOTIFICATION_TOKEN, C::REMOTE_NOTIFICATION_TOKEN), (w::REMOTE_NOTIFICATION_ERROR, C::REMOTE_NOTIFICATION_ERROR), (w::CLIPBOARD_MEDIA, C::CLIPBOARD_MEDIA)];
         for (wire, abi) in pairs { assert_eq!(wire, abi); }
     }
 }

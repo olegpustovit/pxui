@@ -32,6 +32,7 @@ library!(lib {
     fn pxui_ui_dismiss_popup(ui: *mut PxuiUi) -> i32;
     fn pxui_ui_request_clipboard_write(ui: *mut PxuiUi, text: pxui_types::Str) -> i32;
     fn pxui_ui_request_paste(ui: *mut PxuiUi) -> i32;
+    fn pxui_ui_request_media_paste(ui: *mut PxuiUi) -> i32;
     fn pxui_ui_request_text_input(ui: *mut PxuiUi, box_: *const crate::Handle, area: *const crate::Rect, caret: f32) -> i32;
     fn pxui_ui_request_cursor(ui: *mut PxuiUi, shape: u32) -> i32;
     fn pxui_ui_repaint_after(ui: *mut PxuiUi, seconds: f64) -> i32;
@@ -103,6 +104,32 @@ impl Ui {
         if rc == 0 { Ok(()) } else { Err(crate::Error::from_code(rc)) }
     }
 
+    /// Asks the host to prefer clipboard files or an encoded image, falling back to text.
+    ///
+    /// Call in a frame in response to a user paste action. This takes precedence over ordinary paste
+    /// in that frame. A secure text field ignores it. The host owns the media until the app takes it.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let ui = pxui::doc::frames(1, &mut |ui| ui.request_media_paste().unwrap());
+    /// assert!(ui.media_paste_requested());
+    /// ```
+    pub fn request_media_paste(&mut self) -> Result<(), crate::Error> {
+        let rc = unsafe { lib::pxui_ui_request_media_paste(self.0.as_ptr()) };
+        if rc == 0 { Ok(()) } else { Err(crate::Error::from_code(rc)) }
+    }
+
+    /// Reports whether the clipboard request prefers files or an encoded image.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let ui = pxui::doc::frames(1, &mut |ui| ui.request_paste().unwrap());
+    /// assert!(!ui.media_paste_requested());
+    /// ```
+    pub fn media_paste_requested(&self) -> bool { self.output().platform.reserved[0] != 0 }
+
     /// Enables native text input at a focused custom view's caret.
     ///
     /// Call while building the view. `area` is relative to the node's top-left in logical points.
@@ -127,7 +154,7 @@ impl Ui {
         if rc == 0 { Ok(()) } else { Err(crate::Error::from_code(rc)) }
     }
 
-    /// The last frame asked for the clipboard's text: send it with the next frame as a paste event.
+    /// The last frame asked for a paste. The host can check the requested media preference separately.
     /// Allocates: never.
     /// Panics: when the library refuses the call.
     ///
@@ -634,10 +661,12 @@ fn custom_text_input_routes_marked_text_and_releases_the_candidate_area() {
         ui.request_text_input(&terminal, area, 2.0).unwrap();
     });
     assert_eq!(ui.ime(), Some(Ime { rect: area, caret: 2.0 }));
-    let events = [
-        Event { kind: Event::TEXT_EDITING, text: crate::as_text("é"), x: 1.0, ..Event::default() },
-        Event { kind: Event::TEXT_INPUT, text: crate::as_text("é"), ..Event::default() },
-    ];
+    let mut marked = Event::new(Event::TEXT_EDITING);
+    marked.text = crate::as_text("é");
+    marked.x = 1.0;
+    let mut commit = Event::new(Event::TEXT_INPUT);
+    commit.text = crate::as_text("é");
+    let events = [marked, commit];
     let mut seen = 0;
     crate::testing::frame(&mut ui, &events, &mut |ui| {
         let terminal = ui.node("terminal", node);
@@ -666,9 +695,11 @@ fn clipboard_requests_are_validated_and_last_one_frame() {
         ui.request_clipboard_write("old").unwrap();
         ui.request_clipboard_write("").unwrap();
         assert_eq!(ui.request_clipboard_write("bad\0text"), Err(crate::Error::InvalidInput));
+        ui.request_media_paste().unwrap();
         ui.request_paste().unwrap();
     });
     assert_eq!(ui.clipboard_request(), Some(""));
+    assert!(ui.media_paste_requested());
     assert!(ui.paste_requested());
     assert_eq!(ui.request_paste(), Err(crate::Error::State));
     crate::testing::frame(&mut ui, &[], &mut |_| {});

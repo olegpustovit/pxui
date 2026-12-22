@@ -579,6 +579,8 @@ impl Event {
     pub const REMOTE_NOTIFICATION_TOKEN: u32 = 30;
     /// Remote notification registration failure carrying its UTF-8 error message in `text`.
     pub const REMOTE_NOTIFICATION_ERROR: u32 = 31;
+    /// Pasted media retained by the window host; code is the one-shot ownership token.
+    pub const CLIPBOARD_MEDIA: u32 = 32;
 }
 
 /// Host geometry in logical window points. Rectangles are [x, y, width, height].
@@ -1127,7 +1129,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 28;
+pub const ABI_BUILT: u32 = (2 << 16) | 29;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]

@@ -72,6 +72,12 @@ bool pxui_selection_bookmark(void *raw, unsigned char **out, size_t *len, char *
         return true;
     }
 }
+bool pxui_selection_access(void *raw) {
+    @autoreleasepool { return [(__bridge NSURL *)raw startAccessingSecurityScopedResource]; }
+}
+void pxui_selection_stop_access(void *raw) {
+    @autoreleasepool { [(__bridge NSURL *)raw stopAccessingSecurityScopedResource]; }
+}
 void pxui_selection_release(void *raw) { @autoreleasepool { id value = (__bridge_transfer id)raw; (void)value; } }
 void pxui_selection_free(void *raw) { free(raw); }
 

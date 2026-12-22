@@ -28,7 +28,7 @@
 /* Mirrors translate::Raw on the Rust side. */
 enum { RW_KEY = 1, RW_MOTION, RW_BUTTON, RW_AXIS, RW_AXIS_DISCRETE, RW_AXIS_SOURCE, RW_AXIS_STOP, RW_FRAME,
        RW_FOCUS, RW_CLOSE, RW_PREEDIT, RW_COMMIT, RW_PASTE, RW_VISIBLE, RW_RELATIVE, RW_DRAG, RW_DRAG_END, RW_DROP,
-       RW_DELETE };
+       RW_DELETE, RW_PASTE_MEDIA };
 /* Protocol bits reported by rw_protocols. */
 enum { HAS_VIEWPORTER = 1, HAS_FRACTIONAL = 2, HAS_CURSOR_SHAPE = 4, HAS_DECORATION = 8, HAS_TEXT_INPUT = 16,
        HAS_DATA_DEVICE = 32, HAS_SEAT = 64, HAS_POINTER = 128, HAS_KEYBOARD = 256, SERVER_DECORATED = 512,
@@ -45,7 +45,11 @@ typedef struct {
 #define MAX_WRITES 8
 #define TEXT_MIMES 3
 static const char *text_mimes[TEXT_MIMES] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"};
-#define URI_LIST (1 << TEXT_MIMES) /* an offer's mime bit for text/uri-list: dropped files */
+#define URI_LIST (1 << TEXT_MIMES)
+#define CLIPBOARD_IMAGES 3
+#define MAX_URI_BYTES (1024 * 1024)
+#define MAX_IMAGE_BYTES (20 * 1024 * 1024)
+static const char *media_mimes[] = {"text/uri-list", "image/png", "image/jpeg", "image/tiff"};
 
 typedef struct rw {
   struct wl_display *display;
@@ -116,15 +120,16 @@ typedef struct rw {
   struct wl_data_source *source;
   char *source_text;
   int paste_fd;
+  int paste_media; /* 0 text, otherwise one-based media_mimes index */
   struct wl_data_offer *drag; /* the offer of a drag over the window carrying files */
   int dropping; /* the drop is being read: the drag ends when it is */
   int drop_fd; /* the dropped text/uri-list being read, or -1 */
   char *drop_buf;
-  size_t drop_len;
+  size_t drop_len, drop_cap;
   int wake_fd; /* a descriptor the host also sleeps on (the accessibility bus), or -1 */
   int portal_fd; /* the desktop portal's bus while a file dialog is open, or -1 */
   char *paste_buf;
-  size_t paste_len;
+  size_t paste_len, paste_cap;
   struct { int fd; char *text; size_t at, len; } writes[MAX_WRITES];
   int write_count;
 
@@ -584,7 +589,7 @@ static void offer_offer(void *data, struct wl_data_offer *offer, const char *mim
   (void)data;
   intptr_t mimes = (intptr_t)wl_data_offer_get_user_data(offer);
   for (int i = 0; i < TEXT_MIMES; ++i) if (!strcmp(mime, text_mimes[i])) mimes |= 1 << i;
-  if (!strcmp(mime, "text/uri-list")) mimes |= URI_LIST;
+  for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) if (!strcmp(mime, media_mimes[i])) mimes |= URI_LIST << i;
   wl_data_offer_set_user_data(offer, (void *)mimes);
 }
 static void offer_actions(void *data, struct wl_data_offer *o, uint32_t a) { (void)data; (void)o; (void)a; }
@@ -674,31 +679,39 @@ static const struct wl_data_source_listener source_listener = {
   .target = source_target, .send = source_send, .cancelled = source_cancelled, .dnd_drop_performed = source_unused,
   .dnd_finished = source_unused, .action = source_action};
 
-static void finish_paste(rw *w) {
-  push(w, (rw_event){.kind = RW_PASTE, .text = w->paste_buf ? w->paste_buf : copy("")});
+static void finish_paste(rw *w, int valid) {
+  if (!valid) { free(w->paste_buf); w->paste_buf = NULL; w->paste_len = 0; }
+  push(w, (rw_event){.kind = w->paste_media ? RW_PASTE_MEDIA : RW_PASTE,
+                     .a = w->paste_media, .b = (int32_t)w->paste_len, .text = w->paste_buf});
   w->paste_buf = NULL;
-  w->paste_len = 0;
+  w->paste_len = w->paste_cap = 0;
+  w->paste_media = 0;
   close(w->paste_fd);
   w->paste_fd = -1;
 }
-/* Reads what the pipe has into *buf (NUL-terminated); 1 once it is finished (end, error or out of memory). */
-static int drain(int fd, char **buf, size_t *len) {
-  for (;;) {
+/* A bounded read per dispatch. EOF completes a payload; errors or oversized offers discard it. */
+static int drain(int fd, char **buf, size_t *len, size_t *cap, size_t limit) {
+  for (int attempt = 0; attempt < 16; ++attempt) {
     char chunk[4096];
     ssize_t n = read(fd, chunk, sizeof chunk);
-    if (n > 0) {
-      char *grown = realloc(*buf, *len + (size_t)n + 1);
-      if (!grown) return 1;
-      memcpy(grown + *len, chunk, (size_t)n);
-      *len += (size_t)n;
-      grown[*len] = 0;
+    if (n == 0) return 1;
+    if (n < 0) return errno == EAGAIN || errno == EINTR ? 0 : -1;
+    if ((size_t)n > limit - *len) return -1;
+    size_t need = *len + (size_t)n + 1;
+    if (need > *cap) {
+      size_t size = *cap > limit / 2 ? limit + 1 : *cap * 2;
+      if (size < need) size = need;
+      if (size > limit + 1) size = limit + 1;
+      char *grown = realloc(*buf, size);
+      if (!grown) return -1;
       *buf = grown;
-    } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-      return 0;
-    } else {
-      return 1;
+      *cap = size;
     }
+    memcpy(*buf + *len, chunk, (size_t)n);
+    *len += (size_t)n;
+    (*buf)[*len] = 0;
   }
+  return 0;
 }
 static void service(rw *w) {
   for (int i = 0; i < w->write_count;) {
@@ -713,11 +726,16 @@ static void service(rw *w) {
     free(w->writes[i].text);
     w->writes[i] = w->writes[--w->write_count];
   }
-  if (w->paste_fd >= 0 && drain(w->paste_fd, &w->paste_buf, &w->paste_len)) finish_paste(w);
-  if (w->drop_fd >= 0 && drain(w->drop_fd, &w->drop_buf, &w->drop_len)) {
-    push(w, (rw_event){.kind = RW_DROP, .text = w->drop_buf ? w->drop_buf : copy("")});
+  if (w->paste_fd >= 0) {
+    size_t limit = w->paste_media == 1 ? MAX_URI_BYTES : w->paste_media ? MAX_IMAGE_BYTES : 16 * 1024 * 1024;
+    int result = drain(w->paste_fd, &w->paste_buf, &w->paste_len, &w->paste_cap, limit);
+    if (result) finish_paste(w, result > 0);
+  }
+  int drop = w->drop_fd >= 0 ? drain(w->drop_fd, &w->drop_buf, &w->drop_len, &w->drop_cap, SIZE_MAX - 1) : 0;
+  if (drop) {
+    push(w, (rw_event){.kind = RW_DROP, .text = w->drop_buf});
     w->drop_buf = NULL;
-    w->drop_len = 0;
+    w->drop_len = w->drop_cap = 0;
     close(w->drop_fd);
     w->drop_fd = -1;
     drag_done(w);
@@ -1044,10 +1062,19 @@ int32_t rw_clipboard_set(rw *w, const char *text) {
 }
 /* Starts reading the selection; an RW_PASTE event follows (empty text when there is none). Returns where the text
  * comes from: 0 the compositor's selection offer, 1 this window's own source (no offer was sent to it), 2 none. */
-int32_t rw_request_paste(rw *w) {
+int32_t rw_request_paste(rw *w, int32_t media) {
   if (w->paste_fd >= 0) return 0;
   intptr_t mimes = w->selection ? (intptr_t)wl_data_offer_get_user_data(w->selection) : 0;
   int fds[2];
+  if (media) for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) {
+    if (!(mimes & (URI_LIST << i)) || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) continue;
+    wl_data_offer_receive(w->selection, media_mimes[i], fds[1]);
+    close(fds[1]);
+    w->paste_fd = fds[0];
+    w->paste_media = i + 1;
+    wl_display_flush(w->display);
+    return 0;
+  }
   for (int i = 0; i < TEXT_MIMES; ++i) {
     if (!(mimes & (1 << i)) || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) continue;
     wl_data_offer_receive(w->selection, text_mimes[i], fds[1]);

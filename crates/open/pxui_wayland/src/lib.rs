@@ -161,6 +161,7 @@ const DRAG: i32 = 16;
 const DRAG_END: i32 = 17;
 const DROP: i32 = 18;
 const DELETE: i32 = 19;
+const PASTE_MEDIA: i32 = 20;
 
 unsafe extern "C" {
     fn rw_open(title: *const c_char, width: i32, height: i32, error: *mut i32) -> *mut c_void;
@@ -182,7 +183,7 @@ unsafe extern "C" {
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
     fn rw_clipboard_set(window: *mut c_void, text: *const c_char) -> i32;
-    fn rw_request_paste(window: *mut c_void) -> i32;
+    fn rw_request_paste(window: *mut c_void, media: i32) -> i32;
     fn rw_clipboard_get(window: *mut c_void, timeout_ms: i32) -> *mut c_char;
     fn rw_set_relative(window: *mut c_void, enabled: i32) -> i32;
     fn rw_request_frame(window: *mut c_void);
@@ -259,6 +260,7 @@ pub struct Window {
     scroll: translate::Scroll,
     repeat: translate::Repeat,
     text_input: bool,
+    pasted_media: Option<file_access_sys::ClipboardMedia>,
     cursor_shape: Option<CursorShape>,
     visible: bool,
     /// Opened hidden and not yet `show`n. A Wayland surface maps at its first present, so this is the caller's
@@ -329,6 +331,7 @@ impl Window {
             scroll: translate::Scroll::default(),
             repeat: translate::Repeat::new(),
             text_input: false,
+            pasted_media: None,
             cursor_shape: None,
             visible: true,
             hidden,
@@ -364,6 +367,7 @@ impl Window {
     /// Appends the events that arrived (positions in logical points) without blocking, and says whether the
     /// window is still open: false once the compositor asked to close it or the connection was lost.
     pub fn pump(&mut self, events: &mut Vec<input::Event>) -> bool {
+        self.pasted_media = None;
         let Ok(raw) = self.live() else { return false };
         // SAFETY: a live window.
         let mut open = unsafe { rw_dispatch(raw, 0, -1) } == 0;
@@ -374,6 +378,18 @@ impl Window {
         let mut event = RawEvent { kind: 0, a: 0, b: 0, c: 0, d: 0, e: 0, time: 0, x: 0.0, y: 0.0, text: std::ptr::null_mut() };
         // SAFETY: a live window; each popped event's text is copied, then released to the shim.
         while unsafe { rw_next(raw, &mut event) } != 0 {
+            if event.kind == PASTE_MEDIA {
+                if !event.text.is_null() && (1..=file_access_sys::MAX_CLIPBOARD_IMAGE as i32).contains(&event.b) {
+                    let bytes = unsafe { std::slice::from_raw_parts(event.text.cast::<u8>(), event.b as usize) };
+                    self.pasted_media = translate::clipboard_media(event.a, bytes);
+                }
+                unsafe { rw_event_free(event.text) };
+                if self.pasted_media.is_none() {
+                    // A URI offer can name remote links. Retry as ordinary text in that case.
+                    unsafe { rw_request_paste(raw, 0) };
+                }
+                continue;
+            }
             let text = if event.text.is_null() {
                 String::new()
             } else {
@@ -710,12 +726,22 @@ impl Window {
     /// Asks for the clipboard's text: exactly one `Event::Paste` arrives with a later `pump` (empty when the
     /// clipboard holds no text). Wayland reads the selection through a pipe, so the paste cannot be synchronous.
     pub fn request_paste(&mut self) -> Result<PasteSource, Error> {
+        self.request_paste_with_media(false)
+    }
+
+    /// Requests media (when enabled and offered) or falls back to the usual text paste.
+    pub fn request_paste_with_media(&mut self, media: bool) -> Result<PasteSource, Error> {
         // SAFETY: a live window.
-        Ok(match unsafe { rw_request_paste(self.live()?) } {
+        Ok(match unsafe { rw_request_paste(self.live()?, i32::from(media)) } {
             0 => PasteSource::Selection,
             1 => PasteSource::Own,
             _ => PasteSource::Empty,
         })
+    }
+
+    /// Moves the rich paste from the most recent pump out of the window once.
+    pub fn take_media_paste(&mut self) -> Option<file_access_sys::ClipboardMedia> {
+        self.pasted_media.take()
     }
 
     /// Hide the cursor, lock the pointer and report relative motion (fly cameras) through `take_motion`. Without

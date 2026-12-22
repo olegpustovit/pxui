@@ -101,6 +101,7 @@ pub(crate) mod tests {
             Event::NotificationPermission(true),
             Event::RemoteNotificationToken(vec![0x00, 0xab, 0xcd, 0xef]),
             Event::RemoteNotificationError("apns error".into()),
+            Event::ClipboardMedia(3),
         ];
         let expected = source.clone();
         let mut encoded = Events::default();

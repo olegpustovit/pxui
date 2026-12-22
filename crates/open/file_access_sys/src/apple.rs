@@ -18,6 +18,8 @@ unsafe extern "C" {
         error: *mut *mut c_char,
     ) -> bool;
     fn pxui_selection_release(value: *mut c_void);
+    fn pxui_selection_access(url: *mut c_void) -> bool;
+    fn pxui_selection_stop_access(url: *mut c_void);
     fn pxui_selection_free(value: *mut c_void);
 }
 
@@ -31,7 +33,18 @@ impl Drop for Url {
         unsafe { pxui_selection_release(self.0.as_ptr()) };
     }
 }
+pub(super) struct Scope(Arc<Url>);
+impl Drop for Scope {
+    fn drop(&mut self) {
+        unsafe { pxui_selection_stop_access(self.0.0.as_ptr()) };
+    }
+}
+
 impl Url {
+    pub(super) fn access(url: &Arc<Self>) -> Option<Scope> {
+        unsafe { pxui_selection_access(url.0.as_ptr()) }.then(|| Scope(Arc::clone(url)))
+    }
+
     pub(super) fn bookmark(&self) -> io::Result<Vec<u8>> {
         let (mut data, mut len, mut error) = (std::ptr::null_mut(), 0, std::ptr::null_mut());
         if !unsafe { pxui_selection_bookmark(self.0.as_ptr(), &mut data, &mut len, &mut error) } {

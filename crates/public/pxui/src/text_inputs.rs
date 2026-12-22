@@ -509,8 +509,11 @@ mod tests {
         let keys = [press(modifier), press('c' as u32), press('x' as u32), Event::key(Event::KEY_RELEASED, modifier)];
         ui.frame(&frame.events(&keys), &mut |ui| { assert!(field(ui, "☃q", true).is_none()); }).unwrap();
         assert_eq!(ui.clipboard_request(), None);
-        let events = [Event { kind: Event::TEXT_EDITING, text: crate::as_text("suggestion"), ..Event::default() },
-            Event { kind: Event::TEXT_INPUT, text: crate::as_text("λ"), ..Event::default() }];
+        let mut marked = Event::new(Event::TEXT_EDITING);
+        marked.text = crate::as_text("suggestion");
+        let mut commit = Event::new(Event::TEXT_INPUT);
+        commit.text = crate::as_text("λ");
+        let events = [marked, commit];
         ui.frame(&frame.events(&events), &mut |ui| { assert_eq!(field(ui, "☃q", false).as_deref(), Some("λ")); }).unwrap();
         assert_eq!(ui.text_undo_bytes(), 0);
         let keys = [press(modifier), press('z' as u32), Event::key(Event::KEY_RELEASED, modifier)];

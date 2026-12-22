@@ -157,6 +157,12 @@ export!(build pub unsafe fn pxui_ui_request_paste(ui: *mut PxuiUi) -> i32 {
     0
 });
 
+export!(build pub unsafe fn pxui_ui_request_media_paste(ui: *mut PxuiUi) -> i32 {
+    let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    if !e.secure_text_input() { e.request_media_paste(); }
+    0
+});
+
 export!(pub unsafe fn pxui_ui_repaint_after(ui: *mut PxuiUi, seconds: f64) -> i32 {
     let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
     if !seconds.is_finite() { return unsafe { fail(ui, "repaint time is not finite") }; }

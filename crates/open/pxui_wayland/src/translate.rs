@@ -100,6 +100,23 @@ pub fn uri_list(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|uri| crate::portal::uri_path(uri).ok()).collect()
 }
 
+/// Interprets an owned Wayland selection, preserving image bytes and local file paths.
+pub fn clipboard_media(format: i32, bytes: &[u8]) -> Option<file_access_sys::ClipboardMedia> {
+    use file_access_sys::{ClipboardMedia, FileSelection};
+    let mime = match format {
+        1 => {
+            let paths = uri_list(std::str::from_utf8(bytes).ok()?);
+            if paths.is_empty() || paths.len() > 32 { return None; }
+            return Some(ClipboardMedia::Files(paths.into_iter().map(FileSelection::from).collect()));
+        }
+        2 => "image/png",
+        3 => "image/jpeg",
+        4 => "image/tiff",
+        _ => return None,
+    };
+    Some(ClipboardMedia::Image { mime, bytes: bytes.to_vec() })
+}
+
 /// The protocol's 4000-byte bound on surrounding text: the byte range of `text` sent, around `cursor` and
 /// `anchor` (byte offsets), on character boundaries.
 pub const SURROUNDING_BYTES: usize = 4000;
@@ -344,6 +361,16 @@ mod tests {
         out.clear();
         scroll.frame(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn clipboard_media_keeps_binary_zeroes_and_ignores_remote_file_urls() {
+        use file_access_sys::ClipboardMedia;
+        let image = clipboard_media(2, b"png\0bytes");
+        assert!(matches!(image, Some(ClipboardMedia::Image { mime: "image/png", bytes }) if bytes == b"png\0bytes"));
+        assert!(clipboard_media(1, b"https://example.test/remote").is_none());
+        let files = clipboard_media(1, b"# header\r\nfile:///tmp/one%20file\r\n");
+        assert!(matches!(files, Some(ClipboardMedia::Files(files)) if files.len() == 1 && files[0].path() == std::path::Path::new("/tmp/one file")));
     }
 
     #[test]

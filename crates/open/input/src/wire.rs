@@ -76,6 +76,7 @@ pub const MENU_ACTION: u32 = 28;
 pub const NOTIFICATION_PERMISSION: u32 = 29;
 pub const REMOTE_NOTIFICATION_TOKEN: u32 = 30;
 pub const REMOTE_NOTIFICATION_ERROR: u32 = 31;
+pub const CLIPBOARD_MEDIA: u32 = 32;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -165,6 +166,7 @@ impl Event {
                 raw(REMOTE_NOTIFICATION_TOKEN, 0, 0.0, 0.0, 0.0, scratch)
             }
             Event::RemoteNotificationError(err) => raw(REMOTE_NOTIFICATION_ERROR, 0, 0.0, 0.0, 0.0, err),
+            Event::ClipboardMedia(id) => raw(CLIPBOARD_MEDIA, *id, 0.0, 0.0, 0.0, ""),
         }
     }
 
@@ -231,6 +233,7 @@ impl Event {
                 if e.code != 0 { return None; }
                 Event::RemoteNotificationError(s?.to_owned())
             }
+            CLIPBOARD_MEDIA if e.code != 0 && s.is_none_or(str::is_empty) => Event::ClipboardMedia(e.code),
             _ => return None,
         })
     }
@@ -279,6 +282,7 @@ mod tests {
             Event::NotificationPermission(false),
             Event::RemoteNotificationToken(vec![0x00, 0xde, 0xad, 0xbe, 0xef]),
             Event::RemoteNotificationError("remote notifications denied".into()),
+            Event::ClipboardMedia(33),
         ];
         for event in events {
             let mut scratch = String::new();

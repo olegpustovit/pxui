@@ -110,6 +110,8 @@ pub enum Event {
     RemoteNotificationToken(Vec<u8>),
     /// Error returned when remote notification registration fails.
     RemoteNotificationError(String),
+    /// One ownership token for a clipboard image or file batch retained by the window host.
+    ClipboardMedia(u32),
 }
 
 /// Initial capacity for retained focus/visibility/environment batches; larger batches still grow.
@@ -428,6 +430,7 @@ fn put_event(out: &mut String, event: &Event) {
             for &b in bytes { put_byte(out, b); }
         }
         Event::RemoteNotificationError(err) => { put_byte(out, 30); put_str(out, err); }
+        Event::ClipboardMedia(id) => { put_byte(out, 31); put_int(out, i64::from(*id)); }
     }
 }
 
@@ -447,6 +450,7 @@ fn event_eq(a: &Event, b: &Event) -> bool {
         (PointerCancelled(a), PointerCancelled(b)) => a == b,
         (TextInput(a), TextInput(b)) | (Paste(a), Paste(b)) | (OpenUrl(a), OpenUrl(b)) | (RemoteNotificationError(a), RemoteNotificationError(b)) => a == b,
         (RemoteNotificationToken(a), RemoteNotificationToken(b)) => a == b,
+        (ClipboardMedia(a), ClipboardMedia(b)) => a == b,
         (TextEditing { text: at, start: as_, length: al }, TextEditing { text: bt, start: bs, length: bl }) => at == bt && as_ == bs && al == bl,
         (EnvironmentChanged, EnvironmentChanged) | (FileDragEnded, FileDragEnded) | (FocusLost, FocusLost) | (FocusGained, FocusGained) | (Closed, Closed) => true,
         (Pinched(a), Pinched(b)) => float_eq(*a, *b),

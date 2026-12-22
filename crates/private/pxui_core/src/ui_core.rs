@@ -1201,7 +1201,7 @@ pub struct PlatformOut {
     /// text to put on the clipboard
     pub clipboard: Option<String>,
     /// the UI wants the clipboard's text: the host sends `Event::Paste` with the next frame
-    pub paste: bool,
+    pub paste: u8,
     /// when the UI needs its next frame with no input (`Ui::repaint_at`)
     pub repaint_at: Option<f64>,
 }
@@ -2809,7 +2809,12 @@ impl Ui {
 
     /// Ask the host for the clipboard's text; it arrives as `Event::Paste` with the next frame.
     pub fn request_paste(&mut self) {
-        self.out.paste = true;
+        self.out.paste = self.out.paste.max(1);
+    }
+
+    /// Prefers native clipboard images or files to text for this paste.
+    pub fn request_media_paste(&mut self) {
+        self.out.paste = 2;
     }
 
     /// Sends text to the host clipboard at the end of the frame.
@@ -8063,10 +8068,11 @@ impl Ui {
             self.begin_frame_with_routing(&quiet, FrameRouting::Settle);
             f(self);
             self.end_frame(&quiet);
-            self.out.paste |= paste;
+            self.out.paste = self.out.paste.max(paste);
             if self.out.clipboard.is_none() { self.out.clipboard = clipboard; }
             self.quiet = Some(quiet);
         }
+        if self.out.paste == 2 && self.secure_text_input() { self.out.paste = 1; }
         self.settle = false;
         self.full_damage = false;
     }
@@ -8130,7 +8136,7 @@ impl Ui {
         // a request made between frames is this frame; one made while building is the next
         self.frame_requested = false;
         self.out.clipboard = None;
-        self.out.paste = false;
+        self.out.paste = 0;
         self.text_input_options = pxui_types::TextTraits::default();
         // a variant a host forgot to clear does not reach this frame's widgets
         self.set_variant(0, 0);

@@ -20,6 +20,7 @@
 //! ```
 mod events;
 pub use events::Events;
+pub use file_access_sys::{ClipboardMedia, FileSelection};
 mod images;
 
 /// GPU texture bytes attributable to one window.
@@ -57,7 +58,7 @@ mod accessibility;
 pub use accessibility::Accessibility;
 
 #[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
-pub use pxui_sdl::{DialogFilter, DialogKind, FileSelection, Waker, Window};
+pub use pxui_sdl::{DialogFilter, DialogKind, Waker, Window};
 #[cfg(all(feature = "sdl", target_os = "macos"))]
 pub use pxui_sdl::Chrome;
 

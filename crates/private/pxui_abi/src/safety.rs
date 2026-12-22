@@ -1314,7 +1314,7 @@ fn enum_values_are_range_checked_on_input() {
     for (input, accepted) in [({ let mut record = frame_in(); record.appearance = 2; record }, true), ({ let mut record = frame_in(); record.appearance = 3; record }, false), ({ let mut record = frame_in(); record.reduced_motion = 1; record }, true), ({ let mut record = frame_in(); record.reduced_motion = 2; record }, false)] {
         assert_eq!(frame_with(ui, &input) == 0, accepted, "{}", error(ui));
     }
-    for (kind, accepted) in [(pxui_types::Event::FILES_DROPPED, true), (pxui_types::Event::OPEN_URL, true), (pxui_types::Event::MENU_ACTION, true), (pxui_types::Event::NOTIFICATION_PERMISSION, true), (pxui_types::Event::REMOTE_NOTIFICATION_TOKEN, true), (pxui_types::Event::REMOTE_NOTIFICATION_ERROR, true), (0, false), (11, false), (pxui_types::Event::REMOTE_NOTIFICATION_ERROR + 1, false)] {
+    for (kind, accepted) in [(pxui_types::Event::FILES_DROPPED, true), (pxui_types::Event::OPEN_URL, true), (pxui_types::Event::MENU_ACTION, true), (pxui_types::Event::NOTIFICATION_PERMISSION, true), (pxui_types::Event::REMOTE_NOTIFICATION_TOKEN, true), (pxui_types::Event::REMOTE_NOTIFICATION_ERROR, true), (0, false), (11, false), (pxui_types::Event::CLIPBOARD_MEDIA, false), (pxui_types::Event::CLIPBOARD_MEDIA + 1, false)] {
         let event = [{ let mut record = pxui_types::Event::default(); record.kind = kind; record }];
         let input = { let mut record = frame_in(); record.events = pxui_types::ffi::Strided::of(&event); record };
         // FILES_DROPPED carries paths: an empty payload is the kind that decides, so only the rest (unknown kinds) are asserted refused

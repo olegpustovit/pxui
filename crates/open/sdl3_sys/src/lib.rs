@@ -187,6 +187,26 @@ pub fn clipboard_set_text(text: &str) -> std::result::Result<(), Error> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn clipboard_media() -> std::io::Result<Option<file_access_sys::ClipboardMedia>> {
+    use file_access_sys::{ClipboardMedia, MAX_CLIPBOARD_IMAGE};
+    if !is_main_thread() { return Err(std::io::Error::other("clipboard reads require the main thread")); }
+    let files = unsafe { ffi::pxui_sdl3_clipboard_file_urls() };
+    if !files.is_null() {
+        return unsafe { file_access_sys::take_apple_selection(files) }.map(|files| Some(ClipboardMedia::Files(files)));
+    }
+    for (format, mime) in ["image/png", "image/jpeg", "image/tiff"].into_iter().enumerate() {
+        let mut len = 0;
+        let bytes = unsafe { ffi::pxui_sdl3_clipboard_image(format as u32, MAX_CLIPBOARD_IMAGE, &mut len) };
+        if !bytes.is_null() {
+            let out = unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec();
+            unsafe { ffi::pxui_sdl3_free(bytes.cast()) };
+            return Ok(Some(ClipboardMedia::Image { mime, bytes: out }));
+        }
+    }
+    Ok(None)
+}
+
 pub fn clipboard_get_text() -> std::result::Result<String, Error> {
     // SAFETY: SDL returns an SDL_free allocation, copied and freed immediately.
     unsafe { owned_string(ffi::pxui_sdl3_clipboard_get_text()) }
@@ -885,6 +905,10 @@ mod ffi {
         pub fn pxui_sdl3_set_hint(name: *const c_char, value: *const c_char) -> bool;
         pub fn pxui_sdl3_clipboard_set_text(text: *const c_char) -> bool;
         pub fn pxui_sdl3_clipboard_get_text() -> *mut c_char;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        pub fn pxui_sdl3_clipboard_file_urls() -> *mut c_void;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        pub fn pxui_sdl3_clipboard_image(format: u32, limit: usize, len: *mut usize) -> *mut u8;
         pub fn pxui_sdl3_create_cursor(shape: c_int) -> *mut SDLCursor;
         pub fn pxui_sdl3_set_cursor(cursor: *mut SDLCursor) -> bool;
         pub fn pxui_sdl3_destroy_cursor(cursor: *mut SDLCursor);

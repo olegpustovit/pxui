@@ -539,6 +539,8 @@ pub use metal_view::MetalView;
 pub type NativeView = MetalView;
 
 pub mod clipboard {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub use sdl3_sys::clipboard_media as media;
     use super::{Error, ErrorKind, before_main, error, native_error, sys};
 
     pub fn set_text(text: &str) -> std::result::Result<(), Error> {

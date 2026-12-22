@@ -21,6 +21,8 @@
 //! Threading: SDL, every `Window` and the router belong to the initial thread; only `wake` may be
 //! called from others.
 pub use sdl3::{FileSelection, NativeMenu, NativeMenuItem, TextInputOptions};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use sdl3::clipboard::media as clipboard_media;
 
 use sdl3::cursor::{Cursor, Shape};
 use sdl3::window::{Flag, Window as SdlWindow};

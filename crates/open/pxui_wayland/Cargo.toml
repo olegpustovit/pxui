@@ -6,6 +6,7 @@ license.workspace = true
 
 # The Wayland window host: a leaf that reaches only the input types and the native layer token.
 [dependencies]
+file_access_sys = { path = "../file_access_sys" }
 input = { path = "../input" }
 native_layer_token_sys = { path = "../native_layer_token_sys" }
 
