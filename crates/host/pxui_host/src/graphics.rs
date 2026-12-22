@@ -48,7 +48,6 @@ pub struct Graphics {
     images: crate::images::ImageCache,
     renderer: Option<Renderer>,
     frames: Option<Frames>,
-    queue: be::Queue,
     device: be::Device,
     blur_extent: (u32, u32),
     acquire_wall: std::time::Duration,
@@ -125,18 +124,10 @@ impl Graphics {
         ogpu_core::impl_::select(ogpu_metal::impl_::implementation());
         let driver = ogpu_core::impl_::create_driver().map_err(|_| Error::Host("could not create graphics driver"))?;
         let device = be::create_device(driver).map_err(|_| Error::Host("could not create graphics device"))?;
-        let queue = match be::create_queue(&device) {
-            Ok(queue) => queue,
-            Err(_) => {
-                let _ = be::destroy_device(&device);
-                return Err(Error::Host("could not create graphics queue"));
-            }
-        };
         let mut host = Self {
             images: crate::images::ImageCache::default(),
             renderer: None,
             frames: None,
-            queue,
             device,
             blur_extent: (0, 0),
             acquire_wall: std::time::Duration::ZERO,
@@ -713,7 +704,7 @@ impl Drop for Graphics {
         }
         drop(self.renderer.take());
         let _ = self.images.destroy();
-        let _ = be::destroy_queue(&self.queue);
+        drop(self.frames.take());
         let _ = be::destroy_device(&self.device);
     }
 }
