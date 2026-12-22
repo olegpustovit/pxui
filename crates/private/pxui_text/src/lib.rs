@@ -67,6 +67,7 @@ use swash::scale::{ScaleContext, image::{Content, Image}};
 mod system;
 mod prepared;
 mod queue;
+mod colr;
 mod raster;
 pub use prepared::Prepared;
 pub use queue::{Worker, INSTALLS_PER_FRAME, MAX_LANES, QUEUE_BYTES, QUEUE_ROWS};

@@ -152,10 +152,8 @@ mod apple {
 #[cfg(target_os="linux")]
 mod linux {
     use std::ffi::{CStr,CString,OsStr,c_char,c_int,c_void};
-    use std::fs::File;
-    use std::io::{Read,Seek,SeekFrom};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path,PathBuf};
+    use std::path::PathBuf;
     use std::ptr::{self,NonNull};
 
     type Ref=*mut c_void;
@@ -207,33 +205,17 @@ mod linux {
         if unsafe { FcPatternGetCharSet(font,c"charset".as_ptr(),0,&mut set) }!=0 || set.is_null() { return None; }
         if !needed(cluster).all(|c|unsafe { FcCharSetHasChar(set,c) }!=0) { return None; }
         let path=PathBuf::from(OsStr::from_bytes(string(font,c"file")?.to_bytes()));
-        (path.is_absolute() && !paint_graph_only(&path)).then_some(path)
+        path.is_absolute().then_some(path)
     }
 
-    /// Whether the file's colour glyphs exist only as a COLR version 1 paint graph, which Swash cannot draw (it would leave them blank).
-    fn paint_graph_only(path:&Path)->bool {
-        let read=||->std::io::Result<bool> {
-            let mut file=File::open(path)?;
-            let mut header=[0u8;12];
-            file.read_exact(&mut header)?;
-            let mut colr=None;
-            for _ in 0..u16::from_be_bytes([header[4],header[5]]) {
-                let mut record=[0u8;16];
-                file.read_exact(&mut record)?;
-                match &record[..4] {
-                    b"CBDT"|b"sbix"=>return Ok(false),
-                    b"COLR"=>colr=Some(u32::from_be_bytes([record[8],record[9],record[10],record[11]])),
-                    _=>{}
-                }
-            }
-            let Some(offset)=colr else { return Ok(false) };
-            let mut table=[0u8;4];
-            file.seek(SeekFrom::Start(offset.into()))?;
-            file.read_exact(&mut table)?;
-            // version, then the count of version 0 base glyphs
-            Ok(table[..2]!=[0,0] && table[2..]==[0,0])
-        };
-        read().unwrap_or(true)
+    /// Whether the cluster is drawn as emoji by default (Unicode's Emoji_Presentation) or asks for it with U+FE0F.
+    fn emoji(cluster:&str)->bool {
+        !cluster.contains('\u{fe0e}') && cluster.chars().any(|c|matches!(c,'\u{fe0f}'|'\u{1f000}'..='\u{1faff}'
+            |'\u{231a}'..='\u{231b}'|'\u{23e9}'..='\u{23ec}'|'\u{23f0}'|'\u{23f3}'|'\u{25fd}'..='\u{25fe}'|'\u{2614}'..='\u{2615}'
+            |'\u{2648}'..='\u{2653}'|'\u{267f}'|'\u{2693}'|'\u{26a1}'|'\u{26aa}'..='\u{26ab}'|'\u{26bd}'..='\u{26be}'|'\u{26c4}'..='\u{26c5}'
+            |'\u{26ce}'|'\u{26d4}'|'\u{26ea}'|'\u{26f2}'..='\u{26f3}'|'\u{26f5}'|'\u{26fa}'|'\u{26fd}'|'\u{2705}'|'\u{270a}'..='\u{270b}'
+            |'\u{2728}'|'\u{274c}'|'\u{274e}'|'\u{2753}'..='\u{2755}'|'\u{2757}'|'\u{2795}'..='\u{2797}'|'\u{27b0}'|'\u{27bf}'
+            |'\u{2b1b}'..='\u{2b1c}'|'\u{2b50}'|'\u{2b55}'))
     }
 
     pub fn fallback_path(cluster:&str,locale:&str)->Option<PathBuf> {
@@ -245,6 +227,8 @@ mod linux {
         for c in needed(cluster) { unsafe { FcCharSetAddChar(set.0.as_ptr(),c); } }
         // the pattern copies the strings and takes its own reference to the set
         unsafe {
+            // the sans-serif order may list a monochrome symbol face before the colour one
+            if emoji(cluster) { FcPatternAddString(raw,c"family".as_ptr(),c"emoji".as_ptr()); }
             FcPatternAddString(raw,c"family".as_ptr(),c"sans-serif".as_ptr());
             FcPatternAddString(raw,c"lang".as_ptr(),language.as_ptr());
             FcPatternAddCharSet(raw,c"charset".as_ptr(),set.0.as_ptr());
