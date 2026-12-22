@@ -117,28 +117,30 @@ pub enum Axis {
 
 // The window owns the opaque pointer. Native calls borrow it synchronously on the opening thread.
 unsafe extern "C" {
-    fn pd_now() -> u64;
-    fn pd_vrr(host: *mut c_void, on: i32) -> i32;
-    fn pd_open() -> *mut c_void;
-    fn pd_close(host: *mut c_void);
-    fn pd_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
-    fn pd_next(host: *mut c_void, event: *mut Raw) -> i32;
-    fn pd_wait(host: *mut c_void, wake: i32, extra: i32, ns: i64);
-    fn pd_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
-    fn pd_export(
+    fn pxui_drm_now() -> u64;
+    fn pxui_drm_vrr(host: *mut c_void, on: i32) -> i32;
+    fn pxui_drm_open() -> *mut c_void;
+    fn pxui_drm_suspend(host: *mut c_void, suspend: i32);
+    fn pxui_drm_close(host: *mut c_void);
+    fn pxui_drm_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
+    fn pxui_drm_next(host: *mut c_void, event: *mut Raw) -> i32;
+    fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64);
+    fn pxui_drm_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
+    fn pxui_drm_export(
         host: *mut c_void,
         index: u32,
         pitch: *mut u32,
         offset: *mut u32,
         modifier: *mut u64,
     ) -> i32;
-    fn pd_present(
+    fn pxui_drm_present(
         host: *mut c_void,
         index: u32,
         fence: i32,
         damage: *const DrmClip,
         count: u32,
         out: *mut i32,
+        client: *const Client,
     ) -> i32;
 }
 
@@ -272,6 +274,7 @@ impl Pacing {
 }
 #[derive(Default)]
 struct Frames {
+    direct: bool,
     state: Snapshot,
     stats: FrameStats,
     back: u32,
@@ -292,11 +295,13 @@ impl Frames {
             self.stats.presented_ns = 0;
         } else if next.flips != self.state.flips && self.pending {
             self.pending = false;
-            self.back ^= 1;
+            if !self.direct {
+                self.back ^= 1;
+            }
             self.stats.presented += 1;
             self.stats.callbacks += 1;
             self.stats.presented_ns = next.stamp;
-            self.stats.flags = 7;
+            self.stats.flags = if self.direct { 15 } else { 7 };
         }
         self.stats.clock = 1;
         self.stats.refresh_ns = if self.vrr { 0 } else { next.period };
@@ -315,12 +320,28 @@ impl Waker {
     }
 }
 
+#[repr(C)]
+struct Client {
+    modifier: u64,
+    fd: i32,
+    fence: i32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    format: u32,
+    overlay: u32,
+}
+
 pub struct Window {
     host: *mut c_void,
     started: Instant,
     wake: Waker,
     receiver: UnixDatagram,
     extra: i32,
+    watch: i32,
     frames: Frames,
     pointer: Pointer,
     cursor: CursorShape,
@@ -348,7 +369,7 @@ impl Window {
         receiver
             .set_nonblocking(true)
             .map_err(|_| "wake receiver")?;
-        let host = unsafe { pd_open() };
+        let host = unsafe { pxui_drm_open() };
         if host.is_null() {
             return Err("open seat, input or atomic output");
         }
@@ -358,6 +379,7 @@ impl Window {
             wake: Waker(Arc::new(sender)),
             receiver,
             extra: -1,
+            watch: -1,
             frames: Frames::default(),
             pointer: Pointer::default(),
             cursor: CursorShape::Default,
@@ -374,7 +396,7 @@ impl Window {
     }
     pub fn destroy(&mut self) -> Result<(), Error> {
         if !self.host.is_null() {
-            unsafe { pd_close(self.host) };
+            unsafe { pxui_drm_close(self.host) };
             self.host = std::ptr::null_mut();
             self.frames.state.active = 0;
         }
@@ -382,17 +404,25 @@ impl Window {
     }
     fn refresh(&mut self) -> Result<(), Error> {
         let mut next = Snapshot::default();
-        if unsafe { pd_pump(self.live()?, &mut next) } != 0 {
+        if unsafe { pxui_drm_pump(self.live()?, &mut next) } != 0 {
             return Err("seat dispatch");
         }
         self.frames.update(next);
         Ok(())
     }
     pub fn pump(&mut self, events: &mut Vec<Event>) -> bool {
-        self.pump_with(events, &mut |_| {})
+        self.pump_with(events, &mut |_, _| {})
     }
-    /// As pump, delivering evdev codes and relative motion in libinput order. Reserve events before use.
-    pub fn pump_with(&mut self, events: &mut Vec<Event>, raw: &mut dyn FnMut(Input)) -> bool {
+    /// Deliver the translated event count and seat packet in libinput order. Clear events between pumps.
+    /// A burst beyond the caller's capacity remains queued. Reserve at least four slots to avoid startup growth.
+    pub fn pump_with(
+        &mut self,
+        events: &mut Vec<Event>,
+        raw: &mut dyn FnMut(usize, Input),
+    ) -> bool {
+        if events.capacity() - events.len() < 4 {
+            events.reserve(256);
+        }
         let old = self.frames.state;
         if self.refresh().is_err() {
             events.push(Event::Closed);
@@ -412,13 +442,26 @@ impl Window {
         }
         let mut r = Raw::default();
         let pos = self.pointer.pos;
-        while unsafe { pd_next(self.host, &mut r) } != 0 {
-            raw(self.pointer.event(r, self.size(), events));
+        // At most one portable event per raw packet. Leave a burst in libinput until the next pump.
+        while events.len() < events.capacity() && unsafe { pxui_drm_next(self.host, &mut r) } != 0 {
+            let event = self.pointer.event(r, self.size(), events);
+            raw(events.len(), event);
         }
         if pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
         }
         true
+    }
+    /// Forward PrepareForSleep notifications. Pump after waking and reimport on generation change.
+    pub fn set_suspended(&mut self, suspended: bool) -> Result<(), Error> {
+        unsafe { pxui_drm_suspend(self.live()?, i32::from(suspended)) };
+        if suspended {
+            self.frames.update(Snapshot {
+                generation: self.generation(),
+                ..Default::default()
+            });
+        }
+        Ok(())
     }
     pub fn set_relative_mouse(&mut self, enabled: bool) -> Result<(), Error> {
         self.live()?;
@@ -432,7 +475,7 @@ impl Window {
     pub fn set_cursor(&mut self, shape: CursorShape) -> Result<(), Error> {
         self.cursor = shape;
         let (x, y) = self.pointer.pos;
-        if unsafe { pd_cursor(self.live()?, shape as u32, x as i32, y as i32) } != 0 {
+        if unsafe { pxui_drm_cursor(self.live()?, shape as u32, x as i32, y as i32) } != 0 {
             return Err("cursor plane unavailable");
         }
         Ok(())
@@ -443,15 +486,19 @@ impl Window {
     pub fn set_wake_fd(&mut self, fd: i32) {
         self.extra = fd;
     }
+    /// Also watch the compositor's server fd without reading it. Pass -1 to stop.
+    pub fn set_watch_fd(&mut self, fd: i32) {
+        self.watch = fd;
+    }
     pub fn wait(&mut self, deadline: Option<f64>) {
         let Ok(host) = self.live() else { return };
         let ns = deadline.map_or(-1, |d| ((d - self.time()).max(0.) * 1e9) as i64);
-        unsafe { pd_wait(host, self.receiver.as_raw_fd(), self.extra, ns) };
+        unsafe { pxui_drm_wait(host, self.receiver.as_raw_fd(), self.extra, self.watch, ns) };
         while self.receiver.recv(&mut [0]).is_ok() {}
     }
     /// Enable variable refresh on the next flip if connector and driver accept it.
     pub fn set_vrr(&mut self, enabled: bool) -> Result<(), Error> {
-        if unsafe { pd_vrr(self.live()?, i32::from(enabled)) } != 0 {
+        if unsafe { pxui_drm_vrr(self.live()?, i32::from(enabled)) } != 0 {
             return Err("VRR unavailable or flip pending");
         }
         self.frames.vrr = enabled;
@@ -471,7 +518,9 @@ impl Window {
             0
         } else {
             f.pacing
-                .delay(f.stats.presented_ns, f.state.period, unsafe { pd_now() })
+                .delay(f.stats.presented_ns, f.state.period, unsafe {
+                    pxui_drm_now()
+                })
         };
         Some(self.time() + delay as f64 / 1e9)
     }
@@ -486,9 +535,11 @@ impl Window {
     pub fn frame_stats(&self) -> FrameStats {
         self.frames.stats
     }
+    /// Changes when the seat or connector acquires new scanout buffers, even at the same extent.
     pub fn generation(&self) -> u32 {
         self.frames.state.generation
     }
+    /// Render to this index only while frame_ready. Each completed composited flip advances it.
     pub fn back_index(&self) -> u32 {
         self.frames.back
     }
@@ -524,7 +575,9 @@ impl Window {
     }
     pub fn export(&self, index: u32) -> Result<Dmabuf, Error> {
         let (mut stride, mut offset, mut modifier) = (0, 0, 0);
-        let fd = unsafe { pd_export(self.live()?, index, &mut stride, &mut offset, &mut modifier) };
+        let fd = unsafe {
+            pxui_drm_export(self.live()?, index, &mut stride, &mut offset, &mut modifier)
+        };
         if fd < 0 {
             return Err("export GBM buffer");
         }
@@ -545,6 +598,77 @@ impl Window {
         fence: Option<BorrowedFd<'_>>,
         damage: Option<&[Rect]>,
     ) -> Result<Option<OwnedFd>, Error> {
+        self.submit(fence, damage, None)
+    }
+    /// Present Graphics::render_to output. Pass drawn.fence and an iterator of [x,y,w,h] pixels
+    /// over drawn.damage.rects(). The open host cannot depend on the public DamageList type.
+    pub fn present_drawn(
+        &mut self,
+        fence: Option<OwnedFd>,
+        pixels: &mut dyn Iterator<Item = [f32; 4]>,
+    ) -> Result<Option<OwnedFd>, Error> {
+        use std::os::fd::AsFd;
+        let mut rects = [Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }; damage::MAX_RECTS];
+        let count = pixel_rects(pixels, &mut rects);
+        self.present(fence.as_ref().map(AsFd::as_fd), count.map(|n| &rects[..n]))
+    }
+    /// Try a fullscreen opaque client directly. On rejection render normally and call present.
+    /// Retain the client until a subsequent commit replaces it and that flip or its out-fence completes.
+    pub fn try_scanout(
+        &mut self,
+        buffer: &ogpu_core::dmabuf::Dmabuf<'_>,
+        acquire: Option<BorrowedFd<'_>>,
+    ) -> Result<Option<OwnedFd>, Error> {
+        self.client(buffer, acquire, None, None)
+    }
+    /// Place one unscaled client above the rendered back buffer. On rejection composite it and present again.
+    pub fn try_overlay(
+        &mut self,
+        buffer: &ogpu_core::dmabuf::Dmabuf<'_>,
+        position: (i32, i32),
+        acquire: Option<BorrowedFd<'_>>,
+        rendered: Option<BorrowedFd<'_>>,
+    ) -> Result<Option<OwnedFd>, Error> {
+        self.client(buffer, acquire, Some(position), rendered)
+    }
+    fn client(
+        &mut self,
+        b: &ogpu_core::dmabuf::Dmabuf<'_>,
+        acquire: Option<BorrowedFd<'_>>,
+        position: Option<(i32, i32)>,
+        rendered: Option<BorrowedFd<'_>>,
+    ) -> Result<Option<OwnedFd>, Error> {
+        self.frames.requested = false;
+        let [p] = b.planes else {
+            return Err("requires one RGB plane");
+        };
+        let (x, y) = position.unwrap_or_default();
+        let client = Client {
+            modifier: b.modifier,
+            fd: p.fd.as_raw_fd(),
+            fence: acquire.map_or(-1, |f| f.as_raw_fd()),
+            x,
+            y,
+            width: b.width,
+            height: b.height,
+            stride: p.stride,
+            offset: p.offset,
+            format: b.fourcc,
+            overlay: u32::from(position.is_some()),
+        };
+        self.submit(rendered, None, Some(&client))
+    }
+    fn submit(
+        &mut self,
+        fence: Option<BorrowedFd<'_>>,
+        damage: Option<&[Rect]>,
+        client: Option<&Client>,
+    ) -> Result<Option<OwnedFd>, Error> {
         self.frames.requested = false;
         if !self.frame_ready() {
             return Err("output busy");
@@ -557,19 +681,21 @@ impl Window {
         );
         let mut out = -1;
         let rc = unsafe {
-            pd_present(
+            pxui_drm_present(
                 self.live()?,
                 self.frames.back,
                 fence.map_or(-1, |f| f.as_raw_fd()),
                 clips.as_ptr(),
                 count as u32,
                 &mut out,
+                client.map_or(std::ptr::null(), std::ptr::from_ref),
             )
         };
         let fd = (out >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out) });
         if rc != 0 {
             return Err("atomic commit");
         }
+        self.frames.direct = client.is_some_and(|c| c.overlay == 0);
         self.frames.pending = true;
         self.frames.stats.requests += 1;
         Ok(fd)
@@ -579,7 +705,15 @@ impl Window {
 mod tests {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
-        fn pd_choices() -> i32;
+        fn pxui_drm_choices() -> i32;
+    }
+    // Retain both native shims in this binary without opening a display or a seat. The portal and KMS
+    // both used to define pd_open, pd_wait, pd_next and pd_close.
+    #[test]
+    fn window_both_hosts_link() {
+        type Pump = fn(&mut pxui_wayland::Window, &mut Vec<Event>) -> bool;
+        std::hint::black_box(pxui_wayland::Window::pump as Pump);
+        std::hint::black_box(Window::pump as fn(&mut Window, &mut Vec<Event>) -> bool);
     }
     #[test]
     fn deadline_tracks_render_and_jitter() {
@@ -598,8 +732,33 @@ mod tests {
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
     #[test]
+    fn drawn_damage_rounds_out_and_never_truncates() {
+        let mut rects = [Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }; 8];
+        mem_sys::local_reset();
+        assert_eq!(
+            pixel_rects(&mut [[0.5, 1.25, 4., 5.]].into_iter(), &mut rects),
+            Some(1)
+        );
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 0,
+                y: 1,
+                width: 5,
+                height: 6
+            }
+        );
+        assert_eq!(pixel_rects(&mut [[1.; 4]; 9].into_iter(), &mut rects), None);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    #[test]
     fn mode_and_plane_selection() {
-        assert_eq!(unsafe { pd_choices() }, 1);
+        assert_eq!(unsafe { pxui_drm_choices() }, 1);
     }
     #[test]
     fn window_render_node() {
@@ -614,7 +773,9 @@ mod tests {
     #[test]
     fn fake_flip_suspend_resume_and_input_allocate_nothing() {
         unsafe extern "C" {
-            fn pd_fake(fd: i32) -> i32;
+            fn pxui_drm_fake(fd: i32) -> i32;
+            fn pxui_drm_fake_client(fd: i32) -> i32;
+            fn pxui_drm_allocations() -> u64;
         }
         let (writer, reader) = UnixDatagram::pair().unwrap();
         let mut events = Vec::with_capacity(8);
@@ -636,7 +797,9 @@ mod tests {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
         }
         mem_sys::local_reset();
+        let before = unsafe { pxui_drm_allocations() };
         for _ in 0..1000 {
+            assert_eq!(unsafe { pxui_drm_fake_client(reader.as_raw_fd()) }, 1);
             events.clear();
             for kind in 1..=7 {
                 let r = Raw {
@@ -667,7 +830,7 @@ mod tests {
             frames.pending = true;
             assert!(!frames.ready());
             writer.send(&bytes).unwrap();
-            assert_eq!(unsafe { pd_fake(reader.as_raw_fd()) }, 1);
+            assert_eq!(unsafe { pxui_drm_fake(reader.as_raw_fd()) }, 1);
             let front = frames.back;
             snapshot.flips += 1;
             snapshot.stamp = 1000002000;
@@ -684,11 +847,44 @@ mod tests {
         frames.update(snapshot);
         assert!(frames.ready());
         assert_eq!(frames.stats.presented, 1000);
+        assert_eq!(unsafe { pxui_drm_allocations() }, before);
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
 }
 
+fn pixel_rects(pixels: &mut dyn Iterator<Item = [f32; 4]>, rects: &mut [Rect]) -> Option<usize> {
+    let mut count = 0;
+    for [x, y, w, h] in pixels {
+        if ![x, y, w, h].into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let left = x.floor() as i64;
+        let top = y.floor() as i64;
+        *rects.get_mut(count)? = Rect {
+            x: left,
+            y: top,
+            width: ((x + w).ceil() as i64).saturating_sub(left),
+            height: ((y + h).ceil() as i64).saturating_sub(top),
+        };
+        count += 1;
+    }
+    Some(count)
+}
+
 impl Dmabuf {
+    /// Import once per generation with graphics.add_target(&buffer.descriptor(&buffer.plane())).
+    pub fn descriptor<'a>(
+        &self,
+        plane: &'a ogpu_core::dmabuf::Plane<'a>,
+    ) -> ogpu_core::dmabuf::Dmabuf<'a> {
+        ogpu_core::dmabuf::Dmabuf {
+            width: self.width,
+            height: self.height,
+            fourcc: self.fourcc,
+            modifier: self.modifier,
+            planes: std::slice::from_ref(plane),
+        }
+    }
     pub fn plane(&self) -> ogpu_core::dmabuf::Plane<'_> {
         use std::os::fd::AsFd;
         ogpu_core::dmabuf::Plane {
@@ -701,7 +897,7 @@ impl Dmabuf {
 /// Allocate on renderD128 without acquiring a seat. Optional read-only card supplies mode and modifiers.
 pub fn probe(card: Option<BorrowedFd<'_>>) -> Result<Dmabuf, Error> {
     unsafe extern "C" {
-        fn pd_probe(card: i32, render: i32, info: *mut u32, modifier: *mut u64) -> i32;
+        fn pxui_drm_probe(card: i32, render: i32, info: *mut u32, modifier: *mut u64) -> i32;
     }
     let render = std::fs::File::options()
         .read(true)
@@ -711,7 +907,7 @@ pub fn probe(card: Option<BorrowedFd<'_>>) -> Result<Dmabuf, Error> {
     let mut info = [0; 4];
     let mut modifier = 0;
     let fd = unsafe {
-        pd_probe(
+        pxui_drm_probe(
             card.map_or(-1, |f| f.as_raw_fd()),
             render.as_raw_fd(),
             info.as_mut_ptr(),
@@ -735,12 +931,12 @@ pub fn probe(card: Option<BorrowedFd<'_>>) -> Result<Dmabuf, Error> {
 /// Holds the diagnostic VT in graphics mode until its supervisor drops the guard.
 pub struct Console(*mut c_void);
 unsafe extern "C" {
-    fn pd_console() -> *mut c_void;
-    fn pd_restore(guard: *mut c_void);
+    fn pxui_drm_console() -> *mut c_void;
+    fn pxui_drm_restore(guard: *mut c_void);
 }
 impl Console {
     pub fn acquire() -> Result<Self, Error> {
-        let mode = unsafe { pd_console() };
+        let mode = unsafe { pxui_drm_console() };
         if mode.is_null() {
             Err("requires a foreground Linux text console")
         } else {
@@ -751,7 +947,7 @@ impl Console {
 impl Drop for Console {
     fn drop(&mut self) {
         unsafe {
-            pd_restore(self.0);
+            pxui_drm_restore(self.0);
         }
     }
 }

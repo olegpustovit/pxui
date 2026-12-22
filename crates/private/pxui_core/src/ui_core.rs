@@ -232,7 +232,7 @@ impl BoxRec {
 /// No running transition.
 const NO_TWEEN: u32 = u32::MAX;
 
-/// A node's look, offset/opacity, and the scale of its view's contents.
+/// A node's look, offset/opacity, and the scale and cut of its view's contents.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Pose {
     look: Look,
@@ -241,6 +241,7 @@ struct Pose {
     opacity: f32,
     scale: [f32; 2],
     anchor: [f32; 2],
+    reveal: [f32; 4],
 }
 
 /// A running transition of slot `slot` (while it has `generation`) from `from` to `to`, through
@@ -508,6 +509,8 @@ struct ViewRec {
     pivot_fixed: bool,
     /// Resting animated X/Y scale and fractional anchor, composed after the manual transform.
     scale_pose: [f32; 4],
+    /// Resting cut of its box: left, top, right, bottom fractions.
+    reveal: [f32; 4],
     blur: f32,
     saturation: f32,
     /// when its last build asked to be rebuilt (`Ui::repaint_after`; infinity: never)
@@ -587,6 +590,7 @@ impl ViewRec {
             pivot: (0.0, 0.0),
             pivot_fixed: false,
             scale_pose: [1.0, 1.0, 0.5, 0.5],
+            reveal: [0.0; 4],
             blur: 0.0,
             saturation: 1.0,
             wake: f64::INFINITY,
@@ -6716,6 +6720,8 @@ pub struct Paint {
     pub colors: [Rgba; pxui_types::theme::ColorToken::LIMIT],
     /// the root theme's label look, which a `Label`'s unset fields resolve from (`Paint::label`)
     pub label_look: Look,
+    /// the ink of selected text on an opaque `label.selection` (the theme's `label.checked.text`)
+    selected_ink: Rgba,
     pub text: Box<Text>,
     // Two recent ppem/density pairs share the Apple shader's packed half values.
     /// the focused text's input area and caret offset
@@ -6965,9 +6971,10 @@ impl Paint {
                 let (top,height)=(y+node.inset.t,h-node.inset.t-node.inset.b);
                 let top=if rich.line_box { rich.line_box_baseline(top,height,metrics)-below } else { rich.top(top,height,metrics) };
                 let at=(x+if self.rtl { node.inset.r } else { node.inset.l },top);
-                if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
+                let marks = selectable.map(|(hit, range)| self.text_highlight(hit, range, at, below, key, o));
                 let from = self.layers[self.layer].instances.len();
                 self.paint_layout(at,below,Some(look.text),key,metrics,o,!spans.is_empty(),rich.growing);
+                if let Some(marks) = marks { self.ink_selected(marks); }
                 if rich.growing && self.view == 0 {
                     let capacity = self.text.wrapped_draw_capacity(key, self.clip_rect.h);
                     let layer = &mut self.layers[self.layer];
@@ -6989,8 +6996,9 @@ impl Paint {
             }
             let at=(if self.rtl {x+w-inset.l-metrics.w} else {x+inset.l},text_top_at(size,y+inset.t,h-inset.t-inset.b));
             let below=self.text.ascent(style.font)*style.size;
-            if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
+            let marks = selectable.map(|(hit, range)| self.text_highlight(hit, range, at, below, key, o));
             self.text_laid(at,below,Some(fade(look.text)),key,metrics,1.0,false);
+            if let Some(marks) = marks { self.ink_selected(marks); }
             self.label=buffer;
         } else if !text.is_empty() {
             let size = look.font.points(self.font_size as f32);
@@ -7032,8 +7040,9 @@ impl Paint {
                 let (key, m) = lay_out(&mut self.text, &style, 0.0, text);
                 let at = if self.rtl { (x + w - inset.l - m.w, at.1) } else { at };
                 let below=self.text.ascent(style.font)*style.size;
-                if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
+                let marks = selectable.map(|(hit, range)| self.text_highlight(hit, range, at, below, key, o));
                 self.text_laid(at, below, ink, key, m,1.0,false);
+                if let Some(marks) = marks { self.ink_selected(marks); }
             }
             self.label = buffer;
         }
@@ -7339,15 +7348,18 @@ impl Paint {
         m
     }
 
-    fn text_highlight(&mut self, hit: &std::cell::Cell<Option<TextHit>>, [a, b]: [usize; 2], at: (f32, f32), below: f32, key: u64, opacity: f32) {
+    /// Paints a selectable text's highlight; returns where its rectangles are, for `ink_selected`.
+    fn text_highlight(&mut self, hit: &std::cell::Cell<Option<TextHit>>, [a, b]: [usize; 2], at: (f32, f32), below: f32, key: u64, opacity: f32) -> std::ops::Range<usize> {
         let d = self.density as f32;
         let snap = |v: f32| (v * d).round() / d;
         let origin = (snap(at.0), snap(at.1 + below) - self.text.glyph_baseline(key));
         hit.set(Some(TextHit { key, origin }));
-        if a == b { return; }
+        let from = self.layers[self.layer].instances.len();
+        if a == b { return from..from; }
         let (clip, clip_radius, view) = self.stamp();
-        let accent = self.theme.accent;
-        let color = rgba(Rgba { a: (f32::from(accent.a) * opacity * 0.32).round() as u8, ..accent });
+        let (accent, own) = (self.theme.accent, self.label_look.selection);
+        let (fill, share) = if own.a > 0 { (own, 1.0) } else { (accent, 0.32) };
+        let color = rgba(Rgba { a: (f32::from(fill.a) * opacity * share).round() as u8, ..fill });
         let visible = self.clip_rect;
         let instances = &mut self.layers[self.layer].instances;
         self.text.selection(key, a, b, &mut |r| {
@@ -7357,6 +7369,26 @@ impl Paint {
                 instances.push(Instance { clip, clip_radius, view, ..Instance::rect([r.x, r.y, r.x + r.w, r.y + r.h], color) });
             }
         });
+        from..instances.len()
+    }
+
+    /// Glyphs painted since the highlight `marks` take the selected ink where they sit on an opaque highlight.
+    fn ink_selected(&mut self, marks: std::ops::Range<usize>) {
+        if marks.is_empty() || self.label_look.selection.a < 255 { return; }
+        let ink = rgba(self.selected_ink);
+        let instances = &mut self.layers[self.layer].instances;
+        // The highlight goes over the text's own backgrounds (inline code), which are painted first.
+        let under = instances[marks.end..].iter().take_while(|instance| instance.kind == crate::draw::kind::RECT).count();
+        instances[marks.start..marks.end + under].rotate_left(marks.len());
+        let marks = marks.start + under..marks.end + under;
+        let (before, glyphs) = instances.split_at_mut(marks.end);
+        for glyph in glyphs.iter_mut().filter(|glyph| glyph.kind == crate::draw::kind::MASK) {
+            let (x, y) = ((glyph.rect[0] + glyph.rect[2]) / 2.0, (glyph.rect[1] + glyph.rect[3]) / 2.0);
+            if before[marks.clone()].iter().any(|mark| (mark.rect[0]..mark.rect[2]).contains(&x) && (mark.rect[1]..mark.rect[3]).contains(&y)) {
+                glyph.color[..3].copy_from_slice(&ink[..3]);
+                glyph.flags &= !crate::draw::flags::mask::LIGHT;
+            }
+        }
     }
 
     pub fn text(&mut self, at: (f32, f32), text: &str) {
@@ -7953,6 +7985,7 @@ impl Ui {
             density: self.density,
             colors: self.theme_colors.unwrap_or(self.colors[self.theme.tokens.is_dark() as usize]),
             label_look: self.theme.label.idle,
+            selected_ink: self.theme.label.checked.text,
             text: self.text.take().expect("Ui: painting re-entered"),
             ime: None,
             label: std::mem::take(&mut self.label),
@@ -8825,8 +8858,8 @@ impl Ui {
     /// Where the node rests: its declared look, offset and opacity.
     fn rest(&self, slot: usize) -> Pose {
         let s = &self.slots[slot];
-        let [x, y, ax, ay] = if s.view == NO_VIEW { [1.0, 1.0, 0.5, 0.5] } else { self.views[s.view as usize].scale_pose };
-        Pose { look: s.node.look, dx: s.pose.0, dy: s.pose.1, opacity: s.pose.2, scale: [x, y], anchor: [ax, ay] }
+        let ([x, y, ax, ay], reveal) = if s.view == NO_VIEW { ([1.0, 1.0, 0.5, 0.5], [0.0; 4]) } else { let v = &self.views[s.view as usize]; (v.scale_pose, v.reveal) };
+        Pose { look: s.node.look, dx: s.pose.0, dy: s.pose.1, opacity: s.pose.2, scale: [x, y], anchor: [ax, ay], reveal }
     }
 
     /// What the node shows now, and a running transition's shadows that need steady instance room.
@@ -8842,7 +8875,7 @@ impl Ui {
                 let t = &self.tweens[i];
                 let (from, to, p) = self.tween_segment(i, at);
                 let f = |a: f32, b: f32| a + (b - a) * p;
-                let pose = Pose { look: from.look.lerp(&to.look, p), dx: f(from.dx, to.dx), dy: f(from.dy, to.dy), opacity: f(from.opacity, to.opacity), scale: [f(from.scale[0], to.scale[0]), f(from.scale[1], to.scale[1])], anchor: to.anchor };
+                let pose = Pose { look: from.look.lerp(&to.look, p), dx: f(from.dx, to.dx), dy: f(from.dy, to.dy), opacity: f(from.opacity, to.opacity), scale: [f(from.scale[0], to.scale[0]), f(from.scale[1], to.scale[1])], anchor: to.anchor, reveal: std::array::from_fn(|i| f(from.reveal[i], to.reveal[i])) };
                 // Invisible endpoint shadows stay invisible; keyframes retain room for every stop.
                 let shadows = std::array::from_fn(|i| t.keys != NO_KEYS || t.from.look.shadows[i].color.a > 0 || t.to.look.shadows[i].color.a > 0);
                 let body = |look: &Look| look.fill != Rgba::CLEAR || look.gradient.is_some() || look.border != Rgba::CLEAR || look.ring.color != Rgba::CLEAR || look.shadows.iter().any(|s| s.color.a > 0);
@@ -8918,7 +8951,9 @@ impl Ui {
             let moving = slot.view != NO_VIEW && tween.keys == NO_KEYS
                 && (tween.from.dx != tween.to.dx || tween.from.dy != tween.to.dy
                     || tween.from.scale != tween.to.scale);
-            if !moving || view.outer.w <= 0.0 || view.outer.h <= 0.0 { return false; }
+            // A wipe starts from nothing shown.
+            let wiping = slot.view != NO_VIEW && (tween.keys != NO_KEYS || tween.from.reveal != tween.to.reveal) && self.pose(tween.slot).0.reveal != [0.0; 4];
+            if !wiping && (!moving || view.outer.w <= 0.0 || view.outer.h <= 0.0) { return false; }
         }
         while v != 0 {
             if self.views[v as usize].opacity == 0.0 { return false; }
@@ -8947,7 +8982,7 @@ impl Ui {
                 let s = &mut self.slots[slot];
                 (s.node.look, s.pose) = (to.look, (to.dx, to.dy, to.opacity));
                 s.look_needs_snapshot = true;
-                if s.view != NO_VIEW { self.views[s.view as usize].scale_pose = [to.scale[0], to.scale[1], to.anchor[0], to.anchor[1]]; }
+                if s.view != NO_VIEW { self.views[s.view as usize].scale_pose = [to.scale[0], to.scale[1], to.anchor[0], to.anchor[1]]; self.views[s.view as usize].reveal = to.reveal; }
                 self.drop_tween(i);
             } else {
                 i += 1;
@@ -9009,7 +9044,7 @@ impl Ui {
         if !self.live(b) {
             return false;
         }
-        if matches!(target, Target::Scale { .. }) && !self.view_id(b).is_some_and(|v| self.views[v as usize].index != 0) { return false; }
+        if matches!(target, Target::Scale { .. } | Target::Reveal(_)) && !self.view_id(b).is_some_and(|v| self.views[v as usize].index != 0) { return false; }
         let slot = b.box_slot;
         let curve = if self.theme().tokens.reduced_motion { Curve::Bezier { duration: 0.0, points: [0.0, 0.0, 1.0, 1.0] } } else { curve };
         let from = self.pose(slot).0;
@@ -9022,6 +9057,7 @@ impl Ui {
             Target::Offset(dx, dy) => (to.dx, to.dy) = (dx, dy),
             Target::Opacity(o) => to.opacity = o.clamp(0.0, 1.0),
             Target::Scale { x, y, anchor } => { to.scale = [x, y]; to.anchor = [anchor.0, anchor.1]; },
+            Target::Reveal(cut) => to.reveal = cut,
         }
         self.start_tween(slot, curve, from, to);
         if !self.building {
@@ -9047,7 +9083,7 @@ impl Ui {
         if !self.live(b) {
             return false;
         }
-        if keys.iter().any(|key| matches!(key.target(), Target::Scale { .. })) && !self.view_id(b).is_some_and(|v| self.views[v as usize].index != 0) { return false; }
+        if keys.iter().any(|key| matches!(key.target(), Target::Scale { .. } | Target::Reveal(_))) && !self.view_id(b).is_some_and(|v| self.views[v as usize].index != 0) { return false; }
         let slot = b.box_slot;
         let from = self.pose(slot).0;
         let mut k = Keys { n: 0, t: [0.0; MAX_KEYS], pose: [from; MAX_KEYS], curve: [Curve::Bezier { duration: 0.0, points: [0.0, 0.0, 1.0, 1.0] }; MAX_KEYS], repeat, autoreverse, offset, rate: play.repaint_rate() };
@@ -9059,6 +9095,7 @@ impl Ui {
                 Target::Offset(dx, dy) => (at.dx, at.dy) = (dx, dy),
                 Target::Opacity(o) => at.opacity = o.clamp(0.0, 1.0),
                 Target::Scale { x, y, anchor } => { at.scale = [x, y]; at.anchor = [anchor.0, anchor.1]; },
+                Target::Reveal(cut) => at.reveal = cut,
             }
             // Channels at the same timestamp are one pose, so they interpolate together.
             let j = if k.n > 0 && k.t[k.n - 1] == t { k.n - 1 } else { k.n += 1; k.n - 1 };
@@ -9260,13 +9297,15 @@ impl Ui {
     }
 
     /// The authoring view (the wrapper's `Ui::view_of`): a `view` keyed by `key` that fills its parent, so its size comes from the
-    /// enclosing node. On the main axis of a row or column whose size there is `Fit` (where filling leaves nothing to fill) it takes
-    /// its content's size instead, as a content-sized view. `revision` is the hash of what `f` reads; the view keeps its build while it
+    /// enclosing node. On the main axis of a row or column whose size there is `Fit` (where filling leaves nothing to fill), and across a
+    /// row that is as high as its content or aligns by it, it takes its content's size instead, as a content-sized view. `revision` is the hash of what `f` reads; the view keeps its build while it
     /// is unchanged. It always has its own painter table entry.
     pub fn view_of(&mut self, key: &str, revision: &u64, f: &mut dyn FnMut(&mut Ui)) -> Handle {
         let parent = self.nd(self.current_parent());
         let along = |axis: Axis, size: Size| if parent.axis == axis && matches!(size, Size::Fit) { Size::Fit } else { Size::Grow };
-        let (w, h) = (along(Axis::Row, parent.w), along(Axis::Column, parent.h));
+        let (w, mut h) = (along(Axis::Row, parent.w), along(Axis::Column, parent.h));
+        // Neither a row as high as its content nor one that places its children by their height has a height to fill.
+        if parent.axis == Axis::Row && (matches!(parent.h, Size::Fit) || !matches!(parent.align, Align::Start | Align::Stretch)) { h = Size::Fit; }
         self.view_entry(key, *revision, w, h, true, f)
     }
 
@@ -10176,14 +10215,15 @@ impl Ui {
         let c = self.views[v as usize].box_clip;
         let box_clip = p.cover(Rect::new(c.x + pshift.0, c.y + pshift.1, c.w, c.h));
         let slot = self.views[v as usize].slot;
-        let (dx, dy, opacity, scale) = if let Some(i) = self.tween_of(slot) {
+        let (dx, dy, opacity, scale, reveal) = if let Some(i) = self.tween_of(slot) {
             let (from, to, p) = self.tween_segment(i, self.now);
             let tween = |a, b| a + (b - a) * p;
             (tween(from.dx, to.dx), tween(from.dy, to.dy), tween(from.opacity, to.opacity),
-                [tween(from.scale[0], to.scale[0]), tween(from.scale[1], to.scale[1]), to.anchor[0], to.anchor[1]])
+                [tween(from.scale[0], to.scale[0]), tween(from.scale[1], to.scale[1]), to.anchor[0], to.anchor[1]],
+                std::array::from_fn(|i| tween(from.reveal[i], to.reveal[i])))
         } else {
             let (dx, dy, opacity) = self.slots[slot].pose;
-            (dx, dy, opacity, self.views[v as usize].scale_pose)
+            (dx, dy, opacity, self.views[v as usize].scale_pose, self.views[v as usize].reveal)
         };
         let r = &mut self.views[v as usize];
         r.stamp = stamp;
@@ -10202,6 +10242,11 @@ impl Ui {
                 r.pb = [pb[0] + pa[0] * shift[0] + pa[1] * shift[1], pb[1] + pa[2] * shift[0] + pa[3] * shift[1]];
             }
             r.outer = box_clip.intersect(pouter).intersect(r.clip.unwrap_or(UNBOUNDED));
+            if reveal != [0.0f32; 4] {
+                let b = r.built_rect;
+                let cut = Rect::new(b.x + r.shift.0 + b.w * reveal[0], b.y + r.shift.1 + b.h * reveal[1], (b.w * (1.0 - reveal[0] - reveal[2])).max(0.0), (b.h * (1.0 - reveal[1] - reveal[3])).max(0.0));
+                r.outer = r.outer.intersect(cut);
+            }
         }
         r.flat = r.plain() && r.parent_plain();
         let b = r.built_rect;
