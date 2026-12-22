@@ -79,10 +79,10 @@ pub use graphics_vulkan::{Drawn, Graphics, TargetId};
 #[cfg(target_os = "linux")]
 mod surfaces;
 #[cfg(target_os = "linux")]
-pub use surfaces::{BufferId, PictureId, Pixels, Shown};
+pub use surfaces::{BufferId, PictureId, Shown};
 /// DRM formats, modifiers and buffer descriptions.
 #[cfg(target_os = "linux")]
-pub use ogpu_core::dmabuf;
+pub use ogpu_core::dmabuf::{self, Pixels};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod window_tests;

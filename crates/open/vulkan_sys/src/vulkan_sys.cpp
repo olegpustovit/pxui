@@ -131,6 +131,7 @@ struct Device {
   VkPhysicalDevice physical{};
   VkDevice device{};
   VmaAllocator allocator{};
+  uint64_t local_bytes{};  // of the device-local heaps
   VkQueue main_queue{}, transfer_queue{};
   uint32_t main_family{}, transfer_family{};
   VkPhysicalDeviceProperties properties{};
@@ -296,6 +297,8 @@ VkResult create_allocator(Device *d) {
   VmaVulkanFunctions functions{}; functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr; functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
   VmaAllocatorCreateInfo ai{}; ai.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT | (d->budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
   ai.physicalDevice = d->physical; ai.device = d->device; ai.pVulkanFunctions = &functions; ai.instance = d->instance; ai.vulkanApiVersion = VK_API_VERSION_1_3;
+  VkPhysicalDeviceMemoryProperties m{}; vkGetPhysicalDeviceMemoryProperties(d->physical, &m);
+  for (uint32_t i = 0; i < m.memoryHeapCount; ++i) if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) d->local_bytes += m.memoryHeaps[i].size;
   return vmaCreateAllocator(&ai, &d->allocator);
 }
 int create_device(bool validation, bool fatal, Device **out) {
@@ -790,7 +793,7 @@ int32_t rv_device_adopt(const rv_native_handles *native, void **out) {
 }
 // The app finished every frame through `completed`: free what those frames could still read.
 int32_t rv_device_retire(void *handle, uint64_t completed) {
-  auto *d = static_cast<Device *>(handle); if (!d->borrowed_device) return RV_BORROWED;
+  auto *d = static_cast<Device *>(handle); if (!d->borrowed_device) { drain_garbage(d); return VK_SUCCESS; }  // our own submits tell
   { std::lock_guard<std::recursive_mutex> lock(d->qlock); if (completed > d->retired) d->retired = completed; }
   drain_garbage(d); return VK_SUCCESS;
 }
@@ -914,6 +917,8 @@ static int32_t create_buffer(void *device, uint64_t size, int32_t kind, VkDevice
       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
   bi.sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE; bi.queueFamilyIndexCount = concurrent ? 2 : 0; bi.pQueueFamilyIndices = families;
+  // No buffer larger than the card's memory: NVIDIA takes seconds to find that out from the host's.
+  if (kind != 0 && size > d->local_bytes) { delete b; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
   VmaAllocationCreateInfo ai{}; ai.usage = VMA_MEMORY_USAGE_AUTO;
   if (kind == 0) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; else ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   VmaAllocationInfo out_info{}; VkResult r = vmaCreateBufferWithAlignment(d->allocator, &bi, &ai, alignment, &b->buffer, &b->allocation, &out_info);

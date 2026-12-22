@@ -42,6 +42,10 @@ pub struct Plane<'a> { pub fd: BorrowedFd<'a>, pub offset: u32, pub stride: u32 
 #[derive(Clone, Copy, Debug)]
 pub struct Dmabuf<'a> { pub width: u32, pub height: u32, pub fourcc: u32, pub modifier: u64, pub planes: &'a [Plane<'a>] }
 
+/// Pixels in host memory, such as a `wl_shm` buffer: rows `stride` bytes apart in a 32-bit DRM format, colours premultiplied.
+#[derive(Clone, Copy, Debug)]
+pub struct Pixels<'a> { pub width: u32, pub height: u32, pub fourcc: u32, pub stride: u32, pub bytes: &'a [u8] }
+
 /// A modifier the device can import for one format, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modifier { pub modifier: u64, pub planes: u32, pub texture: bool, pub render: bool, pub max_width: u32, pub max_height: u32 }

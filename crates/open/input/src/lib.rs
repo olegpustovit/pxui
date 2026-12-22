@@ -1,3 +1,5 @@
+mod modifiers;
+pub use modifiers::Modifiers;
 pub mod frame;
 pub mod seat;
 pub mod wire;

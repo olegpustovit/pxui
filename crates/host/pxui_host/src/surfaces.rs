@@ -3,7 +3,7 @@
 //! without the Ui being rebuilt.
 use crate::graphics_vulkan::Graphics;
 use ogpu_core::backend as be;
-use ogpu_core::dmabuf::{self, Dmabuf};
+use ogpu_core::dmabuf::{self, Dmabuf, Pixels};
 use ogpu_core::types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage};
 use pxui::{Error, Image, Rect, Ui};
 use std::os::fd::OwnedFd;
@@ -24,16 +24,6 @@ pub struct Shown {
     pub rebuild: bool,
     /// Some of the change can be seen, so there is something to draw.
     pub visible: bool,
-}
-
-/// Pixels in host memory, such as a `wl_shm` buffer: rows `stride` bytes apart in a 32-bit DRM format, colours premultiplied.
-#[derive(Clone, Copy, Debug)]
-pub struct Pixels<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub fourcc: u32,
-    pub stride: u32,
-    pub bytes: &'a [u8],
 }
 
 struct Buffer {

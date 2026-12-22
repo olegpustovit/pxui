@@ -637,6 +637,31 @@ pub fn styling_animate_scale() {
     ui.destroy();
 }
 
+/// A wiped view: its entry's clip opens from nothing shown, moves with the view and lets go of it at rest.
+pub fn styling_view_reveal_wipes() {
+    let mut ui = new_ui(None);
+    let view = Cell::new(None);
+    let mut build = |ui: &mut Ui| {
+        view.set(Some(ui.view("v", 1, Size::Px(100.0), Size::Px(50.0), &mut |ui| {
+            ui.node("chip".into(), Node::DEFAULT.w(Size::Px(100.0)).h(Size::Px(50.0)).look(Look::NONE.fill(Rgba::rgb(9, 9, 9))));
+        })));
+    };
+    ui.frame(&at(0.0, vec![]), &mut build);
+    let v = view.get().unwrap();
+    let whole = ui.output().views[0].1.clip;
+    let linear = Curve::Bezier { duration: 0.0, points: [0.0, 0.0, 1.0, 1.0] };
+    let keys = [Keyframe::reveal(0.0, [0.0, 0.0, 1.0, 0.0]), Keyframe::offset(0.0, 20.0, 0.0), Keyframe::reveal(0.2, [0.0; 4]).curve(linear), Keyframe::offset(0.2, 0.0, 0.0).curve(linear)];
+    assert!(ui.animate_keys(&v, &keys, &Keyframes::DEFAULT));
+    ui.frame(&at(0.0, vec![]), &mut build);
+    assert!(ui.wants_frame(&[], 0.01), "a view with nothing shown yet still opens");
+    ui.frame(&at(0.1, vec![]), &mut build);
+    let clip = ui.output().views[0].1.clip;
+    assert!((clip[2] - clip[0] - 50.0).abs() <= 1.0, "half open: {clip:?}");
+    ui.frame(&at(0.3, vec![]), &mut build);
+    assert_eq!((ui.output().views[0].1.clip, ui.transitions()), (whole, 0));
+    ui.destroy();
+}
+
 /// A scaled view: its entry carries the transform, and hit testing goes through the inverse.
 pub fn styling_view_transform_hits() {
     let mut ui = new_ui(None);
@@ -802,6 +827,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("styling_transitions_keep_only_used_shadows", styling_transitions_keep_only_used_shadows),
     ("styling_animate_scale", styling_animate_scale),
     ("styling_theme_watch", styling_theme_watch),
+    ("styling_view_reveal_wipes", styling_view_reveal_wipes),
     ("styling_view_transform_hits", styling_view_transform_hits),
     ("styling_backdrop_blur_record", styling_backdrop_blur_record),
     ("styling_images_and_icons", styling_images_and_icons),

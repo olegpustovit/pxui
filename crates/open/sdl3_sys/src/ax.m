@@ -80,6 +80,20 @@ static NSUInteger utf16Offset(NSString *text, uint32_t scalarOffset) {
     NSRange range = self.accessibilitySelectedTextRange;
     return range.location == NSNotFound ? nil : [self.shownValue substringWithRange:range];
 }
+// Dictation tools insert here: what the focused text field would get from the keyboard.
+- (void)setAccessibilitySelectedText:(NSString *)text {
+    PxuiAX *host = self.host;
+    NSResponder *keyboard = host ? host->view.window.firstResponder : nil;
+    if (![self takesText] || ![text isKindOfClass:NSString.class] || ![keyboard conformsToProtocol:@protocol(NSTextInputClient)]) return;
+    [(id<NSTextInputClient>)keyboard insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+}
+- (BOOL)takesText {
+    NSAccessibilityRole role = self.accessibilityRole;
+    return isFlag(self.states, StFocused) && ([role isEqual:NSAccessibilityTextFieldRole] || [role isEqual:NSAccessibilityTextAreaRole]);
+}
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
+    return selector == @selector(setAccessibilitySelectedText:) ? [self takesText] : [super isAccessibilitySelectorAllowed:selector];
+}
 // A reorderable list row's Move up and Move down, built when a client asks (never per frame).
 - (NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions {
     if (!isFlag(self.actions, ActMoveUp | ActMoveDown)) return nil;

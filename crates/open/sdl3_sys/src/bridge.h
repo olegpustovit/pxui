@@ -75,6 +75,8 @@ bool pxui_sdl3_stop_text_input(SDL_Window *window);
 bool pxui_sdl3_clear_text_input_area(SDL_Window *window);
 void pxui_sdl3_scroll_monitor_install(void);
 void pxui_sdl3_window_plain_titlebar(SDL_Window *window);
+/* The modifiers of the key event AppKit is dispatching. */
+SDL_Keymod pxui_sdl3_event_modifiers(void);
 void pxui_sdl3_app_activate(void);
 void pxui_sdl3_platform_set_window_background(SDL_Window *window, double red, double green, double blue);
 

@@ -277,6 +277,7 @@ pub struct Window {
     pointer: (f64, f64),
     scroll: translate::Scroll,
     seat: translate::Seat,
+    modifiers: input::Modifiers,
     repeat: translate::Repeat,
     text_input: bool,
     pasted_media: Option<file_access_sys::ClipboardMedia>,
@@ -350,6 +351,7 @@ impl Window {
             pointer: (0.0, 0.0),
             scroll: translate::Scroll::default(),
             seat: translate::Seat::default(),
+            modifiers: input::Modifiers::default(),
             repeat: translate::Repeat::new(),
             text_input: false,
             pasted_media: None,
@@ -458,15 +460,14 @@ impl Window {
         match raw.kind {
             KEY => {
                 let key = translate::key(raw.b as u32, raw.c as u32, raw.x as u32);
+                self.modifiers.key(key, raw.e as u8, raw.a != 0, events);
                 if raw.a != 0 {
-                    events.push(Event::KeyPressed(key));
                     let typed = translate::typed(&text, raw.e).filter(|_| self.text_input).map(str::to_owned);
                     if let Some(typed) = &typed {
                         events.push(Event::TextInput(typed.clone()));
                     }
                     self.repeat.press(raw.b, key, typed, raw.d != 0, now);
                 } else {
-                    events.push(Event::KeyReleased(key));
                     self.repeat.release(raw.b);
                 }
             }
@@ -490,6 +491,7 @@ impl Window {
             FOCUS if raw.a != 0 => events.push(Event::FocusGained),
             FOCUS => {
                 self.repeat.clear();
+                self.modifiers = Default::default();
                 events.push(Event::FocusLost);
             }
             CLOSE => {
