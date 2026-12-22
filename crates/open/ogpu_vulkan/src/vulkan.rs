@@ -101,6 +101,8 @@ impl Device {
         self.0.import_dmabuf(admitted, dmabuf, render).map_err(|failure| error("dmabuf_import", failure)).map(Texture)
     }
     pub fn export_sync_file(&self) -> Result<std::os::fd::OwnedFd, Error> { self.0.export_sync_file().map_err(|failure| error("sync_file_export", failure)) }
+    pub fn fence_next_commit(&self) -> Result<(), Error> { self.0.fence_next_commit().map_err(|failure| error("fence_next_commit", failure)) }
+    pub fn take_fence(&self) -> Option<std::os::fd::OwnedFd> { self.0.take_fence() }
     pub fn import_sync_file(&self, fence: std::os::fd::OwnedFd) -> Result<(), Error> { self.0.import_sync_file(fence).map_err(|failure| error("sync_file_import", failure)) }
 }
 /// Blocks until `fence` signals or `timeout` passes (`None`: forever); true when it signalled.
@@ -172,6 +174,7 @@ impl Commands {
     pub fn commit(self) -> Result<u64, Error> { self.0.commit().map_err(|failure| error("commands_commit", failure)) }
     pub fn native(&self) -> *mut std::ffi::c_void { self.0.native() }
     pub fn invalidate(&mut self) { self.0.invalidate() }
+    pub fn blit(&mut self, source: &Texture, target: &Texture, rects: Option<&[Rect]>) -> Result<(), Error> { self.0.blit(&source.0, &target.0, rects).map_err(|failure| error("blit", failure)) }
     pub fn write_texture(&mut self, texture: &Texture, bytes: &[u8], args: BlitDescriptor) -> Result<(), Error> { self.0.write_texture(&texture.0, bytes, args).map_err(|failure| error("texture_write", failure)) }
     pub fn set_pipeline(&mut self, pipeline: &Pipeline) -> Result<(), Error> { self.0.set_pipeline(&pipeline.0).map_err(|failure| error("set_pipeline", failure)) }
     pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
@@ -200,6 +203,7 @@ impl Commands {
     pub fn render_end(&mut self) { self.0.render_end() }
     pub fn viewport(&mut self, rect: Rect) { self.0.viewport(rect) }
     pub fn scissor(&mut self, rect: Rect) -> Result<(), Error> { self.0.scissor(rect).map_err(|failure| error("render_scissor", failure)) }
+    pub fn clear(&mut self, rect: Rect, color: [f32; 4]) -> Result<(), Error> { self.0.clear(rect, color).map_err(|failure| error("render_clear", failure)) }
     pub fn cull(&mut self, mode: i32) -> Result<(), Error> { self.0.cull(mode).map_err(|failure| error("render_cull", failure)) }
     pub fn winding(&mut self, clockwise: bool) { self.0.winding(clockwise) }
     pub fn depth(&mut self, comparison: i32, write: bool) -> Result<(), Error> { self.0.depth(comparison, write).map_err(|failure| error("render_depth", failure)) }

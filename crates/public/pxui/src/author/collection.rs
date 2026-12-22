@@ -560,6 +560,10 @@ mod tests {
     use crate::bodies::BodyConfig;
     use pxui_types::a11y::state;
 
+    /// The platform's command key, as `UiDesc::DEFAULT` picks the platform.
+    const COMMAND: KeyCode = if cfg!(target_vendor = "apple") { KeyCode::Meta } else { KeyCode::Ctrl };
+    const COMMAND_MODS: crate::Mods = if cfg!(target_vendor = "apple") { crate::Mods::META } else { crate::Mods::CTRL };
+
     thread_local! { static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
     fn seen(what: String) { SEEN.with(|s| s.borrow_mut().push(what)); }
     /// Each registered row body builds one marker node of its own, named by its kind, so the custom structure shows in the tree.
@@ -1030,10 +1034,10 @@ mod tests {
         click(&mut ui, 1, &[], false, &mut build);
         assert_eq!((on(&state.borrow()), state.borrow().anchor, last.get().selected), (vec![1], Some(1), Some(1)), "a click selects a row alone");
         last.set(ListResponse::default());
-        click(&mut ui, 3, &[KeyCode::Meta], false, &mut build);
+        click(&mut ui, 3, &[COMMAND], false, &mut build);
         assert_eq!((on(&state.borrow()), last.get().selected), (vec![1, 3], Some(3)), "Command adds a row");
         last.set(ListResponse::default());
-        click(&mut ui, 1, &[KeyCode::Meta], false, &mut build);
+        click(&mut ui, 1, &[COMMAND], false, &mut build);
         assert_eq!((on(&state.borrow()), last.get().selected), (vec![3], Some(1)), "Command toggles one off, and reports it");
         last.set(ListResponse::default());
         click(&mut ui, 5, &[KeyCode::Shift], false, &mut build);
@@ -1055,7 +1059,7 @@ mod tests {
         let want = if cfg!(any(target_os = "macos", target_os = "ios")) { (vec![3, 4], None) } else { (vec![4], Some(3)) };
         assert_eq!((on(&state.borrow()), last.get().selected), want, "Space toggles the keyboard's row (not on Apple)");
         last.set(ListResponse::default());
-        press(&mut ui, 23.0, KeyCode::Char('a'), &[KeyCode::Meta], &mut build);
+        press(&mut ui, 23.0, KeyCode::Char('a'), &[COMMAND], &mut build);
         assert_eq!(on(&state.borrow()), vec![0, 1, 2, 3, 4, 5], "Command-A selects every row");
         last.set(ListResponse::default());
         press(&mut ui, 24.0, KeyCode::Enter, &[], &mut build);
@@ -1088,7 +1092,7 @@ mod tests {
         for (case, (role, taken)) in cases.iter().zip([(Role::ListItem, true), (Role::Row, true), (Role::Unknown, false)]) {
             let mut build = |ui: &mut Ui| {
                 case(ui);
-                seen.set((ui.key_pressed(KeyCode::ArrowDown, crate::Mods::ANY), ui.key_pressed(KeyCode::Char('3'), crate::Mods::META), ui.key_pressed(KeyCode::Space, crate::Mods::ANY)));
+                seen.set((ui.key_pressed(KeyCode::ArrowDown, crate::Mods::ANY), ui.key_pressed(KeyCode::Char('3'), COMMAND_MODS), ui.key_pressed(KeyCode::Space, crate::Mods::ANY)));
             };
             let mut ui = crate::doc::frames(2, &mut build);
             let rect = if role == Role::Unknown { crate::geom::Rect { x: 0.0, y: 24.0, w: 200.0, h: 24.0 } } else { items(&ui, role)[1].rect };
@@ -1097,7 +1101,7 @@ mod tests {
             assert!(!ui.text_input_focused(), "{role:?}: a focused list is not a text editor");
             press(&mut ui, 3.0, KeyCode::ArrowDown, &[], &mut build);
             assert_eq!(seen.get().0, !taken, "{role:?}: a focused selection list or table takes the arrow, a section list never");
-            press(&mut ui, 4.0, KeyCode::Char('3'), &[KeyCode::Meta], &mut build);
+            press(&mut ui, 4.0, KeyCode::Char('3'), &[COMMAND], &mut build);
             assert!(seen.get().1, "{role:?}: Command-3 stays the app's");
             press(&mut ui, 5.0, KeyCode::Space, &[], &mut build);
             // the doc Ui takes the host's conventions: Space selects in a list everywhere but Apple
@@ -1143,7 +1147,7 @@ mod tests {
             let r = ui.selection_list("files", 3, &|i| i as i64, &mut state.borrow_mut(), &SelectionList::DEFAULT.mode(mode.get()).open_on_click(true), &mut |ui, part, _| if let SectionPart::Row(row) = part { ui.item_text(["a", "b", "c"][row]) });
             ui.focus_default(&r.handle);
             keep(&last, r);
-            keys.set((ui.key_pressed(KeyCode::Char('a'), crate::Mods::META), ui.key_pressed(KeyCode::Escape, crate::Mods::ANY)));
+            keys.set((ui.key_pressed(KeyCode::Char('a'), COMMAND_MODS), ui.key_pressed(KeyCode::Escape, crate::Mods::ANY)));
         };
         let mut ui = crate::doc::frames(2, &mut build);
         let rows: Vec<_> = items(&ui, Role::ListItem).iter().map(|n| n.rect).collect();
@@ -1156,7 +1160,7 @@ mod tests {
         assert_eq!(on(&state.borrow()), vec![0, 1, 2], "Shift selects the run from the anchor (the row last toggled)");
         press(&mut ui, 4.0, KeyCode::Escape, &[], &mut build);
         assert_eq!((on(&state.borrow()), keys.get().1), (vec![], false), "Escape clears, as Multi");
-        press(&mut ui, 5.0, KeyCode::Char('a'), &[KeyCode::Meta], &mut build);
+        press(&mut ui, 5.0, KeyCode::Char('a'), &[COMMAND], &mut build);
         assert_eq!((on(&state.borrow()), keys.get().0), (vec![0, 1, 2], false), "Command-A selects every row, as Multi");
 
         mode.set(SelectMode::None);
@@ -1174,7 +1178,7 @@ mod tests {
         press(&mut ui, 10.0, KeyCode::ArrowUp, &[], &mut build);
         press(&mut ui, 11.0, KeyCode::Enter, &[], &mut build);
         assert_eq!((on(&state.borrow()), last.get().activated), (vec![], Some(1)), "Enter activates the keyboard's row, selecting nothing");
-        press(&mut ui, 12.0, KeyCode::Char('a'), &[KeyCode::Meta], &mut build);
+        press(&mut ui, 12.0, KeyCode::Char('a'), &[COMMAND], &mut build);
         assert_eq!((on(&state.borrow()), keys.get().0), (vec![], true), "Command-A stays the app's");
         state.borrow_mut().rows[0] = ListState::SELECTED;
         press(&mut ui, 13.0, KeyCode::Escape, &[], &mut build);
@@ -1198,7 +1202,7 @@ mod tests {
             esc.set(ui.key_pressed(KeyCode::Escape, crate::Mods::ANY));
         };
         let mut ui = crate::doc::frames(2, &mut build);
-        press(&mut ui, 1.0, KeyCode::Char('a'), &[KeyCode::Meta], &mut build);
+        press(&mut ui, 1.0, KeyCode::Char('a'), &[COMMAND], &mut build);
         assert_eq!(on(&state.borrow()), vec![0, 1, 2]);
         carry.set(true);
         press(&mut ui, 2.0, KeyCode::Escape, &[], &mut build);
@@ -1209,7 +1213,7 @@ mod tests {
         press(&mut ui, 4.0, KeyCode::Escape, &[], &mut build);
         assert!(esc.get(), "with nothing selected Escape stays the app's");
         // a plain held press (a button's macOS semantics) leaves Escape to the selection
-        press(&mut ui, 4.5, KeyCode::Char('a'), &[KeyCode::Meta], &mut build);
+        press(&mut ui, 4.5, KeyCode::Char('a'), &[COMMAND], &mut build);
         let row = items(&ui, Role::ListItem)[1].rect;
         let (x, y) = ((row.x + row.w / 2.0) as f64, (row.y + row.h / 2.0) as f64);
         at(&mut ui, 4.6, &[Event::pointer(Event::POINTER_PRESSED, 0, x, y)], &mut build);
@@ -1234,14 +1238,14 @@ mod tests {
             let r = ui.selection_list("files", 3, &|i| i as i64, &mut state.borrow_mut(), &SelectionList::DEFAULT, &mut |ui, part, _| if let SectionPart::Row(row) = part { ui.item_text(["a", "b", "c"][row]) });
             if stated.get() { ui.focus_default(&r.handle); }
             if modal.get() { ui.modal("over", &crate::Overlay::DEFAULT, |ui| { ui.label("Sure?", crate::Label::BODY); }); }
-            seen.set((ui.key_pressed(KeyCode::ArrowDown, crate::Mods::ANY), ui.key_pressed(KeyCode::Char('3'), crate::Mods::META)));
+            seen.set((ui.key_pressed(KeyCode::ArrowDown, crate::Mods::ANY), ui.key_pressed(KeyCode::Char('3'), COMMAND_MODS)));
         };
         let mut ui = crate::doc::frames(2, &mut build);
         press(&mut ui, 1.0, KeyCode::ArrowDown, &[], &mut build);
         assert_eq!((on(&state.borrow()), seen.get().0), (vec![1], false), "an arrow with nothing focused goes to the default list");
         press(&mut ui, 2.0, KeyCode::ArrowDown, &[], &mut build);
         assert_eq!(on(&state.borrow()), vec![2], "and the list keeps the focus");
-        press(&mut ui, 3.0, KeyCode::Char('3'), &[KeyCode::Meta], &mut build);
+        press(&mut ui, 3.0, KeyCode::Char('3'), &[COMMAND], &mut build);
         assert!(seen.get().1, "a Command chord stays the app's");
         click_at(&mut ui, 4.0, crate::geom::Rect { x: 0.0, y: 0.0, w: 200.0, h: 40.0 }, &[], false, &mut build);
         press(&mut ui, 5.0, KeyCode::ArrowUp, &[], &mut build);
@@ -1274,11 +1278,11 @@ mod tests {
         let row = items(&ui, Role::ListItem)[0].rect;
         click_at(&mut ui, 1.0, row, &[], false, &mut build);
         assert_eq!(on(&side.borrow()), vec![0], "a click focuses the sidebar");
-        press(&mut ui, 2.0, KeyCode::Char('a'), &[KeyCode::Meta], &mut build);
+        press(&mut ui, 2.0, KeyCode::Char('a'), &[COMMAND], &mut build);
         assert_eq!(on(&main.borrow()), vec![0, 1, 2], "Command-A falls through to the default list");
         press(&mut ui, 3.0, KeyCode::Escape, &[], &mut build);
         assert!(on(&main.borrow()).is_empty(), "Escape falls through and clears it");
-        press(&mut ui, 4.0, KeyCode::Char('a'), &[KeyCode::Meta], &mut build);
+        press(&mut ui, 4.0, KeyCode::Char('a'), &[COMMAND], &mut build);
         main_r.set(ListResponse::default());
         press(&mut ui, 5.0, KeyCode::Enter, &[], &mut build);
         assert_eq!((side_r.get().activated, main_r.get().activated), (Some(0), None), "Enter stays with the focused sidebar");

@@ -19,37 +19,37 @@ pub(crate) fn raw_image(image: &CoreImage) -> Option<pxui_types::Image> { image.
 
 fn image(raw: pxui_types::Image, handles: &mut Handles) -> Option<CoreImage> {
     if !valid(raw) { return None; }
-    Some(CoreImage { handle: handles.get(raw), width: i64::from(raw.width), height: i64::from(raw.height) })
+    Some(CoreImage { handle: handles.get(raw), width: i64::from(raw.width), height: i64::from(raw.height), alpha: alpha(raw.format) })
+}
+
+fn alpha(format: u32) -> u8 {
+    use pxui_types::{draw::flags::image, Image};
+    if format & Image::FORMAT_OPAQUE != 0 { image::OPAQUE } else if format & Image::FORMAT_PREMULTIPLIED != 0 { image::PREMULTIPLIED } else { 0 }
 }
 
 pub(crate) fn valid(raw: pxui_types::Image) -> bool { raw.valid() }
 
-struct Handle { value: Rc<dyn std::any::Any>, used: u64, bytes: u64 }
-/// One `Ui`'s native-image identities (`Shared::images`): bounded to `HANDLES_KEPT` entries and `HANDLES_BYTES` of estimated texels; a miss
-/// that overflows either evicts the least recently used by a scan of at most `HANDLES_KEPT` entries.
-pub(crate) struct Handles { entries: std::collections::HashMap<TextureKey, Handle>, clock: u64, bytes: u64 }
+struct Handle { value: Rc<dyn std::any::Any>, used: u64 }
+/// One `Ui`'s native-image identities (`Shared::images`): bounded to `HANDLES_KEPT` entries, whatever their size (they own no
+/// pixels); a miss that overflows evicts the least recently used by a scan of at most `HANDLES_KEPT` entries.
+pub(crate) struct Handles { entries: std::collections::HashMap<TextureKey, Handle>, clock: u64 }
 const HANDLES_KEPT: usize = 1024;
-const HANDLES_BYTES: u64 = 128 * 1024 * 1024;
 impl Handles {
-    pub(crate) fn new() -> Self { Self { entries: std::collections::HashMap::with_capacity(HANDLES_KEPT), clock:0, bytes:0 } }
+    pub(crate) fn new() -> Self { Self { entries: std::collections::HashMap::with_capacity(HANDLES_KEPT), clock:0 } }
     pub(crate) fn get(&mut self, raw: pxui_types::Image) -> Rc<dyn std::any::Any> {
         let key=image_key(&raw);
         self.clock=self.clock.wrapping_add(1);
         if let Some(handle)=self.entries.get_mut(&key) { handle.used=self.clock; return Rc::clone(&handle.value); }
-        let texel=match raw.format { 0=>1, 4=>8, 5=>16, _=>4 };
-        let bytes=u64::from(raw.width).saturating_mul(u64::from(raw.height)).saturating_mul(texel);
-        // One image larger than the working-set budget may stand alone; no pixel memory is allocated here.
-        while !self.entries.is_empty() && (self.entries.len()>=HANDLES_KEPT || self.bytes.saturating_add(bytes)>HANDLES_BYTES) {
+        while self.entries.len()>=HANDLES_KEPT {
             let key=*self.entries.iter().min_by_key(|(_,handle)|handle.used).unwrap().0;
             self.remove(&key);
         }
         let value: Rc<dyn std::any::Any>=Rc::new(ForeignImage(raw));
-        self.entries.insert(key,Handle { value:Rc::clone(&value), used:self.clock, bytes });
-        self.bytes=self.bytes.saturating_add(bytes);
+        self.entries.insert(key,Handle { value:Rc::clone(&value), used:self.clock });
         value
     }
     pub(crate) fn remove(&mut self,key:&TextureKey) {
-        if let Some(handle)=self.entries.remove(key) { self.bytes-=handle.bytes; }
+        self.entries.remove(key);
     }
 }
 // Stable identities avoid extra segments and wrappers when a warmed gallery scrolls back into view.
@@ -60,6 +60,11 @@ pub(crate) type TextureKey = (usize, usize, u32, u32, u32);
 pub(crate) fn image_key(raw: &pxui_types::Image) -> TextureKey {
     (raw.vk_image_view as usize, raw.mtl_texture as usize, raw.width, raw.height, raw.format)
 }
+
+/// The host's handle of an image, whatever its size or format: what `pxui_renderer_redirect_image` keys on.
+pub(crate) type HandleKey = (usize, usize);
+
+pub(crate) fn handle_key(raw: &pxui_types::Image) -> HandleKey { (raw.vk_image_view as usize, raw.mtl_texture as usize) }
 
 pub(crate) fn texture_key(image: &CoreImage) -> Option<TextureKey> {
     let raw = image.handle.downcast_ref::<ForeignImage>()?.0;
@@ -74,7 +79,7 @@ pub(crate) fn adopt_texture(device: &Device, image: &CoreImage) -> Result<Textur
         mtl_texture: raw.mtl_texture,
         width: raw.width,
         height: raw.height,
-        format: raw.format,
+        format: raw.texel_format(),
     }).map_err(|_| ())
 }
 
@@ -150,9 +155,9 @@ mod tests {
         assert_eq!(mem_sys::local_alloc_count(),0);
         for id in 769..=2048 { cache.get(raw(id)); }
         assert_eq!(cache.entries.len(),super::HANDLES_KEPT);
-        for id in 3000..4000 { cache.get({ let mut record = raw(id); record.width = 512; record.height = 512; record }); }
-        assert!(cache.bytes<=super::HANDLES_BYTES);
-        assert_eq!(cache.entries.len(),128);
+        // a compositor shows many full-screen images at once: their size does not evict them
+        for id in 3000..4000 { cache.get({ let mut record = raw(id); record.width = 3840; record.height = 2160; record }); }
+        assert_eq!(cache.entries.len(),super::HANDLES_KEPT);
         let image=raw(4000); let handle=cache.get(image); let weak=std::rc::Rc::downgrade(&handle); drop(handle);
         cache.remove(&super::image_key(&image));
         assert_eq!(weak.strong_count(),0);
@@ -194,5 +199,38 @@ export!(pub unsafe fn pxui_paint_image(paint: *mut crate::paint::PxuiPaint, raw:
     let Some(shared) = (unsafe { (*paint).shared.as_mut() }) else { return crate::PXUI_ERR_ARGUMENT; };
     let Some(image) = image(record, &mut shared.images) else { return crate::PXUI_ERR_ARGUMENT; };
     engine.image_fit(x, y, width, height, &image, fit, tint);
+    0
+});
+
+// ABI 2.39: the `source` texels of an image stretched over `rect`, with corner `radii` (NULL: square), tinted `tint`. Refuses what
+// `pxui_paint_image` refuses, and an empty `rect` or `source` or one not finite.
+export!(pub unsafe fn pxui_paint_image_region(paint: *mut crate::paint::PxuiPaint, raw: *const pxui_types::Image, rect: *const pxui_types::geom::Rect, source: *const pxui_types::geom::Rect, radii: *const f32, tint: Rgba) -> i32 {
+    if raw.is_null() || paint.is_null() || rect.is_null() || source.is_null() { return crate::PXUI_ERR_ARGUMENT; }
+    let (rect, source) = unsafe { (*rect, *source) };
+    let radii = if radii.is_null() { [0.0; 4] } else { unsafe { *radii.cast::<[f32; 4]>() } };
+    if !finite(&[rect.x, rect.y, rect.w, rect.h]) || !finite(&[source.x, source.y, source.w, source.h]) || !finite(&radii)
+        || rect.w <= 0.0 || rect.h <= 0.0 || source.w <= 0.0 || source.h <= 0.0 { return crate::PXUI_ERR_ARGUMENT; }
+    let Some(record) = read_desc!(raw, pxui_types::Image).filter(|record| valid(*record)) else { return crate::PXUI_ERR_ARGUMENT; };
+    let Some(engine) = (unsafe { crate::paint::value(paint) }) else { return crate::PXUI_ERR_ARGUMENT; };
+    let Some(shared) = (unsafe { (*paint).shared.as_mut() }) else { return crate::PXUI_ERR_ARGUMENT; };
+    let Some(image) = image(record, &mut shared.images) else { return crate::PXUI_ERR_ARGUMENT; };
+    engine.image_region(rect, &image, source, radii, tint);
+    0
+});
+
+// ABI 2.39: the pixels of an image changed while the Ui did not: adds where `rects` (texels; none: the whole image) show to the damage
+// list, less what an opaque image above hides, and reports whether any of it can be seen. The image is matched by its handle.
+export!(pub unsafe fn pxui_ui_damage_image(ui: *mut crate::PxuiUi, raw: *const pxui_types::Image, rects: *const pxui_types::geom::Rect, count: usize, visible: *mut u8) -> i32 {
+    let Some(state) = (unsafe { crate::get(ui) }) else { return crate::PXUI_ERR_ARGUMENT; };
+    if state.shared().in_frame { return unsafe { crate::state::fail_code(ui, "an image is damaged between frames", crate::PXUI_ERR_STATE) }; }
+    let Some(record) = (if raw.is_null() { None } else { read_desc!(raw, pxui_types::Image).filter(|record| valid(*record)) }) else {
+        return unsafe { crate::fail(ui, "invalid image descriptor") };
+    };
+    if (count != 0 && (rects.is_null() || !rects.is_aligned())) || count > 4096 { return unsafe { crate::fail(ui, "invalid image damage") }; }
+    let rects = if count == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(rects, count) } };
+    if rects.iter().any(|r| !finite(&[r.x, r.y, r.w, r.h])) { return unsafe { crate::fail(ui, "invalid image damage") }; }
+    let key = handle_key(&record);
+    let seen = unsafe { &mut *state.engine }.damage_image(&|image| raw_image(image).is_some_and(|raw| handle_key(&raw) == key), rects);
+    if !visible.is_null() { unsafe { visible.write(seen.into()); } }
     0
 });

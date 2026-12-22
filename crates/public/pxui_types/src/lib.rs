@@ -1002,6 +1002,24 @@ impl Image {
     pub const FORMAT_RGBA32F: u32 = 5;
     /// Texture format code for `DEPTH32F`.
     pub const FORMAT_DEPTH32F: u32 = 6;
+    /// Added to a format code: the alpha channel is ignored and the image is opaque (a compositor client's XRGB buffer).
+    pub const FORMAT_OPAQUE: u32 = 1 << 8;
+    /// Added to a format code: the colour channels are already multiplied by alpha (a compositor client's ARGB buffer).
+    pub const FORMAT_PREMULTIPLIED: u32 = 1 << 9;
+
+    /// The format code of the native texture: `format` without `FORMAT_OPAQUE` and `FORMAT_PREMULTIPLIED`.
+    ///
+    /// Those two say how the alpha channel is read, not how texels are stored.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::Image;
+    /// let mut image = Image::default();
+    /// image.format = Image::FORMAT_BGRA8 | Image::FORMAT_OPAQUE;
+    /// assert_eq!(image.texel_format(), Image::FORMAT_BGRA8);
+    /// ```
+    pub const fn texel_format(&self) -> u32 { self.format & !(Self::FORMAT_OPAQUE | Self::FORMAT_PREMULTIPLIED) }
 
     /// Whether PXUI can sample this descriptor: a `size` covering this record, a nonzero width and height, a native handle
     /// (`vk_image_view` or `mtl_texture`) and a colour format (below `FORMAT_DEPTH32F`).
@@ -1017,7 +1035,7 @@ impl Image {
     /// ```
     pub fn valid(&self) -> bool {
         self.size >= core::mem::size_of::<Image>() as u32 && self.width != 0 && self.height != 0
-            && (!self.vk_image_view.is_null() || !self.mtl_texture.is_null()) && self.format < Image::FORMAT_DEPTH32F
+            && (!self.vk_image_view.is_null() || !self.mtl_texture.is_null()) && self.texel_format() < Image::FORMAT_DEPTH32F
     }
 }
 
@@ -1146,7 +1164,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 38;
+pub const ABI_BUILT: u32 = (2 << 16) | 39;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]

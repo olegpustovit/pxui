@@ -1393,6 +1393,11 @@ impl DriverRenderEncoder for Render {
             c.scissor(vk::Rect { x: rect.x as i32, y: rect.y as i32, width: rect.width as i32, height: rect.height as i32 })
         })
     }
+    fn clear_rect(&self, rect: Rect, color: [f32; 4]) -> Result<(), Error> {
+        self.cmds.run(QUEUE_OP, &mut |c| {
+            c.clear(vk::Rect { x: rect.x as i32, y: rect.y as i32, width: rect.width as i32, height: rect.height as i32 }, color)
+        })
+    }
     fn set_cull(&self, cull: Cull) -> Result<(), Error> {
         let mode = match cull {
             Cull::CullNone => 0,
@@ -1567,6 +1572,21 @@ impl DriverCommands for CommandsHandle {
             z: region.z as i32, width: region.width as u32, height: region.height as u32, depth: region.depth as u32 };
         self.cmds.run(OP, &mut |commands| commands.write_texture(&texture.texture, bytes, args))
     }
+    fn blit_texture(&self, source: &dyn DriverResource, target: &dyn DriverResource, rects: Option<&[ogpu_core::render_pass::Rect]>) -> Result<(), Error> {
+        const OP: &str = "Ogpu_vulkan.blit_texture";
+        let (source, target) = (texture_entry(OP, source)?, texture_entry(OP, target)?);
+        self.cmds.run(OP, &mut |commands| {
+            let Some(rects) = rects else { return commands.blit(&source.texture, &target.texture, None); };
+            for rects in rects.chunks(16) {
+                let mut native = [vk::Rect { x: 0, y: 0, width: 0, height: 0 }; 16];
+                for (to, r) in native.iter_mut().zip(rects) {
+                    *to = vk::Rect { x: r.x as i32, y: r.y as i32, width: r.width as i32, height: r.height as i32 };
+                }
+                commands.blit(&source.texture, &target.texture, Some(&native[..rects.len()]))?;
+            }
+            Ok(())
+        })
+    }
     fn native_commands(&self) -> Result<NativeCommands, Error> {
         let commands = self.cmds.commands.borrow();
         let Some(commands) = commands.as_ref() else { return Err(fail(QUEUE_OP, ErrorKind::InvalidState, "commands are finished")); };
@@ -1730,6 +1750,15 @@ impl DriverQueue for NativeQueue {
     fn export_sync_file(&self) -> Result<std::os::fd::OwnedFd, Error> {
         const OP: &str = "Ogpu_vulkan.export_sync_file";
         self.dev.device(OP)?.export_sync_file().map_err(|failure| of_vk(OP, failure))
+    }
+    #[cfg(target_os = "linux")]
+    fn fence_next_commit(&self) -> Result<(), Error> {
+        const OP: &str = "Ogpu_vulkan.fence_next_commit";
+        self.dev.device(OP)?.fence_next_commit().map_err(|failure| of_vk(OP, failure))
+    }
+    #[cfg(target_os = "linux")]
+    fn take_fence(&self) -> Option<std::os::fd::OwnedFd> {
+        self.dev.device("Ogpu_vulkan.take_fence").ok()?.take_fence()
     }
     #[cfg(target_os = "linux")]
     fn import_sync_file(&self, fence: std::os::fd::OwnedFd) -> Result<(), Error> {

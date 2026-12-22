@@ -801,6 +801,7 @@ mod tests {
         mem_sys::set_peer(crate::library_counter);
         let scope = mem_sys::warm_scope();
         for round in 0..3 {
+            GOT.with(|g| g.borrow_mut().clear());
             mem_sys::local_reset();
             crate::testing::frame(&mut ui, &[], &mut build);
             assert_eq!(mem_sys::local_alloc_count(), 0, "a warm picker frame with images and headings allocated (round {round})");

@@ -14,7 +14,11 @@ use crate::state::{fail, fail_code, get, Handle, PxuiUi};
 use crate::{PXUI_ERR_ARGUMENT, PXUI_ERR_GPU, PXUI_ERR_STATE, PxuiTargetDesc};
 use core::ffi::c_void;
 
-struct CachedTexture { texture: Texture, used: u64, image: Option<std::rc::Weak<dyn std::any::Any>> }
+struct CachedTexture {
+    texture: Texture, used: u64, image: Option<std::rc::Weak<dyn std::any::Any>>,
+    /// named by `pxui_renderer_redirect_image`: kept until the host forgets it, so a buffer that comes round again costs nothing
+    pinned: bool,
+}
 impl Drop for CachedTexture {
     fn drop(&mut self) { let _=gpu_backend::destroy_texture(&self.texture); }
 }
@@ -34,6 +38,8 @@ pub struct PxuiRenderer {
     /// wrapped app textures by native handle, with the serial of the frame that last drew them
     textures: std::collections::HashMap<crate::image::TextureKey, CachedTexture>,
     blur_sources: std::collections::HashMap<crate::image::TextureKey, CachedTexture>,
+    /// the texture each redirected image's instances sample, by the image's handle
+    redirects: std::collections::HashMap<crate::image::HandleKey, crate::image::TextureKey>,
     engine: *mut Ui,
     pub(crate) shared: *mut crate::state::Shared,
     format: TextureFormat,
@@ -128,7 +134,7 @@ unsafe fn make(ui: &mut PxuiUi, gpu: pxui_types::Gpu, target: PxuiTargetDesc, mu
     };
     let blur_reuse=target.reserved_tail & PxuiTargetDesc::BACKDROP_UI_DAMAGE != 0
         && std::env::var_os("PXUI_NO_BLUR_REUSE").as_deref() != Some(std::ffi::OsStr::new("1"));
-    Ok(PxuiRenderer { painter, queue, device, textures:std::collections::HashMap::new(), blur_sources:std::collections::HashMap::new(), engine:ui.engine, shared:ui.shared, format, samples:i64::from(target.samples), frame_serial:0, view_revision:None, completed:0, atlas_initialized:[false;4], prepared:None, drawn:None, split_points:Vec::new(), breaks:Vec::with_capacity(33 + 2 * 16), blur_commands:None, exclude_promoted:false, no_cull:std::env::var_os("PXUI_NO_CULL").as_deref()==Some(std::ffi::OsStr::new("1")), blur_reuse, blur_slots:0, blur_cache:Default::default() })
+    Ok(PxuiRenderer { painter, queue, device, textures:std::collections::HashMap::new(), blur_sources:std::collections::HashMap::new(), redirects:std::collections::HashMap::new(), engine:ui.engine, shared:ui.shared, format, samples:i64::from(target.samples), frame_serial:0, view_revision:None, completed:0, atlas_initialized:[false;4], prepared:None, drawn:None, split_points:Vec::new(), breaks:Vec::with_capacity(33 + 2 * 16), blur_commands:None, exclude_promoted:false, no_cull:std::env::var_os("PXUI_NO_CULL").as_deref()==Some(std::ffi::OsStr::new("1")), blur_reuse, blur_slots:0, blur_cache:Default::default() })
 }
 
 export!(bare pub unsafe fn pxui_renderer_create(ui:*mut PxuiUi, gpu:*const pxui_types::Gpu, target:*const PxuiTargetDesc, out:*mut *mut PxuiRenderer) -> i32 {
@@ -220,7 +226,7 @@ export!(pub unsafe fn pxui_renderer_prepare(renderer:*mut PxuiRenderer, commands
     if let Some(e)=failed { renderer.atlas_initialized=[false;4]; return renderer.fail_gpu(e); }
     renderer.frame_serial=frame;
     // Keep live image identities; release abandoned wrappers only after their actual GPU completion.
-    renderer.textures.retain(|_,entry| entry.used>completed || entry.image.as_ref().is_some_and(|image|image.strong_count()!=0));
+    renderer.textures.retain(|_,entry| entry.pinned || entry.used>completed || entry.image.as_ref().is_some_and(|image|image.strong_count()!=0));
     // A cached backdrop can skip many splits. Keep its sole source wrapper warm for the next miss.
     if renderer.blur_sources.len()!=1 || !renderer.blur_cache.iter().any(Option::is_some) {
         renderer.blur_sources.retain(|_,entry| entry.used>completed || frame-entry.used<=pxui_render::FRAMES as u64);
@@ -252,6 +258,7 @@ export!(pub unsafe fn pxui_renderer_forget_image(renderer:*mut PxuiRenderer, raw
     if renderer.textures.get(&key).into_iter().chain(renderer.blur_sources.get(&key)).any(|entry|entry.used>completed) {
         return renderer.fail(PXUI_ERR_STATE,"image still has an incomplete GPU frame");
     }
+    if renderer.redirects.values().any(|target|*target==key) { return renderer.fail(PXUI_ERR_STATE,"another image is redirected to this one"); }
     if let Err(error)=gpu_backend::retire(&renderer.queue,completed) { return renderer.fail_gpu(error); }
     renderer.completed=completed;
     let released:Result<(),ogpu_core::error::Error>=(|| {
@@ -263,6 +270,27 @@ export!(pub unsafe fn pxui_renderer_forget_image(renderer:*mut PxuiRenderer, raw
     })();
     if let Err(error)=released { return renderer.fail_gpu(error); }
     unsafe { &mut *renderer.shared }.images.remove(&crate::image::image_key(&raw));
+    0
+});
+
+// ABI 2.39: from the next draw on, the instances of `image` sample `current`, with the Ui unchanged: a window's next buffer. `image` is
+// matched by its handle alone, which may then be any unique value and never a texture. `current` stays wrapped until it is forgotten.
+export!(pub unsafe fn pxui_renderer_redirect_image(renderer:*mut PxuiRenderer, image:*const pxui_types::Image, current:*const pxui_types::Image) -> i32 {
+    if renderer.is_null() { return PXUI_ERR_ARGUMENT; }
+    let renderer=unsafe { &mut *renderer };
+    if image.is_null() || current.is_null() { return renderer.fail(PXUI_ERR_ARGUMENT,"invalid image descriptor"); }
+    let (Some(image),Some(current))=(read_desc!(image, pxui_types::Image),read_desc!(current, pxui_types::Image)) else { return renderer.fail(PXUI_ERR_ARGUMENT,"invalid image descriptor") };
+    if !crate::image::valid(image) || !crate::image::valid(current) { return renderer.fail(PXUI_ERR_ARGUMENT,"invalid image descriptor"); }
+    let key=crate::image::image_key(&current);
+    match renderer.textures.get_mut(&key) {
+        Some(entry)=>entry.pinned=true,
+        None=>{
+            let native=ogpu_core::backend::NativeTexture { size: core::mem::size_of::<ogpu_core::backend::NativeTexture>() as u32, vk_image_view: current.vk_image_view, mtl_texture: current.mtl_texture, width: current.width, height: current.height, format: current.texel_format() };
+            let texture=match gpu_backend::wrap_texture(&renderer.device,native) { Ok(texture)=>texture, Err(e)=>return renderer.fail_gpu(e) };
+            renderer.textures.insert(key,CachedTexture { texture, used:0, image:None, pinned:true });
+        }
+    }
+    renderer.redirects.insert(crate::image::handle_key(&image),key);
     0
 });
 
@@ -294,7 +322,7 @@ extern "C" fn record_blur(user: *mut c_void, target: *const pxui_types::Image) -
             std::collections::hash_map::Entry::Occupied(entry)=>entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry)=>{
                 let texture=gpu_backend::wrap_texture(unsafe { &*rec.renderer_device }, ogpu_core::backend::NativeTexture { size: core::mem::size_of::<ogpu_core::backend::NativeTexture>() as u32, vk_image_view: t.vk_image_view, mtl_texture: t.mtl_texture, width: t.width, height: t.height, format: t.format })?;
-                entry.insert(CachedTexture { texture, used:rec.serial, image:None })
+                entry.insert(CachedTexture { texture, used:rec.serial, image:None, pinned:false })
             }
         };
         entry.used=rec.serial;
@@ -307,6 +335,12 @@ extern "C" fn record_blur(user: *mut c_void, target: *const pxui_types::Image) -
         Ok(())
     })();
     match result { Ok(()) => 0, Err(e) => { rec.error = Some(e); PXUI_ERR_GPU } }
+}
+
+/// The texture an image's instances sample now: what the host redirected it to, else its own.
+fn current_key(redirects: &std::collections::HashMap<crate::image::HandleKey, crate::image::TextureKey>, image: &pxui_core::ui::Image) -> Option<crate::image::TextureKey> {
+    let raw=crate::image::raw_image(image)?;
+    Some(redirects.get(&crate::image::handle_key(&raw)).copied().unwrap_or_else(|| crate::image::image_key(&raw)))
 }
 
 // A retained solid/text run can inherit a texture break without sampling that image.
@@ -431,7 +465,7 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
                         vk_image_view: image.vk_image_view, mtl_texture: image.mtl_texture,
                         width: image.width, height: image.height, format: image.format,
                     }).map(|texture| {
-                        entry.insert(CachedTexture { texture: texture.clone(), used: renderer.frame_serial, image: None });
+                        entry.insert(CachedTexture { texture: texture.clone(), used: renderer.frame_serial, image: None, pinned: false });
                         Some((texture, damage))
                     })
                 }
@@ -499,12 +533,12 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
                 if b.image==pxui_core::draw::ATLAS || !samples_image(&layer.instances,&layer.breaks,index) { continue; }
                 let Some(image)=layer.images.get(b.image as usize) else { continue; };
                 if image.handle.downcast_ref::<Texture>().is_some() { continue; }
-                let Some(key)=crate::image::texture_key(image) else { continue; };
+                let Some(key)=current_key(&renderer.redirects,image) else { continue; };
                 match renderer.textures.get_mut(&key) {
                     Some(entry)=>entry.used=renderer.frame_serial,
                     None=>{
                         let texture=match crate::image::adopt_texture(&renderer.device,image) { Ok(texture)=>texture, Err(())=>return renderer.fail(PXUI_ERR_GPU, "an app image could not be wrapped") };
-                        renderer.textures.insert(key,CachedTexture { texture, used:renderer.frame_serial, image:Some(std::rc::Rc::downgrade(&image.handle)) });
+                        renderer.textures.insert(key,CachedTexture { texture, used:renderer.frame_serial, image:Some(std::rc::Rc::downgrade(&image.handle)), pinned:false });
                     }
                 }
             }
@@ -517,7 +551,7 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
             for (index,b) in layer.breaks.iter().enumerate() {
                 let texture=if b.image==pxui_core::draw::ATLAS || !samples_image(&layer.instances,&layer.breaks,index) { None } else if let Some(image)=layer.images.get(b.image as usize) {
                     if let Some(texture)=image.handle.downcast_ref::<Texture>() { Some(texture.clone()) }
-                    else { crate::image::texture_key(image).and_then(|key|renderer.textures.get(&key).map(|e|e.texture.clone())) }
+                    else { current_key(&renderer.redirects,image).and_then(|key|renderer.textures.get(&key).map(|e|e.texture.clone())) }
                 } else { None };
                 if offset>0 && b.at_instance==0 && atlas_last && texture.is_none() { continue; }
                 atlas_last=texture.is_none();

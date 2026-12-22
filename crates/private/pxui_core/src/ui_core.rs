@@ -49,6 +49,8 @@ mod touch;
 pub mod gesture;
 mod reorder;
 mod promotion;
+mod images;
+pub use images::opaque_cover;
 use string_pool::{EmptyStrings, Field as StringField};
 
 impl StringField {
@@ -1050,6 +1052,8 @@ pub struct Image {
     pub handle: Rc<dyn Any>,
     pub width: i64,
     pub height: i64,
+    /// `flags::image::PREMULTIPLIED` or `OPAQUE`: how its instances read the texels' alpha
+    pub alpha: u8,
 }
 
 /// One paint layer: the base UI, then a layer per floating root (`key` is its box key; 0 for the
@@ -3341,8 +3345,7 @@ impl Ui {
     fn modal_target(&mut self, target: i64) -> i64 {
         match self.modal_key {
             Some(modal) => {
-                let extra = self.modal_extra.clone();
-                if !(self.hit_within(target, modal) || extra.iter().any(|e| self.hit_within(target, *e))) {
+                if !(self.hit_within(target, modal) || (0..self.modal_extra.len()).any(|i| self.hit_within(target, self.modal_extra[i]))) {
                     modal
                 } else {
                     target
@@ -7158,8 +7161,22 @@ impl Paint {
         if w > 0.0 && h > 0.0 {
             self.bind(image);
             let (rect, uv) = crate::draw::fit(fit, [image.width as f32, image.height as f32], [x, y, x + w, y + h], [0.0, 0.0, 1.0, 1.0]);
-            self.push(Instance { flags: crate::draw::flags::image::SMOOTH, ..Instance::image(rect, uv, rgba(tint)) });
+            self.push(Instance { flags: crate::draw::flags::image::SMOOTH | image.alpha, ..Instance::image(rect, uv, rgba(tint)) });
         }
+    }
+
+    /// The `source` texels of an image stretched over `rect`, with its own corner radii. Texels that land one to one on device
+    /// pixels are copied exactly; any other size filters linearly.
+    pub fn image_region(&mut self, rect: Rect, image: &Image, source: Rect, radii: [f32; 4], tint: Rgba) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || source.w <= 0.0 || source.h <= 0.0 { return; }
+        self.bind(image);
+        let scale = self.density as f32;
+        let exact = rect.w * scale == source.w && rect.h * scale == source.h
+            && [rect.x * scale, rect.y * scale, source.x, source.y].iter().all(|v| v.fract() == 0.0);
+        let (w, h) = (image.width as f32, image.height as f32);
+        let uv = [source.x / w, source.y / h, (source.x + source.w) / w, (source.y + source.h) / h];
+        let flags = image.alpha | if exact { 0 } else { crate::draw::flags::image::SMOOTH };
+        self.push(Instance { flags, ..Instance::image([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h], uv, rgba(tint)).radii(radii) });
     }
 
     /// An image as a nine-slice frame (CSS `border-image`): corners `inset` texels in (`[left, top,
@@ -7168,7 +7185,7 @@ impl Paint {
         if w > 0.0 && h > 0.0 {
             self.bind(image);
             for i in crate::draw::nine_slice([x, y, x + w, y + h], [0.0, 0.0, 1.0, 1.0], [image.width as f32, image.height as f32], inset, rgba(tint)) {
-                self.push(Instance { flags: crate::draw::flags::image::SMOOTH, ..i });
+                self.push(Instance { flags: crate::draw::flags::image::SMOOTH | image.alpha, ..i });
             }
         }
     }
