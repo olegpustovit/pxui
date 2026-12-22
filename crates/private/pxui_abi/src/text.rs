@@ -562,7 +562,7 @@ mod tests {
         assert!(unsafe { super::span_packet(&record(Strided { stride:dense.stride-1,..dense })) }.is_none(),"a stride below the span");
         assert!(unsafe { super::span_packet(&record(Strided { stride:dense.stride*2,..dense })) }.is_none(),"a wider stride is not read (spans carry no size)");
         assert!(unsafe { super::span_packet(&record(Strided { ptr:dense.ptr.cast::<u8>().wrapping_add(1).cast(),..dense })) }.is_none(),"a misaligned pointer");
-        let bad_flags=[{ let mut record = bold; record.flags = 1 << 15; record }];
+        let bad_flags=[{ let mut record = bold; record.flags = 1 << 6; record }];
         assert!(unsafe { super::span_packet(&TextSpans::new(&bad_flags)) }.is_none(),"an unknown flag");
         let mut grown=TextSpans::new(&one);
         grown.size-=1;
