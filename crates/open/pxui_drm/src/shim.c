@@ -145,26 +145,27 @@ static struct gbm_bo *allocate(struct gbm_device *dev, const struct output *o) {
     return gbm_bo_create(dev,w,h,GBM_FORMAT_XRGB8888,flags);
 }
 
-int pd_probe(int card,int render) {
+int pd_probe(int card,int render,uint32_t *info,uint64_t *modifier) {
     struct output o={0};
     if (card<0) { o.timing.hdisplay=3840; o.timing.vdisplay=2160; }
-    else if (!discover(card,&o)) return 1;
+    else if (!discover(card,&o)) return -1;
     else
     fprintf(stderr,"%s@%u crtc=%u primary=%u cursor=%u overlay=%u modifiers=%u in=%u out=%u damage=%u vrr=%d\n",
         o.timing.name,o.timing.vrefresh,o.crtc,o.primary.id,o.cursor.id,o.overlay.id,o.count,
         o.primary.prop[IN],o.out,o.primary.prop[DAMAGE],o.capable && o.vrr);
     struct gbm_device *dev=gbm_create_device(render);
-    if (!dev) return 2;
+    if (!dev) return -1;
     struct gbm_bo *bo=allocate(dev,&o);
     int handle=bo ? gbm_bo_get_fd(bo) : -1;
     if (bo) {
+        info[0]=gbm_bo_get_width(bo); info[1]=gbm_bo_get_height(bo); info[2]=gbm_bo_get_stride(bo); info[3]=gbm_bo_get_offset(bo,0); *modifier=gbm_bo_get_modifier(bo);
         fprintf(stderr,"%s pitch=%u modifier=%#llx planes=%d\n",gbm_device_get_backend_name(dev),gbm_bo_get_stride(bo),
             (unsigned long long)gbm_bo_get_modifier(bo),gbm_bo_get_plane_count(bo));
         gbm_bo_destroy(bo);
     }
-    if (handle>=0) close(handle);
+
     gbm_device_destroy(dev);
-    return handle>=0 ? 0 : 3;
+    return handle;
 }
 
 int pd_choices(void) {
@@ -587,4 +588,40 @@ int pd_fake(int fd) {
     if (b.used!=10 || b.values[FB]!=7 || b.values[SW]!=(640u<<16) || (int)b.values[X]!=-4) return 0;
     events(&s);
     return !s.pending && s.flips==1 && s.stamp==1000002000;
+}
+
+#include <linux/kd.h>
+#include <linux/vt.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <signal.h>
+// Used only by the diagnostic supervisor. Refuse ptys, inactive VTs and graphical sessions.
+struct console { int fd, keyboard; sigset_t saved; };
+void pd_restore(struct console *c) {
+    ioctl(c->fd,KDSETMODE,KD_TEXT);
+    ioctl(c->fd,KDSKBMODE,c->keyboard);
+    close(c->fd);
+    sigprocmask(SIG_SETMASK,&c->saved,NULL);
+    free(c);
+}
+struct console *pd_console(void) {
+    struct vt_stat vt;
+    struct stat st;
+    int mode,keyboard;
+    if (fstat(0,&st) || major(st.st_rdev)!=4 || tcgetpgrp(0)!=getpgrp() ||
+        ioctl(0,VT_GETSTATE,&vt) || minor(st.st_rdev)!=vt.v_active ||
+        ioctl(0,KDGETMODE,&mode) || mode!=KD_TEXT || ioctl(0,KDGKBMODE,&keyboard)) return NULL;
+    struct console *c=calloc(1,sizeof(*c));
+    if (!c) return NULL;
+    c->fd=fcntl(0,F_DUPFD_CLOEXEC,3); c->keyboard=keyboard;
+    if (c->fd<0) { free(c); return NULL; }
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked,SIGINT); sigaddset(&blocked,SIGHUP); sigaddset(&blocked,SIGTERM);
+    sigaddset(&blocked,SIGQUIT); sigaddset(&blocked,SIGTSTP);
+    if (sigprocmask(SIG_BLOCK,&blocked,&c->saved)) { close(c->fd); free(c); return NULL; }
+    if (ioctl(c->fd,KDSKBMODE,K_OFF) || ioctl(c->fd,KDSETMODE,KD_GRAPHICS)) {
+        pd_restore(c); return NULL;
+    }
+    return c;
 }

@@ -321,6 +321,7 @@ dependencies = [
  "input",
  "mem_sys",
  "ogpu_core",
+ "ogpu_vulkan",
 ]
 
 [[package]]
