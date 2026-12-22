@@ -1893,7 +1893,7 @@ mod tests {
         let last = ui.scroll(&body.get().unwrap()).settled;
         testing::frame(&mut ui, &[
             crate::Event::pointer(crate::Event::POINTER_MOVED, 0, 100.0, 100.0),
-            crate::Event { kind: crate::Event::SCROLLED, y: 1.0, ..Default::default() },
+            crate::Event::pointer(crate::Event::SCROLLED, 0, 0.0, 1.0),
         ], &mut build);
         assert!(ui.scroll(&body.get().unwrap()).settled < last, "wheel input takes priority over following");
     }
