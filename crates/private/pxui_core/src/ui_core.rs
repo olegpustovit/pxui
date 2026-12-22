@@ -1186,18 +1186,20 @@ const DIRTY_RANGES: usize = 64;
 /// Append newly changed instances in paint order. An overflow removes one gap,
 /// so gaps before it still cost more and any equal-cost successor stays cheapest.
 #[inline]
-fn append_dirty(ranges: &mut Vec<(u32, u32)>, closest: &mut Option<(usize, u32)>, at: u32) {
-    let Some(last) = ranges.last_mut() else { return add_range(ranges, at, at + 1) };
+fn append_dirty(ranges: &mut Vec<(u32, u32)>, closest: &mut Option<(usize, u32)>, at: u32, end: u32) {
+    let Some(last) = ranges.last_mut() else { return add_range(ranges, at, end) };
     if at < last.0 {
         *closest = None;
-        return add_range(ranges, at, at + 1);
+        // Inserting before an unacknowledged range must preserve the order of gap merges.
+        for i in at..end { add_range(ranges, i, i + 1); }
+        return;
     }
     if at <= last.1 {
-        last.1 = last.1.max(at + 1);
+        last.1 = last.1.max(end);
         return;
     }
     if ranges.len() < DIRTY_RANGES {
-        ranges.push((at, at + 1));
+        ranges.push((at, end));
         return;
     }
     let new_gap = at - ranges[DIRTY_RANGES - 1].1;
@@ -1210,12 +1212,12 @@ fn append_dirty(ranges: &mut Vec<(u32, u32)>, closest: &mut Option<(usize, u32)>
             .expect("a full dirty list has gaps")
     });
     if new_gap < cost {
-        ranges[DIRTY_RANGES - 1].1 = at + 1;
+        ranges[DIRTY_RANGES - 1].1 = end;
         return;
     }
     ranges[index].1 = ranges[index + 1].1;
     ranges.copy_within(index + 2.., index + 1);
-    ranges[DIRTY_RANGES - 1] = (at, at + 1);
+    ranges[DIRTY_RANGES - 1] = (at, end);
     *closest = (index..DIRTY_RANGES - 1).find(|&i| gap(ranges, i) == cost).map(|i| (i, cost));
 }
 
@@ -9069,6 +9071,11 @@ fn bounds(i: &Instance) -> Option<Rect> {
     (r.w > 0.0 && r.h > 0.0 && r.x.is_finite() && r.y.is_finite()).then_some(r)
 }
 
+fn shared_mask_clip(old: &Instance, new: &Instance) -> Option<[i16; 4]> {
+    (old.view == 0 && new.view == 0 && old.kind == crate::draw::kind::MASK
+        && new.kind == old.kind && old.clip == new.clip).then_some(new.clip)
+}
+
 fn join_fill_damage(a: Rect, b: Rect) -> Option<Rect> {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
     let right = (a.x + a.w).max(b.x + b.w);
@@ -10173,11 +10180,9 @@ impl Ui {
     /// Accumulate consecutive dense root fills or glyph masks before inserting them into the damage list.
     fn damage_dense_fill(&mut self, pending: &mut Option<Rect>, old: &Instance, new: &Instance) {
         if self.damage.is_full() { return; }
-        if old.view == 0 && new.view == 0 && old.kind == crate::draw::kind::MASK
-            && new.kind == old.kind && old.clip == new.clip
-        {
+        if let Some(clip) = shared_mask_clip(old, new) {
             // Dense text changes share a clip, so damage it once instead of merging every mask.
-            let [x, y, right, bottom] = new.clip.map(f32::from);
+            let [x, y, right, bottom] = clip.map(f32::from);
             let clip = Rect::new(x, y, right - x, bottom - y);
             if *pending != Some(clip) {
                 if let Some(r) = pending.replace(clip) { self.add_damage(r); }
@@ -10592,6 +10597,7 @@ impl Ui {
                         }
                     } else {
                         let mut closest = None;
+                        let mut dirty_start = None;
                         let dense = !track_gaps && kept == 0 && len >= 1024;
                         let mut changes = 0;
                         let mut pending = None;
@@ -10609,9 +10615,15 @@ impl Ui {
                                 }
                                 d.instances[i] = *new;
                                 d.bounds[i] = cull_bounds(new);
-                                append_dirty(&mut d.dirty, &mut closest, i as u32);
+                                dirty_start.get_or_insert(i as u32);
+                            } else if let Some(start) = dirty_start.take() {
+                                append_dirty(&mut d.dirty, &mut closest, start, i as u32);
                                 changed = true;
                             }
+                        }
+                        if let Some(start) = dirty_start {
+                            append_dirty(&mut d.dirty, &mut closest, start, end as u32);
+                            changed = true;
                         }
                         if let Some(r) = pending { self.add_damage(r); }
                     }
@@ -10801,6 +10813,12 @@ impl Ui {
             else { break; }
         }
         let dense = a.len().min(b.len()) >= 1024;
+        if old_runs.is_empty() && new_runs.is_empty() {
+            // Appends can leave an entire prefix of instances unchanged.
+            let same = old[a.clone()].iter().zip(&new[b.clone()]).take_while(|(x, y)| x == y).count();
+            a.start += same;
+            b.start += same;
+        }
         let mut changes = 0;
         let mut pending = None;
         while !a.is_empty() || !b.is_empty() {
@@ -10820,6 +10838,14 @@ impl Ui {
             if x != y {
                 if dense && changes >= 256 && let (Some(x), Some(y)) = (x, y) {
                     self.damage_dense_fill(&mut pending, x, y);
+                    if let Some(clip) = shared_mask_clip(x, y) {
+                        // The pending damage already covers both masks at every step in this run.
+                        let same = old[a.start + 1..a.end].iter().zip(&new[b.start + 1..b.end])
+                            .take_while(|(x, y)| shared_mask_clip(x, y) == Some(clip)).count();
+                        a.start += same + 1;
+                        b.start += same + 1;
+                        continue;
+                    }
                 } else {
                     changes += usize::from(dense);
                     self.damage_paint_change(x, y);
