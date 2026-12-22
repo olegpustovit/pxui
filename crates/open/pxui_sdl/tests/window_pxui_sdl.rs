@@ -395,6 +395,32 @@ fn native_startup_requires_initial_domain() {
 }
 
 #[cfg(target_os = "macos")]
+fn prepared_show_has_final_geometry_in_its_first_paint() {
+    let mut window = Window::open_with("prepared first paint", 320, 240, true, true, true).unwrap();
+    assert!(!window.visible().unwrap());
+    let mut painted = false;
+    window.show_prepared(&mut |window| {
+        painted = true;
+        // AppKit exposure arrives later. The prepared surface can paint immediately.
+        assert_eq!(window.presentation(), Some(0));
+        let extent = window.extent();
+        let scale = window.pixel_density().unwrap();
+        assert_eq!(extent.logical, (320, 240));
+        assert_eq!(extent.drawable, ((320. * scale).round() as i64, (240. * scale).round() as i64));
+        Ok(())
+    }).unwrap();
+    assert!(painted);
+    let token = window.token().unwrap();
+    wait_for_exposure(&mut window, &token);
+    assert!(window.visible().unwrap());
+    assert!(window.show_prepared(&mut |_| panic!("paint repeated")).is_err());
+    window.destroy().unwrap();
+    let mut closing = Window::open_with("close during prepared paint", 320, 240, true, true, true).unwrap();
+    closing.show_prepared(&mut Window::destroy).unwrap();
+    assert!(closing.visible().is_err());
+}
+
+#[cfg(target_os = "macos")]
 fn app_loop_opens_with_first_frame_geometry() {
     use pxui_sdl::app::{Schedule, Signal, run_with_density};
     for high_density in [false, true] {
@@ -655,6 +681,8 @@ fn main() {
         ("native_stack_overflow_exits", native_stack_overflow_exits),
         ("native_abort_exits", native_abort_exits),
         ("native_startup_requires_initial_domain", native_startup_requires_initial_domain),
+        #[cfg(target_os = "macos")]
+        ("prepared_show_has_final_geometry_in_its_first_paint", prepared_show_has_final_geometry_in_its_first_paint),
         #[cfg(target_os = "macos")]
         ("app_loop_opens_with_first_frame_geometry", app_loop_opens_with_first_frame_geometry),
         #[cfg(target_os = "macos")]

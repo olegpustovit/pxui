@@ -732,7 +732,8 @@ impl Window {
 
     /// Shows a window opened hidden for first-frame preparation, keeping its position and size.
     /// Call once after setting up the renderer. The callback can draw into the newly shown window
-    /// before AppKit delivers exposure. Subsequent frames follow native visibility.
+    /// before forced foreground activation and before AppKit delivers exposure. Subsequent frames
+    /// follow native visibility.
     ///
     /// ```
     /// # #[cfg(target_os = "macos")]
@@ -745,11 +746,11 @@ impl Window {
         self.live()?;
         if !self.offscreen { return Err("a prepared window must be opened hidden".into()); }
         self.handle.show().map_err(fail)?;
-        let painted = self.handle.raise_window().map_err(fail)
-            .and_then(|_| self.sync())
-            .and_then(|_| paint(self));
+        // Cocoa show already orders the window front. Submit before raising the application.
+        let painted = self.sync().and_then(|_| paint(self));
+        let raised = if self.dead { Ok(()) } else { self.handle.raise_window().map_err(fail) };
         self.finish_show();
-        painted
+        painted.and(raised)
     }
 
     #[cfg(target_os = "macos")]
