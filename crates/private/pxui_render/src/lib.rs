@@ -158,6 +158,7 @@ fn align(n: usize) -> usize { (n + ALIGN - 1) & !(ALIGN - 1) }
 fn invalid(operation: &str, message: &str) -> Error { error::make(operation, ErrorKind::InvalidArgument, message) }
 
 pub mod cull;
+mod occlude;
 mod damage;
 mod compositor;
 pub use damage::DamageClip;
@@ -196,6 +197,7 @@ pub struct Painter {
     legacy_blur: bool,
     draw_calls: u64,
     cull_ranges: Vec<(u32, u32, u8)>,
+    occluders: occlude::Occluders,
     layers: Vec<Option<Retained>>,
     retained_bytes: u64,
     blur: Option<Blur>,
@@ -381,7 +383,7 @@ impl Painter {
             ring, ring_ptr, region_size, region: 0, cursor: 0, retired: Vec::new(),
             solid_format, solid: None, legacy_clip, no_opaque_fast,
             legacy_blur: std::env::var_os("PXUI_LEGACY_BLUR").as_deref() == Some(std::ffi::OsStr::new("1")),
-            views: vec![View::IDENTITY], views_len: 1, headers: [usize::MAX; 4], header_key: ([0, 0], 0), draw_calls: 0, cull_ranges: Vec::new(), layers: Vec::new(), retained_bytes: 0, blur: None, retired_textures: Vec::new(), layer_surfaces: Default::default(), layer_pipeline: None,
+            views: vec![View::IDENTITY], views_len: 1, headers: [usize::MAX; 4], header_key: ([0, 0], 0), draw_calls: 0, cull_ranges: Vec::new(), occluders: Default::default(), layers: Vec::new(), retained_bytes: 0, blur: None, retired_textures: Vec::new(), layer_surfaces: Default::default(), layer_pipeline: None,
         })
     }
 
@@ -985,6 +987,12 @@ impl Painter {
         } else {
             false
         };
+        self.occluders.collect(parts, breaks, splits, &self.views, scale);
+        let whole = [[0, 0, size_px[0], size_px[1]]];
+        // What each clip's area hides below its topmost cover; unknown when a clip comes without its rectangle.
+        let areas: &[[u32; 4]] = match (cull, damage) { (Some((scissors, _)), _) => scissors, (None, None) => &whole, _ => &[] };
+        let mut floors = [0; 8];
+        for (floor, &area) in floors.iter_mut().zip(areas) { *floor = self.occluders.floor(area, scale) as usize; }
         let mut bound = None;
         let mut bound_header = None;
         let mut bound_scissor = None;
@@ -1008,10 +1016,13 @@ impl Painter {
                 next -= 1;
             }
             if segment_to == segment_from + 1 && excluded.binary_search(&(segment_from as u32)).is_ok() { continue; }
+            if k > 0 && breaks[k - 1].texture.is_some() && self.occluders.hides(parts, segment_from, segment_to, &self.views, scale) { continue; }
             for rect in 0..damage.map_or(1, DamageClip::len) {
                 let clips = damage.map(|damage| damage.rect(rect));
                 if clips.is_some_and(|clips| clips.is_empty()) { continue; }
                 let mask = if damage.is_some() { 1 << rect } else { u8::MAX };
+                let segment_from = segment_from.max(floors[rect]);
+                if segment_from >= segment_to { continue; }
                 let mut index = first_range;
                 let packed = if culled && damage.is_some() {
                     self.pack_ranges(layer, [segment_from, segment_to], first_range..end_range, mask, size_px, scale)?
@@ -1024,7 +1035,9 @@ impl Painter {
                         let (from, to, bits) = self.cull_ranges[index];
                         index += 1;
                         if bits & mask == 0 { continue; }
-                        (segment_from.max(from as usize), segment_to.min(to as usize))
+                        let (from, to) = (segment_from.max(from as usize), segment_to.min(to as usize));
+                        if from >= to { continue; }
+                        (from, to)
                     } else {
                         (segment_from, segment_to)
                     };

@@ -283,7 +283,11 @@ fragment float4 ui_fragment(VOut in [[stage_in]], texture2d<float> mask_tex [[te
     // a minified smooth image samples its mip chain (a texture of one level stays at level 0)
     float2 size = float2(color_tex.get_width(), color_tex.get_height()), tx = uv_dx * size, ty = uv_dy * size;
     float lod = max(0.0, 0.5 * log2(max(max(dot(tx, tx), dot(ty, ty)), 1e-8)));
-    col = in.v_color * ((flags & 2u) != 0u ? color2_tex.sample(samp,in.v_pos.zw,level(0.0)) : ((flags & 1u) != 0u ? color_tex.sample(smooth_samp, in.v_pos.zw, level(lod)) : color_tex.sample(samp, in.v_pos.zw, level(0.0))));
+    float4 texel = (flags & 2u) != 0u ? color2_tex.sample(samp,in.v_pos.zw,level(0.0)) : ((flags & 1u) != 0u ? color_tex.sample(smooth_samp, in.v_pos.zw, level(lod)) : color_tex.sample(samp, in.v_pos.zw, level(0.0)));
+    // PREMULTIPLIED (bit 2) texels go back to straight alpha, which the blend expects; OPAQUE (bit 3) ignores alpha
+    if ((flags & 4u) != 0u) texel.rgb = min(texel.rgb / max(texel.a, 1e-4), float3(1.0));
+    if ((flags & 8u) != 0u) texel.a = 1.0;
+    col = in.v_color * texel;
     if (rounded_image) col.a *= cover(sd_rect(p, in.v_rect, in.v_radii), px);
   } else if (kind == TRIANGLE) {
     col = float4(in.v_color.rgb, in.v_color.a * cover(sd_triangle(p, in.v_rect.xy, in.v_rect.zw, in.v_p0.xy), px));

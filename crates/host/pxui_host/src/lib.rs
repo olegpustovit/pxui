@@ -75,7 +75,14 @@ pub use graphics::{MetalSurface, MetalWarmup};
 #[cfg(target_os = "linux")]
 mod graphics_vulkan;
 #[cfg(target_os = "linux")]
-pub use graphics_vulkan::Graphics;
+pub use graphics_vulkan::{Drawn, Graphics, TargetId};
+#[cfg(target_os = "linux")]
+mod surfaces;
+#[cfg(target_os = "linux")]
+pub use surfaces::{BufferId, PictureId, Pixels, Shown};
+/// DRM formats, modifiers and buffer descriptions.
+#[cfg(target_os = "linux")]
+pub use ogpu_core::dmabuf;
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod window_tests;

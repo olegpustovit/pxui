@@ -210,6 +210,7 @@ mod sys {
         pub fn pxui_renderer_draw_damage(renderer:*mut PxuiRenderer,pass:*const pxui_types::Pass,x:u32,y:u32,width:u32,height:u32)->i32;
         pub fn pxui_renderer_draw_damage_rects(renderer:*mut PxuiRenderer,pass:*const pxui_types::Pass,rects:*const u32,count:u32)->i32;
         pub fn pxui_renderer_forget_image(renderer:*mut PxuiRenderer,image:*const pxui_types::Image,completed:u64)->i32;
+        pub fn pxui_renderer_redirect_image(renderer:*mut PxuiRenderer,image:*const pxui_types::Image,current:*const pxui_types::Image)->i32;
         pub fn pxui_renderer_draw_calls(renderer:*mut PxuiRenderer)->u64;
         pub fn pxui_renderer_atlas(renderer:*mut PxuiRenderer,kind:u32,out:*mut pxui_types::Image)->i32;
         pub fn pxui_renderer_atlas_texture_bytes(renderer:*mut PxuiRenderer)->u64;
@@ -317,6 +318,23 @@ impl Renderer {
     pub fn forget_image(&mut self,image:&Image,completed:u64)->Result<(),Error> {
         let rc=unsafe { sys::pxui_renderer_forget_image(self.raw.as_ptr(),image,completed) };
         if rc==0 { Ok(()) } else { Err(Error::from_code(rc)) }
+    }
+    /// Makes `image` sample `current` from the next draw on, with the Ui unchanged: a window's next buffer.
+    ///
+    /// `image` is matched by its handle alone, which may be any unique nonnull value and need not be a texture. `current` is a live
+    /// texture; it stays wrapped until `forget_image`, which refuses it while an image is redirected to it. Report the change with
+    /// [`Ui::damage_image`].
+    ///
+    /// Errors: InvalidInput for an invalid image; Gpu when `current` cannot be wrapped.
+    /// Allocates: the first time it sees either image.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn example(renderer: &mut pxui::Renderer, window: &pxui::Image, buffer: &pxui::Image) -> Result<(), pxui::Error> { renderer.redirect_image(window, buffer) }
+    /// let _ = example;
+    /// ```
+    pub fn redirect_image(&mut self, image: &Image, current: &Image) -> Result<(), Error> {
+        status(unsafe { sys::pxui_renderer_redirect_image(self.raw.as_ptr(), image, current) })
     }
     /// Omits promoted runs from subsequent draws when the host presents those runs separately.
     ///

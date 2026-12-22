@@ -47,6 +47,7 @@ constexpr uint32_t MAX_SLOTS = 64;
 constexpr uint32_t MAX_PIPELINE_BINDINGS = 32;
 constexpr uint32_t DURATIONS = 16;
 constexpr VkDeviceSize CHUNK_BYTES = 1u << 20;
+constexpr uint32_t MAX_WAITS = 32;
 
 struct Device;
 struct Queue;
@@ -148,9 +149,16 @@ struct Device {
   bool dmabuf{}, modifiers{}, foreign{}, sync_export{}, sync_import{}, dmabuf_sync{};
   Texture *externals{};
   uint64_t external_serial{};
-  VkSemaphore waits[8]{};
+  VkSemaphore waits[MAX_WAITS]{};
   uint32_t wait_count{};
-  Garbage *garbage{};
+  // Semaphores acquire fences were imported into, each free again once the submit that waited on it (`tick`) is done.
+  struct { VkSemaphore semaphore; uint64_t tick; } wait_pool[2 * MAX_WAITS]{};
+  // Signalled by the next commit and exported as its sync_file. The export resets it, so one is enough.
+  VkSemaphore fence{};
+  bool fence_wanted{};
+  int fence_fd{-1};
+  Garbage *garbage{}, *spare_garbage{};
+  Command *spare_adopted{};
   Chunk *free_chunks{};
   std::recursive_mutex qlock;
   Queue *upload_queue{};
@@ -464,17 +472,17 @@ int create_device(bool validation, bool fatal, Device **out) {
   if (validation) { static bool registered = false; if (!registered) { atexit(leave_device); registered = true; } d->next_live = exit_devices; exit_devices = d; }
   *out = d; return VK_SUCCESS;
 }
-void destroy_semaphore_now(Device *d, void *payload) { vkDestroySemaphore(d->device, reinterpret_cast<VkSemaphore>(payload), nullptr); }
 void defer(Device *d, void (*destroy)(Device *, void *), void *payload) {
-  auto *g = new (std::nothrow) Garbage{nullptr, 0, destroy, payload};
+  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  Garbage *g = d->spare_garbage;
+  if (g) d->spare_garbage = g->next; else g = new (std::nothrow) Garbage;
   if (!g) {
     // no node to queue it on: wait until nothing can use it, then destroy it now (no leak)
-    std::lock_guard<std::recursive_mutex> lock(d->qlock);
     vkDeviceWaitIdle(d->device);
     destroy(d, payload);
     return;
   }
-  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  g->destroy = destroy; g->payload = payload;
   // Borrowed: the last frame that may use it, or the next one when a pending upload (executed then) may.
   g->tick = d->borrowed_device ? d->adopted_serial + (d->upload ? 1 : 0) : d->next_tick;
   g->next = d->garbage; d->garbage = g;
@@ -487,13 +495,18 @@ void drain_garbage(Device *d) {
     Garbage **at = &d->garbage;
     while (*at) { Garbage *g = *at; if (g->tick <= done) { *at = g->next; g->next = ready; ready = g; } else at = &g->next; }
   }
-  while (ready) { Garbage *g = ready; ready = g->next; g->destroy(d, g->payload); delete g; }
+  while (ready) {
+    Garbage *g = ready; ready = g->next; g->destroy(d, g->payload);
+    std::lock_guard<std::recursive_mutex> lock(d->qlock); g->next = d->spare_garbage; d->spare_garbage = g;
+  }
 }
 Chunk *chunk_new(Device *d, VkDeviceSize size) {
   {
     std::lock_guard<std::recursive_mutex> lock(d->qlock);
-    Chunk **at = &d->free_chunks; while (*at && (*at)->size < size) at = &(*at)->next;
-    if (*at) { Chunk *c = *at; *at = c->next; c->used = 0; c->next = nullptr; return c; }
+    // The smallest that fits: a few glyphs must not take the chunk the next whole-window upload needs.
+    Chunk **at = nullptr;
+    for (Chunk **k = &d->free_chunks; *k; k = &(*k)->next) if ((*k)->size >= size && (!at || (*k)->size < (*at)->size)) at = k;
+    if (at) { Chunk *c = *at; *at = c->next; c->used = 0; c->next = nullptr; return c; }
   }
   auto *c = new (std::nothrow) Chunk{}; if (!c) return nullptr;
   c->size = std::max(size, CHUNK_BYTES);
@@ -592,25 +605,36 @@ Command *upload_cmd(Device *d) {
     d->upload = cmd_take(d->upload_queue); if (d->upload) full_barrier(d->upload->cb); }
   return d->upload;
 }
+// The sync_file of a semaphore whose signal is submitted; the export leaves the semaphore unsignalled for its next use.
+VkResult fence_fd(Device *d, VkSemaphore semaphore, int *fd) {
+#ifdef __linux__
+  VkSemaphoreGetFdInfoKHR fi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR}; fi.semaphore = semaphore; fi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+  return vkGetSemaphoreFdKHR(d->device, &fi, fd);
+#else
+  (void)d; (void)semaphore; (void)fd; return VK_ERROR_EXTENSION_NOT_PRESENT;
+#endif
+}
 VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaphore wait, VkSemaphore signal, uint64_t *tick) {
   if (d->borrowed_device) return static_cast<VkResult>(RV_BORROWED);
   VkCommandBufferSubmitInfo cbs[2]{}; uint32_t cbn = 0; Command *upload = d->upload;
   if (upload) { full_barrier(upload->cb); external_barriers(upload, false); VkResult r = vkEndCommandBuffer(upload->cb); if (r != VK_SUCCESS) return r;
     cbs[cbn] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; cbs[cbn++].commandBuffer = upload->cb; }
   if (c) { cbs[cbn] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; cbs[cbn++].commandBuffer = c->cb; }
-  VkSemaphoreSubmitInfo sigs[3]{};
+  VkSemaphoreSubmitInfo sigs[4]{};
   sigs[0] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; sigs[0].semaphore = d->ticks; sigs[0].value = d->next_tick; sigs[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
   uint32_t sn = 1;
   if (q) { sigs[sn] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; sigs[sn].semaphore = q->timeline; sigs[sn].value = epoch; sigs[sn++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
   if (signal) { sigs[sn] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; sigs[sn].semaphore = signal; sigs[sn++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
+  bool fenced = c && d->fence_wanted;
+  if (fenced) { sigs[sn] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; sigs[sn].semaphore = d->fence; sigs[sn++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
   // Acquire fences imported since the last submit gate this one (wlroots render_pass_wait_sync_file).
-  VkSemaphoreSubmitInfo wi[9]{}; uint32_t wn = 0;
+  VkSemaphoreSubmitInfo wi[MAX_WAITS + 1]{}; uint32_t wn = 0;
   if (wait) { wi[wn] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; wi[wn].semaphore = wait; wi[wn++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
   for (uint32_t i = 0; i < d->wait_count; ++i) { wi[wn] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; wi[wn].semaphore = d->waits[i]; wi[wn++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
   VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2}; si.waitSemaphoreInfoCount = wn; si.pWaitSemaphoreInfos = wi;
   si.commandBufferInfoCount = cbn; si.pCommandBufferInfos = cbs; si.signalSemaphoreInfoCount = sn; si.pSignalSemaphoreInfos = sigs;
   VkResult r = vkQueueSubmit2(d->main_queue, 1, &si, VK_NULL_HANDLE);
-  if (r == VK_SUCCESS) { *tick = d->next_tick++; for (uint32_t i = 0; i < d->wait_count; ++i) defer(d, destroy_semaphore_now, reinterpret_cast<void *>(d->waits[i])); d->wait_count = 0; if (upload) { d->upload = nullptr; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } } }
+  if (r == VK_SUCCESS) { *tick = d->next_tick++; d->wait_count = 0; if (fenced) { d->fence_wanted = false; r = fence_fd(d, d->fence, &d->fence_fd); } if (upload) { d->upload = nullptr; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } } }
   return r;
 }
 void queue_free(Queue *q) {
@@ -786,7 +810,13 @@ void rv_device_destroy(void *handle) {
   if (d->upload) { vkEndCommandBuffer(d->upload->cb); cmd_recycle(d->upload); d->upload = nullptr; }
   reap_uploads(d);
   while (d->garbage) { Garbage *g = d->garbage; d->garbage = g->next; g->destroy(d, g->payload); delete g; }
-  for (uint32_t i = 0; i < d->wait_count; ++i) vkDestroySemaphore(d->device, d->waits[i], nullptr);
+  while (d->spare_garbage) { Garbage *g = d->spare_garbage; d->spare_garbage = g->next; delete g; }
+  while (d->spare_adopted) { Command *c = d->spare_adopted; d->spare_adopted = c->next; delete c; }
+  for (auto &w : d->wait_pool) vkDestroySemaphore(d->device, w.semaphore, nullptr);
+  vkDestroySemaphore(d->device, d->fence, nullptr);
+#ifndef _WIN32
+  if (d->fence_fd >= 0) close(d->fence_fd);
+#endif
   if (d->upload_queue) queue_free(d->upload_queue);
   while (d->free_chunks) { Chunk *c = d->free_chunks; d->free_chunks = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c; }
   vkDestroyFence(d->device, d->transfer_fence, nullptr); vkDestroyCommandPool(d->device, d->transfer_pool, nullptr);
@@ -834,9 +864,12 @@ int32_t rv_commands_adopt(void *queue, void *command_buffer, uint64_t serial, bo
   if (!queue || !command_buffer || !out) return VK_ERROR_INITIALIZATION_FAILED;
   auto *q = static_cast<Queue *>(queue); Device *d = q->device; if (!d->borrowed_device) return RV_BORROWED;
   if (serial == 0 || serial < d->adopted_serial) return VK_ERROR_INITIALIZATION_FAILED;
-  auto *c = new (std::nothrow) Command{}; if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  Command *c = d->spare_adopted;
+  if (c) { d->spare_adopted = c->next; *c = Command{}; } else c = new (std::nothrow) Command{};
+  if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
   c->queue = q; c->cb = reinterpret_cast<VkCommandBuffer>(command_buffer); c->borrowed = true; c->rendering = inside_pass;
-  std::lock_guard<std::recursive_mutex> lock(d->qlock); d->adopted_serial = serial;
+  d->adopted_serial = serial;
   if (!inside_pass && d->upload) {
     Command *u = d->upload; full_barrier(u->cb); VkResult r = vkEndCommandBuffer(u->cb);
     if (r != VK_SUCCESS) { delete c; return r; }
@@ -855,7 +888,12 @@ void rv_commands_abandon(void *commands) {
   auto *c = static_cast<Command *>(commands);
   // The app's buffer is the app's to end; staging this copy wrote for it lives until the frame retires.
   // Staged writes recorded outside a pass end with one barrier before the app's next commands read them.
-  if (c->borrowed) { { std::lock_guard<std::recursive_mutex> lock(c->queue->device->qlock); if (c->queue->device->adopted_open == c) c->queue->device->adopted_open = nullptr; } if (c->chunks) { if (!c->rendering) full_barrier(c->cb); defer(c->queue->device, release_chunks_now, c->chunks); } delete c; return; }
+  if (c->borrowed) {
+    Device *d = c->queue->device; std::lock_guard<std::recursive_mutex> lock(d->qlock);
+    if (d->adopted_open == c) d->adopted_open = nullptr;
+    if (c->chunks) { if (!c->rendering) full_barrier(c->cb); defer(d, release_chunks_now, c->chunks); }
+    c->next = d->spare_adopted; d->spare_adopted = c; return;
+  }
   if (c->pending) {
     // The flight list owns it until retirement. Dropping the recording never waits.
     c->reusable = false;
@@ -1207,10 +1245,13 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
 // `bytes` holds the rows at a->bytes_per_row; a->offset is ignored.
 static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, const rv_blit_desc *a) {
   if (!t->image) return RV_BORROWED;  // a wrapped app image view: its image belongs to the app
-  VkDeviceSize total = static_cast<VkDeviceSize>(a->bytes_per_row) * (static_cast<VkDeviceSize>(a->height) * a->depth - 1) + static_cast<VkDeviceSize>(a->width) * a->texel;
+  // Rows are staged tight: a narrow damaged column of a wide buffer costs its own texels, not whole rows.
+  const VkDeviceSize row = static_cast<VkDeviceSize>(a->width) * a->texel, rows = static_cast<VkDeviceSize>(a->height) * a->depth, total = row * rows;
   VkBuffer chunk{}; VkDeviceSize at{}; char *room = u ? arena(u, total, 16, &chunk, &at) : nullptr;
-  if (!room) return VK_ERROR_OUT_OF_DEVICE_MEMORY; memcpy(room, bytes, total);
-  VkBufferImageCopy r{}; r.bufferOffset = at; r.bufferRowLength = a->bytes_per_row / a->texel; r.imageSubresource = {t->aspect,a->mip,0,1};
+  if (!room) return VK_ERROR_OUT_OF_DEVICE_MEMORY; 
+  if (a->bytes_per_row == row) memcpy(room, bytes, total);
+  else for (VkDeviceSize y = 0; y < rows; ++y) memcpy(room + y * row, static_cast<const char *>(bytes) + y * a->bytes_per_row, row);
+  VkBufferImageCopy r{}; r.bufferOffset = at; r.bufferRowLength = a->width; r.imageSubresource = {t->aspect,a->mip,0,1};
   r.imageOffset = {a->x,a->y,a->z}; r.imageExtent = {a->width,a->height,a->depth}; full_barrier(u->cb);
   vkCmdCopyBufferToImage(u->cb,chunk,t->image,VK_IMAGE_LAYOUT_GENERAL,1,&r); return VK_SUCCESS;
 }
@@ -1240,6 +1281,9 @@ int32_t rv_cmd_write_texture(void *commands, void *texture, const void *bytes, c
   vkCmdPipelineBarrier2(c->cb, &info);
   return VK_SUCCESS;
 }
+struct rv_rect;
+// Copies same-size `rects` (or everything) of `source` into `target`, converting the format: the canvas into a scanout buffer.
+void rv_cmd_blit(void *commands, void *source, void *target, const rv_rect *rects, uint32_t count);
 void rv_blit_buffer_to_texture(void *commands, void *buffer, void *texture, const rv_blit_desc *a) {
   auto *c = static_cast<Command *>(commands); auto *t = static_cast<Texture *>(texture);
   VkBufferImageCopy r{}; r.bufferOffset = a->offset; r.bufferRowLength = a->bytes_per_row / a->texel; r.imageSubresource = {t->aspect,a->mip,0,1};
@@ -1262,6 +1306,22 @@ struct rv_attachment { void *texture, *resolve; int32_t load, store; double clea
 struct rv_depth_attachment { void *texture; int32_t load, store; double clear; };
 struct rv_rect { int32_t x, y, width, height; };
 struct rv_size { uint32_t width, height; };
+void rv_cmd_blit(void *commands, void *source, void *target, const rv_rect *rects, uint32_t count) {
+  auto *c = static_cast<Command *>(commands); auto *s = static_cast<Texture *>(source); auto *t = static_cast<Texture *>(target);
+  const int32_t width = static_cast<int32_t>(std::min(s->width, t->width)), height = static_cast<int32_t>(std::min(s->height, t->height));
+  const rv_rect all{0, 0, width, height}; if (!rects) { rects = &all; count = 1; }
+  VkImageBlit blits[16]{}; uint32_t n = 0;
+  full_barrier(c->cb);
+  auto flush = [&] { if (n) vkCmdBlitImage(c->cb, s->image, VK_IMAGE_LAYOUT_GENERAL, t->image, VK_IMAGE_LAYOUT_GENERAL, n, blits, VK_FILTER_NEAREST); n = 0; };
+  for (uint32_t i = 0; i < count; ++i) {
+    int32_t x0 = std::max(rects[i].x, 0), y0 = std::max(rects[i].y, 0), x1 = std::min(rects[i].x + rects[i].width, width), y1 = std::min(rects[i].y + rects[i].height, height);
+    if (x1 <= x0 || y1 <= y0) continue;
+    VkImageBlit &b = blits[n++]; b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    b.srcOffsets[0] = b.dstOffsets[0] = {x0, y0, 0}; b.srcOffsets[1] = b.dstOffsets[1] = {x1, y1, 1};
+    if (n == 16) flush();
+  }
+  flush(); full_barrier(c->cb);
+}
 static const VkAttachmentLoadOp rv_load_ops[] = {VK_ATTACHMENT_LOAD_OP_LOAD,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_LOAD_OP_DONT_CARE};
 static const VkPrimitiveTopology rv_topologies[] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST,VK_PRIMITIVE_TOPOLOGY_LINE_LIST,VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,VK_PRIMITIVE_TOPOLOGY_LINE_STRIP};
 static float rv_clear_component(const Texture *t, double v) {
@@ -1309,6 +1369,13 @@ void rv_render_viewport(void *commands, const rv_rect *r) {
 }
 void rv_render_scissor(void *commands, const rv_rect *r) {
   VkRect2D sc{{r->x,r->y},{static_cast<uint32_t>(r->width),static_cast<uint32_t>(r->height)}}; vkCmdSetScissor(static_cast<Command *>(commands)->cb,0,1,&sc);
+}
+// Fills `rects` of the open pass's first colour attachment, blending nothing.
+void rv_render_clear(void *commands, const rv_rect *rects, uint32_t count, const float *color) {
+  VkClearAttachment a{}; a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; memcpy(a.clearValue.color.float32, color, 4 * sizeof *color);
+  VkClearRect areas[16]{}; count = std::min(count, 16u);
+  for (uint32_t i = 0; i < count; ++i) areas[i] = {{{rects[i].x, rects[i].y}, {static_cast<uint32_t>(rects[i].width), static_cast<uint32_t>(rects[i].height)}}, 0, 1};
+  if (count) vkCmdClearAttachments(static_cast<Command *>(commands)->cb, 1, &a, count, areas);
 }
 int32_t rv_render_cull(void *commands, int32_t mode) {
   static const VkCullModeFlags modes[] = {VK_CULL_MODE_NONE,VK_CULL_MODE_FRONT_BIT,VK_CULL_MODE_BACK_BIT};
@@ -1499,9 +1566,9 @@ struct rv_dmabuf_modifier { uint64_t modifier; uint32_t planes, max_width, max_h
 struct rv_external { uint8_t dmabuf, modifiers, sync_export, sync_import, dmabuf_sync; };
 // wlroots vulkan_dma_tex_usage and vulkan_render_usage, plus transfer-source so either can be read back.
 constexpr VkImageUsageFlags RV_TEXTURE_USAGE = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-constexpr VkImageUsageFlags RV_RENDER_USAGE = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+constexpr VkImageUsageFlags RV_RENDER_USAGE = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 constexpr VkFormatFeatureFlags RV_TEXTURE_FEATURES = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
-constexpr VkFormatFeatureFlags RV_RENDER_FEATURES = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+constexpr VkFormatFeatureFlags RV_RENDER_FEATURES = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
 // The modifiers of `format` (wlroots vulkan_format_props_query). Without VK_EXT_image_drm_format_modifier only
 // linear exists: a single plane in a VK_IMAGE_TILING_LINEAR image.
 static uint32_t rv_modifier_list(Device *d, VkFormat format, VkDrmFormatModifierPropertiesEXT *out, uint32_t capacity) {
@@ -1604,15 +1671,24 @@ int32_t rv_dmabuf_import(void *device, const rv_dmabuf *a, bool render, void **o
 }
 // wlroots vulkan_sync_render_pass_release: a binary semaphore signalled after everything submitted so far,
 // exported as a sync_file (vkGetSemaphoreFdKHR resets it).
-int32_t rv_sync_file_export(void *device, int32_t *fd) {
-  auto *d = static_cast<Device *>(device); if (!d->sync_export) return VK_ERROR_EXTENSION_NOT_PRESENT;
+static VkResult rv_fence_semaphore(Device *d) {
+  if (!d->sync_export) return VK_ERROR_EXTENSION_NOT_PRESENT;
+  if (d->fence) return VK_SUCCESS;
   VkExportSemaphoreCreateInfo ei{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO}; ei.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-  VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; si.pNext = &ei; VkSemaphore sem{}; VkResult r = vkCreateSemaphore(d->device, &si, nullptr, &sem); if (r != VK_SUCCESS) return r;
-  std::lock_guard<std::recursive_mutex> lock(d->qlock); uint64_t tick = 0;
-  r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, sem, &tick);
-  if (r == VK_SUCCESS) { VkSemaphoreGetFdInfoKHR fi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR}; fi.semaphore = sem; fi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT; r = vkGetSemaphoreFdKHR(d->device, &fi, fd); }
-  defer(d, destroy_semaphore_now, reinterpret_cast<void *>(sem)); return r;
+  VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; si.pNext = &ei; return vkCreateSemaphore(d->device, &si, nullptr, &d->fence);
 }
+int32_t rv_sync_file_export(void *device, int32_t *fd) {
+  auto *d = static_cast<Device *>(device); std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  VkResult r = rv_fence_semaphore(d); uint64_t tick = 0;
+  if (r == VK_SUCCESS) r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, d->fence, &tick);
+  return r == VK_SUCCESS ? fence_fd(d, d->fence, fd) : r;
+}
+// The next commit also signals a sync_file, taken with rv_fence_take after it: no submit of its own.
+int32_t rv_fence_request(void *device) {
+  auto *d = static_cast<Device *>(device); std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  VkResult r = rv_fence_semaphore(d); d->fence_wanted = r == VK_SUCCESS; return r;
+}
+int32_t rv_fence_take(void *device) { auto *d = static_cast<Device *>(device); std::lock_guard<std::recursive_mutex> lock(d->qlock); int fd = d->fence_fd; d->fence_fd = -1; return fd; }
 int32_t rv_sync_file_wait(int32_t fd, int32_t timeout_ms, uint8_t *ready) {
   // a signal restarts the wait for what is left of the timeout
   auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
@@ -1630,13 +1706,17 @@ int32_t rv_sync_file_wait(int32_t fd, int32_t timeout_ms, uint8_t *ready) {
 int32_t rv_sync_file_import(void *device, int32_t fd) {
   auto *d = static_cast<Device *>(device);
   if (!d->sync_import) { uint8_t ready = 0; int32_t r = rv_sync_file_wait(fd, -1, &ready); close(fd); return r; }
-  VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VkSemaphore sem{}; VkResult r = vkCreateSemaphore(d->device, &si, nullptr, &sem);
-  if (r != VK_SUCCESS) { close(fd); return r; }
-  VkImportSemaphoreFdInfoKHR ii{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR}; ii.semaphore = sem; ii.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT; ii.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT; ii.fd = fd;
-  r = vkImportSemaphoreFdKHR(d->device, &ii); if (r != VK_SUCCESS) { close(fd); vkDestroySemaphore(d->device, sem, nullptr); return r; }
-  std::lock_guard<std::recursive_mutex> lock(d->qlock); uint64_t tick = 0;
-  if (d->wait_count == 8) { r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); if (r != VK_SUCCESS) { vkDestroySemaphore(d->device, sem, nullptr); return r; } }
-  d->waits[d->wait_count++] = sem; return VK_SUCCESS;
+  std::lock_guard<std::recursive_mutex> lock(d->qlock); uint64_t tick = 0, done = 0; VkResult r = VK_SUCCESS;
+  if (d->wait_count == MAX_WAITS) { r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); if (r != VK_SUCCESS) { close(fd); return r; } }
+  vkGetSemaphoreCounterValue(d->device, d->ticks, &done);
+  // A pending wait carries the tick of the submit it will be part of, so it is never handed out twice.
+  auto *free = std::find_if(std::begin(d->wait_pool), std::end(d->wait_pool), [&](auto &w) { return w.tick <= done; });
+  if (free == std::end(d->wait_pool)) { uint8_t ready = 0; r = static_cast<VkResult>(rv_sync_file_wait(fd, -1, &ready)); close(fd); return r; }
+  VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+  if (!free->semaphore) { r = vkCreateSemaphore(d->device, &si, nullptr, &free->semaphore); if (r != VK_SUCCESS) { free->semaphore = VK_NULL_HANDLE; close(fd); return r; } }
+  VkImportSemaphoreFdInfoKHR ii{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR}; ii.semaphore = free->semaphore; ii.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT; ii.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT; ii.fd = fd;
+  r = vkImportSemaphoreFdKHR(d->device, &ii); if (r != VK_SUCCESS) { close(fd); return r; }
+  free->tick = d->next_tick; d->waits[d->wait_count++] = free->semaphore; return VK_SUCCESS;
 }
 // wlroots render/dmabuf_linux.c: implicit-sync interop for consumers that do not take explicit fences.
 int32_t rv_dmabuf_sync_file_export(int32_t dmabuf, bool write, int32_t *fd) {
