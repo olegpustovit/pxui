@@ -857,7 +857,9 @@ impl Ui {
         // the sheet's role (a menu, a dialog) is set before its body runs: a registered body's own role stays
         let modal = if opts.role == Role::Dialog { st::MODAL } else { 0 };
         if opts.present == Presentation::Full { popts.height = Some(self.content_rect().h); }
-        let root = self.sheet(&popts, if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup }, label, name, Some((opts.role, modal)), (opts.present, opts.dismiss), 180.0, f);
+        // a menu is already sized to the visible content, which can be narrower than a panel's minimum
+        let min_width = if opts.role == Role::Menu { 0.0 } else { 180.0 };
+        let root = self.sheet(&popts, if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup }, label, name, Some((opts.role, modal)), (opts.present, opts.dismiss), min_width, f);
         self.leave(saved);
         self.push_overlay(index, if opts.role == Role::Dialog { LayerRole::Modal } else { LayerRole::Popup });
         if opts.attached {
