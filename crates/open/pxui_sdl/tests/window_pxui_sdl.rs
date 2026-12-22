@@ -61,7 +61,7 @@ fn window_visibility() {
         assert!(window.set_text_input(Some(area)).is_err());
     }
     window.set_text_input(Some(((1, 2, 20, 12), 7))).unwrap();
-    let options=pxui_sdl::TextInputOptions {autocorrect:0,capitalization:0,action:2};
+    let options=pxui_sdl::TextInputOptions {autocorrect:0,capitalization:0,action:2,secure:false};
     for bad in [
         pxui_sdl::TextInputOptions {autocorrect:2,..options},
         pxui_sdl::TextInputOptions {capitalization:4,..options},

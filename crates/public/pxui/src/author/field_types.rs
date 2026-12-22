@@ -12,15 +12,16 @@ use pxui_types::{geom::Rgba, ui::{CodeContext, Completion, LineStep, ScrubPhase}
 pub struct TextField<'a> {
     pub(crate) traits: TextTraits,
     pub(crate) focus: u8,
+    pub(crate) secure: bool,
     pub(crate) variant: u16,
     pub(crate) name: &'a str,
 }
 
 impl<'a> TextField<'a> {
     /// The kit's text field: autocorrect on, sentence capitalization, Return, no variant, unnamed.
-    pub const DEFAULT: TextField<'a> = TextField { traits: TextTraits::DEFAULT, variant: 0, name: "", focus: 0 };
+    pub const DEFAULT: TextField<'a> = TextField { traits: TextTraits::DEFAULT, variant: 0, name: "", focus: 0, secure: false };
     /// A search box: no autocorrect, no capitalization, the Search key, unnamed.
-    pub const SEARCH: TextField<'a> = TextField { traits: TextTraits::SEARCH, variant: 0, name: "", focus: 0 };
+    pub const SEARCH: TextField<'a> = TextField { traits: TextTraits::SEARCH, variant: 0, name: "", focus: 0, secure: false };
     /// Sets whether the platform keyboard corrects words while typing (on by default).
     /// Allocates: never.
     /// Panics: never.
@@ -68,6 +69,20 @@ impl<'a> TextField<'a> {
     /// let _ = STYLE;
     /// ```
     pub const fn name(mut self, name: &'a str) -> TextField<'a> { self.name = name; self }
+    /// Sets whether this field masks its value and requests secure native text input.
+    ///
+    /// Secure fields store no edit history and expose no value to accessibility. Copy and cut are
+    /// disabled. Edits still return the new value to the caller, including text from a paste.
+    /// Allocates: never in the builder. The first build may grow the mask buffer.
+    /// Panics: never.
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     ui.text_field("token", "example", &pxui::TextField::DEFAULT.name("Token").secure(true));
+    /// });
+    /// ```
+    pub const fn secure(mut self, on: bool) -> TextField<'a> { self.secure = on; self }
+
     /// Requests focus when built, optionally selecting all text. Repeating the request with
     /// select-all resets the selection on each build.
     /// Allocates: never in the builder. First focus may grow the field's edit buffers.

@@ -19,6 +19,7 @@ library!(lib {
     fn pxui_ui_captured(ui: *mut PxuiUi) -> u8;
     fn pxui_ui_reordering(ui: *mut PxuiUi) -> u8;
     fn pxui_ui_text_input_focused(ui: *mut PxuiUi) -> u8;
+    fn pxui_ui_secure_text_input(ui: *mut PxuiUi) -> u8;
     fn pxui_ui_verifying(ui: *mut PxuiUi) -> u8;
     fn pxui_ui_text_undo_bytes(ui: *mut PxuiUi) -> u64;
     fn pxui_ui_inspector_width(ui: *mut PxuiUi) -> f32;
@@ -151,6 +152,20 @@ impl Ui {
         if p.clipboard.len == 0 { return Some(""); }
         core::str::from_utf8(unsafe { core::slice::from_raw_parts(p.clipboard.ptr, p.clipboard.len) }).ok()
     }
+    /// Reports whether the focused text input requests the platform's secure keyboard mode.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let ui = pxui::doc::frames(1, &mut |ui| {
+    ///     ui.text_field("token", "", &pxui::TextField::DEFAULT.secure(true).grab(false));
+    /// });
+    /// assert!(ui.secure_text_input());
+    /// ```
+    pub fn secure_text_input(&self) -> bool {
+        unsafe { lib::pxui_ui_secure_text_input(self.0.as_ptr()) != 0 }
+    }
+
     /// The window ground colour the last frame asked for.
     /// Allocates: never.
     /// Panics: when the library refuses the call.

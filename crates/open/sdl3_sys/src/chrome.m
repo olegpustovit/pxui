@@ -4,6 +4,19 @@
 #include <math.h>
 #include "chrome.h"
 
+// SDL's Cocoa responder does not apply its password text input property.
+void pxui_sdl3_chrome_text_privacy(void *raw, int secure) {
+    @autoreleasepool {
+        NSWindow *window = (__bridge NSWindow *)raw;
+        NSResponder *responder = window.firstResponder;
+        if ([responder isKindOfClass:NSView.class]) {
+            NSTextInputContext *context = ((NSView *)responder).inputContext;
+            if (secure) [context discardMarkedText];
+            context.allowedInputSourceLocales = secure ? @[NSAllRomanInputSourcesLocaleIdentifier] : nil;
+        }
+    }
+}
+
 static char backgroundKey;
 
 static void installBackground(NSWindow *window, id layer) {

@@ -373,8 +373,8 @@ impl Bridge {
                 let at = |v: f32| v.round() as i32;
                 self.signal(path, EVENT_OBJECT, "BoundsChanged", "", 0, 0, Any::Rect(at(r.x), at(r.y), at(r.w), at(r.h)), "");
             }
-            if mask & change::ROLE != 0 {
-                self.signal(path, EVENT_OBJECT, "PropertyChange", "accessible-role", 0, 0, Any::Int(map::role(n.role).0 as i32), "");
+            if map::node_role(n) != map::node_role(o) {
+                self.signal(path, EVENT_OBJECT, "PropertyChange", "accessible-role", 0, 0, Any::Int(map::node_role(n).0 as i32), "");
             }
             if mask & change::PARENT != 0 {
                 let parent = parent_path(new, n);
@@ -398,7 +398,7 @@ impl Bridge {
         match (target, node) {
             (Target::Node(s, _), Some(n)) => {
                 let tree = self.tree(s);
-                m.s(tree.str(n.name)).u(map::role(n.role).0).s(tree.str(n.description))
+                m.s(tree.str(n.name)).u(map::node_role(n).0).s(tree.str(n.description))
             }
             _ => m.s(&self.app_name).u(map::ROLE_APPLICATION).s(""),
         };
@@ -679,11 +679,11 @@ impl Bridge {
                 true
             }
             (ACCESSIBLE, "GetRole") => {
-                r.u(node.map_or(map::ROLE_APPLICATION, |n| map::role(n.role).0));
+                r.u(node.map_or(map::ROLE_APPLICATION, |n| map::node_role(&n).0));
                 true
             }
             (ACCESSIBLE, "GetRoleName" | "GetLocalizedRoleName") => {
-                r.s(node.map_or("application", |n| map::role(n.role).1));
+                r.s(node.map_or("application", |n| map::node_role(&n).1));
                 true
             }
             (ACCESSIBLE, "GetState") => {

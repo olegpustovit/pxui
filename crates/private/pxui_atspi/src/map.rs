@@ -53,6 +53,12 @@ pub fn role(role: Role) -> (u32, &'static str) {
     ROLES.iter().find(|r| r.0 == role).map_or((67, "unknown"), |r| (r.1, r.2))
 }
 
+/// A secure text field uses the AT-SPI password text role.
+pub fn node_role(node: &A11yNode) -> (u32, &'static str) {
+    if node.role == Role::TextField && node.states & state::SECURE != 0 { (40, "password text") }
+    else { role(node.role) }
+}
+
 /// AtspiStateType values used here.
 pub mod atspi_state {
     pub const ACTIVE: u32 = 1;

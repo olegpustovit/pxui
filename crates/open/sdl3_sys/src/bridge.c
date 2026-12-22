@@ -1,6 +1,9 @@
 #include "bridge.h"
 #include "app_chrome.h"
 #include "sdl3_abi.h"
+#ifdef PXUI_SDL3_MACOS
+#include "chrome.h"
+#endif
 #ifdef PXUI_SDL3_IOS
 #include "ios.h"
 #include "text_ios.h"
@@ -196,23 +199,30 @@ bool pxui_sdl3_clipboard_set_text(const char *text) { return SDL_SetClipboardTex
 char *pxui_sdl3_clipboard_get_text(void) { return SDL_GetClipboardText(); }
 bool pxui_sdl3_start_text_input(SDL_Window *window) {
 #ifdef PXUI_SDL3_IOS
-  return pxui_sdl3_start_text_input_with_options(window, 1, 1, 0);
+  return pxui_sdl3_start_text_input_with_options(window, 1, 1, 0, false);
 #else
   return SDL_StartTextInput(window);
 #endif
 }
-bool pxui_sdl3_start_text_input_with_options(SDL_Window *window, uint32_t autocorrect, uint32_t capitalization, uint32_t action) {
+bool pxui_sdl3_start_text_input_with_options(SDL_Window *window, uint32_t autocorrect, uint32_t capitalization, uint32_t action, bool secure) {
   if (autocorrect > 1 || capitalization > 3 || action > 2) return SDL_SetError("invalid text input options");
 #ifdef PXUI_SDL3_IOS
   if (!pxui_sdl3_ios_text_prepare(window, action)) return false;
 #endif
   SDL_PropertiesID props = SDL_CreateProperties();
   if (!props) return false;
-  bool ready = SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, autocorrect != 0)
-      && SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, capitalization)
+  bool ready = SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, !secure && autocorrect != 0)
+      && SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, secure ? 0 : capitalization)
+      && SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, secure ? SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN : SDL_TEXTINPUT_TYPE_TEXT)
       && SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
   bool started = ready && SDL_StartTextInputWithProperties(window, props);
   SDL_DestroyProperties(props);
+#ifdef PXUI_SDL3_MACOS
+  if (started) {
+    void *native = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+    pxui_sdl3_chrome_text_privacy(native, secure);
+  }
+#endif
 #ifdef PXUI_SDL3_IOS
   if (started) started = pxui_sdl3_ios_text_prepare(window, action);
 #endif

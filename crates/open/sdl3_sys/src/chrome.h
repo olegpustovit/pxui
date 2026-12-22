@@ -7,4 +7,5 @@ typedef struct {
 } PxuiSDL3ChromeState;
 int pxui_sdl3_chrome_configure(void *layer, double minimum_width, double minimum_height);
 int pxui_sdl3_chrome_read(void *layer, PxuiSDL3ChromeState *state);
+void pxui_sdl3_chrome_text_privacy(void *window, int secure);
 int pxui_sdl3_chrome_update_background(void *window, void *color);

@@ -401,7 +401,7 @@ impl Ui {
 
     fn shelve_text_edit(&mut self) {
         let end = self.edit_value.len();
-        if self.edit_owner == 0 || (self.edit_undo.is_empty() && self.edit_redo.is_empty() && self.edit_pending.is_none()
+        if self.edit_owner == 0 || self.edit_secure || (self.edit_undo.is_empty() && self.edit_redo.is_empty() && self.edit_pending.is_none()
             && (self.edit_caret, self.edit_anchor) == (end, end)) {
             return;
         }
@@ -423,6 +423,7 @@ impl Ui {
         }
         self.edit_focus = key;
         self.edit_owner = key;
+        self.edit_secure = false;
         self.edit_value.clear();
         self.edit_value.push_str(text);
         self.edit_caret = text.len();
@@ -446,6 +447,7 @@ impl Ui {
         if buffer.capacity() < text.len() + 64 {
             buffer.reserve(text.len() + 64 - buffer.len());
         }
+        if self.edit_owner == key && self.edit_secure { self.reset_edit(key, text, text.len()); }
         if self.edit_owner != key || self.edit_value != text {
             let matching = self.edit_shelf.iter().position(|entry| entry.key == key && entry.value == text);
             let restored = matching.or_else(|| {
@@ -497,9 +499,28 @@ impl Ui {
         TextEdit { text: buffer, caret: self.edit_caret, anchor: self.edit_anchor }
     }
 
+    fn load_secure_edit(&mut self, key: i64, text: &str, mut buffer: String) -> TextEdit {
+        if self.edit_owner != key || !self.edit_secure {
+            self.reset_edit(key, "", 0);
+            self.edit_shelf.retain(|entry| entry.key != key);
+            self.enforce_text_undo();
+            self.edit_secure = true;
+            (self.edit_caret, self.edit_anchor) = (text.len(), text.len());
+        }
+        self.edit_focus = key;
+        self.clear_composition();
+        buffer.clear();
+        buffer.push_str(text);
+        TextEdit {
+            text: buffer,
+            caret: text.floor_char_boundary(self.edit_caret),
+            anchor: text.floor_char_boundary(self.edit_anchor),
+        }
+    }
+
     pub(crate) fn save_text_edit(&mut self, edit: &TextEdit) {
         self.finish_text_change(edit);
-        if self.edit_value != edit.text {
+        if !self.edit_secure && self.edit_value != edit.text {
             self.edit_value.clone_from(&edit.text);
         }
         self.edit_caret = edit.caret;
@@ -508,6 +529,7 @@ impl Ui {
 
     /// Stages the before-state for commands that may make several replacements.
     pub fn remember(&mut self, edit: &TextEdit, typing: bool) {
+        if self.edit_secure { return; }
         self.finish_text_change(edit);
         self.edit_pending = Some((edit.clone(), typing));
         self.enforce_text_undo();
@@ -516,6 +538,7 @@ impl Ui {
     /// Stage a replacement for a resolved key, without changing the active editor.
     pub fn remember_key(&mut self, key: i64, edit: TextEdit, typing: bool) {
         if key == self.edit_owner {
+            if self.edit_secure { return; }
             self.finish_text_change(&edit);
             self.edit_pending = Some((edit, typing));
         } else if let Some(entry) = self.edit_shelf.iter_mut().find(|entry| entry.key == key) {
@@ -558,6 +581,7 @@ impl Ui {
     }
 
     fn record_text_change(&mut self, start: usize, removed: &str, inserted: &str, before: (usize, usize), after: (usize, usize), run: Option<EditRun>, join: bool) {
+        if self.edit_secure { return; }
         if removed == inserted {
             self.enforce_text_undo();
             return;
@@ -730,6 +754,10 @@ impl Ui {
         let selected = |e: &TextEdit| e.caret != e.anchor;
         let clip = clipboard_command(command, event);
         match clip {
+            Some('c' | 'x' | 'z' | 'y') if self.edit_secure => {
+                if let Event::KeyPressed(key) = event { self.take_key(*key); }
+                return false;
+            }
             Some('a') => {
                 self.edit_group = None;
                 edit.anchor = 0;
@@ -1004,13 +1032,13 @@ impl Ui {
     /// focused text. The result is the new value on the frames that change it.
     /// A text field keyed and named `text` with the default traits: the new text when it changed.
     pub fn text_field(&mut self, text: &str, value: &str) -> Option<String> {
-        text_field_body(self, text, text, value, pxui_types::TextTraits::default(), 0)
+        text_field_body(self, text, text, value, pxui_types::TextTraits::default(), 0, false)
     }
 
     /// A text field keyed by `key` and named `name` to a screen reader (unnamed when `name` is empty) with the traits `options`: the new text
     /// when it changed.
-    pub fn text_field_keyed(&mut self, key: &str, name: &str, value: &str, options: pxui_types::TextTraits, focus: u8) -> Option<String> {
-        text_field_body(self, key, name, value, options, focus)
+    pub fn text_field_keyed(&mut self, key: &str, name: &str, value: &str, options: pxui_types::TextTraits, focus: u8, secure: bool) -> Option<String> {
+        text_field_body(self, key, name, value, options, focus, secure)
     }
 }
 
@@ -2738,7 +2766,15 @@ pub(crate) fn default_menu_row(this: &mut Ui, c: &MenuRowConfig, text: &str, key
     }
 }
 
-fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: pxui_types::TextTraits, focus: u8) -> Option<String> {
+// Mask by character, keeping every byte offset used by the shaper on a UTF-8 boundary.
+const MASK: char = '•';
+
+fn mask_into(mask: &mut String, text: &str) {
+    mask.clear();
+    mask.extend(std::iter::repeat_n(MASK, text.chars().count()));
+}
+
+fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: pxui_types::TextTraits, focus: u8, secure: bool) -> Option<String> {
     // the control, its hit shape and its text sit `space(2)` in from the row's ends at any density (until the body's own editor part has
     // been laid out)
     let side = this.space(2) as i64;
@@ -2748,7 +2784,9 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
     if focus != 0 { this.focus_box(&row); }
     let signal = this.signal(&row);
     let mut focused = this.focused(&row);
-    if focused { this.text_input_options = options; }
+    if focused {
+        this.text_input_options = if secure { options.autocorrect(false).capitalization(pxui_types::Capitalize::None) } else { options };
+    }
     let control_at = |ui: &Ui| ui.part_rect(row.box_key, Part::EDITOR).map_or_else(|| value_control_at(ints(ui.rect(&row)), side), |r| ints(r));
     // Pointer geometry and its font describe the editor the user saw last frame.
     let body_size = this.font_px();
@@ -2758,16 +2796,27 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
     };
     let pointer_style = this.part_box(row.box_key, Part::EDITOR).map_or_else(
         || kit_style(body_size, 0.0), |part| style_for(this.node_mut(&part).look.font));
-    // an unfocused field paints `value` as it is (kept in its slot); only editing copies it
+    let mut mask = secure.then(|| std::mem::take(&mut this.edit_mask));
+    // an unfocused field paints the displayed value from its slot; only editing copies the input
     let edit = if focused {
         let buffer = std::mem::take(&mut this.edit_work);
-        let mut edit = this.load_text_edit_into(row.box_key, value, buffer);
+        let mut edit = if secure { this.load_secure_edit(row.box_key, value, buffer) } else { this.load_text_edit_into(row.box_key, value, buffer) };
         let (cx, _, cw, _) = control_at(this);
         let shift = this.press_shift(&row);
         if focus == 2 {
             edit.anchor = 0;
             edit.caret = edit.text.len();
             this.edit_group = None;
+        } else if let Some(mask) = &mut mask {
+            if signal.pressed || signal.held || signal.dragging {
+                mask_into(mask, &edit.text);
+                let offset = |byte| edit.text[..byte].chars().count() * MASK.len_utf8();
+                let mut masked = TextEdit { caret: offset(edit.caret), anchor: offset(edit.anchor), text: std::mem::take(mask) };
+                this.point_styled_caret(&pointer_style, &mut masked, &signal, shift, (cx + 2) as f32, (cx + cw - 2) as f32);
+                let byte = |at| edit.text.char_indices().nth(at / MASK.len_utf8()).map_or(edit.text.len(), |(byte, _)| byte);
+                (edit.caret, edit.anchor) = (byte(masked.caret), byte(masked.anchor));
+                *mask = masked.text;
+            }
         } else {
             this.point_styled_caret(&pointer_style, &mut edit, &signal, shift, (cx + 2) as f32, (cx + cw - 2) as f32);
         }
@@ -2786,18 +2835,21 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
     } else {
         None
     };
-    // a screen reader's SetValue replaces the value (one change, one undo step for the host)
-    let changed = match signal.a11y_value {
+    let changed = match signal.a11y_value.filter(|_| !secure) {
         Some(v) => Some(cfmt::g(v, 6)),
         None => edit.as_ref().filter(|e| e.text != value).map(|e| e.text.clone()),
     };
-    {
-        let shown_value = changed.as_deref().unwrap_or(value);
-        let chars = |at: usize| shown_value[..shown_value.floor_char_boundary(at)].chars().count() as u32;
+    let value = changed.as_deref().unwrap_or(value);
+    let chars = |at: usize| value[..value.floor_char_boundary(at)].chars().count() as u32;
+    use crate::a11y::state::{EDITABLE, SECURE};
+    this.set_role(&row, Role::TextField, EDITABLE | if secure { SECURE } else { 0 });
+    this.a11y_name(&row, text);
+    if let Some(mask) = &mut mask {
+        mask_into(mask, value);
+        this.a11y_value(&row, "", (0, 0));
+    } else {
         let selection = edit.as_ref().map_or((0, 0), |e| (chars(e.anchor), chars(e.caret)));
-        this.set_role(&row, Role::TextField, crate::a11y::state::EDITABLE);
-        this.a11y_name(&row, text);
-        this.a11y_value(&row, shown_value, selection);
+        this.a11y_value(&row, value, selection);
     }
     let hovered = signal.hovered;
     // the I-beam over the value, as in any text field
@@ -2809,7 +2861,7 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
         }
     }
     let config = TextFieldConfig { state: State { hovered, focused, ..State::default() }, row };
-    in_body!(this, row.box_key, row, text_field, default_text_field(&config, text, changed.as_deref().unwrap_or(value)));
+    in_body!(this, row.box_key, row, text_field, default_text_field(&config, text, mask.as_deref().unwrap_or(value)));
     let control = this.part_built(row.box_key, Part::EDITOR).unwrap_or(row);
     if this.node_at(control.index).flags.any(Flags::KEEP_TAB) {
         this.node_new(&row).flags |= Flags::KEEP_TAB;
@@ -2828,16 +2880,21 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
                 if look.selection == Rgba::CLEAR { field.selection } else { this.resolve_color(look.selection) },
                 if look.caret == Rgba::CLEAR { field.caret } else { this.resolve_color(look.caret) },
             ));
-            let (caret, anchor) = (edit.caret, edit.anchor);
+            let (displayed, caret, anchor) = match &mask {
+                Some(mask) => (mask.as_str(), chars(edit.caret) as usize * MASK.len_utf8(), chars(edit.anchor) as usize * MASK.len_utf8()),
+                None => (edit.text.as_str(), edit.caret, edit.anchor),
+            };
             let key = row.box_key;
-            let range = this.stage_edit_paint(&edit.text);
+            let range = this.stage_edit_paint(displayed);
             this.canvas(&control, move |paint, rect| {
                 let (x, y, w, h) = ints(rect);
                 paint_staged_edit(paint, key, range.clone(), size, 2.0, marks, (x, y, w, h), label_y(font_size, y - 2, h + 4), caret, anchor, custom);
             });
         }
         this.edit_work = edit.text;
+        if secure { this.edit_work.clear(); }
     }
+    if let Some(mask) = mask { this.edit_mask = mask; }
     changed
 }
 

@@ -179,7 +179,7 @@ unsafe extern "C" {
     fn rw_resize(window: *mut c_void, width: i32, height: i32);
     fn rw_set_resizable(window: *mut c_void, enabled: i32);
     fn rw_set_cursor(window: *mut c_void, shape: i32) -> i32;
-    fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32) -> i32;
+    fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
     fn rw_clipboard_set(window: *mut c_void, text: *const c_char) -> i32;
     fn rw_request_paste(window: *mut c_void) -> i32;
@@ -651,12 +651,17 @@ impl Window {
     /// x offset into the region) starts it and places the input method's caret there, `None` stops it. Typed
     /// text arrives as TextInput, the input method's composition as TextEditing and its result as TextInput.
     pub fn set_text_input(&mut self, area: Option<((i64, i64, i64, i64), i64)>) -> Result<(), Error> {
+        self.set_text_input_with_privacy(area, false)
+    }
+
+    /// Password input requests sensitive, hidden text and withholds surrounding text.
+    pub fn set_text_input_with_privacy(&mut self, area: Option<((i64, i64, i64, i64), i64)>, secure: bool) -> Result<(), Error> {
         let raw = self.live()?;
         let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         self.text_input = area.is_some();
         let ((x, y, _, height), cursor) = area.unwrap_or(((0, 0, 0, 0), 0));
         // SAFETY: a live window.
-        unsafe { rw_set_text_input(raw, i32::from(area.is_some()), clamp(x + cursor), clamp(y), 1, clamp(height)) };
+        unsafe { rw_set_text_input(raw, i32::from(area.is_some()), clamp(x.saturating_add(cursor)), clamp(y), 1, clamp(height), i32::from(secure)) };
         Ok(())
     }
 

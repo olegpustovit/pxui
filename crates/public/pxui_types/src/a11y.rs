@@ -137,4 +137,6 @@ pub mod state {
     pub const BUSY: u32 = 1 << 19;
     /// Is the default action (the button Return presses).
     pub const DEFAULT: u32 = 1 << 20;
+    /// A password or other secret field whose value is withheld.
+    pub const SECURE: u32 = 1 << 21;
 }

@@ -1435,6 +1435,8 @@ pub struct Ui {
     /// the box a key press takes as its focus while no node holds it (`focus_default`), stated by the last build
     default_focus: i64,
     pub(crate) edit_owner: i64,
+    pub(crate) edit_secure: bool,
+    pub(crate) edit_mask: String,
     pub(crate) text_input_options: pxui_types::TextTraits,
     custom_text_input: Option<CustomTextInput>,
     pub edit_value: String,
@@ -1780,6 +1782,8 @@ impl Ui {
             edit_focus: 0,
             default_focus: 0,
             edit_owner: 0,
+            edit_secure: false,
+            edit_mask: String::new(),
             text_input_options: pxui_types::TextTraits::default(),
             custom_text_input: None,
             edit_value: String::new(),
@@ -2697,7 +2701,8 @@ impl Ui {
                 if n.flags.any(Flags::SCROLL | Flags::SCROLL_X) {
                     acts |= a11y_actions::SCROLL;
                 }
-                if n.a11y & a11y_state::EDITABLE != 0 || n.role == Role::Slider {
+                let secure = states & a11y_state::SECURE != 0;
+                if !secure && (n.a11y & a11y_state::EDITABLE != 0 || n.role == Role::Slider) {
                     acts |= a11y_actions::SET_VALUE;
                 }
                 if n.a11y & a11y_state::EXPANDABLE != 0 {
@@ -2708,11 +2713,13 @@ impl Ui {
                 }
                 let i = t.push(parent, crate::a11y::node_id(slot, s.generation), n.role, rect);
                 t.set_name(i, if s.a11y_name.is_empty() { &s.text } else { &s.a11y_name });
-                if let Some([now, min, max, step]) = s.a11y_number {
-                    t.set_value_number(i, now, min, max, step, &s.a11y_value);
-                } else if !s.a11y_value.is_empty() || n.a11y & a11y_state::EDITABLE != 0 {
-                    t.set_value(i, &s.a11y_value);
-                    t.set_selection(i, s.a11y_selection.0, s.a11y_selection.1);
+                if !secure {
+                    if let Some([now, min, max, step]) = s.a11y_number {
+                        t.set_value_number(i, now, min, max, step, &s.a11y_value);
+                    } else if !s.a11y_value.is_empty() || n.a11y & a11y_state::EDITABLE != 0 {
+                        t.set_value(i, &s.a11y_value);
+                        t.set_selection(i, s.a11y_selection.0, s.a11y_selection.1);
+                    }
                 }
                 t.set_states(i, states);
                 t.set_actions(i, acts);
@@ -3673,7 +3680,7 @@ impl Ui {
                                 }
                             }
                             match event {
-                                Event::TextEditing { text, start, length } => {
+                                Event::TextEditing { text, start, length } if !self.secure_text_input() => {
                                     self.composition.clone_from(text);
                                     self.composition_selection = (*start, *length);
                                 }
@@ -3729,6 +3736,15 @@ impl Ui {
     pub fn text_input_focused(&self) -> bool {
         self.focus != 0 && (self.focus == self.edit_focus
             || self.custom_text_input.as_ref().is_some_and(|request| self.focused(&request.node)))
+    }
+
+    /// Whether the editor holding keyboard focus is secure.
+    pub fn secure_text_input(&self) -> bool {
+        self.edit_secure && self.focus != 0 && self.focus == self.edit_focus
+    }
+
+    pub(crate) fn clear_composition(&mut self) {
+        self.composition.clear();
     }
 
     /// Records a focused custom view's local input-method rectangle.

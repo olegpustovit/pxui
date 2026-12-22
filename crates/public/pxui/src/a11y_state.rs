@@ -82,6 +82,8 @@ impl A11yStates {
     pub const BUSY: A11yStates = A11yStates(pxui_types::a11y::state::BUSY);
     /// Is the default action (the button Return presses).
     pub const DEFAULT: A11yStates = A11yStates(pxui_types::a11y::state::DEFAULT);
+    /// A password or other secret field whose value is withheld.
+    pub const SECURE: A11yStates = A11yStates(pxui_types::a11y::state::SECURE);
 
     /// Combines two sets of accessibility state flags.
     ///

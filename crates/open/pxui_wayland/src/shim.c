@@ -103,7 +103,7 @@ typedef struct rw {
   struct xkb_state *xkb_state;
   int32_t repeat_rate, repeat_delay;
 
-  int text_wanted, text_entered, text_enabled;
+  int text_wanted, text_entered, text_enabled, text_secure;
   int32_t text_rect[4];
   char *preedit_pending, *preedit_shown, *commit_pending;
   int32_t preedit_begin, preedit_end;
@@ -508,7 +508,10 @@ static void text_sync(rw *w) {
   if (w->text_wanted) {
     if (!w->text_enabled) zwp_text_input_v3_enable(w->text_input);
     zwp_text_input_v3_set_cursor_rectangle(w->text_input, w->text_rect[0], w->text_rect[1], w->text_rect[2], w->text_rect[3]);
-    if (w->surrounding) zwp_text_input_v3_set_surrounding_text(w->text_input, w->surrounding, w->surround_cursor, w->surround_anchor);
+    uint32_t hint = w->text_secure ? ZWP_TEXT_INPUT_V3_CONTENT_HINT_HIDDEN_TEXT | ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA : 0;
+    uint32_t purpose = w->text_secure ? ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD : ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL;
+    zwp_text_input_v3_set_content_type(w->text_input, hint, purpose);
+    if (!w->text_secure && w->surrounding) zwp_text_input_v3_set_surrounding_text(w->text_input, w->surrounding, w->surround_cursor, w->surround_anchor);
     w->text_enabled = 1;
   } else if (w->text_enabled) {
     zwp_text_input_v3_disable(w->text_input);
@@ -1012,7 +1015,13 @@ int32_t rw_set_surrounding(rw *w, const char *text, int32_t cursor, int32_t anch
   return 0;
 }
 /* 0 applied (or applied when the surface gains text focus); 1 no text-input-v3. */
-int32_t rw_set_text_input(rw *w, int32_t enabled, int32_t x, int32_t y, int32_t width, int32_t height) {
+int32_t rw_set_text_input(rw *w, int32_t enabled, int32_t x, int32_t y, int32_t width, int32_t height, int32_t secure) {
+  if (w->text_enabled && secure != w->text_secure) {
+    zwp_text_input_v3_disable(w->text_input);
+    zwp_text_input_v3_commit(w->text_input);
+    w->text_enabled = 0;
+  }
+  w->text_secure = secure;
   w->text_wanted = enabled;
   w->text_rect[0] = x; w->text_rect[1] = y; w->text_rect[2] = width; w->text_rect[3] = height;
   text_sync(w);

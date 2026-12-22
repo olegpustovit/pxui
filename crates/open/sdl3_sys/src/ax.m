@@ -303,7 +303,7 @@ int pxui_sdl3_ax_sync(void *raw, const PxuiAXNode *nodes, uint32_t n, const char
             element.contentHash = hash;
             NSAccessibilitySubrole sub;
             element.accessibilityRole = roleOf(x->role, &sub);
-            element.accessibilitySubrole = sub;
+            element.accessibilitySubrole = x->role == 16 && isFlag(x->states, 1u << 21) ? NSAccessibilitySecureTextFieldSubrole : sub;
             element.actions = x->actions;
             BOOL selection = isFlag(x->states, StSelected) != isFlag(element.states, StSelected);
             element.states = x->states;

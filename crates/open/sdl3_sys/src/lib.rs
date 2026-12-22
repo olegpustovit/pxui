@@ -16,8 +16,8 @@ pub use app_chrome::{NativeMenu, NativeMenuItem};
 pub use file_access_sys::FileSelection;
 /// Native single-line keyboard traits; capitalization none/sentences/words/letters, action Return/Done/Search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TextInputOptions { pub autocorrect: u32, pub capitalization: u32, pub action: u32 }
-impl Default for TextInputOptions { fn default()->Self {Self {autocorrect:1,capitalization:1,action:0}} }
+pub struct TextInputOptions { pub autocorrect: u32, pub capitalization: u32, pub action: u32, pub secure: bool }
+impl Default for TextInputOptions { fn default()->Self {Self {autocorrect:1,capitalization:1,action:0,secure:false}} }
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::rc::Rc;
@@ -488,7 +488,7 @@ impl Window {
             return Err(Error {kind:ErrorKind::InvalidArgument,message:"invalid text input options".into()});
         }
         clear_error();
-        if unsafe {ffi::pxui_sdl3_start_text_input_with_options(raw.as_ptr(),options.autocorrect,options.capitalization,options.action)} {Ok(())}
+        if unsafe {ffi::pxui_sdl3_start_text_input_with_options(raw.as_ptr(),options.autocorrect,options.capitalization,options.action,options.secure)} {Ok(())}
         else {Err(sdl_error(ErrorKind::Sdl,"SDL could not configure text input"))}
     }
 
@@ -909,7 +909,7 @@ mod ffi {
         pub fn pxui_sdl3_sync_window(window: *mut SDLWindow) -> bool;
         pub fn pxui_sdl3_set_window_background(window: *mut SDLWindow, red: f64, green: f64, blue: f64);
         pub fn pxui_sdl3_start_text_input(window: *mut SDLWindow) -> bool;
-        pub fn pxui_sdl3_start_text_input_with_options(window:*mut SDLWindow,autocorrect:u32,capitalization:u32,action:u32)->bool;
+        pub fn pxui_sdl3_start_text_input_with_options(window:*mut SDLWindow,autocorrect:u32,capitalization:u32,action:u32,secure:bool)->bool;
         pub fn pxui_sdl3_stop_text_input(window: *mut SDLWindow) -> bool;
         pub fn pxui_sdl3_clear_text_input_area(window:*mut SDLWindow)->bool;
         pub fn pxui_sdl3_set_text_input_area(window: *mut SDLWindow, x: c_int, y: c_int, width: c_int, height: c_int, cursor: c_int) -> bool;

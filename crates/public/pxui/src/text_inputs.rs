@@ -240,13 +240,13 @@ impl Ui {
         if variant != 0 { self.set_variant(pxui_types::theme::BodyKind::text_field, variant); }
         // static: a Rust key and value are UTF-8 by their types, so the trusted entry checks only their lengths
         #[cfg(feature = "static")]
-        let changed = { let mut changed = None; check(self, unsafe { pxui_abi_link::trusted::text_field(self.0.as_ptr(), label, field.accessible_name(), value, traits, field.focus, &mut changed, &mut out) }); changed };
+        let changed = { let mut changed = None; check(self, unsafe { pxui_abi_link::trusted::text_field(self.0.as_ptr(), label, field.accessible_name(), value, traits, field.focus, field.secure, &mut changed, &mut out) }); changed };
         #[cfg(not(feature = "static"))]
         let changed = {
             let (mut changed, mut did_change) = (Str::default(), 0);
             let desc = PxuiTextFieldDesc {
                 size: core::mem::size_of::<PxuiTextFieldDesc>() as u32, autocorrect: traits.autocorrects() as u8, capitalization: traits.capitalizes() as u8, action: traits.return_key() as u8, reserved: 0,
-                key: as_text(label), name: as_str(field.accessible_name()), value: as_text(value), variant, reserved_variant: [field.focus, 0, 0, 0, 0, 0],
+                key: as_text(label), name: as_str(field.accessible_name()), value: as_text(value), variant, reserved_variant: [field.focus, field.secure as u8, 0, 0, 0, 0],
             };
             check(self, unsafe { lib::pxui_ui_text_field(self.0.as_ptr(), &desc, &mut changed, &mut did_change, &mut out) });
             (did_change != 0).then_some(changed)
@@ -479,6 +479,43 @@ mod tests {
         assert_ne!(handles[0].box_key, handles[1].box_key, "one name under two keys is two fields");
         let names: Vec<&str> = ui.a11y_nodes().iter().filter(|n| n.is_role(Role::TextField)).map(|n| ui.a11y_name_of(n)).collect();
         assert_eq!(names, ["Find songs", "Find songs", ""]);
+    }
+
+    #[test]
+    fn secure_text_field_masks_unicode_and_refuses_copy_cut_and_undo() {
+        use crate::{A11yStates, Event, FrameIn, Role, TextField};
+        let style = TextField::DEFAULT.name("Token").secure(true);
+        let field = |ui: &mut Ui, text: &str, grab| {
+            let style = if grab { style.grab(true) } else { style };
+            ui.text_field("token", text, &style).changed.map(str::to_owned)
+        };
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        let frame = FrameIn::new(340.0, 200.0);
+        for _ in 0..8 { ui.frame(&frame, &mut |ui| { field(ui, "é文", true); }).unwrap(); }
+        assert!(ui.secure_text_input());
+        assert!(!ui.text_traits().autocorrects());
+        assert_eq!(ui.text_traits().capitalizes(), crate::Capitalize::None);
+        let row = ui.a11y_nodes().iter().find(|node| node.is_role(Role::TextField)).unwrap();
+        assert_ne!(row.states & A11yStates::SECURE.bits(), 0);
+        assert_eq!(ui.a11y_value_of(row), None);
+        let drawing = ui.draw_revision();
+        mem_sys::local_reset();
+        ui.frame(&frame, &mut |ui| { field(ui, "☃q", false); }).unwrap();
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        assert_eq!(ui.draw_revision(), drawing, "the same number of characters shows the same mask");
+        let modifier = if ui.platform() == crate::Platform::Apple { crate::KeyCode::Meta } else { crate::KeyCode::Ctrl }.wire();
+        let press = |key| Event::key(Event::KEY_PRESSED, key);
+        let keys = [press(modifier), press('c' as u32), press('x' as u32), Event::key(Event::KEY_RELEASED, modifier)];
+        ui.frame(&frame.events(&keys), &mut |ui| { assert!(field(ui, "☃q", true).is_none()); }).unwrap();
+        assert_eq!(ui.clipboard_request(), None);
+        let events = [Event { kind: Event::TEXT_EDITING, text: crate::as_text("suggestion"), ..Event::default() },
+            Event { kind: Event::TEXT_INPUT, text: crate::as_text("λ"), ..Event::default() }];
+        ui.frame(&frame.events(&events), &mut |ui| { assert_eq!(field(ui, "☃q", false).as_deref(), Some("λ")); }).unwrap();
+        assert_eq!(ui.text_undo_bytes(), 0);
+        let keys = [press(modifier), press('z' as u32), Event::key(Event::KEY_RELEASED, modifier)];
+        ui.frame(&frame.events(&keys), &mut |ui| { assert!(field(ui, "λ", false).is_none()); }).unwrap();
+        assert_eq!(ui.passed_undo(), None);
     }
 
     #[test]
