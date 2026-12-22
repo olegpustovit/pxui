@@ -433,6 +433,8 @@ fn build_label(this: &mut Ui, c: &LabelConfig, text: &str, resolved: Option<Labe
     if !c.digits {
         let n = this.node_new(&c.node);
         (n.w, n.look, n.inset) = (label.width.unwrap_or(Size::Grow), Look { text: resolved.color, ..Look::NONE }, inset);
+        // Text that can be cut or wrapped gives way when its row overflows, as a CSS flex item does.
+        if style.ellipsis != pxui_text::Ellipsis::None || style.wrap != pxui_text::Wrap::None { n.shrink = 1.0; }
         if let Some(h) = label.height { n.h = Size::Px(h + gap); }
         if label.whole_pixels { n.flags = n.flags | Flags::FIT_TEXT_PIXEL; }
         this.text_line_box_caps(&c.node, text, &style, resolved.caps);
