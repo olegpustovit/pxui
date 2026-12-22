@@ -244,7 +244,9 @@ int rays_metal_frames_begin(void *raw, uint32_t width, uint32_t height) {
             frames->fill = pipelines.fill;
             frames->copy = pipelines.copy;
         }
-        const NSUInteger slot = frames->serial % 3;
+        // A direct draw waits for the previous GPU pass before acquiring the next drawable.
+        // Overlapping those passes can retain an extra full-size IOSurface in Core Animation.
+        const NSUInteger slot = frames->direct ? 0 : frames->serial % 3;
         [frames->pending[slot] waitUntilCompleted];
         for (NSUInteger i = 0; i < 3; ++i) {
             id<MTLCommandBuffer> previous = frames->pending[i];
@@ -485,7 +487,7 @@ int rays_metal_frames_submit(void *raw, bool inTransaction) {
 #endif
         const bool displayed = frames->drawable != nil;
         if (!frames->commands || (frames->direct ? !displayed : !frames->canvasValid)) return -1;
-        const NSUInteger slot = (frames->serial - 1) % 3;
+        const NSUInteger slot = frames->direct ? 0 : (frames->serial - 1) % 3;
         if (displayed) {
             if (!frames->encoder) return -1;
             [frames->encoder endEncoding];

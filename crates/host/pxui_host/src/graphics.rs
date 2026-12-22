@@ -102,6 +102,7 @@ impl Graphics {
     }
 
     /// Opens an SDL window with two drawables and no retained color target.
+    /// The next draw waits for the previous GPU pass before acquiring another drawable.
     /// Repaints on damage and draws transformed views in the same pass. The UI must not use
     /// backdrop blur. Call on the main thread.
     #[cfg(all(feature = "sdl", target_os = "macos"))]
@@ -111,6 +112,7 @@ impl Graphics {
     }
 
     /// Opens an AppKit CAMetalLayer with two synchronized drawables and no retained color target.
+    /// The next draw waits for the previous GPU pass before acquiring another drawable.
     /// Repaints the whole drawable on damage and draws transformed views in the same pass. The UI
     /// must not use backdrop blur. Invalidate the layer token before releasing the window.
     /// Call on the main thread.
