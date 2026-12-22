@@ -814,8 +814,10 @@ impl Entry {
 
     fn empty(style: &Style, frame: u32) -> Self {
         let lh = if style.line_height > 0.0 { style.line_height } else { style.size * 1.2 };
+        let mut buf = Buffer::new_empty(CMetrics::new(style.size, lh));
+        buf.set_tab_width(TAB_WIDTH);
         Self {
-            buf: Buffer::new_empty(CMetrics::new(style.size, lh)),
+            buf,
             text: String::new(), style: *style, rich: Vec::new(), is_rich: false, width: 0, frame, list: 0, row: 0, view: 0,
             m: Metrics::default(), raw_baseline: 0.0, glyphs: Vec::new(), cached: false, cacheable: true,
             cached_scale: 0, cached_origin: (0, 0), cached_translates_x: false, cached_evictions: 0, shelves: [0; 8],
@@ -823,6 +825,9 @@ impl Entry {
         }
     }
 }
+
+/// How many spaces a tab stop is wide.
+const TAB_WIDTH: u16 = 4;
 
 pub struct Text {
     g: Glyphs,
