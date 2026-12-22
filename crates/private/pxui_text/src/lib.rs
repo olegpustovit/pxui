@@ -1299,6 +1299,19 @@ impl Text {
             }
         }
         b.shape_until_scroll(&mut self.g.fs, true);
+        // cosmic-text leaves no room for the ellipsis when the text after the cut is narrower than it: cut again, by as much earlier.
+        // shortcut: left-aligned single lines only, since the others would move with the narrower box; upgrade when one overhangs.
+        if style.ellipsis != Ellipsis::None && style.wrap == Wrap::None && style.align == Align::Left {
+            let mut narrow = width;
+            // Four quarters of an em are more than an ellipsis.
+            for _ in 0..4 {
+                let over = b.layout_runs().fold(0.0, |w: f32, run| w.max(run.line_w)) - width;
+                narrow -= over.max(style.size / 4.0);
+                if over.is_nan() || over <= 0.01 || narrow <= 0.0 { break; }
+                b.set_size(Some(narrow), height);
+                b.shape_until_scroll(&mut self.g.fs, true);
+            }
+        }
         if let Some(system)=&mut self.system {
             if system::shape(b,&mut self.g.fs,system) { self.font_generation=Arc::new(()); }
         }
