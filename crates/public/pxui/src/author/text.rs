@@ -222,6 +222,19 @@ mod tests {
         assert_eq!(c.h, 2.0 * line);
     }
 
+    /// In a row too narrow for both, a label that can be cut makes room for its neighbour, and a label that cannot does not.
+    #[test]
+    fn a_label_that_can_be_cut_gives_way_in_a_full_row() {
+        let end = |label: Label| {
+            let mut end = None;
+            let ui = settle(&mut |ui| { ui.row(Node::row().w(Size::Grow), |ui| { ui.label(LONG, label); end = Some(ui.label("End", Label::BODY)); }); });
+            let end = ui.rect(&end.unwrap());
+            end.x + end.w
+        };
+        assert!(end(Label::BODY.ellipsis()) <= 160.0 && end(Label::BODY.wrap()) <= 160.0);
+        assert!(end(Label::BODY) > 160.0);
+    }
+
     /// Settled wrapped, clipped and aligned labels, one static and one alternating between two texts, allocate nothing per frame.
     #[test]
     fn wrapped_labels_allocate_nothing_on_warm_frames() {
