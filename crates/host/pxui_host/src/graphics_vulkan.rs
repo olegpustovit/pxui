@@ -106,6 +106,7 @@ impl Graphics {
     }
 
     pub fn images(&self) -> &pxui::images::Images { &self.images.descriptors }
+    /// Cached GPU image texel bytes, including mip levels and excluding pending retirements.
     pub fn resident_image_bytes(&self) -> usize { self.images.resident_bytes() }
 
     /// Reads the surface's texture counters without waiting for drawing or acquiring a drawable.
@@ -127,6 +128,25 @@ impl Graphics {
             drawable_bytes: self.surface.as_ref().map_or(0, be::drawable_bytes),
         }
     }
+    /// Sets the byte budget for cached GPU image texels, including mip levels.
+    /// Call before requesting images to use a smaller budget. The default is 128 MiB.
+    /// Accepts 4 bytes through the default and returns `Error::State` if the budget is
+    /// below the active cache size. An image that exceeds the budget returns
+    /// `Error::InvalidInput` on upload. Driver padding and textures awaiting a fence
+    /// are outside this budget.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn configure(graphics: &mut pxui_host::Graphics) -> Result<(), pxui::Error> {
+    ///     graphics.set_image_byte_limit(24 * 1024 * 1024)
+    /// }
+    /// let _ = configure;
+    /// ```
+    pub fn set_image_byte_limit(&mut self, bytes: usize) -> Result<(), pxui::Error> {
+        self.images.set_byte_limit(bytes)
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn image_texture(&self, id: usize) -> Option<&be::Texture> { self.images.texture(id) }

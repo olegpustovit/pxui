@@ -1,6 +1,6 @@
 //! Retire textures only after actual completed GPU serials. Forget every image on each sampling
 //! renderer after its final sampling serial completes and before destroying/reusing its native
-//! handle. Cache bounds remain 1,024 entries and 128 MiB resident texels. Scan only pending
+//! handle. Cache bounds are 1,024 entries and a configurable resident texel budget (default 128 MiB). Scan only pending
 //! retirements, without extra frames to observe completion. Retained segments with no IMAGE
 //! instances must ignore stale bindings.
 //!
@@ -31,6 +31,7 @@ pub struct ImageCache {
     textures: Vec<Texture>,
     retired: Vec<Texture>,
     bytes: usize,
+    byte_limit: usize,
     namespace: usize,
     seen: u64,
     /// The mip levels under an upload, built here and reused (grown to the largest chain once).
@@ -43,6 +44,7 @@ impl Default for ImageCache {
             textures: Vec::with_capacity(CAPACITY),
             retired: Vec::with_capacity(RETIRED_LIMIT),
             bytes: 0,
+            byte_limit: BYTE_LIMIT,
             namespace: 0,
             seen: 0,
             mips: Vec::new(),
@@ -80,6 +82,16 @@ fn halve(source: &[u8], (width, height): (u32, u32), out: &mut [u8]) {
     }
 }
 impl ImageCache {
+    pub(crate) fn set_byte_limit(&mut self, bytes: usize) -> Result<(), Error> {
+        if !(4..=BYTE_LIMIT).contains(&bytes) {
+            return Err(Error::InvalidInput);
+        }
+        if bytes < self.bytes {
+            return Err(Error::State);
+        }
+        self.byte_limit = bytes;
+        Ok(())
+    }
     pub(crate) fn configure(&mut self, density: f32, max_pixels: u32) -> Result<(), Error> {
         if self.descriptors.configure(density, max_pixels) {
             self.evict_all()?;
@@ -183,7 +195,10 @@ impl ImageCache {
             let levels = mip_levels(width, height);
             let chain: usize = (1..levels).map(|level| ((width >> level).max(1) * (height >> level).max(1)) as usize * 4).sum();
             bytes = pixels.len() + chain;
-            while self.bytes + bytes > BYTE_LIMIT {
+            if bytes > self.byte_limit {
+                return Err(Error::InvalidInput);
+            }
+            while self.bytes > self.byte_limit - bytes {
                 let oldest = self.descriptors.oldest_image().ok_or(Error::State)?;
                 self.evict(oldest)?;
             }

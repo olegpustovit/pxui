@@ -372,6 +372,26 @@ fn occluded_window_skips_gpu_and_redraws_on_exposure() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn release_keepalive() {}
 
+fn assert_image_cache_budget(graphics: &mut crate::Graphics, revision: u64) {
+    use pxui::images::Want;
+    let mip_bytes = 16 + 4;
+    assert!(matches!(graphics.set_image_byte_limit(3), Err(pxui::Error::InvalidInput)));
+    graphics.set_image_byte_limit(mip_bytes * 2).unwrap();
+    let epoch = graphics.images().epoch();
+    for id in 1..=2 {
+        assert!(graphics.upload_image(Want::new(id, 32).unwrap(), epoch, revision + id as u64, Some((2, 2, &[255; 16]))).unwrap());
+    }
+    assert!(matches!(graphics.set_image_byte_limit(mip_bytes), Err(pxui::Error::State)));
+    assert!(matches!(graphics.upload_image(Want::new(3, 32).unwrap(), epoch, revision + 3, Some((4, 4, &[255; 64]))), Err(pxui::Error::InvalidInput)));
+    assert_eq!(graphics.resident_image_bytes(), 2 * mip_bytes);
+    assert!(graphics.images().get(1, "", 32.0, None).is_some());
+    assert!(graphics.upload_image(Want::new(3, 32).unwrap(), epoch, revision + 3, Some((2, 2, &[255; 16]))).unwrap());
+    assert_eq!(graphics.resident_image_bytes(), 2 * mip_bytes);
+    assert_eq!(graphics.images().quality(2), None);
+    assert_eq!(graphics.images().quality(1), Some(32));
+    assert_eq!(graphics.images().quality(3), Some(32));
+}
+
 #[cfg(target_os = "macos")]
 fn framework_host_uploads_exact_rgba_reuses_warm_frames_and_fences_texture_release() {
     use pxui::images::Want;
@@ -481,6 +501,7 @@ fn framework_host_uploads_exact_rgba_reuses_warm_frames_and_fences_texture_relea
         ogpu_core::backend::texture_destroyed(&texture),
         "the host releases textures only after GPU completion"
     );
+    assert_image_cache_budget(&mut graphics, 8);
     graphics.close().unwrap();
     window.destroy().unwrap();
 }
@@ -1035,6 +1056,7 @@ fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
     let mut window = Window::open_with("PXUI host upload", 160, 100, false, true, true).unwrap();
     let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
     let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    assert_image_cache_budget(&mut graphics, 0);
     for round in 0..20 {
         mem_sys::local_reset();
         ui.frame(&FrameIn::new(160., 100.), &mut |ui| { ui.label("warm", pxui::Label::DEFAULT); }).unwrap();

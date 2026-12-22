@@ -187,9 +187,29 @@ impl Graphics {
     pub fn images(&self) -> &pxui::images::Images {
         &self.images.descriptors
     }
+    /// Cached GPU image texel bytes, including mip levels and excluding pending retirements.
     pub fn resident_image_bytes(&self) -> usize {
         self.images.resident_bytes()
     }
+    /// Sets the byte budget for cached GPU image texels, including mip levels.
+    /// Call before requesting images to use a smaller budget. The default is 128 MiB.
+    /// Accepts 4 bytes through the default and returns `Error::State` if the budget is
+    /// below the active cache size. An image that exceeds the budget returns
+    /// `Error::InvalidInput` on upload. Driver padding and textures awaiting a fence
+    /// are outside this budget.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn configure(graphics: &mut pxui_host::Graphics) -> Result<(), pxui::Error> {
+    ///     graphics.set_image_byte_limit(24 * 1024 * 1024)
+    /// }
+    /// let _ = configure;
+    /// ```
+    pub fn set_image_byte_limit(&mut self, bytes: usize) -> Result<(), pxui::Error> {
+        self.images.set_byte_limit(bytes)
+    }
+
     #[cfg(test)]
     pub(crate) fn image_texture(&self, id: usize) -> Option<&be::Texture> {
         self.images.texture(id)
@@ -684,8 +704,9 @@ impl Graphics {
     }
     /// Deliver decoded RGBA pixels (or a cached miss), with a globally increasing delivery revision.
     /// An obsolete epoch or replayed delivery is ignored; no worker record or pixels are retained.
-    /// Errors: `Error::InvalidInput` for pixels that are not `width * height * 4` bytes or a side of 0 or past 1024; `Error::Gpu` when
-    /// the texture cannot be made; `Error::State` when retirement passes its three-frame bound (or, on iOS, without an active host).
+    /// Errors: `Error::InvalidInput` for RGBA length or dimensions outside the supported range,
+    /// or if the texture would exceed the image byte budget, `Error::Gpu` when the texture cannot be made,
+    /// and `Error::State` when retirement passes its three-frame bound (or, on iOS, without an active host).
     pub fn upload_image(
         &mut self,
         key: pxui::images::Want,
