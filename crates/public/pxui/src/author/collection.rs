@@ -1899,6 +1899,73 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_end_of_a_measured_section_keeps_what_is_in_view() {
+        let follow = Cell::new(true);
+        let body = Cell::new(None);
+        let seen = Cell::new(None);
+        let mut build = |ui: &mut Ui| {
+            seen.set(None);
+            // Every row is far from its estimate, so the first look above the end corrects several of them.
+            let section = SectionList::new(400).row_h(64.0).measured().follow_end(follow.get());
+            body.set(Some(ui.section_list("log", &section, &|index| index as i64, &mut |ui, part, _| if let SectionPart::Row(index) = part {
+                let row = ui.node("message", Node::DEFAULT.h_px(150.0 + (index % 7) as f32 * 40.0));
+                if index == 398 { seen.set(Some(row)); }
+            }).handle));
+        };
+        let mut ui = crate::doc::frames(4, &mut build);
+        let top = |ui: &Ui| ui.rect(&seen.get().unwrap()).y;
+        let still = top(&ui);
+        follow.set(false);
+        testing::frame(&mut ui, &[], &mut build);
+        assert!((top(&ui) - still).abs() < 0.51, "{} moved to {}", still, top(&ui));
+        let list = body.get().unwrap();
+        for step in 1..12 {
+            let at = ui.scroll(&list).settled;
+            let row = top(&ui);
+            ui.set_scroll_offset(&list, at - 10.0);
+            testing::frame(&mut ui, &[], &mut build);
+            assert!((top(&ui) - row - 10.0).abs() < 0.51, "step {step}: {row} then {}", top(&ui));
+        }
+    }
+
+    /// Two fingers dragging up, then lifted: every frame moves what is in view by what the fingers (or the coast) moved, never back.
+    #[test]
+    fn dragging_up_through_unmeasured_rows_never_jumps() {
+        let body = Cell::new(None);
+        let rows = std::cell::RefCell::new(Vec::new());
+        let mut build = |ui: &mut Ui| {
+            rows.borrow_mut().clear();
+            let section = SectionList::new(400).row_h(64.0).measured().follow_end(false);
+            body.set(Some(ui.section_list("log", &section, &|index| index as i64, &mut |ui, part, _| if let SectionPart::Row(index) = part {
+                let row = ui.node("message", Node::DEFAULT.h_px(24.0 + (index * 37 % 11) as f32 * 45.0));
+                rows.borrow_mut().push((index, row));
+            }).handle));
+        };
+        let mut ui = crate::doc::frames(3, &mut build);
+        ui.set_scroll_offset(&body.get().unwrap(), 64.0 * 390.0);
+        for _ in 0..3 { testing::frame(&mut ui, &[], &mut build); }
+        let seen = |ui: &Ui| rows.borrow().iter().map(|(index, row)| (*index, ui.rect(row).y)).collect::<Vec<_>>();
+        let trackpad = |phase, y, time| {
+            let mut event = crate::Event::pointer(crate::Event::TRACKPAD_SCROLLED, phase, 0.0, y);
+            event.value = time;
+            event
+        };
+        let mut before = seen(&ui);
+        for step in 0..240 {
+            let time = 1.0 + f64::from(step) / 60.0;
+            let mut events = vec![crate::Event::pointer(crate::Event::POINTER_MOVED, 0, 100.0, 100.0)];
+            match step { 0 => events.push(trackpad(0, 0.0, time)), 180 => events.push(trackpad(2, 0.0, time)), 1..180 => events.push(trackpad(1, 23.0, time)), _ => {} }
+            ui.frame(&FrameIn::new(320.0, 240.0).time(time).events(&events), &mut build).unwrap();
+            let now = seen(&ui);
+            let moved = now.iter().find_map(|(index, y)| before.iter().find(|(old, _)| old == index).map(|(_, old)| y - old));
+            let moved = moved.expect("the same rows stay in view from frame to frame");
+            if (1..180).contains(&step) { assert!((moved - 23.0).abs() < 0.51, "step {step} moved {moved}"); }
+            else { assert!((-0.51..60.0).contains(&moved), "step {step} moved {moved}"); }
+            before = now;
+        }
+    }
+
+    #[test]
     fn measured_section_does_not_rebuild_when_all_rows_can_be_scrolled_into_view() {
         let height = Cell::new(160.0);
         let jump = Cell::new(false);

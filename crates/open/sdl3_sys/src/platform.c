@@ -149,6 +149,25 @@ void pxui_sdl3_window_plain_titlebar(SDL_Window *window)
   objc_autoreleasePoolPop(pool);
 }
 
+SDL_Keymod pxui_sdl3_event_modifiers(void)
+{
+  Class app_class = objc_getClass("NSApplication");
+  SDL_Keymod mods = 0;
+  id app, event;
+  if (app_class == Nil || !cocoa_driver()) return 0;
+  app = ((id (*)(id, SEL))objc_msgSend)((id)app_class, sel_getUid("sharedApplication"));
+  event = ((id (*)(id, SEL))objc_msgSend)(app, sel_getUid("currentEvent"));
+  if (event == nil) return 0;
+  unsigned long type = ((unsigned long (*)(id, SEL))objc_msgSend)(event, sel_getUid("type"));
+  if (type != 10 && type != 11) return 0; /* NSEventTypeKeyDown, NSEventTypeKeyUp */
+  unsigned long flags = ((unsigned long (*)(id, SEL))objc_msgSend)(event, sel_getUid("modifierFlags"));
+  if (flags & (1ul << 17)) mods |= SDL_KMOD_LSHIFT;
+  if (flags & (1ul << 18)) mods |= SDL_KMOD_LCTRL;
+  if (flags & (1ul << 19)) mods |= SDL_KMOD_LALT;
+  if (flags & (1ul << 20)) mods |= SDL_KMOD_LGUI;
+  return mods;
+}
+
 void pxui_sdl3_app_activate(void)
 {
   Class app_class = objc_getClass("NSApplication");

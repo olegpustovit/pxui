@@ -6713,6 +6713,8 @@ pub struct Paint {
     pub colors: [Rgba; pxui_types::theme::ColorToken::LIMIT],
     /// the root theme's label look, which a `Label`'s unset fields resolve from (`Paint::label`)
     pub label_look: Look,
+    /// the ink of selected text on an opaque `label.selection` (the theme's `label.checked.text`)
+    selected_ink: Rgba,
     pub text: Box<Text>,
     // Two recent ppem/density pairs share the Apple shader's packed half values.
     /// the focused text's input area and caret offset
@@ -6962,9 +6964,10 @@ impl Paint {
                 let (top,height)=(y+node.inset.t,h-node.inset.t-node.inset.b);
                 let top=if rich.line_box { rich.line_box_baseline(top,height,metrics)-below } else { rich.top(top,height,metrics) };
                 let at=(x+if self.rtl { node.inset.r } else { node.inset.l },top);
-                if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
+                let marks = selectable.map(|(hit, range)| self.text_highlight(hit, range, at, below, key, o));
                 let from = self.layers[self.layer].instances.len();
                 self.paint_layout(at,below,Some(look.text),key,metrics,o,!spans.is_empty(),rich.growing);
+                if let Some(marks) = marks { self.ink_selected(marks); }
                 if rich.growing && self.view == 0 {
                     let capacity = self.text.wrapped_draw_capacity(key, self.clip_rect.h);
                     let layer = &mut self.layers[self.layer];
@@ -6986,8 +6989,9 @@ impl Paint {
             }
             let at=(if self.rtl {x+w-inset.l-metrics.w} else {x+inset.l},text_top_at(size,y+inset.t,h-inset.t-inset.b));
             let below=self.text.ascent(style.font)*style.size;
-            if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
+            let marks = selectable.map(|(hit, range)| self.text_highlight(hit, range, at, below, key, o));
             self.text_laid(at,below,Some(fade(look.text)),key,metrics,1.0,false);
+            if let Some(marks) = marks { self.ink_selected(marks); }
             self.label=buffer;
         } else if !text.is_empty() {
             let size = look.font.points(self.font_size as f32);
@@ -7029,8 +7033,9 @@ impl Paint {
                 let (key, m) = lay_out(&mut self.text, &style, 0.0, text);
                 let at = if self.rtl { (x + w - inset.l - m.w, at.1) } else { at };
                 let below=self.text.ascent(style.font)*style.size;
-                if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
+                let marks = selectable.map(|(hit, range)| self.text_highlight(hit, range, at, below, key, o));
                 self.text_laid(at, below, ink, key, m,1.0,false);
+                if let Some(marks) = marks { self.ink_selected(marks); }
             }
             self.label = buffer;
         }
@@ -7322,15 +7327,18 @@ impl Paint {
         m
     }
 
-    fn text_highlight(&mut self, hit: &std::cell::Cell<Option<TextHit>>, [a, b]: [usize; 2], at: (f32, f32), below: f32, key: u64, opacity: f32) {
+    /// Paints a selectable text's highlight; returns where its rectangles are, for `ink_selected`.
+    fn text_highlight(&mut self, hit: &std::cell::Cell<Option<TextHit>>, [a, b]: [usize; 2], at: (f32, f32), below: f32, key: u64, opacity: f32) -> std::ops::Range<usize> {
         let d = self.density as f32;
         let snap = |v: f32| (v * d).round() / d;
         let origin = (snap(at.0), snap(at.1 + below) - self.text.glyph_baseline(key));
         hit.set(Some(TextHit { key, origin }));
-        if a == b { return; }
+        let from = self.layers[self.layer].instances.len();
+        if a == b { return from..from; }
         let (clip, clip_radius, view) = self.stamp();
-        let accent = self.theme.accent;
-        let color = rgba(Rgba { a: (f32::from(accent.a) * opacity * 0.32).round() as u8, ..accent });
+        let (accent, own) = (self.theme.accent, self.label_look.selection);
+        let (fill, share) = if own.a > 0 { (own, 1.0) } else { (accent, 0.32) };
+        let color = rgba(Rgba { a: (f32::from(fill.a) * opacity * share).round() as u8, ..fill });
         let visible = self.clip_rect;
         let instances = &mut self.layers[self.layer].instances;
         self.text.selection(key, a, b, &mut |r| {
@@ -7340,6 +7348,26 @@ impl Paint {
                 instances.push(Instance { clip, clip_radius, view, ..Instance::rect([r.x, r.y, r.x + r.w, r.y + r.h], color) });
             }
         });
+        from..instances.len()
+    }
+
+    /// Glyphs painted since the highlight `marks` take the selected ink where they sit on an opaque highlight.
+    fn ink_selected(&mut self, marks: std::ops::Range<usize>) {
+        if marks.is_empty() || self.label_look.selection.a < 255 { return; }
+        let ink = rgba(self.selected_ink);
+        let instances = &mut self.layers[self.layer].instances;
+        // The highlight goes over the text's own backgrounds (inline code), which are painted first.
+        let under = instances[marks.end..].iter().take_while(|instance| instance.kind == crate::draw::kind::RECT).count();
+        instances[marks.start..marks.end + under].rotate_left(marks.len());
+        let marks = marks.start + under..marks.end + under;
+        let (before, glyphs) = instances.split_at_mut(marks.end);
+        for glyph in glyphs.iter_mut().filter(|glyph| glyph.kind == crate::draw::kind::MASK) {
+            let (x, y) = ((glyph.rect[0] + glyph.rect[2]) / 2.0, (glyph.rect[1] + glyph.rect[3]) / 2.0);
+            if before[marks.clone()].iter().any(|mark| (mark.rect[0]..mark.rect[2]).contains(&x) && (mark.rect[1]..mark.rect[3]).contains(&y)) {
+                glyph.color[..3].copy_from_slice(&ink[..3]);
+                glyph.flags &= !crate::draw::flags::mask::LIGHT;
+            }
+        }
     }
 
     pub fn text(&mut self, at: (f32, f32), text: &str) {
@@ -7936,6 +7964,7 @@ impl Ui {
             density: self.density,
             colors: self.theme_colors.unwrap_or(self.colors[self.theme.tokens.is_dark() as usize]),
             label_look: self.theme.label.idle,
+            selected_ink: self.theme.label.checked.text,
             text: self.text.take().expect("Ui: painting re-entered"),
             ime: None,
             label: std::mem::take(&mut self.label),

@@ -162,7 +162,7 @@ impl Ui {
         if !self.building { self.request_frame(); }
     }
 
-    pub(super) fn prepare_measured_rows(&self, key: i64, cache: &mut RowHeights, count: usize, estimate: f32) {
+    pub(super) fn prepare_measured_rows(&mut self, key: i64, cache: &mut RowHeights, count: usize, estimate: f32) {
         if cache.anchor.is_some_and(|anchor| anchor.first_build != self.first_build) {
             cache.anchor = None;
         }
@@ -181,9 +181,25 @@ impl Ui {
             cache.heights.copy_within(..old_count, prepended);
             cache.heights[..prepended].fill(estimate);
             cache.invalidate_from(0);
-        } else if old_count != count {
-            cache.heights.resize(count, estimate);
-            cache.invalidate_from(old_count.min(count));
+        } else {
+            if old_count != count {
+                cache.heights.resize(count, estimate);
+                cache.invalidate_from(old_count.min(count));
+            }
+            // A row above the reader got its real height: what is in view stays where it is. The tops are still the old ones here.
+            // Rows laid out from the end (`cache.end`) already show at their new places.
+            if cache.dirty_from.is_some_and(|first| first < cache.tops.len()) && cache.end.is_none() && old_count > 0
+                && self.slots.get(g.slot).is_some_and(|slot| slot.key == key && slot.generation == g.generation)
+            {
+                let offset = self.scroll_y[g.slot] + self.glides[0][g.slot].visual as f32 + g.header - g.before;
+                let row = cache.tops.partition_point(|top| *top <= offset).saturating_sub(1).min(old_count.min(count));
+                let old = cache.tops[row];
+                cache.update_tops();
+                let shift = cache.tops[row] - old;
+                self.scroll_y[g.slot] += shift;
+                // A coast runs on from where it started.
+                self.glides[0][g.slot].from += f64::from(shift);
+            }
         }
         cache.update_tops();
     }

@@ -197,6 +197,7 @@ pub struct Window {
     /// events this window lost since `take_failure`
     lost: router::Lost,
     polled: Vec<sdl3::Event>,
+    modifiers: input::Modifiers,
     drops: drops::Drops,
     dialog_selections: Vec<(i64, Vec<FileSelection>)>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -404,6 +405,7 @@ impl Window {
                 failures_dropped: 0,
                 lost: router::Lost::default(),
                 polled: Vec::with_capacity(256),
+                modifiers: input::Modifiers::default(),
                 drops: drops::Drops::default(),
                 dialog_selections: Vec::with_capacity(8),
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -450,10 +452,15 @@ impl Window {
                             self.dialog_selections.push((i64::from(id), files));
                             Some(input::Event::FileDialog { id: i64::from(id), result: Ok(paths) })
                         }
+                        sdl3::Event::Key { key, modifiers, down, .. } => {
+                            self.modifiers.key(translate::key(key), modifiers, down, events);
+                            None
+                        }
                         raw => self.drops.translate(translate::in_points(self.unit, raw)),
                     };
                     if let Some(event) = event {
                         open &= !matches!(event, input::Event::Closed);
+                        if matches!(event, input::Event::FocusLost) { self.modifiers = Default::default(); }
                         events.push(event);
                     }
                 }
