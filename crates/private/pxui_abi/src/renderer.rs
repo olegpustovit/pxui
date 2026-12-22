@@ -200,12 +200,8 @@ export!(pub unsafe fn pxui_renderer_prepare(renderer:*mut PxuiRenderer, commands
             return renderer.fail_gpu(error);
         }
         let texture=renderer.painter.atlas(atlas).expect("prepared atlas");
-        // Primary textures start transparent. Synchronize existing shelves when attaching or retrying,
-        // even if another renderer has already drained the dirty list. New secondary pages need a full clear.
-        let (h,bytes) = match kind {
-            TextKind::Mask | TextKind::Color => ui.text_mut().atlas_rows(kind),
-            TextKind::Mask2 | TextKind::Color2 => (h, ui.text_mut().atlas_pixels(kind)),
-        };
+        // Synchronize occupied rows even if another renderer already drained the dirty list.
+        let (h,bytes) = ui.text_mut().atlas_rows(kind);
         let texel=if kind.is_mask() { 1 } else { 4 };
         if h != 0 && let Err(error)=gpu_backend::write_texture_on(&commands,texture,None,Origin{x:0,y:0,z:0},Extent{width:w as i64,height:h as i64,depth:1},(w as i64)*texel,bytes) {
             renderer.atlas_initialized=[false;4];

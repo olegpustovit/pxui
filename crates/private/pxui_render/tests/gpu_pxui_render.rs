@@ -1400,7 +1400,9 @@ fn shared_second_atlas_activates_after_prepare_without_replacing_first_page() {
         assert_eq!((glyphs[0].rect,glyphs[0].aux,glyphs[0].flags),(old.rect,old.aux,old.flags),"page growth preserves retained UVs");
         assert_eq!(glyphs.iter().any(|g|g.flags & flags::mask::GLYPH_PAGE_2!=0),frame>1,"page-growth glyphs: {glyphs:?}");
         let draws=renderer.draw_calls();
+        let mirror_bytes = ui.bytes().atlas;
         let draw_allocations=shared_app_frame(&queue,&target,&mut renderer,frame,frame-1);
+        assert_eq!(ui.bytes().atlas, mirror_bytes, "upload must leave unused CPU atlas rows unallocated");
         assert_eq!(renderer.draw_calls()-draws,1);
         if frame>=4 { assert_eq!((allocations,draw_allocations),(0,0),"warm page-backed UI builds and draws allocate nothing"); }
         let native=renderer.atlas(pxui::AtlasKind::Mask).unwrap();

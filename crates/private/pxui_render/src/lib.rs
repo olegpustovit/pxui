@@ -288,8 +288,11 @@ fn atlas(device: &Device, label: &str, format: TextureFormat, (width, height): (
     let zeros = vec![0u8; row_bytes * chunk_rows];
     for y in (0..height).step_by(chunk_rows) {
         let rows = chunk_rows.min(height - y);
-        backend::write_texture(&texture, None, Origin { x: 0, y: y as i64, z: 0 },
-            Extent { width: width as i64, height: rows as i64, depth: 1 }, row_bytes as i64, &zeros[..row_bytes * rows])?;
+        if let Err(error) = backend::write_texture(&texture, None, Origin { x: 0, y: y as i64, z: 0 },
+            Extent { width: width as i64, height: rows as i64, depth: 1 }, row_bytes as i64, &zeros[..row_bytes * rows]) {
+            let _ = backend::destroy_texture(&texture);
+            return Err(error);
+        }
     }
     Ok(texture)
 }
@@ -449,8 +452,7 @@ impl Painter {
         Ok(())
     }
 
-    /// Allocate an atlas page once, outside a render pass. The primary color page starts zeroed.
-    /// The caller uploads a secondary page's complete zero-padded mirror before drawing.
+    /// Allocate and zero an atlas page once, outside a render pass.
     pub fn prepare_atlas(&mut self,kind:AtlasKind,size:(u32,u32))->Result<(),Error> {
         let index=match kind {
             AtlasKind::Color => return self.prepare_color(),
@@ -463,10 +465,8 @@ impl Painter {
             if (extent.width,extent.height)!=(size.0 as i64,size.1 as i64) { return Err(invalid("Painter.prepare_atlas","atlas extent changed")); }
             return Ok(());
         }
-        let texture=backend::create_texture(&self.device,TextureDescriptor {
-            label:Some("pxui_render.second_atlas".into()),width:size.0 as i64,height:size.1 as i64,depth:1,mip_levels:1,sample_count:1,
-            format:if index==0 { TextureFormat::R8Unorm } else { TextureFormat::Rgba8Unorm },usage:vec![TextureUsage::TextureBinding,TextureUsage::TextureCopyDst],
-        })?;
+        let format = if index == 0 { TextureFormat::R8Unorm } else { TextureFormat::Rgba8Unorm };
+        let texture = atlas(&self.device, "pxui_render.second_atlas", format, size)?;
         self.extra_atlases[index]=Some(texture);
         Ok(())
     }
