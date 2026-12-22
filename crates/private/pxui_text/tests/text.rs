@@ -183,6 +183,20 @@ fn ellipsis_modes_preserve_endpoints_and_independent_warm_caches() {
     }
 }
 
+/// What follows the cut can be narrower than the ellipsis, as the "s" here.
+#[test]
+fn a_cut_line_ends_inside_its_width() {
+    let mut t = Text::new(&[include_bytes!("../../../../assets/fonts/Inter-Regular.ttf")]);
+    let style = Style { ellipsis: Ellipsis::End, ..Default::default() };
+    let source = "All 40 samples finished in 1.8 s";
+    let natural = t.layout(1, source, &Style::default(), 0.0).w;
+    for step in 60..(4.0 * natural) as u32 {
+        let width = step as f32 / 4.0;
+        let cut = t.layout(1, source, &style, width);
+        assert!(cut.lines == 1 && cut.w <= width + 0.02, "{width}: {cut:?}");
+    }
+}
+
 #[test]
 fn ellipsis_modes_handle_wrapping_empty_text_and_unicode_source_indices() {
     const ARABIC:&[u8]=include_bytes!("../../../../assets/fonts/NotoSansArabic.ttf");
