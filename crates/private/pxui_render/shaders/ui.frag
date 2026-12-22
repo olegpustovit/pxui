@@ -184,7 +184,11 @@ void main() {
     // a minified smooth image samples its mip chain (a texture of one level stays at level 0)
     vec2 size = vec2(textureSize(sampler2D(color_tex, smooth_samp), 0)), tx = uv_dx * size, ty = uv_dy * size;
     float lod = max(0.0, 0.5 * log2(max(max(dot(tx, tx), dot(ty, ty)), 1e-8)));
-    col = v_color * ((flags & 2u) != 0u ? textureLod(sampler2D(color2_tex,samp),v_pos.zw,0.0) : ((flags & 1u) != 0u ? textureLod(sampler2D(color_tex, smooth_samp), v_pos.zw, lod) : textureLod(sampler2D(color_tex, samp), v_pos.zw, 0.0)));
+    vec4 texel = (flags & 2u) != 0u ? textureLod(sampler2D(color2_tex,samp),v_pos.zw,0.0) : ((flags & 1u) != 0u ? textureLod(sampler2D(color_tex, smooth_samp), v_pos.zw, lod) : textureLod(sampler2D(color_tex, samp), v_pos.zw, 0.0));
+    // PREMULTIPLIED (bit 2) texels go back to straight alpha, which the blend expects; OPAQUE (bit 3) ignores alpha
+    if ((flags & 4u) != 0u) texel.rgb = min(texel.rgb / max(texel.a, 1e-4), vec3(1.0));
+    if ((flags & 8u) != 0u) texel.a = 1.0;
+    col = v_color * texel;
     if (rounded_image) col.a *= cover(sd_rect(p, v_rect, v_radii), px);
   } else if (kind == TRIANGLE) {
     col = vec4(v_color.rgb, v_color.a * cover(sd_triangle(p, v_rect.xy, v_rect.zw, v_p0.xy), px));

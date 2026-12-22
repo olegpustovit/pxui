@@ -297,7 +297,7 @@ pub fn window_pxui_node_patch_colour_glyph() {
     let mut ui = new_ui(None);
     // the 190 MB system emoji collection is over `MAX_FONT_BYTES`: the system provider resolves it instead
     if !ui.text_mut().enable_system_fonts() { return println!("note: skipping, no system fonts"); }
-    let image = pxui_core::ui::Image { handle: Rc::new(()), width: 8, height: 8 };
+    let image = pxui_core::ui::Image { handle: Rc::new(()), width: 8, height: 8, alpha: 0 };
     let label = Cell::new(None);
     let mut build = |ui: &mut Ui| {
         let img = image.clone();

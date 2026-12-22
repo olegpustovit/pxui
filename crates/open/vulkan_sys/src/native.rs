@@ -230,6 +230,7 @@ unsafe extern "C" {
     fn rv_commands_adopt(queue: *mut c_void, command_buffer: *mut c_void, serial: u64, inside_pass: bool, out: *mut *mut c_void) -> i32;
     fn rv_cmd_invalidate(commands: *mut c_void);
     fn rv_cmd_write_texture(commands: *mut c_void, texture: *mut c_void, bytes: *const c_void, args: *const NativeBlit) -> i32;
+    fn rv_cmd_blit(commands: *mut c_void, source: *mut c_void, target: *mut c_void, rects: *const Rect, count: u32);
     fn rv_commands_native(commands: *mut c_void) -> *mut c_void;
     fn rv_commands_commit(commands: *mut c_void, epoch: *mut u64) -> i32;
     fn rv_commands_abandon(commands: *mut c_void);
@@ -269,6 +270,7 @@ unsafe extern "C" {
     fn rv_render_end(commands:*mut c_void);
     fn rv_render_viewport(commands:*mut c_void,rect:*const NativeRect);
     fn rv_render_scissor(commands:*mut c_void,rect:*const NativeRect);
+    fn rv_render_clear(commands:*mut c_void,rects:*const NativeRect,count:u32,color:*const f32);
     fn rv_render_cull(commands:*mut c_void,mode:i32)->i32;
     fn rv_render_winding(commands:*mut c_void,clockwise:bool);
     fn rv_render_depth(commands:*mut c_void,compare:i32,write:bool)->i32;
@@ -562,6 +564,13 @@ impl Commands{
         same(&self.queue.device,&texture.device)?;let n=texture.write_layout(bytes,args)?;
         Error::status(unsafe{rv_cmd_write_texture(self.raw.as_ptr(),texture.raw.as_ptr(),bytes.as_ptr().cast(),&n)})
     }
+    /// Copies the same-size `rects` (`None`: everything) of `source` into `target`, converting the format. Outside a pass.
+    pub fn blit(&mut self,source:&Texture,target:&Texture,rects:Option<&[Rect]>)->Result<(),Error>{
+        same(&self.queue.device,&source.device)?;same(&self.queue.device,&target.device)?;
+        let (rects,count)=rects.map_or((std::ptr::null(),0),|r|(r.as_ptr(),r.len() as u32));
+        if !rects.is_null()&&count==0{return Ok(());}
+        unsafe{rv_cmd_blit(self.raw.as_ptr(),source.raw.as_ptr(),target.raw.as_ptr(),rects,count)};Ok(())
+    }
     pub fn set_pipeline(&mut self,pipeline:&Pipeline)->Result<(),Error>{same(&self.queue.device,&pipeline.inner.device)?;unsafe{rv_cmd_set_pipeline(self.raw.as_ptr(),pipeline.inner.raw.as_ptr())};Ok(())}
     pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
         same(&self.queue.device, &buffer.device)?;
@@ -607,6 +616,8 @@ impl Commands{
     pub fn render_end(&mut self){unsafe{rv_render_end(self.raw.as_ptr())}}
     pub fn viewport(&mut self,rect:Rect){let r=native_rect(rect);unsafe{rv_render_viewport(self.raw.as_ptr(),&r)}}
     pub fn scissor(&mut self,rect:Rect)->Result<(),Error>{if rect.width<0||rect.height<0{return Err(Error::InvalidInput("negative scissor extent"));}let r=native_rect(rect);unsafe{rv_render_scissor(self.raw.as_ptr(),&r)};Ok(())}
+    /// Fills `rect` of the open pass's first colour attachment, blending nothing.
+    pub fn clear(&mut self,rect:Rect,color:[f32;4])->Result<(),Error>{if rect.width<=0||rect.height<=0{return Err(Error::InvalidInput("empty clear"));}let r=native_rect(rect);unsafe{rv_render_clear(self.raw.as_ptr(),&r,1,color.as_ptr())};Ok(())}
     pub fn cull(&mut self,mode:i32)->Result<(),Error>{Error::status(unsafe{rv_render_cull(self.raw.as_ptr(),mode)})}
     pub fn winding(&mut self,clockwise:bool){unsafe{rv_render_winding(self.raw.as_ptr(),clockwise)}}
     pub fn depth(&mut self,compare:i32,write:bool)->Result<(),Error>{Error::status(unsafe{rv_render_depth(self.raw.as_ptr(),compare,write)})}
@@ -906,6 +917,8 @@ mod linux {
         fn rv_dmabuf_modifiers(device: *mut c_void, format: i32, out: *mut NativeModifier, capacity: u32, count: *mut u32) -> i32;
         fn rv_dmabuf_import(device: *mut c_void, dmabuf: *const NativeDmabuf, render: bool, out: *mut *mut c_void) -> i32;
         fn rv_sync_file_export(device: *mut c_void, fd: *mut i32) -> i32;
+        fn rv_fence_request(device: *mut c_void) -> i32;
+        fn rv_fence_take(device: *mut c_void) -> i32;
         fn rv_sync_file_import(device: *mut c_void, fd: i32) -> i32;
         fn rv_sync_file_wait(fd: i32, timeout_ms: i32, ready: *mut u8) -> i32;
         fn rv_dmabuf_sync_file_export(dmabuf: i32, write: bool, fd: *mut i32) -> i32;
@@ -964,6 +977,12 @@ mod linux {
             let mut fd = -1;
             status(unsafe { rv_sync_file_export(self.raw(), &mut fd) })?;
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+        /// The next commit also signals a sync_file; `take_fence` hands it out after that commit.
+        pub fn fence_next_commit(&self) -> Result<(), Error> { status(unsafe { rv_fence_request(self.raw()) }) }
+        pub fn take_fence(&self) -> Option<OwnedFd> {
+            let fd = unsafe { rv_fence_take(self.raw()) };
+            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
         }
         /// The next submit waits for `fence` on the GPU; without SYNC_FD semaphore import this waits on the CPU now.
         pub fn import_sync_file(&self, fence: OwnedFd) -> Result<(), Error> {

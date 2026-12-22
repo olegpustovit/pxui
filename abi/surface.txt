@@ -23,6 +23,7 @@ Paint|frame|Rays|inlined
 Paint|grid|Rays|inlined
 Paint|icon|Rays|done
 Paint|image|Rays|done: pxui_paint_image
+Paint|image_region|Valent|done: pxui_paint_image_region
 Paint|line|Rays|inlined
 Paint|method|source|status
 Paint|rtl|Rays|inlined
@@ -207,6 +208,8 @@ Ui|view|Gallery,Rays|done
 Ui|wants_frame|Gallery,Rays|done
 Ui|within|Gallery,Rays|done
 Renderer|forget_image|LocalWave|done: pxui_renderer_forget_image
+Renderer|redirect_image|Valent|done: pxui_renderer_redirect_image
+Ui|damage_image|Valent|done: pxui_ui_damage_image
 Ui|key_down|LocalWave|done
 Ui|key_pressed_with|LocalWave|done
 Ui|now|LocalWave|done: pxui_ui_now
