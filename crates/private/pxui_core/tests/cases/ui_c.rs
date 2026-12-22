@@ -756,6 +756,10 @@ pub fn window_pxui_modal_1() {
     if !shown.get() {
         fail("a press inside dismissed the modal");
     }
+    modal(&mut ui, vec![Event::FocusLost]);
+    if !shown.get() {
+        fail("a visit to another window dismissed the modal");
+    }
     modal(&mut ui, vec![key_down(Key::Escape)]);
     if shown.get() {
         fail("Escape did not dismiss the modal");
