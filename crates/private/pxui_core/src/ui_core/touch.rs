@@ -52,6 +52,10 @@ impl Touches {
         clock: 0.0,
         wake: f64::INFINITY,
     };
+
+    pub(super) fn needs_focus_reset(&self) -> bool {
+        self.gesture.is_some() || self.blocked || self.overflow || self.fingers.iter().any(Option::is_some)
+    }
 }
 
 impl Ui {
