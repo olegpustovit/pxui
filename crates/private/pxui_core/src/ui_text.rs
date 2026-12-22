@@ -995,9 +995,9 @@ fn paint_text_edit_ref(paint:&mut Paint,size:Option<i64>,right:bool,inset:f32,ma
         if !after.is_empty() { paint.text_em((insertion_x + preedit_width, y as f32), &style, 0.0, ink, after); }
         paint.fill(insertion_x,(cy+ch-2) as f32,preedit_width,1.0,caret_color.unwrap_or(paint.theme.foreground));
     }
-    // the caret is the line of the text it sits in: 14 of a 20-point field at body size
+    // the caret is the line of the text it sits in: 14 at body size, 2.5 into a 20-point field and as centred in a taller one
     let (caret_y, caret_h) = match size {
-        None => (cy as f32 + 2.5, 14.0),
+        None => (cy as f32 + (ch as f32 - 15.0) / 2.0, 14.0),
         Some(size) => {
             let h = size as f32 * 1.1;
             (cy as f32 + (ch as f32 - h) / 2.0, h)
