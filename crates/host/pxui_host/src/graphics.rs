@@ -49,7 +49,7 @@ pub struct Graphics {
     renderer: Option<Renderer>,
     frames: Option<Frames>,
     device: be::Device,
-    blur_extent: (u32, u32),
+    extent: (u32, u32),
     acquire_wall: std::time::Duration,
     direct: bool,
     /// Damage of frames that could not start (no drawable, an inactive app, an empty surface), in window points: the next
@@ -129,7 +129,7 @@ impl Graphics {
             renderer: None,
             frames: None,
             device,
-            blur_extent: (0, 0),
+            extent: (0, 0),
             acquire_wall: std::time::Duration::ZERO,
             direct,
             held: None,
@@ -172,7 +172,7 @@ impl Graphics {
             },
             PxuiTargetDesc {
                 format: 2,
-                reserved_tail: PxuiTargetDesc::BACKDROP_UI_DAMAGE,
+                reserved_tail: if direct { 0 } else { PxuiTargetDesc::BACKDROP_UI_DAMAGE },
                 ..PxuiTargetDesc::default()
             },
         )?;
@@ -312,16 +312,18 @@ impl Graphics {
         #[cfg(target_os = "ios")]
         if !self.can_draw() { return Ok(false); }
         if size.0 == 0 || size.1 == 0 {
-            self.blur_extent = (0, 0);
+            self.extent = (0, 0);
             self.held = Some(DamageList::full(viewport));
             return Ok(false);
         }
-        if self.blur_extent != size {
-            self.renderer
-                .as_mut()
-                .expect("Live graphics renderer")
-                .resize(size.0, size.1)?;
-            self.blur_extent = size;
+        if self.extent != size {
+            if !self.direct {
+                self.renderer
+                    .as_mut()
+                    .expect("Live graphics renderer")
+                    .resize(size.0, size.1)?;
+            }
+            self.extent = size;
             self.held = Some(DamageList::full(viewport));
         }
         if force && self.held.is_none() {
@@ -357,7 +359,7 @@ impl Graphics {
             Ok(true) => {}
             Ok(false) => return Ok(false),
             Err(_) => {
-                self.blur_extent = (0, 0);
+                self.extent = (0, 0);
                 self.held = Some(DamageList::full(viewport));
                 return Err(Error::Host("could not begin native frame"));
             }
@@ -489,7 +491,7 @@ impl Graphics {
             Ok(result) => result,
             Err(error) => {
                 frames.cancel();
-                self.blur_extent = (0, 0);
+                self.extent = (0, 0);
                 self.held = Some(DamageList::full(viewport));
                 return Err(error);
             }
@@ -505,7 +507,7 @@ impl Graphics {
         // Suspending iOS may discard the command buffer while waiting for a drawable.
         #[cfg(target_os = "ios")]
         if !frames.can_draw() {
-            self.blur_extent = (0, 0);
+            self.extent = (0, 0);
             self.held = Some(DamageList::full(viewport));
         }
         self.images.submitted(frames.serial());
@@ -540,7 +542,7 @@ impl Graphics {
     pub(crate) fn capture_frame(&mut self, window: &mut Window, ui: &Ui, full: bool) -> Result<(u32, u32, Vec<u8>), Error> {
         let restore_layers = !self.no_layers && !ui.promoted().is_empty();
         if full || restore_layers {
-            self.blur_extent = (0, 0);
+            self.extent = (0, 0);
             self.held = Some(DamageList::full(Rect::default()));
         }
         let frames = self.frames.as_mut().expect("Live frame context");
@@ -562,7 +564,7 @@ impl Graphics {
         let (width, height, mut pixels) = frames
             .read_capture()
             .map_err(|_| {
-                self.blur_extent = (0, 0);
+                self.extent = (0, 0);
                 Error::Host("could not read the frame capture")
             })?
             .ok_or(Error::Host(if drawn { "no frame was captured" } else { "no frame was drawn to capture" }))?;
@@ -616,7 +618,7 @@ impl Graphics {
     /// readback without acquiring or presenting another drawable. First use or an extent change
     /// can allocate scratch storage.
     pub fn verify_canvas(&mut self, ui: &Ui, scale: f32) -> Result<bool, Error> {
-        let (width, height) = self.blur_extent;
+        let (width, height) = self.extent;
         let frames = self.frames.as_mut().expect("Live frame context");
         let renderer = self.renderer.as_mut().expect("Live graphics renderer");
         if !frames.begin_canvas_check() {
@@ -651,7 +653,7 @@ impl Graphics {
         })();
         if check.is_err() {
             frames.cancel();
-            self.blur_extent = (0, 0);
+            self.extent = (0, 0);
         }
         check
     }
