@@ -6085,9 +6085,15 @@ impl Ui {
                     if rtl {
                         self.l_x[child] = 2.0 * origin_x + self.l_w[index] - self.l_x[child] - self.l_w[child];
                     }
-                    if c.flags.any(Flags::STICKY) && scrolls {
-                        self.l_y[child] = self.l_y[child].max(inner_at.1 + c.margin_t);
-                        stuck = true;
+                    if c.flags.any(Flags::STICKY) {
+                        if scrolls {
+                            self.l_y[child] = self.l_y[child].max(inner_at.1 + c.margin_t.max(0.0));
+                            stuck = true;
+                        } else if let Some(top) = self.scroll_top(index) {
+                            // deeper in the scroll box it leaves with its parent
+                            let end = origin_y + self.l_h[index] - pad.b - self.l_h[child];
+                            self.l_y[child] = self.l_y[child].max((top + c.margin_t.max(0.0)).min(end));
+                        }
                     }
                 } else if let Some(a) = c.anchor {
                     let r = place_anchored(a.rect, (self.l_w[child], self.l_h[child]), a.placement, Rect::new(0.0, 0.0, root_w, root_h));
@@ -6124,6 +6130,17 @@ impl Ui {
             }
         }
         self.arranged = self.count;
+    }
+
+    /// The top edge inside the nearest scroll box around `index`.
+    fn scroll_top(&self, index: usize) -> Option<f32> {
+        let mut at = self.boxes[index].parent;
+        while at != NONE {
+            let node = self.nd(at);
+            if node.flags.any(Flags::SCROLL) { return Some(self.l_y[at] + node.padding.t); }
+            at = self.boxes[at].parent;
+        }
+        None
     }
 
     /// Take `child` out of `index`'s child list.
