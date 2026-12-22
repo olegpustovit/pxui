@@ -8608,7 +8608,11 @@ impl Ui {
             {
                 *old = height;
                 cache.invalidate_from(row);
-                changed |= cache.end.is_none();
+                if cache.end.is_none() {
+                    // The rows below sit at the old tops: a kept view would keep them there through the settling build.
+                    changed = true;
+                    self.mark_view(self.slots[slot].owner);
+                }
             }
         }
         self.list_rows.clear();
