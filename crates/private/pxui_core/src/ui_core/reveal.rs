@@ -49,6 +49,75 @@ impl Ui {
         }
     }
 
+    /// Queue a layout-relative reveal of a descendant declared in this build.
+    pub fn reveal_descendant(&mut self, scroll: &Handle, child: &Handle) {
+        if !self.is_current_build_box(scroll) || !self.is_current_build_box(child)
+            || !self.is_build_record(scroll) || !self.is_build_record(child)
+            || !self.nd(scroll.index).flags.any(Flags::SCROLL | Flags::SCROLL_X)
+        {
+            return;
+        }
+        let mut branch = child.index;
+        while branch != scroll.index && self.boxes[branch].parent != NONE {
+            let parent = self.boxes[branch].parent;
+            if parent == scroll.index {
+                // Positioned overlays do not move with their parent's scroll.
+                if self.flow(branch) {
+                    if let Some((_, target)) = self.descendant_reveals.iter_mut().find(|(index, _)| *index == scroll.index) {
+                        *target = child.index;
+                    } else {
+                        self.descendant_reveals.push((scroll.index, child.index));
+                    }
+                }
+                break;
+            }
+            branch = parent;
+        }
+    }
+
+    pub(super) fn finish_descendant_reveals(&mut self) {
+        let mut pending = std::mem::take(&mut self.descendant_reveals);
+        for (index, child) in pending.drain(..) {
+            let record = &self.boxes[index];
+            let slot = record.slot;
+            let scroll = Handle { index, box_key: record.key, box_slot: slot, generation: self.slots[slot].generation, ui: self.ui_serial };
+            let (flags, pad) = (self.nd(index).flags, self.nd(index).padding);
+            let (bake_x, bake_y) = self.baked(index);
+            let (x, y, w, h) = (self.l_x[index] + bake_x, self.l_y[index] + bake_y, self.l_w[index], self.l_h[index]);
+            let (max_x, max_y) = ((self.l_content_w[index] - w).max(0.0), (self.l_content[index] - h).max(0.0));
+            let mut changed = false;
+            if flags.any(Flags::SCROLL_X) {
+                let gutter = if flags.any(Flags::SCROLL) && max_y > 0.0 && !flags.any(Flags::OVER_THUMB)
+                    && self.environment.scrollers != pxui_types::Environment::OVERLAY_SCROLLERS { 10.0 } else { 0.0 };
+                let right_to_left = self.dir == Direction::Rtl;
+                let (left, right) = if right_to_left { (pad.r + gutter, pad.l) } else { (pad.l, pad.r + gutter) };
+                let shift = reveal_shift(x + left, x + w - right, self.l_x[child], self.l_w[child]);
+                let offset = self.scroll_xs[slot];
+                let delta = if right_to_left { -shift } else { shift };
+                let target = (offset + self.glides[1][slot].visual as f32 + delta).clamp(0.0, max_x);
+                if shift != 0.0 && target.is_finite() && target != offset {
+                    self.set_scroll_offset_x(&scroll, target);
+                    changed = true;
+                }
+            }
+            if flags.any(Flags::SCROLL) {
+                let shift = reveal_shift(y + pad.t, y + h - pad.b, self.l_y[child], self.l_h[child]);
+                let offset = self.scroll_y[slot];
+                let target = (self.scroll_position(&scroll) + shift).clamp(0.0, max_y);
+                if shift != 0.0 && target.is_finite() && target != offset {
+                    self.set_scroll_offset(&scroll, target);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.mark_key(scroll.box_key);
+                self.settle = true;
+                self.frame_requested = true;
+            }
+        }
+        self.descendant_reveals = pending;
+    }
+
     /// Scroll the minimum needed to show an item in a fixed/measured list or grid. Measured rows
     /// use their cached heights, settling new measurements without replaying input. Stale handles
     /// and out-of-range indices do nothing. A request never allocates.
@@ -127,4 +196,11 @@ impl Ui {
             self.slots[g.slot].reveal = usize::MAX;
         }
     }
+}
+
+fn reveal_shift(min: f32, max: f32, start: f32, length: f32) -> f32 {
+    if max <= min || length <= 0.0 { return 0.0; }
+    if start < min || length > max - min { start - min }
+    else if start + length > max { start + length - max }
+    else { 0.0 }
 }

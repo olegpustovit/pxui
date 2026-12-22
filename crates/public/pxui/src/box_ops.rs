@@ -8,6 +8,7 @@ use std::fmt::{Arguments, Write};
 
 library!(lib {
     fn pxui_ui_reveal(ui: *mut PxuiUi, list: *const PxuiBox, index: usize) -> i32;
+    fn pxui_ui_reveal_descendant(ui: *mut PxuiUi, scroll: *const PxuiBox, child: *const PxuiBox) -> i32;
     fn pxui_ui_dismiss(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiDismissIn, out: *mut pxui_types::ffi::PxuiDismissOut) -> i32;
     fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiSwipeIn) -> i32;
     fn pxui_ui_gesture(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiGestureIn, commands: u32, out: *mut pxui_types::ffi::PxuiGestureOut) -> i32;
@@ -482,6 +483,28 @@ impl Ui {
     #[track_caller]
     pub fn reveal(&mut self, list: &Handle, index: usize) {
         crate::live(self, unsafe { lib::pxui_ui_reveal(self.0.as_ptr(), list, index) });
+    }
+    /// Scrolls a view the least amount needed to show a descendant's layout bounds.
+    /// Both handles must be declared in this build. The last request for a view takes effect after layout,
+    /// before the frame is returned. A missing or unrelated node does nothing. Only the given view scrolls.
+    /// Allocates: when growing the retained buffer beyond four views with reveal requests in one build.
+    /// Panics: when the library refuses the call.
+    ///
+    /// ```
+    /// use pxui::{Label, Node};
+    /// let mut heading = None;
+    /// let ui = pxui::doc::frames(1, &mut |ui| {
+    ///     let view = ui.scroll_view("settings", Node::column().h_px(40.0), |ui| {
+    ///         ui.node("space", Node::DEFAULT.h_px(80.0));
+    ///         heading = Some(ui.label("Sharing", Label::BODY));
+    ///     });
+    ///     ui.reveal_descendant(&view, &heading.unwrap());
+    /// });
+    /// assert!(ui.rect(&heading.unwrap()).y < 40.0);
+    /// ```
+    #[track_caller]
+    pub fn reveal_descendant(&mut self, scroll: &Handle, child: &Handle) {
+        crate::live(self, unsafe { lib::pxui_ui_reveal_descendant(self.0.as_ptr(), scroll, child) });
     }
     /// The scroll offset of `b` in points: where it has settled and where it is painted now.
     /// Allocates: never.

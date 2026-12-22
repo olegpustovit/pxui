@@ -211,6 +211,16 @@ export!(pub unsafe fn pxui_ui_reveal(ui: *mut PxuiUi, list: *const PxuiBox, inde
     0
 });
 
+export!(pub unsafe fn pxui_ui_reveal_descendant(ui: *mut PxuiUi, scroll: *const PxuiBox, child: *const PxuiBox) -> i32 {
+    let (engine, scroll) = match unsafe { boxed(ui, scroll) } { Ok(v) => v, Err(code) => return code };
+    if child.is_null() { return unsafe { fail(ui, "null descendant box") }; }
+    let Some(child) = crate::state::live_box(engine, unsafe { *child }) else {
+        return unsafe { crate::state::fail_code(ui, "stale descendant box", crate::PXUI_ERR_STALE) };
+    };
+    engine.reveal_descendant(&scroll, &child);
+    0
+});
+
 // ABI 1.38: read, and with `in_` set, request a node's touch gestures; `commands` bit 0 closes a swiped
 // row, bit 1 ends a refresh. Every argument is checked before the node changes.
 export!(pub unsafe fn pxui_ui_gesture(ui: *mut PxuiUi, box_: *const PxuiBox, in_: *const pxui_types::ffi::PxuiGestureIn, commands: u32, out: *mut pxui_types::ffi::PxuiGestureOut) -> i32 {

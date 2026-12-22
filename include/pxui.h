@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 29u)
+#define PXUI_ABI_BUILT ((2u << 16) | 30u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1150,6 +1150,8 @@ int32_t pxui_ui_scroll_offset(PxuiUi *ui, const PxuiBox *box, uint32_t which, fl
 int32_t pxui_ui_set_scroll_offset(PxuiUi *ui, const PxuiBox *box, float value);
 /* minimum scroll to reveal a virtual list item/grid cell; out-of-range indices do nothing. */
 int32_t pxui_ui_reveal(PxuiUi *ui, const PxuiBox *list, size_t index);
+/* Reveal the layout bounds of a descendant in the given scroll view after this build. */
+int32_t pxui_ui_reveal_descendant(PxuiUi *ui, const PxuiBox *scroll, const PxuiBox *child);
 /* read, and with `in` set (may be NULL) request a node's touch gestures; commands bit 0 closes a swiped row,
    bit 1 ends a refresh. Touch only; mouse and trackpad are unchanged. */
 int32_t pxui_ui_gesture(PxuiUi *ui, const PxuiBox *box, const PxuiGestureIn *in, uint32_t commands, PxuiGestureOut *out);

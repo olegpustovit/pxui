@@ -1579,6 +1579,7 @@ pub struct Ui {
     /// `list_measured`'s heights per list, and the rows this frame built (list, row, slot)
     list_heights: HashMap<i64, RowHeights>,
     list_rows: Vec<(i64, usize, usize)>,
+    descendant_reveals: Vec<(usize, usize)>,
     /// sizes a build read before layout (slot, width, height; NaN: not read): layout disagreeing
     /// settles the frame
     expected: std::cell::Cell<Vec<ExpectedSize>>,
@@ -1895,6 +1896,7 @@ impl Ui {
             quiet: None,
             list_heights: HashMap::new(),
             list_rows: Vec::new(),
+            descendant_reveals: Vec::with_capacity(4),
             expected: std::cell::Cell::new(Vec::new()),
             curve_memo: std::cell::Cell::new([([0; 6], 1.0); 2]), // zero-duration curve at time zero
             a11y_copied: false,
@@ -8082,6 +8084,7 @@ impl Ui {
     pub fn abandon_frame(&mut self) {
         self.building = false;
         self.clear_frame_callbacks();
+        self.descendant_reveals.clear();
         self.settle = false;
         self.view_cur = 0;
         self.theme_depth = 0;
@@ -8249,6 +8252,7 @@ impl Ui {
         self.intrinsic();
         self.phase(2);
         self.arrange(frame.input.t);
+        self.finish_descendant_reveals();
         self.phase(3);
         self.layout_time = self.phases[2] + self.phases[3];
         self.paint_all(frame);

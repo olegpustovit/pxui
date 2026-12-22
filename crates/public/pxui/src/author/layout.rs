@@ -278,6 +278,42 @@ mod tests {
         assert_eq!(Key::from(7u64), Key::Id(7));
     }
 
+    #[test]
+    fn scroll_view_reveals_a_descendant_after_layout_without_warm_allocations() {
+        use std::cell::Cell;
+        let (height, reveal, view, inside) = (Cell::new(25.0), Cell::new(false), Cell::new(None), Cell::new(None));
+        let mut build = |ui: &mut crate::Ui| {
+            let unrelated = ui.node("unrelated", Node::DEFAULT.h_px(12.0));
+            let scroll = ui.scroll_view("settings", Node::column().w_px(100.0).h_px(64.0), |ui| {
+                ui.node("earlier", Node::DEFAULT.h_px(height.get()));
+                ui.column(Node::column(), |ui| {
+                    inside.set(Some(ui.node("heading", Node::DEFAULT.w_px(28.0).h_px(18.0))));
+                });
+                ui.node("later", Node::DEFAULT.h_px(100.0));
+            });
+            view.set(Some(scroll));
+            ui.reveal_descendant(&scroll, &unrelated);
+            if reveal.get() { ui.reveal_descendant(&scroll, &inside.get().unwrap()); }
+        };
+        let mut ui = crate::doc::frames(3, &mut build);
+        assert_eq!(ui.scroll(&view.get().unwrap()).settled, 0.0);
+        reveal.set(true);
+        height.set(132.0);
+        crate::testing::frame(&mut ui, &[], &mut build);
+        let viewport = ui.rect(&view.get().unwrap());
+        let heading = ui.rect(&inside.get().unwrap());
+        assert_eq!(heading.y + heading.h, viewport.y + viewport.h - 1.0, "uses the new heading position and only scrolls enough to show it");
+        let initial = ui.scroll(&view.get().unwrap());
+        crate::testing::frame(&mut ui, &[], &mut build);
+        assert_eq!(ui.scroll(&view.get().unwrap()), initial, "already visible");
+        mem_sys::set_peer(crate::library_counter);
+        for _ in 0..8 {
+            mem_sys::local_reset();
+            crate::testing::frame(&mut ui, &[], &mut build);
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+        }
+    }
+
     /// A list of 10,000 fixed rows builds only the rows in view, places row `i` at `i * row_h` and allocates nothing once warm.
     #[test]
     fn list_builds_the_rows_in_view_without_warm_allocations() {

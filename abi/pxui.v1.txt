@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 29
+minor 30
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -172,6 +172,7 @@ function pxui_ui_retain_palette_labels int32_t pxui_ui_retain_palette_labels ( P
 function pxui_ui_retain_palette_paint int32_t pxui_ui_retain_palette_paint ( PxuiUi * ui ) ;
 function pxui_ui_retain_view_on_resize int32_t pxui_ui_retain_view_on_resize ( PxuiUi * ui ) ;
 function pxui_ui_reveal int32_t pxui_ui_reveal ( PxuiUi * ui , const PxuiBox * list , size_t index ) ;
+function pxui_ui_reveal_descendant int32_t pxui_ui_reveal_descendant ( PxuiUi * ui , const PxuiBox * scroll , const PxuiBox * child ) ;
 function pxui_ui_root_at int32_t pxui_ui_root_at ( PxuiUi * ui , float x , float y , PxuiI64Span roots , uint8_t * present , int64_t * out ) ;
 function pxui_ui_row_points int32_t pxui_ui_row_points ( PxuiUi * ui , float * out ) ;
 function pxui_ui_scope int32_t pxui_ui_scope ( PxuiUi * ui , PxuiStr label , PxuiBuild build , void * user ) ;
