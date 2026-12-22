@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 35u)
+#define PXUI_ABI_BUILT ((2u << 16) | 36u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1135,6 +1135,14 @@ int32_t pxui_ui_dismiss_popup(PxuiUi *ui);
 int32_t pxui_ui_request_clipboard_write(PxuiUi *ui, PxuiStr text); /* during build, at most 16 MiB, no NUL */
 /* In the build after setting a label's text, writes the selected UTF-8 byte range, or {0, 0}. */
 int32_t pxui_ui_selectable_text(PxuiUi *ui, const PxuiBox *box, size_t *out);
+/* Text pieces and captured output are consumed synchronously. Callbacks do not
+   reenter the Ui or retain the writer and sink. Return 1 on success, 0 to cancel. A row
+   or selection above 16 MiB, invalid UTF-8, or a NUL in any piece cancels the copy. */
+typedef uint8_t (*PxuiRowTextWriteFn)(void *sink, PxuiStr piece);
+typedef uint8_t (*PxuiRowTextFn)(void *user, size_t row, PxuiRowTextWriteFn write, void *sink);
+typedef void (*PxuiRowTextReceiveFn)(void *user, PxuiStr text);
+int32_t pxui_ui_selectable_row_text(PxuiUi *ui, const PxuiBox *box, size_t start, size_t *out);
+int32_t pxui_ui_copy_selected_rows(PxuiUi *ui, const PxuiBox *scroll, size_t count, uint64_t revision, PxuiRowTextFn provide, void *user, PxuiRowTextReceiveFn receive);
 int32_t pxui_ui_request_paste(PxuiUi *ui); /* during build, request a paste event */
 int32_t pxui_ui_request_media_paste(PxuiUi *ui); /* prefer files or an image; output reserved[0] is 1 */
 /* Native text input for a focused custom node. area is in node-local logical points. */

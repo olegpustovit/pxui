@@ -21,6 +21,7 @@
 use crate::theme;
 mod text_identity;
 mod reveal;
+mod read_rows;
 use reveal::Geometry as ListGeometry;
 use text_identity::lay_out_node;
 pub use crate::geom::Rect;
@@ -819,6 +820,8 @@ struct Slot {
     /// Last layout key and text fingerprint survive builds and virtual-slot recycling.
     text_layout: std::cell::Cell<Option<(u64, u64)>>,
     text_hit: std::cell::Cell<Option<TextHit>>,
+    read_row: Option<read_rows::Label>,
+    read_rows_revision: u64,
     rich: Option<NodeText>,
     /// Previous build's wrapped label, before the new node declaration clears its text.
     previous_wrapped: (usize, bool),
@@ -891,6 +894,8 @@ impl Slot {
             text: String::new(),
             text_layout: std::cell::Cell::new(None),
             text_hit: std::cell::Cell::new(None),
+            read_row: None,
+            read_rows_revision: 0,
             rich:None,
             previous_wrapped: (0, false),
             label_color: None,
@@ -1514,6 +1519,7 @@ pub struct Ui {
     last_dup: (i64, i64, usize, i64),
     pub(crate) edit_unit: Option<(usize, usize, i64)>,
     read_selection: (i64, [usize; 2]),
+    read_rows: read_rows::Selection,
     pub(crate) edit_column: f32,
     pub(crate) scrub_origin: Option<(i64, String)>,
     payload: Option<(Payload, Origin)>,
@@ -1850,6 +1856,7 @@ impl Ui {
             last_dup: (-1, 0, 0, 0),
             edit_unit: None,
             read_selection: (0, [0; 2]),
+            read_rows: read_rows::Selection::default(),
             edit_column: -1.0,
             scrub_origin: None,
             payload: None,
@@ -3047,10 +3054,14 @@ impl Ui {
 
     fn free_slot(&mut self, slot: usize) {
         let key = self.slots[slot].key;
+        self.read_rows.retire_scope(key);
         self.table.remove(key);
         self.clear_rich(slot);
         let s = &mut self.slots[slot];
         s.key = 0;
+        s.read_row = None;
+        s.read_rows_revision = 0;
+        s.row_of = (0, 0);
         s.generation = s.generation.wrapping_add(1);
         s.text_value = None;
         s.labels.clear();
@@ -3061,7 +3072,7 @@ impl Ui {
         self.cleared_strings(slot);
         self.free.push(slot);
         if self.focus == key {
-            self.focus = 0;
+            self.focus = self.read_rows.retired_focus(key);
             self.composition.clear();
             self.edit_focus = 0;
             self.edit_group = None;
@@ -3486,9 +3497,8 @@ impl Ui {
                     }
                     Event::PointerPressed(button, point) => {
                         self.pointer = p32(*point);
-                        let selectable = self.flags_of_key(owner).any(SELECT_TEXT) && (*button == MouseButton::LeftButton
-                            || (*button == MouseButton::RightButton && self.read_selection.0 == owner
-                                && self.read_selection.1[0] != self.read_selection.1[1]));
+                        let selectable = self.flags_of_key(owner).any(SELECT_TEXT)
+                            && (*button == MouseButton::LeftButton || self.selected_read_row(owner, *button));
                         let target = if owner == 0 || selectable || self.flags_of_key(owner).any(Flags::CLICKABLE) {
                             owner
                         } else {
@@ -3570,12 +3580,14 @@ impl Ui {
                                     let value = self.accumulator(target);
                                     value.clicks = count;
                                     value.double_clicked = count == 2;
+                                    self.press_read_row(target, pointer, count, modifiers.contains(&Key::Shift));
                                 }
                             }
                         }
                     }
                     Event::PointerReleased(button, point) => {
                         self.pointer = p32(*point);
+                        if *button == MouseButton::LeftButton { self.release_read_rows(); }
                         if let Some(active) = self.active {
                             if *button == self.active_button {
                                 let carried = matches!(&self.payload, Some((_, Origin::FromPointer(owner))) if *owner == active && *button == MouseButton::LeftButton);
@@ -3657,6 +3669,7 @@ impl Ui {
                     }
                     // Cancellation ends capture without a release: no click, no commit.
                     Event::PointerCancelled(button) => {
+                        if *button == MouseButton::LeftButton { self.read_rows.stop_drag(); }
                         if *button == self.active_button {
                             self.active = None;
                         }
@@ -3755,7 +3768,7 @@ impl Ui {
             self.topmost(self.pointer)
         };
         let pointer_owner = self.active.unwrap_or_else(|| self.modal_target(self.hot));
-        if !self.touches.using_touch && self.flags_of_key(pointer_owner).any(SELECT_TEXT) {
+        if !self.touches.using_touch && (self.flags_of_key(pointer_owner).any(SELECT_TEXT) || self.read_rows.dragging()) {
             self.request_cursor(Cursor::Text);
         }
         if self.active.is_none() {
@@ -4328,6 +4341,7 @@ impl Ui {
         self.slots[slot].new_identity = found.is_none();
         self.slots[slot].touched = self.frame_number;
         self.slots[slot].label_count = 0;
+        self.slots[slot].read_row = None;
         self.slots[slot].owner = self.view_cur;
         self.slots[slot].parent_slot = if parent == NONE { NONE } else { self.boxes[parent].slot };
         self.views[self.view_cur as usize].nodes.push(slot);
@@ -4962,6 +4976,9 @@ impl Ui {
     }
 
     fn read_selection(&self, slot: &Slot) -> [usize; 2] {
+        if let Some(label) = slot.read_row {
+            return self.read_rows.range(label, &slot.text);
+        }
         if self.read_selection.0 == slot.key && self.focus == slot.key {
             self.read_selection.1.map(|byte| slot.text.floor_char_boundary(byte.min(slot.text.len())))
         } else {
@@ -4989,13 +5006,7 @@ impl Ui {
         let hit = s.text_hit.get();
         let pointer = signal.button == Some(MouseButton::LeftButton);
         let drag = signal.dragging || (signal.released && signal.release_point != signal.press_point);
-        let point = |p: (f32, f32)| {
-            let hit = hit?;
-            let view = &self.views[self.views[s.owner as usize].xf as usize];
-            let (x, y) = view.unmap(p)?;
-            let text = self.text.as_ref()?;
-            text.has_layout(hit.key).then(|| text.hit(hit.key, x - view.shift.0 - hit.origin.0, y - view.shift.1 - hit.origin.1))
-        };
+        let point = |p| self.read_label_hit(s, p);
         let press = (pointer && signal.pressed).then(|| point(signal.press_point)).flatten();
         let extend = (pointer && drag).then(|| point(if signal.released { signal.release_point } else { signal.pointer })).flatten();
         if press.is_none() && extend.is_none() && signal.a11y_select.is_none() && self.key_events_ref(b).is_empty() {
@@ -5004,16 +5015,13 @@ impl Ui {
         }
 
         let mut edit = crate::ui_text::TextEdit { text: std::mem::take(&mut self.slots[b.box_slot].text), anchor: range[0], caret: range[1] };
-        let boundary = |text: &str, at: usize| text.floor_char_boundary(at.min(text.len()));
         let logical_line = |edit: &crate::ui_text::TextEdit, at| {
             (crate::ui_text::line_start(&edit.text, at), crate::ui_text::line_end(&edit.text, at))
         };
         if let Some(at) = press {
-            let at = boundary(&edit.text, at);
             self.press_select(&mut edit, self.press_shift(b), signal.clicks, &logical_line, at);
         }
         if let Some(at) = extend {
-            let at = boundary(&edit.text, at);
             self.drag_select(&mut edit, &logical_line, at);
         }
         if let Some((a, b)) = signal.a11y_select {
@@ -5023,17 +5031,7 @@ impl Ui {
         self.with_key_events(b, &mut |ui, events| {
             for (event, mods) in events {
                 let Event::KeyPressed(key) = *event else { continue };
-                let handled = if let Some(hit) = hit.filter(|_| matches!(key, Key::ArrowUp | Key::ArrowDown)) {
-                    let text = ui.text_mut();
-                    let caret = text.caret(hit.key, edit.caret);
-                    let y = if key == Key::ArrowUp { caret.y - caret.h * 0.5 } else { caret.y + caret.h * 1.5 };
-                    edit.caret = boundary(&edit.text, text.hit(hit.key, caret.x, y));
-                    if !mods.contains(&Key::Shift) { edit.anchor = edit.caret; }
-                    true
-                } else {
-                    ui.read_only_text_event(&mut edit, mods, event)
-                };
-                if handled { ui.take_key(key); }
+                if ui.read_label_key(&mut edit, hit, mods, event, key) { ui.take_key(key); }
             }
         });
         self.read_selection = (b.box_key, [edit.anchor, edit.caret]);
@@ -5848,6 +5846,7 @@ impl Ui {
         }
         let extent = if ax == 0 { self.l_h[index] } else { self.l_w[index] } as f64;
         self.scroll_carry(ax, time, index, max_scroll);
+        if ax == 0 { self.scroll_read_rows(time, index, max_scroll); }
         // at rest with no input: nothing moves (most scroll boxes, most frames)
         if !touch && !lift && wheel == 0.0 && drag == 0.0 && !self.glides[ax][slot].moving() {
             self.glides[ax][slot].frame_time = time;
@@ -8382,6 +8381,7 @@ impl Ui {
         self.route(frame, routing);
         self.dismissed_popups.clear();
         self.apply_a11y();
+        if routing != FrameRouting::Settle { self.update_read_rows(); }
         if self.read_selection.0 != self.focus { self.read_selection = (0, [0; 2]); }
         if accessible_input || (!frame.input.events.is_empty()
             && (previous_input != (self.hot, self.active, self.focus, self.keyboard_focus)

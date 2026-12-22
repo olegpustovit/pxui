@@ -325,6 +325,56 @@ export!(build pub unsafe fn pxui_ui_selectable_text(ui: *mut PxuiUi, box_: *cons
     0
 });
 
+type RowTextWrite = extern "C" fn(*mut c_void, Str) -> u8;
+pub(crate) type RowTextReceiveFn = Option<extern "C" fn(*mut c_void, Str)>;
+pub(crate) type RowTextFn = Option<extern "C" fn(*mut c_void, usize, RowTextWrite, *mut c_void) -> u8>;
+
+struct RowTextSink {
+    text: String,
+    valid: bool,
+}
+
+extern "C" fn append_row_text(buffer: *mut c_void, text: Str) -> u8 {
+    let Some(sink) = (unsafe { buffer.cast::<RowTextSink>().as_mut() }) else { return 0; };
+    let piece = (unsafe { crate::state::checked_text(text) }).filter(|piece| {
+        sink.text.len() + piece.len() <= crate::state::MAX_TOTAL_TEXT_BYTES && !piece.as_bytes().contains(&0)
+    });
+    sink.valid &= piece.is_some();
+    if let Some(piece) = piece.filter(|_| sink.valid) {
+        sink.text.push_str(piece);
+    }
+    u8::from(sink.valid)
+}
+
+export!(build pub unsafe fn pxui_ui_selectable_row_text(ui: *mut PxuiUi, box_: *const PxuiBox, start: usize, out: *mut usize) -> i32 {
+    let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
+    if out.is_null() || !e.is_current_build_box(&b) {
+        return unsafe { fail(ui, "selectable row text needs a current build box and two output offsets") };
+    }
+    let range = e.selectable_row_text(&b, start).unwrap_or([0; 2]);
+    unsafe { out.cast::<[usize; 2]>().write(range); }
+    0
+});
+
+export!(build pub unsafe fn pxui_ui_copy_selected_rows(ui: *mut PxuiUi, scroll: *const PxuiBox, count: usize, revision: u64, provide: RowTextFn, user: *mut c_void, receive: RowTextReceiveFn) -> i32 {
+    let (e, b) = match unsafe { boxed(ui, scroll) } { Ok(v) => v, Err(code) => return code };
+    let Some(provide) = provide.filter(|_| e.is_current_build_box(&b)) else {
+        return unsafe { fail(ui, "copy selected rows needs a current build box and text callback") };
+    };
+    let mut output = |value: &str| {
+        if let Some(receive) = receive { receive(user, crate::state::pair(value)); }
+    };
+    let output: &mut dyn FnMut(&str) = &mut output;
+    e.copy_selected_rows(&b, count, revision, &mut |row, buffer| {
+        let mut sink = RowTextSink { text: std::mem::take(buffer), valid: true };
+        let provided = provide(user, row, append_row_text, (&mut sink as *mut RowTextSink).cast());
+        *buffer = sink.text;
+        provided != 0 && sink.valid
+    },
+        receive.is_some().then_some(output));
+    0
+});
+
 export!(pub unsafe fn pxui_ui_busy_step(ui: *mut PxuiUi, box_: *const PxuiBox, now: f64, out: *mut u8) -> i32 {
     let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
     if out.is_null() || !now.is_finite() { return unsafe { fail(ui, "invalid busy step arguments") }; }

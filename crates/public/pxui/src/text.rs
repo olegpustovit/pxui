@@ -9,8 +9,36 @@ use crate::sys::{PxuiPreparedText, PxuiShaper, PxuiTextWorker};
 #[cfg(not(feature = "static"))]
 use crate::as_str;
 use crate::{as_text, Error, Handle, Ui};
+use core::ffi::c_void;
 use core::ptr::NonNull;
+
+type RowTextWrite = extern "C" fn(*mut c_void, Str) -> u8;
+type RowTextReceive = extern "C" fn(*mut c_void, Str);
+type RowText = extern "C" fn(*mut c_void, usize, RowTextWrite, *mut c_void) -> u8;
+struct RowTextSource<'a> {
+    provide: &'a mut dyn FnMut(usize, &mut dyn FnMut(&str)),
+    selection: Option<String>,
+}
+
+extern "C" fn row_text(user: *mut c_void, row: usize, append: RowTextWrite, sink: *mut c_void) -> u8 {
+    let source = unsafe { &mut *user.cast::<RowTextSource<'_>>() };
+    let mut valid = true;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (source.provide)(row, &mut |piece| valid &= append(sink, crate::as_text(piece)) != 0);
+    }));
+    if let Err(panic) = result {
+        crate::composite::defer_callback_panic(panic);
+        return 0;
+    }
+    valid as u8
+}
 use pxui_types::{ffi::{PxuiLabelStyle, PxuiTextStyle}, Label, Str, TextGlyph, TextMetrics, TextSpan, TextSpans};
+
+extern "C" fn receive_row_text(user: *mut c_void, value: Str) {
+    let source = unsafe { &mut *user.cast::<RowTextSource<'_>>() };
+    let bytes = unsafe { core::slice::from_raw_parts(value.ptr, value.len) };
+    source.selection = core::str::from_utf8(bytes).ok().map(str::to_owned);
+}
 
 /// The record of no spans, built once: the common call (a label's line box) has none, and builds nothing for it.
 const NO_SPANS: TextSpans<'static> = TextSpans::new(&[]);
@@ -29,6 +57,8 @@ library!(lib {
     fn pxui_shaper_measure(shaper:*mut PxuiShaper,key:u64,value:Str,style:*const PxuiTextStyle,max_width:f32,spans:*const TextSpans,out:*mut TextMetrics)->i32;
     fn pxui_ui_label_at(ui: *mut PxuiUi, key: pxui_types::Str, rect: pxui_types::geom::Rect, text: pxui_types::Str, style: *const pxui_types::ffi::PxuiLabelStyle, out: *mut pxui_types::PxuiBox) -> i32;
     fn pxui_ui_label(ui:*mut PxuiUi,text:Str,style:*const pxui_types::ffi::PxuiLabelStyle,label_box:*const pxui_types::ffi::PxuiLabelBox,out:*mut crate::PxuiBox)->i32;
+    fn pxui_ui_selectable_row_text(ui:*mut PxuiUi,box_:*const Handle,start:usize,out:*mut usize)->i32;
+    fn pxui_ui_copy_selected_rows(ui:*mut PxuiUi,scroll:*const Handle,count:usize,revision:u64,provide:Option<RowText>,user:*mut c_void,receive:Option<RowTextReceive>)->i32;
     fn pxui_ui_selectable_text(ui:*mut PxuiUi,box_:*const Handle,out:*mut usize)->i32;
     fn pxui_ui_resolve_label(ui:*mut PxuiUi,style:*const pxui_types::ffi::PxuiLabelStyle,out:*mut PxuiTextStyle)->i32;
     fn pxui_ui_label_measure(ui:*mut PxuiUi,value:Str,style:*const PxuiLabelStyle,max_width:f32,spans:*const TextSpans,out:*mut TextMetrics)->i32;
@@ -66,6 +96,56 @@ impl Ui {
         crate::check(self, unsafe { lib::pxui_ui_selectable_text(self.0.as_ptr(), label, range.as_mut_ptr()) });
         (range[0] != range[1]).then_some(range[0]..range[1])
     }
+
+    /// Includes a label in the selection of its enclosing vertical list.
+    /// Call inside a list row after declaring the label and its styles. Offset is the label's
+    /// UTF-8 byte position in the full row text. Returns the selected bytes within the label.
+    /// Allocates: never in a warmed frame without a copy request.
+    /// Identity: uses the label's existing identity and its enclosing list's row index.
+    /// Panics: the handle was not declared in the current build.
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     ui.list("rows", 1, 24.0, &|i| i as i64, |ui, _| {
+    ///         let label = ui.label("Example", pxui::Label::BODY);
+    ///         assert_eq!(ui.selectable_row_text(&label, 0), None);
+    ///     });
+    /// });
+    /// ```
+    pub fn selectable_row_text(&mut self, label: &Handle, offset: usize) -> Option<core::ops::Range<usize>> {
+        let mut range = [0; 2];
+        crate::check(self, unsafe { lib::pxui_ui_selectable_row_text(self.0.as_ptr(), label, offset, range.as_mut_ptr()) });
+        (range[0] != range[1]).then_some(range[0]..range[1])
+    }
+
+    /// Supplies text for a list selection when the user presses the platform Copy shortcut.
+    /// Call after building the list. The callback writes each requested row in display order,
+    /// including rows outside the viewport. It can write multiple UTF-8 pieces per row. PXUI
+    /// slices the endpoint rows, adds line breaks between rows, and requests clipboard output.
+    /// A row or selection above 16 MiB, or a NUL in any piece, cancels the copy.
+    /// Set capture for a context menu to receive the same text without writing the clipboard.
+    /// Allocates: only when copying or capturing a nonempty selection.
+    /// Identity: uses the current build's list handle. Row indices must match its list builder.
+    /// Change revision when existing row indices are reassigned. Appends and text growth can keep it.
+    /// Panics: the list handle was not declared in the current build, or the callback panics.
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let list = ui.list("rows", 1, 24.0, &|i| i as i64, |ui, _| {
+    ///         let label = ui.label("Example", pxui::Label::BODY);
+    ///         ui.selectable_row_text(&label, 0);
+    ///     });
+    ///     assert_eq!(ui.copy_selected_rows(&list.handle, 1, 0, false, &mut |_, write| write("Example")), None);
+    /// });
+    /// ```
+    pub fn copy_selected_rows(&mut self, scroll: &Handle, count: usize, revision: u64, capture: bool, provide: &mut dyn FnMut(usize, &mut dyn FnMut(&str))) -> Option<String> {
+        let mut source = RowTextSource { provide, selection: None };
+        let rc = unsafe { lib::pxui_ui_copy_selected_rows(self.0.as_ptr(), scroll, count, revision, Some(row_text), (&mut source as *mut RowTextSource<'_>).cast(), capture.then_some(receive_row_text)) };
+        crate::composite::resume_deferred();
+        crate::check(self, rc);
+        source.selection
+    }
+
 }
 
 /// The font the library embeds (Pragmasevka), as bytes for `Text::new` or `UiText::add_font`; valid for the life of the process.

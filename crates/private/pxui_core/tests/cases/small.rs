@@ -556,7 +556,114 @@ fn selectable_read_only_text_uses_wrapped_glyphs_and_editor_commands() {
     }
 }
 
+fn virtual_read_only_text_selection_survives_scrolling_and_streaming() {
+    let mut ui = Ui::create(input::Platform::Other, Some(12.0), golden_text());
+    let labels = [const { Cell::new(None) }; 24];
+    let second_label = Cell::new(None);
+    let list = Cell::new(None);
+    let last = Cell::new("stream");
+    let revision = Cell::new(0);
+    let row_text = |i| match i {
+        0 => "alpha\nbravo",
+        23 => last.get(),
+        _ => "middle",
+    };
+    let mut build = |ui: &mut Ui| {
+        let scroll = ui.list("rows", labels.len(), 40.0, &mut |ui, i| {
+            let style = Label::BODY.size(12.0).w_px(100.0);
+            let text = if i == 0 { "alpha" } else { row_text(i) };
+            let label = ui.label_styled(text, style.fields(), false).unwrap();
+            ui.selectable_row_text(&label, 0);
+            labels[i].set(Some(label));
+            if i == 0 {
+                let other = ui.label_styled("bravo", style.fields(), false).unwrap();
+                ui.selectable_row_text(&other, 6);
+                second_label.set(Some(other));
+            }
+        });
+        list.set(Some(scroll));
+        ui.copy_selected_rows(&scroll, labels.len(), revision.get(), &mut |i, out| { out.push_str(row_text(i)); true }, None);
+    };
+    let frame = |time, events| {
+        let mut frame = frame_at(vec![], 1.0, time, events);
+        frame.input.size = (220, 160);
+        frame
+    };
+    let mut step = |ui: &mut Ui, time, events| { ui.frame(&frame(time, events), &mut build); };
+    let copy = || vec![key_down(Key::Ctrl), key_down(kc('c')), Event::KeyReleased(Key::Ctrl)];
+    let point = |ui: &Ui, label: Handle, right: bool| {
+        let rect = ui.rect(&label);
+        assert!(rect.h > 0.0, "{rect:?}");
+        ((rect.x + if right { rect.w - 1.0 } else { 1.0 }) as i64, (rect.y + rect.h / 2.0) as i64)
+    };
+    step(&mut ui, 0.0, vec![]);
+    let start = point(&ui, labels[0].get().unwrap(), false);
+    let end = point(&ui, labels[1].get().unwrap(), true);
+    step(&mut ui, 1.0, vec![press(start), move_to(end), release(end)]);
+    step(&mut ui, 1.1, copy());
+    assert_eq!(ui.output().platform.clipboard.as_deref(), Some("alpha\nbravo\nmiddle"));
+    let bravo = point(&ui, second_label.get().unwrap(), false);
+    step(&mut ui, 2.0, vec![press(end), move_to(bravo), release(bravo)]);
+    step(&mut ui, 2.1, copy());
+    assert_eq!(ui.output().platform.clipboard.as_deref(), Some("bravo\nmiddle"));
+
+    step(&mut ui, 3.0, vec![press(start)]);
+    step(&mut ui, 3.05, vec![move_to((end.0, 192))]);
+    let scroll = list.get().unwrap();
+    assert!(ui.scroll_offset(&scroll) > 0.0, "dragging below the pane scrolls without a wheel");
+    let first = labels[0].get().unwrap();
+    ui.set_scroll_offset(&scroll, f32::MAX);
+    step(&mut ui, 3.1, vec![]);
+    assert_eq!(ui.rect(&first).h, 0.0, "the anchor's label retired");
+    last.set("stream grows");
+    step(&mut ui, 3.15, vec![]);
+    let end = point(&ui, labels[23].get().unwrap(), true);
+    step(&mut ui, 3.2, vec![move_to(end), release(end)]);
+    last.set("stream grows again");
+    step(&mut ui, 3.3, copy());
+    let expected = ["alpha\nbravo", &["middle"; 22].join("\n"), "stream grows"].join("\n");
+    assert_eq!(ui.output().platform.clipboard.as_deref(), Some(expected.as_str()));
+
+    for _ in 0..10 {
+        mem_sys::local_reset();
+        step(&mut ui, 4.0, vec![]);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    revision.set(1);
+    step(&mut ui, 5.0, copy());
+    assert_eq!(ui.output().platform.clipboard.as_deref(), None, "reassigned row indices invalidate selection");
+}
+
+fn read_only_text_drag_can_scroll_back_from_the_following_tail() {
+    let mut ui = Ui::create(input::Platform::Other, Some(12.0), golden_text());
+    let tail = Cell::new(None);
+    let list = Cell::new(None);
+    let mut build = |ui: &mut Ui| {
+        let section = pxui_types::ui::SectionList::new(50).row_h(40.0).measured().follow_end(true);
+        list.set(Some(ui.section_list("rows", &section, None, false, &mut |ui, i, _| {
+            let label = ui.label_styled("message", Label::BODY.fields(), false).unwrap();
+            ui.selectable_row_text(&label, 0);
+            if i == 49 { tail.set(Some(label)); }
+        })));
+    };
+    let mut step = |time, events| {
+        let mut frame = frame_at(vec![], 1.0, time, events);
+        frame.input.size = (220, 160);
+        ui.frame(&frame, &mut build);
+        let rect = ui.rect(&tail.get().unwrap());
+        (rect, ui.scroll_offset(&list.get().unwrap()))
+    };
+    let (tail, offset) = step(1.0, vec![]);
+    let start = ((tail.x + 4.0) as i64, (tail.y + tail.h / 2.0) as i64);
+    assert!(offset > 0.0 && tail.h > 0.0);
+    step(1.01, vec![press(start)]);
+    let (_, dragged) = step(1.06, vec![move_to((start.0, -40))]);
+    assert!(dragged < offset, "edge scrolling must move away from the followed tail");
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("read_only_text_drag_can_scroll_back_from_the_following_tail", read_only_text_drag_can_scroll_back_from_the_following_tail),
+    ("virtual_read_only_text_selection_survives_scrolling_and_streaming", virtual_read_only_text_selection_survives_scrolling_and_streaming),
     ("selectable_read_only_text_uses_wrapped_glyphs_and_editor_commands", selectable_read_only_text_uses_wrapped_glyphs_and_editor_commands),
     ("state_on_gone_slot_is_ignored", state_on_gone_slot_is_ignored),
     ("menu_padding_name_and_the_current_choice", menu_padding_name_and_the_current_choice),

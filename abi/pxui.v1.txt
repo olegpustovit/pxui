@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 35
+minor 36
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -90,6 +90,7 @@ function pxui_ui_content_rect int32_t pxui_ui_content_rect ( PxuiUi * ui , PxuiR
 function pxui_ui_context_at int32_t pxui_ui_context_at ( PxuiUi * ui , const PxuiBox * box , uint8_t * present , PxuiPoint * out ) ;
 function pxui_ui_context_menu int32_t pxui_ui_context_menu ( PxuiUi * ui , float x , float y , PxuiStr label , PxuiMenuRowSpan rows , uint8_t has_width , float width , const PxuiMenuOptions * options , uint32_t * out_tag , int64_t * out_index ) ;
 function pxui_ui_context_menu_with_context int32_t pxui_ui_context_menu_with_context ( PxuiUi * ui , float x , float y , PxuiStr label , PxuiMenuRowSpan rows , uint8_t has_width , float width , const PxuiMenuOptions * options , const PxuiMenuContext * context , uint32_t * out_tag , int64_t * out_index ) ;
+function pxui_ui_copy_selected_rows int32_t pxui_ui_copy_selected_rows ( PxuiUi * ui , const PxuiBox * scroll , size_t count , uint64_t revision , PxuiRowTextFn provide , void * user , PxuiRowTextReceiveFn receive ) ;
 function pxui_ui_create PxuiUi * pxui_ui_create ( const PxuiUiDesc * desc , const PxuiStr * fonts , size_t count , int32_t * status ) ;
 function pxui_ui_create_static PxuiUi * pxui_ui_create_static ( const PxuiUiDesc * desc , const PxuiStr * fonts , size_t count , int32_t * status ) ;
 function pxui_ui_damage_list int32_t pxui_ui_damage_list ( PxuiUi * ui , PxuiDamageList * out ) ;
@@ -187,6 +188,7 @@ function pxui_ui_section_index int32_t pxui_ui_section_index ( PxuiUi * ui , con
 function pxui_ui_section_list int32_t pxui_ui_section_list ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiSectionListDesc * desc , PxuiRowKey key , PxuiListCell build , void * user , PxuiListResult * out ) ;
 function pxui_ui_secure_text_input uint8_t pxui_ui_secure_text_input ( PxuiUi * ui ) ;
 function pxui_ui_segmented int32_t pxui_ui_segmented ( PxuiUi * ui , const PxuiSegmentedDesc * desc , PxuiPickItemSpan items , PxuiResponse * out , PxuiSegmentedResult * result ) ;
+function pxui_ui_selectable_row_text int32_t pxui_ui_selectable_row_text ( PxuiUi * ui , const PxuiBox * box , size_t start , size_t * out ) ;
 function pxui_ui_selectable_text int32_t pxui_ui_selectable_text ( PxuiUi * ui , const PxuiBox * box , size_t * out ) ;
 function pxui_ui_selection_list int32_t pxui_ui_selection_list ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiSelectionListDesc * desc , PxuiRowKey key , PxuiListCell cell , void * user , PxuiListResult * out ) ;
 function pxui_ui_set_a11y int32_t pxui_ui_set_a11y ( PxuiUi * ui , uint8_t on ) ;

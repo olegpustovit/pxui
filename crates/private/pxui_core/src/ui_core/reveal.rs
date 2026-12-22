@@ -192,7 +192,7 @@ impl Ui {
         if !follow || cache.end_cancelled_at == Some(self.first_build) { return false; }
         let slot = body.box_slot;
         let same_box = cache.geometry.slot == slot && cache.geometry.generation == body.generation;
-        if cache.anchor.is_some() || self.slots[slot].reveal != usize::MAX || self.glides[0][slot].moving()
+        if self.read_rows.dragging_in(body.box_key) || cache.anchor.is_some() || self.slots[slot].reveal != usize::MAX || self.glides[0][slot].moving()
             || (same_box && cache.end.as_ref().is_some_and(|end| end.offset != self.scroll_y[slot]))
             || self.signals.get(&body.box_key).is_some_and(|s| s.scroll_wheel != 0.0 || s.scroll_drag != 0.0 || s.scroll_touch || s.scroll_lift)
         {

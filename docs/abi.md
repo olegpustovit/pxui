@@ -165,3 +165,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.33 | Added read-only label selection with `pxui_ui_selectable_text` and `PXUI_A11Y_SELECTABLE_TEXT`. |
 | 2.34 | Defined bit 0 of `PxuiSectionListDesc.reserved` (`PXUI_SECTION_LIST_FOLLOW_END`). A measured section can lay out its visible tail and settle its end position in the same pass. The descriptor layout is unchanged. |
 | 2.35 | Added `pxui_shaper_prepare_reusing` for worker reuse of retired text layouts. |
+| 2.36 | Added list selection with `pxui_ui_selectable_row_text` and `pxui_ui_copy_selected_rows`. |
