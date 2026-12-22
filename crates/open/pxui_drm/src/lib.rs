@@ -85,41 +85,7 @@ struct Raw {
     text: u32,
 }
 
-/// One seat event. Motion keeps accelerated deltas, unaccelerated deltas and screen coordinates together.
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum Input {
-    Key {
-        time: u32,
-        key: u32,
-        pressed: bool,
-        modifiers: [u32; 4],
-    },
-    Motion {
-        time_us: u64,
-        position: (f64, f64),
-        delta: (f64, f64),
-        unaccelerated: (f64, f64),
-    },
-    Button {
-        time: u32,
-        button: u32,
-        pressed: bool,
-    },
-    Scroll {
-        time: u32,
-        dx: f64,
-        dy: f64,
-        discrete120: (i32, i32),
-        axis: Axis,
-        stop: bool,
-    },
-}
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum Axis {
-    Wheel,
-    Finger,
-    Continuous,
-}
+pub use input::seat::{Axis, Input};
 
 // The window owns the opaque pointer. Native calls borrow it synchronously on the opening thread.
 unsafe extern "C" {
@@ -152,13 +118,33 @@ unsafe extern "C" {
 }
 
 #[derive(Default)]
-struct Pointer {
+struct Seat {
+    modifiers: [u32; 4],
     pos: (f64, f64),
     motion: (f64, f64),
     touching: bool,
     relative: bool,
 }
-impl Pointer {
+impl Seat {
+    fn dispatch(
+        &mut self,
+        r: Raw,
+        size: (i64, i64),
+        events: &mut Vec<Event>,
+        raw: &mut dyn FnMut(usize, Input, Option<char>),
+    ) {
+        let event = self.event(r, size, events);
+        raw(
+            events.len(),
+            event,
+            char::from_u32(r.text).filter(|c| !c.is_control()),
+        );
+        // Forward the key with its previous state, then any change to the modifiers or group.
+        if r.kind == 1 && self.modifiers != r.mods {
+            self.modifiers = r.mods;
+            raw(events.len(), Input::Modifiers(r.mods), None);
+        }
+    }
     fn event(&mut self, r: Raw, size: (i64, i64), events: &mut Vec<Event>) -> Input {
         let time = (r.us / 1000) as u32;
         let pressed = r.down != 0;
@@ -174,7 +160,7 @@ impl Pointer {
                     time,
                     key: r.code,
                     pressed,
-                    modifiers: r.mods,
+                    modifiers: self.modifiers,
                 }
             }
             2 | 3 => {
@@ -350,7 +336,7 @@ pub struct Window {
     extra: i32,
     watch: i32,
     frames: Frames,
-    pointer: Pointer,
+    pointer: Seat,
     cursor: CursorShape,
 }
 impl Drop for Window {
@@ -399,7 +385,7 @@ impl Window {
             extra: -1,
             watch: -1,
             frames: Frames::default(),
-            pointer: Pointer::default(),
+            pointer: Seat::default(),
             cursor: CursorShape::Default,
         };
         window.refresh()?;
@@ -465,6 +451,7 @@ impl Window {
                 events.push(Event::PixelSizeChanged(self.size()));
             }
             self.pointer.touching = false;
+            self.pointer.modifiers = [0; 4];
         }
         let mut r = Raw::default();
         let pos = self.pointer.pos;
@@ -474,17 +461,25 @@ impl Window {
             if unsafe { pxui_drm_next(self.host, &mut r) } == 0 {
                 break;
             }
-            let event = self.pointer.event(r, self.size(), events);
-            raw(
-                events.len(),
-                event,
-                char::from_u32(r.text).filter(|c| !c.is_control()),
-            );
+            self.pointer.dispatch(r, self.size(), events, raw);
         }
         if pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
         }
         true
+    }
+    /// The seat's XKB text, once, excluding the terminating zero. Layout changes travel as modifiers.
+    pub fn take_keymap(&mut self) -> Option<&[u8]> {
+        unsafe extern "C" {
+            fn pxui_drm_take_keymap(host: *mut c_void) -> *const std::ffi::c_char;
+        }
+        let map = unsafe { pxui_drm_take_keymap(self.live().ok()?) };
+        // The serialized keymap survives until close. The borrow prevents close while it is in use.
+        if map.is_null() {
+            None
+        } else {
+            Some(unsafe { std::ffi::CStr::from_ptr(map) }.to_bytes())
+        }
     }
     /// Ask the seat manager to change VT. Keep pumping until it reports the session disabled.
     pub fn switch_session(&mut self, vt: u8) -> Result<(), Error> {
@@ -798,6 +793,55 @@ mod tests {
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
     #[test]
+    fn modifiers_follow_the_key_at_the_same_translation_boundary() {
+        let mut seat = Seat::default();
+        let mut events = Vec::with_capacity(2);
+        let mut packets = [None; 3];
+        let mut n = 0;
+        mem_sys::local_reset();
+        for code in [42, 30] {
+            seat.dispatch(
+                Raw {
+                    kind: 1,
+                    code,
+                    down: 1,
+                    mods: [1, 0, 0, 0],
+                    ..Raw::default()
+                },
+                (1, 1),
+                &mut events,
+                &mut |end, event, _| {
+                    packets[n] = Some((end, event));
+                    n += 1;
+                },
+            );
+        }
+        assert!(matches!(
+            packets[0],
+            Some((
+                1,
+                Input::Key {
+                    key: 42,
+                    modifiers: [0, 0, 0, 0],
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(packets[1], Some((1, Input::Modifiers([1, 0, 0, 0]))));
+        assert!(matches!(
+            packets[2],
+            Some((
+                2,
+                Input::Key {
+                    key: 30,
+                    modifiers: [1, 0, 0, 0],
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    #[test]
     fn keyboard_group_and_shift() {
         unsafe extern "C" {
             fn pxui_drm_test_layout() -> i32;
@@ -827,7 +871,7 @@ mod tests {
         }
         let (writer, reader) = UnixDatagram::pair().unwrap();
         let mut events = Vec::with_capacity(8);
-        let mut ptr = Pointer::default();
+        let mut ptr = Seat::default();
         let mut frames = Frames::default();
         let mut snapshot = Snapshot {
             active: 1,

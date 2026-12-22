@@ -259,6 +259,7 @@ struct host {
     struct device devices[128];
     struct xkb_context *ctx;
     struct xkb_keymap *map;
+    char *keymap_text;
     struct xkb_state *keys;
     bool enabled,failed,started,pending,dirty,suspended;
     struct device card;
@@ -443,6 +444,8 @@ struct host *pxui_drm_test_device(void) {
         s->card.fd=-1;
         s->enabled=true;
         s->generation=1;
+        s->ctx=xkb_context_new(0);
+        if (s->ctx) s->map=xkb_keymap_new_from_names(s->ctx,NULL,0);
         s->frames[0].fb=1; s->frames[1].fb=2;
         s->output=(struct output){.conn=1,.route=2,.crtc=3,.mode=4,.active=5,.primary.id=7,
             .timing={.hdisplay=3840,.vdisplay=2160}};
@@ -621,11 +624,18 @@ void pxui_drm_close(struct host *s) {
     deactivate(s);
     if (s->seat) libseat_close_seat(s->seat);
     if (s->keys) xkb_state_unref(s->keys);
+    free(s->keymap_text);
     if (s->map) xkb_keymap_unref(s->map);
     if (s->ctx) xkb_context_unref(s->ctx);
     if (s->monitor) udev_monitor_unref(s->monitor);
     if (s->udev) udev_unref(s->udev);
     free(s);
+}
+// Keep the serialized map alive for the window. A layout toggle changes the group, not the map.
+const char *pxui_drm_take_keymap(struct host *s) {
+    if (!s->map || s->keymap_text) return NULL;
+    s->keymap_text=xkb_keymap_get_as_string(s->map,XKB_KEYMAP_FORMAT_TEXT_V1);
+    return s->keymap_text;
 }
 struct host *pxui_drm_open(void) {
     struct host *s=calloc(1,sizeof(*s));
