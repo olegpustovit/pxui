@@ -827,7 +827,9 @@ impl Ui {
         let mut dismissed = false;
         for event in self.frame_events() {
             match event {
-                Event::KeyPressed(Key::Escape) | Event::FocusLost => dismissed = true,
+                Event::KeyPressed(Key::Escape) => dismissed = true,
+                // a dialog waits through a visit to another window, such as the browser it opened
+                Event::FocusLost => dismissed |= opts.role != Role::Dialog,
                 Event::PointerPressed(_, point) => {
                     if (slot.is_some() || opts.dismiss_initial)
                         && !rect.contains(p32(*point))

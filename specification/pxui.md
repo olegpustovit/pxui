@@ -354,7 +354,7 @@ the title bar of a PXUI host is the ground its chrome is painted on.
 - `Ui.popup` uses the last laid-out rectangle for outside-press dismissal;
   an estimated height is used only until the first layout. `Ui.modal` and
   `Ui::menu` share that dismissal path. `Ui.modal` centers a panel
-  using its last height. Escape and focus loss also dismiss. The node menu
+  using its last height. Escape also dismisses, and focus loss all but a modal. The node menu
   uses `Ui.fuzzy_match` on labels, keys, and category breadcrumbs, as the
   preset picker does. `Ui.picker` retains its
   cursor and armed-delete row; the host keeps the query and recomputes rows as
