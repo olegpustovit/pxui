@@ -787,6 +787,39 @@ fn integral_origins_draw_the_same_quads_as_a_walk() {
 }
 
 #[test]
+fn wrapped_root_text_only_emits_glyphs_near_the_vertical_clip() {
+    use pxui_text::GlyphPaint;
+
+    let mut text = Text::new(&[&pragma()]);
+    let source = "Hamburg ilfo ".repeat(12);
+    let style = Style { wrap: pxui_text::Wrap::Word, ..Style::default() };
+    text.layout(1, &source, &style, 100.0);
+    let paint = GlyphPaint { clip: [0, 10, 100, 54], view: 0, color: [0, 0, 0, 255], opacity: 1.0 };
+    let mut actual = Vec::with_capacity(source.len());
+    let mut reference = Vec::with_capacity(source.len());
+    let mut breaks = Vec::new();
+    for density in [1, 2, 3] {
+        for baseline in [-72.0, 18.0] {
+            let at = (1.0, baseline);
+            actual.clear();
+            text.draw_at_baseline(1, at, density, paint, &mut actual, &mut breaks);
+            reference.clear();
+            text.draw_at_baseline(1, at, density, GlyphPaint { view: 1, ..paint }, &mut reference, &mut breaks);
+            assert!(!actual.is_empty() && actual.len() < reference.len());
+            let margin = 1.0 / density as f32;
+            reference.retain(|i| i.rect[3] > 10.0 - margin && i.rect[1] < 54.0 + margin);
+            for glyph in &mut reference { glyph.view = 0; }
+            assert_eq!(actual, reference);
+            actual.clear();
+            mem_sys::local_reset();
+            text.draw_at_baseline(1, at, density, paint, &mut actual, &mut breaks);
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+            assert_eq!(actual, reference);
+        }
+    }
+}
+
+#[test]
 fn grayscale_raster_warm_frame_allocates_nothing() {
     let mut t = Text::new(&[&pragma()]);
     let st = Style { size: 13.0, ..Style::default() };

@@ -726,7 +726,7 @@ pub fn key(b: &UiBox) -> i64 {
 /// The spans of one styled node: a range of `Ui::span_arena`.
 #[derive(Clone, Copy, Default)]
 struct SpanRange { start: u32, len: u32 }
-struct NodeText { style:Style, spans:SpanRange, line_box:bool }
+struct NodeText { style:Style, spans:SpanRange, line_box:bool, growing:bool }
 impl NodeText {
     fn spans<'a>(&self, arena: &'a [TextSpan]) -> &'a [TextSpan] { &arena[self.spans.start as usize..][..self.spans.len as usize] }
 
@@ -803,6 +803,8 @@ struct Slot {
     /// Last layout key and text fingerprint survive builds and virtual-slot recycling.
     text_layout: std::cell::Cell<Option<(u64, u64)>>,
     rich: Option<NodeText>,
+    /// Previous build's wrapped label, before the new node declaration clears its text.
+    previous_wrapped: (usize, bool),
     label_color: Option<pxui_types::theme::ColorToken>,
     label_root_ink: bool,
     /// where the node's look was painted: the layer's key, the instance range, the clip, and the
@@ -872,6 +874,7 @@ impl Slot {
             text: String::new(),
             text_layout: std::cell::Cell::new(None),
             rich:None,
+            previous_wrapped: (0, false),
             label_color: None,
             label_root_ink: false,
             range_layer: 0,
@@ -1043,6 +1046,8 @@ pub struct Layer {
     pub dirty: Vec<(u32, u32)>,
     pub bounds: Vec<[f32; 4]>,
     pub runs: Vec<CullRun>,
+    /// Estimated extra instances for the visible portion of a growing paragraph.
+    pub stream_spare: usize,
     pieces: Vec<Piece>,
     mono: Vec<MonoSpan>,
     slack: Vec<Range<usize>>,
@@ -1051,7 +1056,7 @@ pub struct Layer {
 
 impl Layer {
     fn new(key: i64, id: u32) -> Layer {
-        Layer { key, id, role: LayerRole::Base, anchor: Rect::default(), instances: Vec::with_capacity(256), breaks: Vec::new(), images: Vec::new(), dirty: Vec::new(), bounds: Vec::new(), runs: Vec::new(), pieces: Vec::new(), mono: Vec::new(), slack: Vec::new(), live: false }
+        Layer { key, id, role: LayerRole::Base, anchor: Rect::default(), instances: Vec::with_capacity(256), breaks: Vec::new(), images: Vec::new(), dirty: Vec::new(), bounds: Vec::new(), runs: Vec::new(), stream_spare: 0, pieces: Vec::new(), mono: Vec::new(), slack: Vec::new(), live: false }
     }
 }
 
@@ -4352,7 +4357,14 @@ impl Ui {
     }
 
     fn clear_box_text(&mut self, slot: usize) {
-        self.slots[slot].text.clear();
+        let s = &mut self.slots[slot];
+        s.previous_wrapped = s.rich.as_ref()
+            .filter(|rich| rich.line_box && rich.spans.len == 0 && rich.style.wrap != pxui_text::Wrap::None)
+            .map_or((0, false), |rich| {
+                // The final layout pass must see the growth from this frame's provisional build.
+                (s.text.len(), rich.growing && self.frame_number > self.first_build)
+            });
+        s.text.clear();
         self.clear_rich(slot);
         self.cleared_strings(slot);
     }
@@ -4381,7 +4393,7 @@ impl Ui {
         }
         self.write_text(slot, text);
         self.clear_rich(slot);
-        self.slots[slot].rich = Some(NodeText { style: *style, spans: SpanRange::default(), line_box: true });
+        self.slots[slot].rich = Some(NodeText { style: *style, spans: SpanRange::default(), line_box: true, growing: false });
         b
     }
 
@@ -4613,9 +4625,20 @@ impl Ui {
     }
 
     fn store_styled_text(&mut self, slot: usize, text: &str, style: &Style, spans: &[TextSpan], line_box: bool) {
+        let growing = line_box && spans.is_empty() && style.max_lines != 1 && style.wrap != pxui_text::Wrap::None && {
+            let node = &self.slots[slot];
+            let (prior, grew) = node.previous_wrapped;
+            node.owner == 0 && prior != 0 && (text.len() > prior || (grew && text.len() == prior))
+        };
+        if growing {
+            // Source text stays available to layout and accessibility after its glyphs scroll away.
+            // Keep a small reusable buffer only for a node that has started appending.
+            let source = &mut self.slots[slot].text;
+            source.reserve_exact((16 * 1024usize).saturating_sub(source.len()));
+        }
         self.write_text(slot, text);
         let spans = self.store_spans(slot, spans);
-        self.slots[slot].rich = Some(NodeText { style: *style, spans, line_box });
+        self.slots[slot].rich = Some(NodeText { style: *style, spans, line_box, growing });
     }
 
     /// Puts `spans` in the arena as `slot`'s: over its old range when the count is the same, else at the end (the old range is dead
@@ -6582,6 +6605,7 @@ impl Paint {
         let layer = &mut self.layers[self.layer];
         (layer.key, layer.role, layer.anchor) = (key, role, anchor);
         layer.instances.clear();
+        layer.stream_spare = 0;
         layer.mono.clear();
         layer.slack.clear();
         layer.breaks.clear();
@@ -6713,7 +6737,13 @@ impl Paint {
                 let (top,height)=(y+node.inset.t,h-node.inset.t-node.inset.b);
                 let top=if rich.line_box { rich.line_box_baseline(top,height,metrics)-below } else { rich.top(top,height,metrics) };
                 let at=(x+if self.rtl { node.inset.r } else { node.inset.l },top);
+                let from = self.layers[self.layer].instances.len();
                 self.text_laid(at,below,Some(look.text),key,metrics,o,!spans.is_empty());
+                if rich.growing && self.view == 0 {
+                    let capacity = self.text.wrapped_draw_capacity(key, self.clip_rect.h);
+                    let layer = &mut self.layers[self.layer];
+                    layer.stream_spare += capacity.saturating_sub(layer.instances.len() - from);
+                }
             }
         } else if !text.is_empty() && node.flags.any(Flags::FIT_TEXT_PIXEL) {
             let size=look.font.points(self.font_size as f32);
@@ -8066,7 +8096,6 @@ impl Ui {
 
     fn build_frame(&mut self, frame: &rframe::Frame, f: &mut dyn FnMut(&mut Ui), routing: FrameRouting) {
         self.phase_counts = self.phase_counter.map(|_| [0; PHASES]);
-        self.first_build = self.frame_number + 1;
         self.begin_frame_with_routing(frame, routing);
         f(self);
         self.finish_frame(frame, true);
@@ -8153,6 +8182,7 @@ impl Ui {
         self.row_points = self.theme.row_h * self.theme.tokens.density;
         self.kit_row_height = self.row_points.round() as i64;
         self.frame_number += 1;
+        if routing != FrameRouting::Settle { self.first_build = self.frame_number; }
         // a request made between frames is this frame; one made while building is the next
         self.frame_requested = false;
         self.out.clipboard = None;
@@ -10223,16 +10253,29 @@ impl Ui {
             }
         }
         let budget = packed.saturating_mul(2).max(256);
+        d.stream_spare = s.stream_spare;
+        let fresh_capacity = s.instances.len().saturating_add(s.stream_spare);
+        let pack_capacity = packed.saturating_add(s.stream_spare);
+        if s.stream_spare != 0 {
+            let target = fresh_capacity.next_multiple_of(256);
+            s.instances.reserve_exact(target - s.instances.len());
+            // Scroll-driven reflow can dirty many short ranges in an otherwise warm layer.
+            d.dirty.reserve_exact((DIRTY_RANGES + 1).saturating_sub(d.dirty.len()));
+        }
         if kept != 0 || self.views.len() > 1 {
             // Existing fresh views may all be kept next frame (a fresh UI's second frame too); reserve their run padding now.
-            let reserve = packed.saturating_add(SLACK.saturating_mul(self.views.len().saturating_sub(kept)))
-                .saturating_add(s.instances.len() / 8).saturating_mul(2).max(256);
+            let reserve = pack_capacity.saturating_add(SLACK.saturating_mul(self.views.len().saturating_sub(kept)))
+                .saturating_add(fresh_capacity / 8).saturating_mul(2).max(256);
             d.instances.reserve(reserve.saturating_sub(d.instances.len()));
             d.bounds.reserve(d.instances.capacity().saturating_sub(d.bounds.len()));
             self.compact.reserve(reserve.saturating_sub(self.compact.len()));
             self.compact_bounds.reserve(reserve.saturating_sub(self.compact_bounds.len()));
             self.moves.reserve(self.views.len().saturating_sub(self.moves.len()));
             d.dirty.reserve(s.pieces.len().saturating_sub(d.dirty.len()));
+        } else if s.stream_spare != 0 {
+            let target = pack_capacity.next_multiple_of(256);
+            d.instances.reserve_exact(target.saturating_sub(d.instances.len()));
+            d.bounds.reserve_exact(d.instances.capacity().saturating_sub(d.bounds.len()));
         }
         let mut runs = std::mem::take(&mut self.cull_runs);
         runs.clear();

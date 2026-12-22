@@ -197,12 +197,14 @@ impl GlyphPaint {
 
 #[inline(always)]
 fn emit_glyph(
-    glyph: Glyph, scale: f32,
+    glyph: Glyph, scale: f32, visible_y: [f32; 2],
     output: &mut Option<(GlyphPaint, Option<f32>, &mut Vec<Instance>, &mut Vec<Break>)>,
     callback: &mut dyn FnMut(Glyph),
 ) {
     if let Some((paint, inverse, out, breaks)) = output {
-        paint.push(glyph, scale, *inverse, out, breaks);
+        if glyph.rect.y + glyph.rect.h > visible_y[0] && glyph.rect.y < visible_y[1] {
+            paint.push(glyph, scale, *inverse, out, breaks);
+        }
     } else {
         callback(glyph);
     }
@@ -1468,6 +1470,20 @@ impl Text {
         self.emit_glyphs(key, at, scale, true, Some((paint, inverse, out, breaks)), &mut |_| {});
     }
 
+    /// Estimate one viewport of a growing wrapped layout from its first few complete lines.
+    pub fn wrapped_draw_capacity(&self, key: u64, clip_height: f32) -> usize {
+        let Some(entry) = self.entries.get(&key) else { return 0 };
+        let line_height = entry.style.line_height;
+        if entry.m.lines < 2 || !(line_height > 0.0 && clip_height.is_finite() && clip_height > 0.0) {
+            return 0;
+        }
+        let full_lines = (entry.m.lines as usize - 1).min(4);
+        let per_line = entry.buf.layout_runs().take(full_lines).map(|line| line.glyphs.len()).max().unwrap_or(0);
+        let rows = (clip_height / line_height).ceil() as usize;
+        // Include both boundary lines. A finer estimate is unnecessary: storage still grows on demand.
+        per_line.saturating_mul(rows.saturating_add(2)).min(8192)
+    }
+
     fn emit_glyphs(
         &mut self, key: u64, mut origin: (f32, f32), scale: f32, baseline: bool,
         mut draw: Option<(GlyphPaint, Option<f32>, &mut Vec<Instance>, &mut Vec<Break>)>,
@@ -1477,6 +1493,16 @@ impl Text {
         let Some(e) = entries.get_mut(&key) else { return };
         if baseline { origin.1 -= e.raw_baseline; }
         if *owner != 0 { e.view = *owner; }
+        // Root glyphs outside their clip do not need an instance. Keep the line's glyphs in the
+        // cache for the next scroll position, and leave one device pixel for clip antialiasing.
+        let visible_y = if *owner == 0 && e.m.lines > 1 {
+            draw.as_ref().filter(|(paint, _, _, _)| paint.view == 0).map(|(paint, _, _, _)| {
+                [
+                    if paint.clip[1] == i16::MIN { f32::NEG_INFINITY } else { paint.clip[1] as f32 * scale - 1.0 },
+                    if paint.clip[3] == i16::MAX { f32::INFINITY } else { paint.clip[3] as f32 * scale + 1.0 },
+                ]
+            })
+        } else { None }.unwrap_or([f32::NEG_INFINITY, f32::INFINITY]);
         if e.cached && e.cached_scale == scale.to_bits() && e.cached_evictions == g.evictions {
             for k in 0..8 {
                 g.marks[k] |= e.shelves[k];
@@ -1513,6 +1539,7 @@ impl Text {
                         py.round() as i32
                     };
                     let y = (y - s.top) as f32;
+                    if y + s.h as f32 <= visible_y[0] || y >= visible_y[1] { continue; }
                     let rect = [x, y, x + s.w as f32, y + s.h as f32].map(|p| p * *inverse);
                     let page = if s.kind == AtlasKind::Mask2 { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
                     out.push(Instance { rect, aux: c.atlas_uv, flags: page, ..template });
@@ -1540,17 +1567,17 @@ impl Text {
                         }
                         let glyph=Glyph { rect: Rect { x: (x + s.left) as f32, y: (y - s.top) as f32, w: s.w as f32, h: s.h as f32 }, uv: c.uv, atlas_uv: c.atlas_uv, atlas: s.kind, color:c.color };
                         if c.clip == UNCLIPPED {
-                            emit_glyph(glyph, scale, &mut draw, f);
+                            emit_glyph(glyph, scale, visible_y, &mut draw, f);
                         } else {
                             emit_clipped(glyph, c.clip.map(|v| v.mul_add(scale, ox)), &mut |glyph| {
-                                emit_glyph(glyph, scale, &mut draw, f);
+                                emit_glyph(glyph, scale, visible_y, &mut draw, f);
                             });
                         }
                     }
                 } else if let Some(slot) = g.slot(CacheKey { x_bin: bin, ..c.key }) {
                     // a bin the list does not hold, or a slot an eviction during this call may have moved
                     g.emit(slot, x, y, c.color, &mut |glyph|emit_clipped(glyph,c.clip.map(|v|v.mul_add(scale,ox)), &mut |glyph| {
-                        emit_glyph(glyph, scale, &mut draw, f);
+                        emit_glyph(glyph, scale, visible_y, &mut draw, f);
                     }));
                 }
             }
@@ -1617,6 +1644,7 @@ impl Text {
                         }
                         let x = (p.x + slot.left) as f32;
                         let y = (p.y - slot.top) as f32;
+                        if y + slot.h as f32 <= visible_y[0] || y >= visible_y[1] { continue; }
                         let rect = [x, y, x + slot.w as f32, y + slot.h as f32].map(|p| p * *inverse);
                         if slot.kind.is_mask() {
                             let flags = if slot.kind == AtlasKind::Mask2 { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
@@ -1624,7 +1652,7 @@ impl Text {
                                 color: paint.color, kind: draw::kind::MASK, ..Instance::DEFAULT });
                         } else {
                             let glyph = Glyph { rect: Rect { x, y, w: slot.w as f32, h: slot.h as f32 }, uv, atlas_uv, atlas: slot.kind, color: None };
-                            emit_glyph(glyph, scale, &mut draw, f);
+                            emit_glyph(glyph, scale, visible_y, &mut draw, f);
                         }
                     }
                     continue;
@@ -1639,7 +1667,7 @@ impl Text {
                         if slot.w>0 && slot.h>0 { let (word,bit)=shelf_bit(slot.kind,slot.shelf); e.shelves[word]|=bit; }
                     }
                     g.emit(slot,p.x,p.y,color,&mut |glyph|emit_clipped(glyph,clip.map(|v|v.mul_add(scale,origin.0*scale)), &mut |glyph| {
-                        emit_glyph(glyph, scale, &mut draw, f);
+                        emit_glyph(glyph, scale, visible_y, &mut draw, f);
                     }));
                 });
             }

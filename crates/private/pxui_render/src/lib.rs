@@ -840,7 +840,7 @@ impl Painter {
     /// retired until its frames finish. Each segment after a [`Break`] gets its own globals record in the
     /// ring because storage bindings need 256-byte offsets (see [`Painter::retained_bytes`]).
     pub fn draw_retained(&mut self, pass: &RenderEncoder, size_px: [u32; 2], scale: f32, layer: u32, instances: &[Instance], dirty: &[(u32, u32)], breaks: &[Break]) -> Result<(), Error> {
-        self.draw_retained_split(pass, size_px, scale, &[(layer, instances, dirty)], breaks, &[], &[], None, None, &mut |_, _| Ok(None))
+        self.draw_retained_split(pass, size_px, scale, &[(layer, instances, dirty)], 0, breaks, &[], &[], None, None, &mut |_, _| Ok(None))
     }
 
     /// [`Painter::draw_retained`] for consecutive layers (`parts`: each one's index, instances and dirty ranges) drawn in order as one batch from the first part's storage, with
@@ -850,7 +850,8 @@ impl Painter {
     /// `at_instance`; one at the end is ignored) it stops where the caller must end the pass and calls `split(self, at)`. The
     /// callback may record other passes and returns the pass the rest draws into, or `None` to go on in the same one.
     /// `cull` supplies the damage scissors in target pixels and the same layers as `parts`, in order.
-    pub fn draw_retained_split(&mut self, pass: &RenderEncoder, size_px: [u32; 2], scale: f32, parts: &[(u32, &[Instance], &[(u32, u32)])], breaks: &[Break], splits: &[u32], excluded: &[u32], cull: Option<(&[[u32; 4]], &[Layer])>, damage: Option<&DamageClip>, split: &mut dyn FnMut(&mut Painter, u32) -> Result<Option<RenderEncoder>, Error>) -> Result<(), Error> {
+    /// `stream_spare` reserves space for the projected visible instances of growing text.
+    pub fn draw_retained_split(&mut self, pass: &RenderEncoder, size_px: [u32; 2], scale: f32, parts: &[(u32, &[Instance], &[(u32, u32)])], stream_spare: usize, breaks: &[Break], splits: &[u32], excluded: &[u32], cull: Option<(&[[u32; 4]], &[Layer])>, damage: Option<&DamageClip>, split: &mut dyn FnMut(&mut Painter, u32) -> Result<Option<RenderEncoder>, Error>) -> Result<(), Error> {
         const OP: &str = "Painter.draw_retained";
         let mut pass = pass.clone();
         if !(scale > 0.0) || size_px[0] == 0 || size_px[1] == 0 { return Err(invalid(OP, "target size and scale must be positive")); }
@@ -866,7 +867,8 @@ impl Painter {
         if parts.iter().any(|p| p.2.iter().any(|d| d.0 > d.1 || d.1 as usize > p.1.len())) { return Err(invalid(OP, "dirty ranges must be start <= end <= instance count")); }
         let layer = first.0 as usize;
         if self.layers.len() <= layer { self.layers.resize_with(layer + 1, || None); }
-        let fresh = self.layers[layer].as_ref().map_or(true, |s| len > s.cap);
+        let wanted = len.saturating_add(stream_spare);
+        let fresh = self.layers[layer].as_ref().map_or(true, |s| wanted > s.cap);
         let same = |s: &Retained| s.len == len && s.parts.len() == parts.len() && s.parts.iter().zip(parts).all(|(&(l, n), p)| l == p.0 && n as usize == p.1.len());
         let changed = fresh || !self.layers[layer].as_ref().is_some_and(same);
         let check = |slice: &[Instance], views_len: usize| match slice.iter().find(|i| i.kind > kind::TRIANGLE || i.view as usize >= views_len) {
@@ -880,7 +882,11 @@ impl Painter {
             // Headroom: hover, focus and selection add a few instances to a warm layer, and a compaction pads every kept view run
             // (pxui_core `SLACK`), so a scrolled layer of many row views settles well past its first length; growing a buffer
             // then would allocate in a warm frame.
-            let cap = (2 * len).max(256).max(self.layers[layer].as_ref().map_or(0, |s| s.cap * 2));
+            let cap = (2 * len).max(256).max(if stream_spare != 0 {
+                wanted.next_multiple_of(256)
+            } else {
+                self.layers[layer].as_ref().map_or(0, |s| s.cap * 2)
+            });
             let stride = align(cap * 64);
             let descriptor = BufferDescriptor { label: Some("pxui_render.retained".into()), size: (stride * FRAMES) as i64, usage: vec![BufferUsage::Storage] };
             let buffer = backend::create_host_buffer(&self.device, descriptor)?;

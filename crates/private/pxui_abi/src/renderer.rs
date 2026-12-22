@@ -536,6 +536,7 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
             offset+=layer.instances.len() as u32;
         }
         let parts=&parts[..batch_end-index];
+        let stream_spare = ui.output().draw[index..batch_end].iter().map(|layer| layer.stream_spare).sum();
         let excluded = &excluded[..excluded_len];
         if !excluded.is_empty() {
             renderer.breaks.reserve(excluded.len() * 2);
@@ -551,7 +552,7 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
         let mut missing_split=false;
         let result=if renderer.split_points.is_empty() {
             let selected=cull.then(|| (scissors, &ui.output().draw[index..batch_end]));
-            renderer.painter.draw_retained_split(&encoder,size_px,pass.scale,parts,breaks,&[],excluded,selected,damage,&mut |_,_| Ok(None))
+            renderer.painter.draw_retained_split(&encoder,size_px,pass.scale,parts,stream_spare,breaks,&[],excluded,selected,damage,&mut |_,_| Ok(None))
         } else {
             if pass.split.is_none() && !reuse {
                 renderer.breaks.clear();
@@ -561,7 +562,7 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
             let (native_commands,scale)=([pass.vk_command_buffer,pass.mtl_command_buffer],pass.scale);
             let mut reopened: Option<ogpu_core::backend::RenderEncoder>=None;
             let current=encoder.clone();
-            let outcome=renderer.painter.draw_retained_split(&current,size_px,scale,parts,breaks,&renderer.split_points,excluded,None,damage,&mut |painter,at| {
+            let outcome=renderer.painter.draw_retained_split(&current,size_px,scale,parts,stream_spare,breaks,&renderer.split_points,excluded,None,damage,&mut |painter,at| {
                 let mut latest=None;
                 for (slot,b) in ui.output().blurs.iter().enumerate().filter(|(_,b)|b.layer==index && b.at_instance==at) {
                     let [w,h]=size_px;
