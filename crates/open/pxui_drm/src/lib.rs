@@ -524,7 +524,6 @@ mod tests {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn pd_choices() -> i32;
-        fn pd_probe(card: i32, render: i32) -> i32;
     }
     #[test]
     fn mode_and_plane_selection() {
@@ -536,20 +535,8 @@ mod tests {
             return;
         }
         let card = std::env::var_os("PXUI_DRM_CARD").map(|path| std::fs::File::open(path).unwrap());
-        let render = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open("/dev/dri/renderD128")
-            .unwrap();
-        assert_eq!(
-            unsafe {
-                pd_probe(
-                    card.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                    render.as_raw_fd(),
-                )
-            },
-            0
-        );
+        let buffer = probe(card.as_ref().map(std::os::fd::AsFd::as_fd)).unwrap();
+        assert!(buffer.stride >= buffer.width * 4);
     }
     use super::*;
     #[test]
@@ -626,5 +613,73 @@ mod tests {
         assert!(frames.ready());
         assert_eq!(frames.stats.presented, 1000);
         assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+}
+
+impl Dmabuf {
+    pub fn plane(&self) -> ogpu_core::dmabuf::Plane<'_> {
+        use std::os::fd::AsFd;
+        ogpu_core::dmabuf::Plane {
+            fd: self.fd.as_fd(),
+            stride: self.stride,
+            offset: self.offset,
+        }
+    }
+}
+/// Allocate on renderD128 without acquiring a seat. Optional read-only card supplies mode and modifiers.
+pub fn probe(card: Option<BorrowedFd<'_>>) -> Result<Dmabuf, Error> {
+    unsafe extern "C" {
+        fn pd_probe(card: i32, render: i32, info: *mut u32, modifier: *mut u64) -> i32;
+    }
+    let render = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/dri/renderD128")
+        .map_err(|_| "open render node")?;
+    let mut info = [0; 4];
+    let mut modifier = 0;
+    let fd = unsafe {
+        pd_probe(
+            card.map_or(-1, |f| f.as_raw_fd()),
+            render.as_raw_fd(),
+            info.as_mut_ptr(),
+            &mut modifier,
+        )
+    };
+    if fd < 0 {
+        return Err("probe DRM mode or GBM export");
+    }
+    let [width, height, stride, offset] = info;
+    Ok(Dmabuf {
+        fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        width,
+        height,
+        stride,
+        offset,
+        modifier,
+        fourcc: ogpu_core::dmabuf::XRGB8888,
+    })
+}
+/// Holds the diagnostic VT in graphics mode until its supervisor drops the guard.
+pub struct Console(*mut c_void);
+unsafe extern "C" {
+    fn pd_console() -> *mut c_void;
+    fn pd_restore(guard: *mut c_void);
+}
+impl Console {
+    pub fn acquire() -> Result<Self, Error> {
+        let mode = unsafe { pd_console() };
+        if mode.is_null() {
+            Err("requires a foreground Linux text console")
+        } else {
+            Ok(Self(mode))
+        }
+    }
+}
+impl Drop for Console {
+    fn drop(&mut self) {
+        unsafe {
+            pd_restore(self.0);
+        }
     }
 }
