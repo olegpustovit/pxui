@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdbool.h>
@@ -16,6 +17,13 @@
 #include <libinput.h>
 #include <libudev.h>
 #include <xkbcommon/xkbcommon.h>
+
+// Count only this shim's heap requests. System libraries own their internal allocations.
+static _Thread_local uint64_t allocations;
+uint64_t pd_allocations(void) { return allocations; }
+#define calloc(n,size) (allocations++, calloc((n),(size)))
+#define malloc(size) (allocations++, malloc(size))
+#define realloc(ptr,size) (allocations++, realloc((ptr),(size)))
 
 #define COUNT(a) (sizeof(a)/sizeof((a)[0]))
 enum { FB, CRTC, SX, SY, SW, SH, X, Y, W, H, IN, DAMAGE, FORMATS, TYPE, NPROP };
@@ -211,6 +219,16 @@ static void place(struct batch *b,const struct plane *p,uint32_t crtc,uint32_t f
     for (int i=0;i<=(fb?H:CRTC);i++) add(b,p->id,p->prop[i],v[i]);
 }
 struct buffer { struct gbm_bo *bo; uint32_t fb, dumb; };
+struct client {
+    uint64_t modifier;
+    int32_t fd, fence, x, y;
+    uint32_t width,height,stride,offset,format,overlay;
+};
+struct cached {
+    struct buffer buffer;
+    struct client layout;
+    dev_t dev; ino_t ino;
+};
 struct device { int id,fd; };
 struct host {
     struct libseat *seat;
@@ -229,6 +247,10 @@ struct host {
     struct gbm_device *gbm;
     uint32_t mode,generation;
     struct buffer frames[2], cursors[4];
+    struct cached imports[4];
+    unsigned victim;
+    uint32_t front;
+    bool overlay;
     unsigned shape;
     int x,y;
     uint64_t tag,flips,stamp;
@@ -307,13 +329,52 @@ static void layout(struct batch *b,struct output *o,uint32_t mode,uint32_t route
     add(b,o->crtc,o->mode,mode);
     add(b,o->crtc,o->active,mode!=0);
 }
-static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsigned count,int *out) {
+// Only explicit single-plane RGB layouts. Never guess tiled NVIDIA storage from an implicit modifier.
+static bool eligible(const struct output *o,const struct client *c) {
+    if (!c->width || !c->height || c->width>o->timing.hdisplay || c->height>o->timing.vdisplay ||
+        c->stride<c->width*4 || c->stride>INT32_MAX || c->offset>INT32_MAX || c->modifier==DRM_FORMAT_MOD_INVALID ||
+        (c->format!=DRM_FORMAT_XRGB8888 && c->format!=DRM_FORMAT_ARGB8888)) return false;
+    if (!c->overlay) return c->width==o->timing.hdisplay && c->height==o->timing.vdisplay;
+    return o->overlay.id && c->x>=0 && c->y>=0 && (unsigned)c->x<=o->timing.hdisplay-c->width && (unsigned)c->y<=o->timing.vdisplay-c->height;
+}
+static bool matches(const struct cached *slot,const struct stat *st,const struct client *c) {
+    const struct client *p=&slot->layout;
+    return slot->buffer.fb && slot->dev==st->st_dev && slot->ino==st->st_ino && p->modifier==c->modifier &&
+        p->width==c->width && p->height==c->height && p->stride==c->stride && p->offset==c->offset && p->format==c->format;
+}
+static uint32_t import_frame(struct host *s,const struct client *c) {
+    struct stat st;
+    if (!eligible(&s->output,c) || fstat(c->fd,&st)) return 0;
+    for (unsigned i=0;i<COUNT(s->imports);i++) if (matches(&s->imports[i],&st,c)) return s->imports[i].buffer.fb;
+    struct cached *slot;
+    do { slot=&s->imports[s->victim++%COUNT(s->imports)]; } while (s->front && slot->buffer.fb==s->front);
+    release(s->card.fd,&slot->buffer);
+    struct gbm_import_fd_modifier_data data={.width=c->width,.height=c->height,.format=c->format,
+        .num_fds=1,.fds={c->fd},.strides={c->stride},.offsets={c->offset},.modifier=c->modifier};
+    struct gbm_bo *bo=gbm_bo_import(s->gbm,GBM_BO_IMPORT_FD_MODIFIER,&data,GBM_BO_USE_SCANOUT);
+    if (!bo) return 0;
+    uint32_t handles[4]={gbm_bo_get_handle(bo).u32}, pitches[4]={c->stride}, offsets[4]={c->offset};
+    uint64_t mods[4]={c->modifier};
+    uint32_t fb=0;
+    if (drmModeAddFB2WithModifiers(s->card.fd,c->width,c->height,c->format,handles,pitches,offsets,mods,&fb,DRM_MODE_FB_MODIFIERS)) {
+        gbm_bo_destroy(bo); return 0;
+    }
+    *slot=(struct cached){.buffer={.fb=fb,.bo=bo},.layout=*c,.dev=st.st_dev,.ino=st.st_ino};
+    return fb;
+}
+typedef int (*atomic_submit)(int,struct batch *,unsigned,uint64_t);
+static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsigned count,int *out,const struct client *client,atomic_submit send_batch) {
     int fd=s->card.fd;
     struct output *o=&s->output;
     struct plane *p=&o->primary;
+    uint32_t imported=client?import_frame(s,client):0;
+    if (client && !imported) return -1;
+    bool overlay=client && client->overlay;
+    if (client && !overlay) { fb=imported; fence=client->fence; }
+    if (overlay && client->fence>=0 && !o->overlay.prop[IN] && !readable(client->fence,1000)) return -1;
     if (fence>=0 && !p->prop[IN] && !readable(fence,1000)) return -1;
     uint32_t blob=0;
-    if (p->prop[DAMAGE] && count && s->started)
+    if (p->prop[DAMAGE] && count && s->started && !s->front)
         drmModeCreatePropertyBlob(fd,damage,count*sizeof(struct drm_mode_rect),&blob);
     struct batch b={0};
     unsigned flags=DRM_MODE_PAGE_FLIP_EVENT;
@@ -322,19 +383,27 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
         flags|=DRM_MODE_ATOMIC_ALLOW_MODESET;
     } else flags|=DRM_MODE_ATOMIC_NONBLOCK;
     add(&b,o->crtc,o->vrr,s->vrr);
-    add(&b,o->crtc,o->out,(uintptr_t)out);
+    unsigned out_index=b.used;
+    add(&b,o->crtc,o->out,0);
     place(&b,p,o->crtc,fb,0,0,o->timing.hdisplay,o->timing.vdisplay);
     if (fence>=0) add(&b,p->id,p->prop[IN],fence);
     add(&b,p->id,p->prop[DAMAGE],blob);
     if (!s->started || s->dirty) cursor(s,&b);
-    int rc=submit(fd,&b,flags,++s->tag);
+    if (overlay) {
+        place(&b,&o->overlay,o->crtc,imported,client->x,client->y,client->width,client->height);
+        if (client->fence>=0) add(&b,o->overlay.id,o->overlay.prop[IN],client->fence);
+    } else if (s->overlay || (!s->started && o->overlay.old[FB])) place(&b,&o->overlay,0,0,0,0,0,0);
+    int rc=0;
+    if (client) rc=send_batch(fd,&b,DRM_MODE_ATOMIC_TEST_ONLY|(flags&DRM_MODE_ATOMIC_ALLOW_MODESET),0);
+    if (o->out) b.values[out_index]=(uintptr_t)out;
+    if (!rc) rc=send_batch(fd,&b,flags,++s->tag);
     if (blob) drmModeDestroyPropertyBlob(fd,blob);
-    if (!rc) { s->started=s->pending=true; s->dirty=false; }
+    if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; s->dirty=false; }
     return rc;
 }
-int pd_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out) {
+int pd_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
     if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
-    return commit(s,s->frames[index].fb,fence,damage,count,out);
+    return commit(s,s->frames[index].fb,fence,damage,count,out,client,submit);
 }
 int pd_export(struct host *s,unsigned index,uint32_t *pitch,uint32_t *offset,uint64_t *modifier) {
     if (index>=2 || !s->frames[index].bo) return -1;
@@ -387,6 +456,8 @@ static void disconnect(struct host *s) {
     s->saved=NULL;
     for (unsigned i=0;i<2;i++) release(fd,&s->frames[i]);
     for (unsigned i=0;i<4;i++) release(fd,&s->cursors[i]);
+    for (unsigned i=0;i<COUNT(s->imports);i++) release(fd,&s->imports[i].buffer);
+    s->front=0; s->overlay=false;
     if (s->gbm) gbm_device_destroy(s->gbm);
     if (s->mode) drmModeDestroyPropertyBlob(fd,s->mode);
     s->mode=0; s->vrr=false; s->gbm=NULL; s->output=(struct output){0};
@@ -621,6 +692,45 @@ int pd_next(struct host *s,struct raw *r) {
     }
     return 0;
 }
+// Emulate the atomic ioctl after GBM import. A rejected TEST_ONLY must never submit a real flip.
+static int fake_submit(int fd,struct batch *b,unsigned flags,uint64_t tag) {
+    (void)fd;
+    bool test=flags&DRM_MODE_ATOMIC_TEST_ONLY;
+    if (b->n<3 || b->used>COUNT(b->keys) || b->counts[0]!=1 || b->counts[1]!=3) return -1;
+    if (test) {
+        if (tag || b->values[3] || flags!=(DRM_MODE_ATOMIC_TEST_ONLY|DRM_MODE_ATOMIC_ALLOW_MODESET)) return -1;
+        if (b->values[4]==42) return -1;
+        return 0;
+    }
+    if (!(flags&DRM_MODE_PAGE_FLIP_EVENT) || !tag || !b->values[3]) return -1;
+    if (b->n==4 && (b->values[14]!=41 || b->values[20]!=4)) return -1;
+    return 0;
+}
+int pd_fake_client(int fd) {
+    struct stat st;
+    if (fstat(fd,&st)) return 0;
+    struct host s={.card.fd=fd,.mode=1};
+    struct output *o=&s.output;
+    *o=(struct output){.conn=1,.route=2,.crtc=3,.mode=4,.active=5,.out=6,
+        .timing={.hdisplay=640,.vdisplay=480},.primary.id=7,.overlay.id=8};
+    for (int i=0;i<=H;i++) o->primary.prop[i]=o->overlay.prop[i]=i+1;
+    int out=-1;
+    struct client c={.fd=fd,.format=DRM_FORMAT_XRGB8888,.width=640,.height=480,.stride=2560,.fence=-1};
+    s.imports[0]=(struct cached){.buffer.fb=42,.layout=c,.dev=st.st_dev,.ino=st.st_ino};
+    if (!commit(&s,9,-1,NULL,0,&out,&c,fake_submit) || s.pending || s.tag) return 0;
+    if (commit(&s,9,-1,NULL,0,&out,NULL,fake_submit) || !s.pending || s.front) return 0;
+    s.started=s.pending=false;
+    s.imports[0].buffer.fb=41;
+    if (commit(&s,9,-1,NULL,0,&out,&c,fake_submit) || s.front!=41 || s.overlay) return 0;
+    s.started=s.pending=false;
+    c.width=320; c.overlay=1; c.x=4;
+    s.imports[0].layout=c;
+    if (commit(&s,9,-1,NULL,0,&out,&c,fake_submit) || !s.overlay) return 0;
+    c.x=321;
+    if (eligible(o,&c)) return 0;
+    c.x=0; o->overlay.id=0;
+    return !eligible(o,&c);
+}
 // Exercise the real event decoder and atomic property layout without opening a device.
 int pd_fake(int fd) {
     struct host s={.card.fd=fd,.tag=9,.pending=true};
@@ -635,7 +745,7 @@ int pd_fake(int fd) {
 
 #include <linux/kd.h>
 #include <linux/vt.h>
-#include <sys/stat.h>
+
 #include <sys/sysmacros.h>
 #include <signal.h>
 // Used only by the diagnostic supervisor. Refuse ptys, inactive VTs and graphical sessions.
