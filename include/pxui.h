@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 32u)
+#define PXUI_ABI_BUILT ((2u << 16) | 33u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -59,6 +59,7 @@ typedef struct { uint32_t size, autocorrect, capitalization, action; } PxuiTextI
 /* Text input traits as bytes. reserved_variant[0] requests focus (1) or focus and select all (2).
    reserved_variant[1] = 1 masks the value and requests secure text input. Other reserved bytes are zero. */
 #define PXUI_A11Y_SECURE (1u << 21)
+#define PXUI_A11Y_SELECTABLE_TEXT (1u << 22)
 typedef struct { uint32_t size; uint8_t autocorrect, capitalization, action, reserved; PxuiStr key, name, value; uint16_t variant; uint8_t reserved_variant[6]; } PxuiTextFieldDesc;
 typedef struct { const PxuiStr *ptr; size_t len; } PxuiStrSpan;
 /* TOUCH borrows this numeric payload through Event.text; len is sizeof(PxuiTouch).
@@ -1121,6 +1122,8 @@ int32_t pxui_ui_set_font_points(PxuiUi *ui, float points);
 int32_t pxui_ui_unfocus(PxuiUi *ui);
 int32_t pxui_ui_dismiss_popup(PxuiUi *ui);
 int32_t pxui_ui_request_clipboard_write(PxuiUi *ui, PxuiStr text); /* during build, at most 16 MiB, no NUL */
+/* In the build after setting a label's text, writes the selected UTF-8 byte range, or {0, 0}. */
+int32_t pxui_ui_selectable_text(PxuiUi *ui, const PxuiBox *box, size_t *out);
 int32_t pxui_ui_request_paste(PxuiUi *ui); /* during build, request a paste event */
 int32_t pxui_ui_request_media_paste(PxuiUi *ui); /* prefer files or an image; output reserved[0] is 1 */
 /* Native text input for a focused custom node. area is in node-local logical points. */

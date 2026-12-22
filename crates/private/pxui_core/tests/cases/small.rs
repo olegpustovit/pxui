@@ -490,7 +490,74 @@ fn state_on_gone_slot_is_ignored() {
     ui.destroy();
 }
 
+fn selectable_read_only_text_uses_wrapped_glyphs_and_editor_commands() {
+    use pxui_core::a11y::{A11yAction, Action, state};
+    const TEXT: &str = "alpha bravo charlie delta";
+    for (platform, command) in [(input::Platform::Apple, Key::Meta), (input::Platform::Other, Key::Ctrl)] {
+        let mut ui = Ui::create(platform, Some(12.0), golden_text());
+        ui.set_a11y(true);
+        let (handle, selected, row_context, text_context) = (Cell::new(None), Cell::new(None), Cell::new(false), Cell::new(false));
+        let mut build = |ui: &mut Ui| {
+            let row = ui.node("row".into(), Node::DEFAULT.flags(Flags::CAPTURE_UNCLAIMED));
+            ui.within(&row, &mut |ui| {
+                let style = Label::BODY.size(12.0).wrap().w_px(55.0).line_height(16.0);
+                let label = ui.label_styled(TEXT, style.fields(), false).unwrap();
+                selected.set(ui.selectable_text(&label));
+                text_context.set(text_context.get() || pxui_core::ui_text::context_clicked(&ui.signal(&label)));
+                handle.set(Some(label));
+            });
+            row_context.set(row_context.get() || pxui_core::ui_text::context_clicked(&ui.signal(&row)));
+        };
+        let mut step = |ui: &mut Ui, time, events| { ui.frame(&frame_at(vec![], 1.0, time, events), &mut build); };
+        step(&mut ui, 0.0, vec![]);
+        let r = ui.rect(&handle.get().unwrap());
+        assert!(r.h >= 3.0 * 16.0, "{r:?}");
+        let start = (r.x as i64 + 1, r.y as i64 + 8);
+        let end = (r.x as i64 + 50, r.y as i64 + 24);
+        let secondary = || vec![Event::PointerPressed(MouseButton::RightButton, pointer(start)), Event::PointerReleased(MouseButton::RightButton, pointer(start))];
+        let visible = |ui: &Ui| ui.output().draw[0].instances.iter().filter(|i| i.kind == pxui_types::draw::kind::RECT).count();
+        let before = visible(&ui);
+        step(&mut ui, 0.5, secondary());
+        assert!(row_context.get() && !text_context.get(), "unselected text let the row capture its context press");
+        step(&mut ui, 1.0, vec![press(start)]);
+        assert_eq!(ui.output().platform.cursor, Some(Cursor::Text));
+        step(&mut ui, 1.1, vec![move_to(end), release(end)]);
+        let [a, b] = selected.get().unwrap();
+        assert!(TEXT[a..b].starts_with("alpha bravo"), "{a}..{b}");
+        assert!(visible(&ui) >= before + 2, "selection must paint across the two visual rows");
+        assert!(!ui.text_input_focused());
+
+        step(&mut ui, 2.0, vec![press(start), release(start)]);
+        step(&mut ui, 2.1, vec![press(start), release(start)]);
+        assert_eq!(selected.get(), Some([0, 5]));
+        step(&mut ui, 2.2, vec![key_down(Key::Shift), key_down(Key::ArrowRight), Event::KeyReleased(Key::Shift)]);
+        assert_eq!(selected.get(), Some([0, 6]));
+        step(&mut ui, 2.3, vec![Event::Paste("no".into()), Event::TextInput("no".into()), key_down(Key::Backspace)]);
+        assert_eq!(selected.get(), Some([0, 6]));
+        step(&mut ui, 2.4, vec![key_down(command), key_down(kc('c')), Event::KeyReleased(command)]);
+        assert_eq!(ui.output().platform.clipboard.as_deref(), Some("alpha "));
+        step(&mut ui, 2.5, secondary());
+        assert!(text_context.get(), "selected text received its context press");
+
+        let tree = ui.output().a11y;
+        let node = tree.nodes.iter().find(|n| tree.str(n.name) == TEXT).unwrap();
+        assert_eq!(tree.value_text(node), TEXT);
+        assert_eq!(node.selection, (0, 6));
+        assert_eq!(node.states & (state::SELECTABLE_TEXT | state::READ_ONLY | state::EDITABLE), state::SELECTABLE_TEXT | state::READ_ONLY);
+        ui.inject_a11y(&[A11yAction { id: node.id, action: Action::Select, payload: 6.0, end: 11.0 }]);
+        step(&mut ui, 2.6, vec![]);
+        assert_eq!(selected.get(), Some([6, 11]));
+        let idle = frame_at(vec![], 1.0, 3.0, vec![]);
+        for i in 0..10 {
+            mem_sys::local_reset();
+            ui.frame(&idle, &mut build);
+            if i > 1 { assert_eq!(mem_sys::local_alloc_count(), 0); }
+        }
+    }
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("selectable_read_only_text_uses_wrapped_glyphs_and_editor_commands", selectable_read_only_text_uses_wrapped_glyphs_and_editor_commands),
     ("state_on_gone_slot_is_ignored", state_on_gone_slot_is_ignored),
     ("menu_padding_name_and_the_current_choice", menu_padding_name_and_the_current_choice),
     ("line_box_glyphs_keep_their_half_leading", line_box_glyphs_keep_their_half_leading),

@@ -115,7 +115,7 @@ pub struct A11yNode {
     pub rect: Rect,
     pub states: u32,
     pub actions: u32,
-    /// editable text: the selection's anchor and the caret, in chars (equal when nothing is selected)
+    /// editable or selectable text: the anchor and caret in chars (equal when nothing is selected)
     pub selection: (u32, u32),
     /// children are linked first_child -> next_sibling -> ... (`NO_PARENT` ends); top-level nodes likewise
     /// from `A11yTree::first_child(NO_PARENT)`

@@ -908,9 +908,9 @@ fn interfaces(m: &mut Msg, node: Option<&A11yNode>) {
     m.close();
 }
 
-/// Nodes that serve the Text interface: editable fields and text areas.
+/// Nodes that serve the Text interface, including selectable read-only labels.
 fn is_text(n: &A11yNode) -> bool {
-    n.states & state::EDITABLE != 0 || matches!(n.role, Role::TextField | Role::TextArea)
+    n.states & (state::EDITABLE | state::SELECTABLE_TEXT) != 0 || matches!(n.role, Role::TextField | Role::TextArea)
 }
 
 /// Chars `start..end` of `text` (clamped).

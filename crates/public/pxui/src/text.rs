@@ -28,6 +28,7 @@ library!(lib {
     fn pxui_shaper_measure(shaper:*mut PxuiShaper,key:u64,value:Str,style:*const PxuiTextStyle,max_width:f32,spans:*const TextSpans,out:*mut TextMetrics)->i32;
     fn pxui_ui_label_at(ui: *mut PxuiUi, key: pxui_types::Str, rect: pxui_types::geom::Rect, text: pxui_types::Str, style: *const pxui_types::ffi::PxuiLabelStyle, out: *mut pxui_types::PxuiBox) -> i32;
     fn pxui_ui_label(ui:*mut PxuiUi,text:Str,style:*const pxui_types::ffi::PxuiLabelStyle,label_box:*const pxui_types::ffi::PxuiLabelBox,out:*mut crate::PxuiBox)->i32;
+    fn pxui_ui_selectable_text(ui:*mut PxuiUi,box_:*const Handle,out:*mut usize)->i32;
     fn pxui_ui_resolve_label(ui:*mut PxuiUi,style:*const pxui_types::ffi::PxuiLabelStyle,out:*mut PxuiTextStyle)->i32;
     fn pxui_ui_label_measure(ui:*mut PxuiUi,value:Str,style:*const PxuiLabelStyle,max_width:f32,spans:*const TextSpans,out:*mut TextMetrics)->i32;
     fn pxui_paint_label_measure(paint:*mut crate::sys::PxuiPaint,value:Str,style:*const PxuiLabelStyle,max_width:f32,spans:*const TextSpans,out:*mut TextMetrics)->i32;
@@ -42,6 +43,29 @@ library!(lib {
     fn pxui_text_add_font(ui: *mut PxuiUi, font: Str) -> u32;
     fn pxui_text_add_static_font(ui: *mut PxuiUi, font: Str) -> u32;
 });
+
+impl Ui {
+    /// Makes a label or styled text node selectable during its build. Returns the selected UTF-8 byte range.
+    /// Drag across lines, double-click a word, or extend the selection with Shift. Command+C on Apple
+    /// and Ctrl+C elsewhere copy the selected text. The node stays read-only and exposes its selection
+    /// to assistive technology. Call after setting the node's text and styles.
+    /// A secondary press reaches the node while it has a selection, so the caller can offer a copy menu.
+    /// Allocates: never in a warmed frame without a copy request.
+    /// Identity: uses the label's existing identity. Its handle must come from this build.
+    /// Panics: the handle was not declared in the current build.
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let label = ui.label("Select this sentence", pxui::Label::BODY.wrap());
+    ///     assert_eq!(ui.selectable_text(&label), None);
+    /// });
+    /// ```
+    pub fn selectable_text(&mut self, label: &Handle) -> Option<core::ops::Range<usize>> {
+        let mut range = [0; 2];
+        crate::check(self, unsafe { lib::pxui_ui_selectable_text(self.0.as_ptr(), label, range.as_mut_ptr()) });
+        (range[0] != range[1]).then_some(range[0]..range[1])
+    }
+}
 
 /// The font the library embeds (Pragmasevka), as bytes for `Text::new` or `UiText::add_font`; valid for the life of the process.
 ///

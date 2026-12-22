@@ -169,6 +169,8 @@ impl SlotTable {
 // ------------------------------------------------------------- boxes
 
 const HIT_FLAGS: Flags = Flags::CLICKABLE.or(Flags::FOCUSABLE).or(Flags::SCROLL).or(Flags::SCROLL_X).or(Flags::BLOCKING).or(Flags::CAPTURE_UNCLAIMED);
+// Selectable text takes primary drags and context presses on an existing selection.
+const SELECT_TEXT: Flags = Flags(1 << 22);
 
 pub use crate::theme::{Bodies, BodyId, Curve, Font, Look, Part, Ring, Shadow, State, States, Theme, Tokens};
 pub use crate::a11y::{A11yAction, A11yTree, Role};
@@ -790,6 +792,12 @@ impl std::ops::DerefMut for SlotNode {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TextHit {
+    key: u64,
+    origin: (f32, f32),
+}
+
 struct Slot {
     key: i64,
     new_identity: bool,
@@ -802,6 +810,7 @@ struct Slot {
     text: String,
     /// Last layout key and text fingerprint survive builds and virtual-slot recycling.
     text_layout: std::cell::Cell<Option<(u64, u64)>>,
+    text_hit: std::cell::Cell<Option<TextHit>>,
     rich: Option<NodeText>,
     /// Previous build's wrapped label, before the new node declaration clears its text.
     previous_wrapped: (usize, bool),
@@ -873,6 +882,7 @@ impl Slot {
             node: SlotNode { value: Node::DEFAULT, template: NodeTemplate::Custom },
             text: String::new(),
             text_layout: std::cell::Cell::new(None),
+            text_hit: std::cell::Cell::new(None),
             rich:None,
             previous_wrapped: (0, false),
             label_color: None,
@@ -1495,6 +1505,7 @@ pub struct Ui {
     /// the last duplicate key taken: (frame, the key duplicated, its first slot, the duplicate taken), for `unique_key_repeated`
     last_dup: (i64, i64, usize, i64),
     pub(crate) edit_unit: Option<(usize, usize, i64)>,
+    read_selection: (i64, [usize; 2]),
     pub(crate) edit_column: f32,
     pub(crate) scrub_origin: Option<(i64, String)>,
     payload: Option<(Payload, Origin)>,
@@ -1830,6 +1841,7 @@ impl Ui {
             part_owner: 0,
             last_dup: (-1, 0, 0, 0),
             edit_unit: None,
+            read_selection: (0, [0; 2]),
             edit_column: -1.0,
             scrub_origin: None,
             payload: None,
@@ -2725,6 +2737,10 @@ impl Ui {
                 if !secure {
                     if let Some([now, min, max, step]) = s.a11y_number {
                         t.set_value_number(i, now, min, max, step, &s.a11y_value);
+                    } else if n.flags.any(SELECT_TEXT) {
+                        let [a, b] = self.read_selection(s);
+                        t.set_value(i, &s.text);
+                        t.set_selection(i, s.text[..a].chars().count() as u32, s.text[..b].chars().count() as u32);
                     } else if !s.a11y_value.is_empty() || n.a11y & a11y_state::EDITABLE != 0 {
                         t.set_value(i, &s.a11y_value);
                         t.set_selection(i, s.a11y_selection.0, s.a11y_selection.1);
@@ -3042,6 +3058,7 @@ impl Ui {
             self.edit_focus = 0;
             self.edit_group = None;
         }
+        if self.read_selection.0 == key { self.read_selection = (0, [0; 2]); }
         if self.active == Some(key) {
             self.cancelled.insert(0, self.active_button);
             self.active = None;
@@ -3461,7 +3478,10 @@ impl Ui {
                     }
                     Event::PointerPressed(button, point) => {
                         self.pointer = p32(*point);
-                        let target = if owner == 0 || self.flags_of_key(owner).any(Flags::CLICKABLE) {
+                        let selectable = self.flags_of_key(owner).any(SELECT_TEXT) && (*button == MouseButton::LeftButton
+                            || (*button == MouseButton::RightButton && self.read_selection.0 == owner
+                                && self.read_selection.1[0] != self.read_selection.1[1]));
+                        let target = if owner == 0 || selectable || self.flags_of_key(owner).any(Flags::CLICKABLE) {
                             owner
                         } else {
                             let mut found = None;
@@ -3506,7 +3526,7 @@ impl Ui {
                             self.focus = focus;
                             self.keyboard_focus = false;
                         }
-                        if (target == 0 || flags.any(Flags::CLICKABLE | Flags::CAPTURE_UNCLAIMED)) && self.active.is_none() {
+                        if (target == 0 || selectable || flags.any(Flags::CLICKABLE | Flags::CAPTURE_UNCLAIMED)) && self.active.is_none() {
                             self.active = Some(target);
                             self.active_button = *button;
                             self.active_press = self.pointer;
@@ -3726,6 +3746,10 @@ impl Ui {
         } else {
             self.topmost(self.pointer)
         };
+        let pointer_owner = self.active.unwrap_or_else(|| self.modal_target(self.hot));
+        if !self.touches.using_touch && self.flags_of_key(pointer_owner).any(SELECT_TEXT) {
+            self.request_cursor(Cursor::Text);
+        }
         if self.active.is_none() {
             self.carry_latch = None;
         }
@@ -4921,6 +4945,85 @@ impl Ui {
 
     pub fn focused(&self, b: &UiBox) -> bool {
         self.focus == b.box_key
+    }
+
+    fn read_selection(&self, slot: &Slot) -> [usize; 2] {
+        if self.read_selection.0 == slot.key && self.focus == slot.key {
+            self.read_selection.1.map(|byte| slot.text.floor_char_boundary(byte.min(slot.text.len())))
+        } else {
+            [0; 2]
+        }
+    }
+
+    /// Lets the person select and copy an existing label's text, returning its byte range.
+    pub fn selectable_text(&mut self, b: &Handle) -> Option<[usize; 2]> {
+        let slot = &mut self.slots[b.box_slot];
+        if slot.node.a11y & (a11y_state::EDITABLE | a11y_state::SECURE) != 0 { return None; }
+        slot.node.flags |= Flags::FOCUSABLE | SELECT_TEXT;
+        slot.node.a11y |= a11y_state::READ_ONLY | a11y_state::SELECTABLE_TEXT;
+        if self.focus != b.box_key { return None; }
+        self.update_read_selection(b);
+        let [a, b] = self.read_selection.1;
+        (a != b).then_some([a.min(b), a.max(b)])
+    }
+
+    #[inline(never)]
+    fn update_read_selection(&mut self, b: &Handle) {
+        let s = &self.slots[b.box_slot];
+        let range = self.read_selection(s);
+        let signal = self.signal(b);
+        let hit = s.text_hit.get();
+        let pointer = signal.button == Some(MouseButton::LeftButton);
+        let drag = signal.dragging || (signal.released && signal.release_point != signal.press_point);
+        let point = |p: (f32, f32)| {
+            let hit = hit?;
+            let view = &self.views[self.views[s.owner as usize].xf as usize];
+            let (x, y) = view.unmap(p)?;
+            let text = self.text.as_ref()?;
+            text.has_layout(hit.key).then(|| text.hit(hit.key, x - view.shift.0 - hit.origin.0, y - view.shift.1 - hit.origin.1))
+        };
+        let press = (pointer && signal.pressed).then(|| point(signal.press_point)).flatten();
+        let extend = (pointer && drag).then(|| point(if signal.released { signal.release_point } else { signal.pointer })).flatten();
+        if press.is_none() && extend.is_none() && signal.a11y_select.is_none() && self.key_events_ref(b).is_empty() {
+            self.read_selection = (b.box_key, range);
+            return;
+        }
+
+        let mut edit = crate::ui_text::TextEdit { text: std::mem::take(&mut self.slots[b.box_slot].text), anchor: range[0], caret: range[1] };
+        let boundary = |text: &str, at: usize| text.floor_char_boundary(at.min(text.len()));
+        let logical_line = |edit: &crate::ui_text::TextEdit, at| {
+            (crate::ui_text::line_start(&edit.text, at), crate::ui_text::line_end(&edit.text, at))
+        };
+        if let Some(at) = press {
+            let at = boundary(&edit.text, at);
+            self.press_select(&mut edit, self.press_shift(b), signal.clicks, &logical_line, at);
+        }
+        if let Some(at) = extend {
+            let at = boundary(&edit.text, at);
+            self.drag_select(&mut edit, &logical_line, at);
+        }
+        if let Some((a, b)) = signal.a11y_select {
+            let byte = |at| edit.text.char_indices().nth(at).map_or(edit.text.len(), |(i, _)| i);
+            (edit.anchor, edit.caret) = (byte(a as usize), byte(b as usize));
+        }
+        self.with_key_events(b, &mut |ui, events| {
+            for (event, mods) in events {
+                let Event::KeyPressed(key) = *event else { continue };
+                let handled = if let Some(hit) = hit.filter(|_| matches!(key, Key::ArrowUp | Key::ArrowDown)) {
+                    let text = ui.text_mut();
+                    let caret = text.caret(hit.key, edit.caret);
+                    let y = if key == Key::ArrowUp { caret.y - caret.h * 0.5 } else { caret.y + caret.h * 1.5 };
+                    edit.caret = boundary(&edit.text, text.hit(hit.key, caret.x, y));
+                    if !mods.contains(&Key::Shift) { edit.anchor = edit.caret; }
+                    true
+                } else {
+                    ui.read_only_text_event(&mut edit, mods, event)
+                };
+                if handled { ui.take_key(key); }
+            }
+        });
+        self.read_selection = (b.box_key, [edit.anchor, edit.caret]);
+        self.slots[b.box_slot].text = edit.text;
     }
 
     pub(crate) fn focused_by_tab(&self, b: &UiBox) -> bool {
@@ -6668,7 +6771,7 @@ impl Paint {
     /// with no closure. Square, solid looks paint as hard rectangles on the pixel grid; rounded,
     /// gradient and shadowed ones as distance fields. `steady` (a running transition) emits the same
     /// instances whatever the colours, keeping only shadows that can show during the run.
-    fn look(&mut self, r: Rect, node: &Node, look: &Look, text: &str, rich:Option<&NodeText>, arena: &[TextSpan], memo:&std::cell::Cell<Option<(u64,u64)>>, focused: bool, steady: Option<[bool; 2]>) {
+    fn look(&mut self, r: Rect, node: &Node, look: &Look, text: &str, rich:Option<&NodeText>, arena: &[TextSpan], memo:&std::cell::Cell<Option<(u64,u64)>>, focused: bool, steady: Option<[bool; 2]>, selectable: Option<(&std::cell::Cell<Option<TextHit>>, [usize; 2])>) {
         let background = steady.is_some() || node.flags.any(Flags::KEEP_ROOM) || look.gradient.is_some()
             || (look.fill.a | look.border.a | look.shadows[0].color.a | look.shadows[1].color.a) != 0;
         if !background && text.is_empty() && rich.is_none() && matches!(node.mark, Mark::None) && (!focused || look.ring.color.a == 0) {
@@ -6737,6 +6840,7 @@ impl Paint {
                 let (top,height)=(y+node.inset.t,h-node.inset.t-node.inset.b);
                 let top=if rich.line_box { rich.line_box_baseline(top,height,metrics)-below } else { rich.top(top,height,metrics) };
                 let at=(x+if self.rtl { node.inset.r } else { node.inset.l },top);
+                if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
                 let from = self.layers[self.layer].instances.len();
                 self.text_laid(at,below,Some(look.text),key,metrics,o,!spans.is_empty());
                 if rich.growing && self.view == 0 {
@@ -6760,6 +6864,7 @@ impl Paint {
             }
             let at=(if self.rtl {x+w-inset.l-metrics.w} else {x+inset.l},text_top_at(size,y+inset.t,h-inset.t-inset.b));
             let below=self.text.ascent(style.font)*style.size;
+            if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
             self.text_laid(at,below,Some(fade(look.text)),key,metrics,1.0,false);
             self.label=buffer;
         } else if !text.is_empty() {
@@ -6802,6 +6907,7 @@ impl Paint {
                 let (key, m) = lay_out(&mut self.text, &style, 0.0, text);
                 let at = if self.rtl { (x + w - inset.l - m.w, at.1) } else { at };
                 let below=self.text.ascent(style.font)*style.size;
+                if let Some((hit, range)) = selectable { self.text_highlight(hit, range, at, below, key, o); }
                 self.text_laid(at, below, ink, key, m,1.0,false);
             }
             self.label = buffer;
@@ -7088,6 +7194,26 @@ impl Paint {
         t.draw_at_baseline(key, (left, baseline), self.density, glyph_paint, &mut layer.instances, &mut layer.breaks);
         if decorated { t.decorations(key,true,&mut |deco|decoration(deco,layer)); }
         m
+    }
+
+    fn text_highlight(&mut self, hit: &std::cell::Cell<Option<TextHit>>, [a, b]: [usize; 2], at: (f32, f32), below: f32, key: u64, opacity: f32) {
+        let d = self.density as f32;
+        let snap = |v: f32| (v * d).round() / d;
+        let origin = (snap(at.0), snap(at.1 + below) - self.text.glyph_baseline(key));
+        hit.set(Some(TextHit { key, origin }));
+        if a == b { return; }
+        let (clip, clip_radius, view) = self.stamp();
+        let accent = self.theme.accent;
+        let color = rgba(Rgba { a: (f32::from(accent.a) * opacity * 0.32).round() as u8, ..accent });
+        let visible = self.clip_rect;
+        let instances = &mut self.layers[self.layer].instances;
+        self.text.selection(key, a, b, &mut |r| {
+            let (x, y) = (origin.0 + r.x, origin.1 + r.y);
+            let r = Rect::new(x, y, r.w, r.h).intersect(visible);
+            if r.w > 0.0 && r.h > 0.0 {
+                instances.push(Instance { clip, clip_radius, view, ..Instance::rect([r.x, r.y, r.x + r.w, r.y + r.h], color) });
+            }
+        });
     }
 
     pub fn text(&mut self, at: (f32, f32), text: &str) {
@@ -7391,7 +7517,8 @@ impl Ui {
                 return;
             }
             let (text, rich) = if skip { ("", None) } else { (s.text.as_str(), s.rich.as_ref()) };
-            paint.look(Rect::new(r.x + dx, r.y + dy, r.w, r.h), &s.node, look, text, rich, &self.span_arena, &s.text_layout, focused, steady);
+            let selectable = s.node.flags.any(SELECT_TEXT).then(|| (&s.text_hit, self.read_selection(s)));
+            paint.look(Rect::new(r.x + dx, r.y + dy, r.w, r.h), &s.node, look, text, rich, &self.span_arena, &s.text_layout, focused, steady, selectable);
         }
     }
 
@@ -7785,7 +7912,8 @@ impl Ui {
             paint.text.set_marks([0; 8]);
             outer
         });
-        paint.look(Rect::new(s.rx + pose.dx, s.ry + pose.dy, s.rw, s.rh), &s.node, &look, &s.text, s.rich.as_ref(), &self.span_arena, &s.text_layout, focused, steady);
+        let selectable = s.node.flags.any(SELECT_TEXT).then(|| (&s.text_hit, self.read_selection(s)));
+        paint.look(Rect::new(s.rx + pose.dx, s.ry + pose.dy, s.rw, s.rh), &s.node, &look, &s.text, s.rich.as_ref(), &self.span_arena, &s.text_layout, focused, steady, selectable);
         if let Some(outer) = outer {
             let shelves = paint.text.marks();
             paint.text.set_marks(outer);
@@ -8201,6 +8329,7 @@ impl Ui {
         self.route(frame, routing);
         self.dismissed_popups.clear();
         self.apply_a11y();
+        if self.read_selection.0 != self.focus { self.read_selection = (0, [0; 2]); }
         if accessible_input || (!frame.input.events.is_empty()
             && (previous_input != (self.hot, self.active, self.focus, self.keyboard_focus)
                 || !self.signals.is_empty()

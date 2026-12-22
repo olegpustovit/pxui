@@ -679,6 +679,25 @@ impl Ui {
         }
     }
 
+    fn copy_text_selection(&mut self, edit: &TextEdit) {
+        let (start, stop) = text_selection(edit);
+        if start != stop {
+            self.copy(&edit.text[start..stop]);
+        }
+    }
+
+    pub(crate) fn read_only_text_event(&mut self, edit: &mut TextEdit, modifiers: &[Key], event: &Event) -> bool {
+        match clipboard_command(self.command_modifiers(modifiers), event) {
+            Some('c') => self.copy_text_selection(edit),
+            Some('a') => { self.edit_text_event(true, edit, &|_| false, modifiers, event); }
+            _ if matches!(event, Event::KeyPressed(Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End)) => {
+                self.edit_text_event(true, edit, &|_| false, modifiers, event);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// A press places the caret (Shift extends the selection), a double click selects the word
     /// there, a triple click the `line_of` range; the drag that follows extends by the same unit.
     pub(crate) fn press_select(&mut self, edit: &mut TextEdit, shift: bool, clicks: i64, line_of: &dyn Fn(&TextEdit, usize) -> (usize, usize), at: usize) {
@@ -769,7 +788,7 @@ impl Ui {
                 if start == stop {
                     return false;
                 }
-                self.copy(&edit.text[start..stop]);
+                self.copy_text_selection(edit);
                 if key == 'x' {
                     return self.edit_replacement(edit, start, stop, "", None);
                 }

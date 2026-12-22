@@ -139,4 +139,6 @@ pub mod state {
     pub const DEFAULT: u32 = 1 << 20;
     /// A password or other secret field whose value is withheld.
     pub const SECURE: u32 = 1 << 21;
+    /// Read-only text with accessible selection and caret offsets.
+    pub const SELECTABLE_TEXT: u32 = 1 << 22;
 }

@@ -315,6 +315,16 @@ export!(pub unsafe fn pxui_ui_patch_text(ui: *mut PxuiUi, box_: *const PxuiBox, 
     0
 });
 
+export!(build pub unsafe fn pxui_ui_selectable_text(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut usize) -> i32 {
+    let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
+    if out.is_null() || !e.is_current_build_box(&b) {
+        return unsafe { fail(ui, "selectable text needs a current build box and two output offsets") };
+    }
+    let range = e.selectable_text(&b).unwrap_or([0; 2]);
+    unsafe { out.cast::<[usize; 2]>().write(range); }
+    0
+});
+
 export!(pub unsafe fn pxui_ui_busy_step(ui: *mut PxuiUi, box_: *const PxuiBox, now: f64, out: *mut u8) -> i32 {
     let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
     if out.is_null() || !now.is_finite() { return unsafe { fail(ui, "invalid busy step arguments") }; }

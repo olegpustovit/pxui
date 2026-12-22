@@ -7,7 +7,7 @@
 
 enum { ActPress = 1, ActFocus = 2, ActSet = 4, ActExpand = 16, ActCollapse = 32, ActMoveUp = 128, ActMoveDown = 256 };
 enum { StFocused = 1 << 1, StEnabled = 1 << 2, StChecked = 1 << 4, StMixed = 1 << 5, StCheckable = 1 << 3,
-       StSelected = 1 << 7, StExpandable = 1 << 8, StExpanded = 1 << 9 };
+       StSelected = 1 << 7, StExpandable = 1 << 8, StExpanded = 1 << 9, StSelectableText = 1 << 22 };
 enum { None = UINT32_MAX, QueueCapacity = 32, RoleCount = 42 };
 
 @class PxuiAX;
@@ -16,6 +16,7 @@ enum { None = UINT32_MAX, QueueCapacity = 32, RoleCount = 42 };
 @property(nonatomic) uint64_t nodeId;
 @property(nonatomic) NSRect local;
 @property(nonatomic) uint32_t actions, states, sweep;
+@property(nonatomic) uint32_t selectionAnchor, selectionCaret;
 @property(nonatomic) double now, min, max, step;
 @property(nonatomic) BOOL numeric;
 @property(nonatomic) uint64_t contentHash;
@@ -43,6 +44,15 @@ enum { None = UINT32_MAX, QueueCapacity = 32, RoleCount = 42 };
 
 static BOOL isFlag(uint32_t value, uint32_t bit) { return (value & bit) != 0; }
 
+static NSUInteger utf16Offset(NSString *text, uint32_t scalarOffset) {
+    NSUInteger i = 0, length = text.length;
+    while (i < length && scalarOffset-- > 0) {
+        unichar c = [text characterAtIndex:i++];
+        if (CFStringIsSurrogateHighCharacter(c) && i < length && CFStringIsSurrogateLowCharacter([text characterAtIndex:i])) i++;
+    }
+    return i;
+}
+
 @implementation PxuiAXElement
 - (NSRect)accessibilityFrame {
     PxuiAX *host = self.host;
@@ -59,6 +69,17 @@ static BOOL isFlag(uint32_t value, uint32_t bit) { return (value & bit) != 0; }
     if (focused && isFlag(self.actions, ActFocus)) [self.host push:self.nodeId action:ActFocus payload:0];
 }
 - (void)storeValue:(id)value { [super setAccessibilityValue:value]; }
+- (NSRange)accessibilitySelectedTextRange {
+    if (!isFlag(self.states, StSelectableText) || ![self.shownValue isKindOfClass:NSString.class]) return NSMakeRange(NSNotFound, 0);
+    NSString *text = self.shownValue;
+    NSUInteger start = utf16Offset(text, MIN(self.selectionAnchor, self.selectionCaret));
+    NSUInteger end = utf16Offset(text, MAX(self.selectionAnchor, self.selectionCaret));
+    return NSMakeRange(start, end - start);
+}
+- (NSString *)accessibilitySelectedText {
+    NSRange range = self.accessibilitySelectedTextRange;
+    return range.location == NSNotFound ? nil : [self.shownValue substringWithRange:range];
+}
 // A reorderable list row's Move up and Move down, built when a client asks (never per frame).
 - (NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions {
     if (!isFlag(self.actions, ActMoveUp | ActMoveDown)) return nil;
@@ -242,6 +263,7 @@ static uint64_t contentHash(const PxuiAXNode *x, const char *strings) {
     h = mix(h, &x->id, sizeof x->id);
     h = mix(h, &x->role, sizeof x->role);
     h = mix(h, &x->states, 2 * sizeof x->states); // states, actions
+    if (isFlag(x->states, StSelectableText)) h = mix(h, x->selection, sizeof x->selection);
     h = mix(h, &x->value.tag, sizeof x->value.tag);
     h = mix(h, &x->value.now, 4 * sizeof(double));
     h = mix(h, strings + x->name_start, x->name_end - x->name_start);
@@ -337,6 +359,11 @@ int pxui_sdl3_ax_sync(void *raw, const PxuiAXNode *nodes, uint32_t n, const char
                 [element storeValue:value];
                 element.shownValue = value;
                 if (old || value) (values = values ?: [NSMutableArray new], [values addObject:element]);
+            }
+            if (isFlag(x->states, StSelectableText) && (element.selectionAnchor != x->selection[0] || element.selectionCaret != x->selection[1])) {
+                element.selectionAnchor = x->selection[0];
+                element.selectionCaret = x->selection[1];
+                [host post:element name:NSAccessibilitySelectedTextChangedNotification];
             }
         }
         if (host->elements.count > n) {
