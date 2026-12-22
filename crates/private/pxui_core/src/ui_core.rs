@@ -1494,6 +1494,8 @@ pub struct Ui {
     pub(crate) edit_scroll_x: f32,
     window_ground: Option<Rgba>,
     gesture_key: i64,
+    /// the fingers have not moved since they touched
+    gesture_resting: bool,
     gesture_time: f64,
     /// the fingers' release velocity, down and sideways
     gesture_velocity: (f64, f64),
@@ -1840,6 +1842,7 @@ impl Ui {
             edit_scroll_x: 0.0,
             window_ground: None,
             gesture_key: 0,
+            gesture_resting: false,
             gesture_time: f64::NAN,
             gesture_velocity: (0.0, 0.0),
             touches: touch::Touches::EMPTY,
@@ -3264,6 +3267,13 @@ impl Ui {
         self.scroll_target_flags(point, Flags::SCROLL | Flags::SCROLL_X)
     }
 
+    /// The scroll box a motion of `delta` goes to: one that moves along its larger axis when there is one, so the page under
+    /// a row that scrolls only sideways still moves up and down.
+    fn scroll_target_along(&mut self, point: (f32, f32), delta: (f64, f64)) -> i64 {
+        let axis = if delta.0.abs() > delta.1.abs() { Flags::SCROLL_X } else { Flags::SCROLL };
+        match if delta == (0.0, 0.0) { 0 } else { self.scroll_target_flags(point, axis) } { 0 => self.scroll_target(point), key => key }
+    }
+
     fn scroll_target_flags(&mut self, point: (f32, f32), wanted: Flags) -> i64 {
         let mut blocker = 0;
         let mut index = self.hit_count as i64 - 1;
@@ -3458,7 +3468,7 @@ impl Ui {
                         let target = match self.active {
                             Some(target) => target,
                             None => {
-                                let scroll = self.scroll_target(self.pointer);
+                                let scroll = self.scroll_target_along(self.pointer, if let Event::Scrolled(delta) = event { *delta } else { (0.0, 0.0) });
                                 let fallback = if scroll != 0 { scroll } else { self.topmost(self.pointer) };
                                 self.modal_target(fallback)
                             }
@@ -3620,7 +3630,7 @@ impl Ui {
                         }
                     }
                     Event::Scrolled((horizontal, vertical)) => {
-                        let scroll = self.scroll_target(self.pointer);
+                        let scroll = self.scroll_target_along(self.pointer, (*horizontal, *vertical));
                         let target = self.modal_target(scroll);
                         if target != 0 {
                             let value = self.accumulator(target);
@@ -3644,11 +3654,20 @@ impl Ui {
                         self.lift();
                     }
                     Event::TrackpadScrolled { delta: (horizontal, vertical), phase, time } => {
-                        if *phase == ScrollPhase::Touched || self.gesture_key == 0 {
-                            let scroll = self.scroll_target(self.pointer);
-                            self.gesture_key = self.modal_target(scroll);
-                            self.gesture_time = f64::NAN;
-                            self.gesture_velocity = (0.0, 0.0);
+                        let mut touched = *phase == ScrollPhase::Touched;
+                        // Fingers that rest first choose their box again when they first move, by the way they go.
+                        if touched || self.gesture_key == 0 || self.gesture_resting {
+                            let scroll = self.scroll_target_along(self.pointer, (*horizontal, *vertical));
+                            let target = self.modal_target(scroll);
+                            if touched || self.gesture_key == 0 {
+                                self.gesture_time = f64::NAN;
+                                self.gesture_velocity = (0.0, 0.0);
+                            } else if target != self.gesture_key {
+                                self.lift();
+                                touched = true;
+                            }
+                            self.gesture_key = target;
+                            self.gesture_resting = (*horizontal, *vertical) == (0.0, 0.0);
                         }
                         let dt = time - self.gesture_time;
                         self.gesture_velocity = if dt > 0.0 { (-vertical / dt, -horizontal / dt) } else { (0.0, 0.0) };
@@ -3656,7 +3675,7 @@ impl Ui {
                         if self.gesture_key != 0 {
                             let key = self.gesture_key;
                             let value = self.accumulator(key);
-                            if *phase == ScrollPhase::Touched {
+                            if touched {
                                 value.scroll_touch = true;
                                 value.scroll_lift = false;
                                 value.scroll_velocity = (0.0, 0.0);
