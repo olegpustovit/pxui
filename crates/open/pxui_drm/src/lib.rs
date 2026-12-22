@@ -120,6 +120,7 @@ unsafe extern "C" {
     fn pd_now() -> u64;
     fn pd_vrr(host: *mut c_void, on: i32) -> i32;
     fn pd_open() -> *mut c_void;
+    fn pd_suspend(host: *mut c_void, suspend: i32);
     fn pd_close(host: *mut c_void);
     fn pd_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
     fn pd_next(host: *mut c_void, event: *mut Raw) -> i32;
@@ -139,6 +140,7 @@ unsafe extern "C" {
         damage: *const DrmClip,
         count: u32,
         out: *mut i32,
+        client: *const Client,
     ) -> i32;
 }
 
@@ -272,6 +274,7 @@ impl Pacing {
 }
 #[derive(Default)]
 struct Frames {
+    direct: bool,
     state: Snapshot,
     stats: FrameStats,
     back: u32,
@@ -292,11 +295,13 @@ impl Frames {
             self.stats.presented_ns = 0;
         } else if next.flips != self.state.flips && self.pending {
             self.pending = false;
-            self.back ^= 1;
+            if !self.direct {
+                self.back ^= 1;
+            }
             self.stats.presented += 1;
             self.stats.callbacks += 1;
             self.stats.presented_ns = next.stamp;
-            self.stats.flags = 7;
+            self.stats.flags = if self.direct { 15 } else { 7 };
         }
         self.stats.clock = 1;
         self.stats.refresh_ns = if self.vrr { 0 } else { next.period };
@@ -313,6 +318,21 @@ impl Waker {
     pub fn wake(&self) {
         let _ = self.0.send(&[1]);
     }
+}
+
+#[repr(C)]
+struct Client {
+    modifier: u64,
+    fd: i32,
+    fence: i32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    format: u32,
+    overlay: u32,
 }
 
 pub struct Window {
@@ -391,8 +411,12 @@ impl Window {
     pub fn pump(&mut self, events: &mut Vec<Event>) -> bool {
         self.pump_with(events, &mut |_| {})
     }
-    /// As pump, delivering evdev codes and relative motion in libinput order. Reserve events before use.
+    /// Deliver evdev codes and relative motion in libinput order. Clear events between pumps.
+    /// A burst beyond the caller's capacity remains queued. Reserve at least four slots to avoid startup growth.
     pub fn pump_with(&mut self, events: &mut Vec<Event>, raw: &mut dyn FnMut(Input)) -> bool {
+        if events.capacity() - events.len() < 4 {
+            events.reserve(256);
+        }
         let old = self.frames.state;
         if self.refresh().is_err() {
             events.push(Event::Closed);
@@ -412,13 +436,25 @@ impl Window {
         }
         let mut r = Raw::default();
         let pos = self.pointer.pos;
-        while unsafe { pd_next(self.host, &mut r) } != 0 {
+        // At most one portable event per raw packet. Leave a burst in libinput until the next pump.
+        while events.len() < events.capacity() && unsafe { pd_next(self.host, &mut r) } != 0 {
             raw(self.pointer.event(r, self.size(), events));
         }
         if pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
         }
         true
+    }
+    /// Forward PrepareForSleep notifications. Pump after waking and reimport on generation change.
+    pub fn set_suspended(&mut self, suspended: bool) -> Result<(), Error> {
+        unsafe { pd_suspend(self.live()?, i32::from(suspended)) };
+        if suspended {
+            self.frames.update(Snapshot {
+                generation: self.generation(),
+                ..Default::default()
+            });
+        }
+        Ok(())
     }
     pub fn set_relative_mouse(&mut self, enabled: bool) -> Result<(), Error> {
         self.live()?;
@@ -486,9 +522,11 @@ impl Window {
     pub fn frame_stats(&self) -> FrameStats {
         self.frames.stats
     }
+    /// Changes when the seat or connector acquires new scanout buffers, even at the same extent.
     pub fn generation(&self) -> u32 {
         self.frames.state.generation
     }
+    /// Render to this index only while frame_ready. Each completed composited flip advances it.
     pub fn back_index(&self) -> u32 {
         self.frames.back
     }
@@ -545,6 +583,60 @@ impl Window {
         fence: Option<BorrowedFd<'_>>,
         damage: Option<&[Rect]>,
     ) -> Result<Option<OwnedFd>, Error> {
+        self.submit(fence, damage, None)
+    }
+    /// Try a fullscreen opaque client directly. On rejection render normally and call present.
+    /// Retain the client until a subsequent commit replaces it and that flip or its out-fence completes.
+    pub fn try_scanout(
+        &mut self,
+        buffer: &ogpu_core::dmabuf::Dmabuf<'_>,
+        acquire: Option<BorrowedFd<'_>>,
+    ) -> Result<Option<OwnedFd>, Error> {
+        self.client(buffer, acquire, None, None)
+    }
+    /// Place one unscaled client above the rendered back buffer. On rejection composite it and present again.
+    pub fn try_overlay(
+        &mut self,
+        buffer: &ogpu_core::dmabuf::Dmabuf<'_>,
+        position: (i32, i32),
+        acquire: Option<BorrowedFd<'_>>,
+        rendered: Option<BorrowedFd<'_>>,
+    ) -> Result<Option<OwnedFd>, Error> {
+        self.client(buffer, acquire, Some(position), rendered)
+    }
+    fn client(
+        &mut self,
+        b: &ogpu_core::dmabuf::Dmabuf<'_>,
+        acquire: Option<BorrowedFd<'_>>,
+        position: Option<(i32, i32)>,
+        rendered: Option<BorrowedFd<'_>>,
+    ) -> Result<Option<OwnedFd>, Error> {
+        self.frames.requested = false;
+        let [p] = b.planes else {
+            return Err("requires one RGB plane");
+        };
+        let (x, y) = position.unwrap_or_default();
+        let client = Client {
+            modifier: b.modifier,
+            fd: p.fd.as_raw_fd(),
+            fence: acquire.map_or(-1, |f| f.as_raw_fd()),
+            x,
+            y,
+            width: b.width,
+            height: b.height,
+            stride: p.stride,
+            offset: p.offset,
+            format: b.fourcc,
+            overlay: u32::from(position.is_some()),
+        };
+        self.submit(rendered, None, Some(&client))
+    }
+    fn submit(
+        &mut self,
+        fence: Option<BorrowedFd<'_>>,
+        damage: Option<&[Rect]>,
+        client: Option<&Client>,
+    ) -> Result<Option<OwnedFd>, Error> {
         self.frames.requested = false;
         if !self.frame_ready() {
             return Err("output busy");
@@ -564,12 +656,14 @@ impl Window {
                 clips.as_ptr(),
                 count as u32,
                 &mut out,
+                client.map_or(std::ptr::null(), std::ptr::from_ref),
             )
         };
         let fd = (out >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out) });
         if rc != 0 {
             return Err("atomic commit");
         }
+        self.frames.direct = client.is_some_and(|c| c.overlay == 0);
         self.frames.pending = true;
         self.frames.stats.requests += 1;
         Ok(fd)
@@ -615,6 +709,8 @@ mod tests {
     fn fake_flip_suspend_resume_and_input_allocate_nothing() {
         unsafe extern "C" {
             fn pd_fake(fd: i32) -> i32;
+            fn pd_fake_client(fd: i32) -> i32;
+            fn pd_allocations() -> u64;
         }
         let (writer, reader) = UnixDatagram::pair().unwrap();
         let mut events = Vec::with_capacity(8);
@@ -636,7 +732,9 @@ mod tests {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
         }
         mem_sys::local_reset();
+        let before = unsafe { pd_allocations() };
         for _ in 0..1000 {
+            assert_eq!(unsafe { pd_fake_client(reader.as_raw_fd()) }, 1);
             events.clear();
             for kind in 1..=7 {
                 let r = Raw {
@@ -684,6 +782,7 @@ mod tests {
         frames.update(snapshot);
         assert!(frames.ready());
         assert_eq!(frames.stats.presented, 1000);
+        assert_eq!(unsafe { pd_allocations() }, before);
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
 }
