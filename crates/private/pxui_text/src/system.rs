@@ -95,8 +95,7 @@ mod tests {
             let mut color=false;
             text.glyphs(i as u64+1,(0.0,0.0),1.0,&mut |g| { count+=1; color|=g.atlas==AtlasKind::Color; });
             assert!(count>0,"fallback must also rasterize {source:?}: {:?} {:?}",text.system.as_ref().unwrap().paths,text.entries[&(i as u64+1)].buf.layout_runs().collect::<Vec<_>>());
-            // Linux distributions may ship colour emoji only as COLR version 1, which font_sys passes over for a monochrome face.
-            if cfg!(target_os="macos") && (source=="😀" || source=="👩‍💻") { assert!(color,"native emoji uses the colour atlas"); }
+            if source=="😀" || source=="👩‍💻" { assert!(color,"native emoji uses the colour atlas"); }
         }
         assert!(!text.system.as_ref().unwrap().paths.is_empty());
         let files=text.system.as_ref().unwrap().paths.len();

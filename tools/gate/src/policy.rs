@@ -96,8 +96,8 @@ pub fn forbidden_reaches() -> HashMap<String, HashSet<String>> {
 }
 
 /// External crates a package may name (package, dependency); `cc` is allowed everywhere as a build dependency.
-// Reuse cosmic-text's Swash rasterizer with an engine-owned output buffer.
-pub const EXTERNAL_CRATES: &[(&str, &str)] = &[("pxui_text", "cosmic-text"), ("pxui_text", "swash")];
+// Reuse cosmic-text's Swash rasterizer with an engine-owned output buffer, and Swash's skrifa for the COLR version 1 glyphs it cannot draw.
+pub const EXTERNAL_CRATES: &[(&str, &str)] = &[("pxui_text", "cosmic-text"), ("pxui_text", "swash"), ("pxui_text", "skrifa")];
 
 /// Direct edges that are forbidden outright (from, to, reason).
 pub const NO_DIRECT: &[(&str, &str, &str)] = &[];

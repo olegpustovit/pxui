@@ -387,6 +387,7 @@ dependencies = [
  "font_sys",
  "mem_sys",
  "pxui_types",
+ "skrifa",
  "swash",
 ]
 
