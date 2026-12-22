@@ -1,4 +1,5 @@
 pub mod frame;
+pub mod seat;
 pub mod wire;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -21,6 +21,7 @@ use std::time::Instant;
 mod portal;
 pub mod translate;
 
+pub use input::seat::{Axis, Input};
 pub use native_layer_token_sys::portable::Token;
 
 pub type Error = String;
@@ -174,6 +175,7 @@ const DRAG_END: i32 = 17;
 const DROP: i32 = 18;
 const DELETE: i32 = 19;
 const PASTE_MEDIA: i32 = 20;
+const MODIFIERS: i32 = 21;
 
 unsafe extern "C" {
     fn rw_open(title: *const c_char, width: i32, height: i32, error: *mut i32) -> *mut c_void;
@@ -184,6 +186,9 @@ unsafe extern "C" {
     fn rw_state(window: *mut c_void, width: *mut i32, height: *mut i32, scale120: *mut i32, rate: *mut i32, delay: *mut i32);
     fn rw_dispatch(window: *mut c_void, timeout_ms: i32, worker_fd: i32) -> i32;
     fn rw_set_wake_fd(window: *mut c_void, fd: i32);
+    fn rw_set_watch_fd(window: *mut c_void, fd: i32);
+    fn rw_set_fullscreen(window: *mut c_void, enabled: i32);
+    fn rw_inhibit_shortcuts(window: *mut c_void, enabled: i32) -> i32;
     fn rw_buffer_scale(window: *mut c_void, scale: i32);
     fn rw_set_portal_fd(window: *mut c_void, fd: i32);
     fn rw_exported_handle(window: *mut c_void) -> *const c_char;
@@ -271,6 +276,7 @@ pub struct Window {
     scale120: i32,
     pointer: (f64, f64),
     scroll: translate::Scroll,
+    seat: translate::Seat,
     repeat: translate::Repeat,
     text_input: bool,
     pasted_media: Option<file_access_sys::ClipboardMedia>,
@@ -343,6 +349,7 @@ impl Window {
             scale120: 120,
             pointer: (0.0, 0.0),
             scroll: translate::Scroll::default(),
+            seat: translate::Seat::default(),
             repeat: translate::Repeat::new(),
             text_input: false,
             pasted_media: None,
@@ -382,6 +389,13 @@ impl Window {
     /// Appends the events that arrived (positions in logical points) without blocking, and says whether the
     /// window is still open: false once the compositor asked to close it or the connection was lost.
     pub fn pump(&mut self, events: &mut Vec<input::Event>) -> bool {
+        self.pump_with(events, &mut |_, _| {})
+    }
+
+    /// As `pump`, also handing over each seat event as the compositor sent it, with the length `events` had once it was
+    /// translated: the events past the previous length are its translation (none for a key or button PXUI does not name,
+    /// or for relative motion). A key repeat this window makes has no seat event.
+    pub fn pump_with(&mut self, events: &mut Vec<input::Event>, seat: &mut dyn FnMut(usize, Input)) -> bool {
         self.pasted_media = None;
         let Ok(raw) = self.live() else { return false };
         // SAFETY: a live window.
@@ -412,7 +426,9 @@ impl Window {
                 unsafe { rw_event_free(event.text) };
                 copied
             };
+            let native = self.seat.event(&event, self.pointer);
             open &= self.translate(&event, text, now, events);
+            if let Some(native) = native { seat(events.len(), native); }
         }
         if let Some(portal) = &mut self.portal {
             portal.pump(events);
@@ -535,6 +551,30 @@ impl Window {
             // SAFETY: a live window; the shim only polls the descriptor.
             unsafe { rw_set_wake_fd(raw, fd) };
         }
+    }
+
+    /// Also wake `wait` when `fd` is readable: the app's own descriptor, such as a compositor's client socket. -1 stops.
+    /// `wait` does not read it, so the caller serves it before waiting again.
+    /// Allocates: never.
+    pub fn set_watch_fd(&mut self, fd: i32) {
+        if let Ok(raw) = self.live() {
+            // SAFETY: a live window; the shim only polls the descriptor.
+            unsafe { rw_set_watch_fd(raw, fd) };
+        }
+    }
+
+    /// Asks the compositor to leave its own shortcuts (Super and Alt+Tab included) to this window while it has the
+    /// keyboard. The user may still refuse. False when the compositor has no keyboard-shortcuts-inhibit protocol.
+    pub fn inhibit_shortcuts(&mut self, enabled: bool) -> Result<bool, Error> {
+        // SAFETY: a live window.
+        Ok(unsafe { rw_inhibit_shortcuts(self.live()?, i32::from(enabled)) } != 0)
+    }
+
+    /// Asks the compositor to cover the output with the window, or to restore it. A later `pump` announces the size.
+    pub fn set_fullscreen(&mut self, enabled: bool) -> Result<(), Error> {
+        // SAFETY: a live window.
+        unsafe { rw_set_fullscreen(self.live()?, i32::from(enabled)) };
+        Ok(())
     }
 
     /// Sleeps until an event arrives, a key repeat is due or `deadline` (seconds on the `time` clock) passes;

@@ -161,9 +161,29 @@ impl Platform {
         window: &mut Window,
         events: &mut Vec<input::Event>,
     ) -> Result<bool, Error> {
+        self.pump_window(window, events, |window, events| window.pump(events))
+    }
+
+    /// As `pump`, also handing each seat event to `seat` as the device sent it, with the length `events` had once it
+    /// was translated. A compositor forwards these to its clients.
+    /// Allocates: only when `events` grows.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn forward(platform: &mut pxui_host::Platform, window: &mut pxui_host::Window, events: &mut Vec<input::Event>) {
+    ///     let _ = platform.pump_with(window, events, &mut |_translated, _seat| {});
+    /// }
+    /// let _ = forward;
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub fn pump_with(&mut self, window: &mut Window, events: &mut Vec<input::Event>, seat: &mut dyn FnMut(usize, input::seat::Input)) -> Result<bool, Error> {
+        self.pump_window(window, events, |window, events| window.pump_with(events, seat))
+    }
+
+    fn pump_window(&mut self, window: &mut Window, events: &mut Vec<input::Event>, pump: impl FnOnce(&mut Window, &mut Vec<input::Event>) -> bool) -> Result<bool, Error> {
         self.clipboard = None;
         events.append(&mut self.pending);
-        let open = window.pump(events);
+        let open = pump(window, events);
         if open {
             let (appearance, reduced_motion) = window.system_preferences();
             self.update_preferences(appearance, reduced_motion, events);
