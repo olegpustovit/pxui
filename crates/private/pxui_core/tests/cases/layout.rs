@@ -368,9 +368,9 @@ pub fn layout_scroll_sticky_nested() {
     let mut build = |ui: &mut Ui| {
         let p = ui.node("p".into(), px(100.0, 100.0).flags(Flags::SCROLL | Flags::CLIP).scroll_step(10.0).at(0.0, 0.0));
         let saved = ui.enter(&p);
-        let group = ui.node("group".into(), Node { axis: Axis::Row, ..px(100.0, 80.0) });
+        let group = ui.node("group".into(), px(100.0, 80.0).axis(Axis::Row));
         let within = ui.enter(&group);
-        let head = ui.node("head".into(), px(40.0, 20.0).flags(Flags::STICKY).margin(Edges { t: 5.0, ..Edges::ZERO }));
+        let head = ui.node("head".into(), px(40.0, 20.0).flags(Flags::STICKY).margin(Edges::ZERO.t(5.0)));
         ui.leave(within);
         ui.node("rest".into(), px(100.0, 300.0));
         ui.leave(saved);
