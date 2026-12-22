@@ -9,6 +9,7 @@ use std::fmt::{Arguments, Write};
 library!(lib {
     fn pxui_ui_reveal(ui: *mut PxuiUi, list: *const PxuiBox, index: usize) -> i32;
     fn pxui_ui_reveal_descendant(ui: *mut PxuiUi, scroll: *const PxuiBox, child: *const PxuiBox) -> i32;
+    fn pxui_ui_keep_scroll_on_prepend(ui: *mut PxuiUi, list: *const PxuiBox, count: usize) -> i32;
     fn pxui_ui_dismiss(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiDismissIn, out: *mut pxui_types::ffi::PxuiDismissOut) -> i32;
     fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiSwipeIn) -> i32;
     fn pxui_ui_gesture(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiGestureIn, commands: u32, out: *mut pxui_types::ffi::PxuiGestureOut) -> i32;
@@ -505,6 +506,37 @@ impl Ui {
     #[track_caller]
     pub fn reveal_descendant(&mut self, scroll: &Handle, child: &Handle) {
         crate::live(self, unsafe { lib::pxui_ui_reveal_descendant(self.0.as_ptr(), scroll, child) });
+    }
+    /// Keeps the first visible row and the offset within it when a measured list prepends rows.
+    /// Call once with the preceding frame's list handle before building the list with its new rows.
+    /// The next measured build shifts the cached heights by `count`, keeping the old rows in their order.
+    /// New rows use estimates until measured. The offset is clamped to the new scrollable extent.
+    /// A zero count, stale handle or fixed list does nothing. User scrolling in the same frame takes priority.
+    /// Allocates: never for the request. The measured list's caches can grow with the row count.
+    /// Panics: when the library refuses the call, including a count over one million.
+    ///
+    /// ```
+    /// use std::cell::Cell;
+    /// use pxui::Node;
+    /// use pxui::ui::{SectionList, SectionPart};
+    /// let first = Cell::new(2);
+    /// let list = Cell::new(None);
+    /// let build = &mut |ui: &mut pxui::Ui| {
+    ///     let rows = SectionList::new(50 - first.get()).row_h(24.0).measured();
+    ///     list.set(Some(ui.section_list("log", &rows, &|i| (i + first.get()) as i64,
+    ///         &mut |ui, part, _| if let SectionPart::Row(_) = part { ui.node("line", Node::DEFAULT.h_px(24.0)); }).handle));
+    /// };
+    /// let mut ui = pxui::doc::frames(2, build);
+    /// ui.set_scroll_offset(&list.get().unwrap(), 10.0);
+    /// pxui::testing::frame(&mut ui, &[], build);
+    /// ui.keep_scroll_on_prepend(&list.get().unwrap(), 2);
+    /// first.set(0);
+    /// pxui::testing::frame(&mut ui, &[], build);
+    /// assert_eq!(ui.scroll(&list.get().unwrap()).settled, 58.0);
+    /// ```
+    #[track_caller]
+    pub fn keep_scroll_on_prepend(&mut self, list: &Handle, count: usize) {
+        crate::live(self, unsafe { lib::pxui_ui_keep_scroll_on_prepend(self.0.as_ptr(), list, count) });
     }
     /// The scroll offset of `b` in points: where it has settled and where it is painted now.
     /// Allocates: never.

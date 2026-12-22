@@ -22,6 +22,27 @@ impl Geometry {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PrependAnchor {
+    first_build: i64,
+    row: usize,
+    within_row: f32,
+}
+
+impl RowHeights {
+    fn update_tops(&mut self) {
+        if !self.dirty && self.tops.len() == self.heights.len() + 1 { return; }
+        self.tops.clear();
+        self.tops.push(0.0);
+        let mut top = 0.0;
+        for &height in &self.heights {
+            top += height;
+            self.tops.push(top);
+        }
+        self.dirty = false;
+    }
+}
+
 impl Ui {
     pub(super) fn list_padding(&self, key: i64) -> Edges {
         self.table.find(key).map_or(Edges::ZERO, |slot| self.slots[slot].node.padding)
@@ -118,6 +139,62 @@ impl Ui {
         self.descendant_reveals = pending;
     }
 
+    /// Keep a measured list's visible row and the point inside it when its next build prepends rows.
+    pub fn keep_scroll_on_prepend(&mut self, list: &Handle, count: usize) {
+        if count == 0 || !self.live(list) { return; }
+        let Some(cache) = self.list_heights.get_mut(&list.box_key) else { return; };
+        let g = cache.geometry;
+        if g.stride != 0.0 || g.slot != list.box_slot || g.generation != list.generation
+            || cache.heights.is_empty() || (self.building && cache.frame >= self.first_build)
+        {
+            return;
+        }
+        cache.prepended = count;
+        self.mark_key(list.box_key);
+        if !self.building { self.request_frame(); }
+    }
+
+    pub(super) fn prepare_measured_rows(&self, key: i64, cache: &mut RowHeights, count: usize, estimate: f32) {
+        if cache.anchor.is_some_and(|anchor| anchor.first_build != self.first_build) {
+            cache.anchor = None;
+        }
+        let prepended = std::mem::take(&mut cache.prepended);
+        let old_count = cache.heights.len();
+        let g = cache.geometry;
+        if prepended > 0 && old_count > 0 && prepended <= count.saturating_sub(old_count)
+            && self.slots.get(g.slot).is_some_and(|slot| slot.key == key && slot.generation == g.generation)
+        {
+            cache.update_tops();
+            // Measure from below a sticky heading. A lead-in can give row zero a negative offset.
+            let offset = self.scroll_y[g.slot] + self.glides[0][g.slot].visual as f32 + g.header - g.before;
+            let row = cache.tops.partition_point(|top| *top <= offset).saturating_sub(1).min(old_count - 1);
+            cache.anchor = Some(PrependAnchor { first_build: self.first_build, row: row + prepended, within_row: offset - cache.tops[row] });
+            cache.heights.resize(count, estimate);
+            cache.heights.copy_within(..old_count, prepended);
+            cache.heights[..prepended].fill(estimate);
+            cache.dirty = true;
+        } else if old_count != count {
+            cache.heights.resize(count, estimate);
+            cache.dirty = true;
+        }
+        cache.update_tops();
+    }
+
+    pub(super) fn scroll_measured_rows(&mut self, body: &Handle, cache: &mut RowHeights, before: f32, header: f32) {
+        let target = cache.anchor.and_then(|anchor| {
+            let room = self.l_h[body.index];
+            let limit = (self.l_content[body.index] - room).max(0.0);
+            let target = before + cache.tops.get(anchor.row)? + anchor.within_row - header;
+            target.is_finite().then(|| target.clamp(0.0, limit))
+        });
+        if let Some(target) = target { self.set_scroll_offset(body, target); }
+        if let Some(time) = self.input_frame_time() { self.apply_scroll(true, time, body.index); }
+        if target.is_some_and(|target| target != self.scroll_position(body)) {
+            // Input in the prepend frame wins over the layout's anchor, even on a settling build.
+            cache.anchor = None;
+        }
+    }
+
     /// Scroll the minimum needed to show an item in a fixed/measured list or grid. Measured rows
     /// use their cached heights, settling new measurements without replaying input. Stale handles
     /// and out-of-range indices do nothing. A request never allocates.
@@ -164,11 +241,7 @@ impl Ui {
         let per = if g.across > 0.0 { ((across / g.across).floor() as usize).max(1) } else { 1 };
         let measured = g.stride == 0.0;
         let dirty = measured && cache.dirty;
-        if dirty {
-            cache.tops.clear(); cache.tops.push(0.0);
-            for &height in &cache.heights { cache.tops.push(cache.tops.last().unwrap() + height); }
-            cache.dirty = false;
-        }
+        if dirty { cache.update_tops(); }
         let (top, bottom, total) = if measured {
             let Some(pair) = cache.tops.get(index..=index + 1) else { return; };
             (g.before + pair[0], g.before + pair[1], g.before + cache.tops.last().unwrap() + g.after)

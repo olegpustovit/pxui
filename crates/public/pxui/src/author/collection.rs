@@ -1847,6 +1847,50 @@ mod tests {
         assert!(mem_sys::take_reports().is_empty());
     }
 
+    #[test]
+    fn measured_list_prepend_keeps_the_same_row_and_partial_offset() {
+        let first = Cell::new(3);
+        let list = Cell::new(None);
+        let anchor = Cell::new(None);
+        let mut build = |ui: &mut Ui| {
+            anchor.set(None);
+            let start = first.get();
+            list.set(Some(ui.section_list("log", &SectionList::new(40 - start).row_h(20.0).measured().lead(4.0).header(12.0),
+                &|index| (index + start) as i64, &mut |ui, part, cell| {
+                    if let SectionPart::Row(index) = part {
+                        let id = index + start;
+                        let height = [37.0, 12.0, 53.0, 34.0].get(id).copied().unwrap_or(19.0);
+                        ui.node("message", Node::DEFAULT.h_px(height));
+                        if id == 3 { anchor.set(Some(cell.handle)); }
+                    }
+                }).handle));
+        };
+        let mut ui = crate::doc::frames(3, &mut build);
+        ui.set_scroll_offset(&list.get().unwrap(), 17.0);
+        testing::frame(&mut ui, &[], &mut build);
+        let row = anchor.get().expect("partly visible first row");
+        let y = ui.rect(&row).y;
+        assert!(y < 12.0 && y + 34.0 > 12.0, "header covers part of the reading row");
+        ui.keep_scroll_on_prepend(&list.get().unwrap(), 3);
+        first.set(0);
+        testing::frame(&mut ui, &[], &mut build);
+        let after = anchor.get().expect("same reading row immediately after prepending");
+        assert_eq!(after.box_key, row.box_key);
+        assert_eq!(ui.rect(&after).y, y);
+        assert_eq!(ui.scroll(&list.get().unwrap()).settled, 17.0 + 37.0 + 12.0 + 53.0);
+        testing::frame(&mut ui, &[], &mut build);
+        mem_sys::set_peer(crate::library_counter);
+        for _ in 0..8 {
+            mem_sys::local_reset();
+            testing::frame(&mut ui, &[], &mut build);
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+            assert_eq!(ui.rect(&anchor.get().unwrap()).y, y);
+        }
+        ui.set_scroll_offset(&list.get().unwrap(), 0.0);
+        testing::frame(&mut ui, &[], &mut build);
+        assert_eq!(ui.scroll(&list.get().unwrap()).settled, 0.0, "ordinary scrolling resumes");
+    }
+
     /// One `section_list` serves fixed and measured rows: a fixed row's `y` is the lead-in, heading and rows above it, and a measured
     /// row takes the height it lays out to. U2b.4.10: every part is told its `CellState`, a row its own box (a list item the app names
     /// for assistive technology, a reorderable row too), the other parts the empty box. Both link modes.

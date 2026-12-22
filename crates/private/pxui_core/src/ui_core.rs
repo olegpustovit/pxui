@@ -411,6 +411,8 @@ struct RowHeights {
     dirty: bool,
     frame: i64,
     geometry: ListGeometry,
+    prepended: usize,
+    anchor: Option<reveal::PrependAnchor>,
 }
 
 /// A cached subtree (`Ui::view`): when it was built, where its output lives and how it is shown.
@@ -9300,12 +9302,7 @@ impl Ui {
         let key=key_of(self.current_seed(),label);
         let padding=self.list_padding(key);
         let mut cache=self.list_heights.remove(&key).unwrap_or_default();
-        if cache.heights.len()!=section.count {cache.heights.resize(section.count,section.row_height);cache.dirty=true;}
-        if cache.dirty || cache.tops.len()!=section.count+1 {
-            cache.tops.clear();cache.tops.push(0.0);
-            for index in 0..section.count {cache.tops.push(cache.tops[index]+cache.heights[index]);}
-            cache.dirty=false;
-        }
+        self.prepare_measured_rows(key, &mut cache, section.count, section.row_height);
         cache.frame=self.frame_number;
         let rows_h=cache.tops[section.count];
         let before=section.leading_height+section.header_height;
@@ -9318,7 +9315,7 @@ impl Ui {
         self.expect(body.box_slot,f32::NAN,height);
         self.set_l_h(&body,height);
         self.set_l_content(&body,total+padding.t+padding.b);
-        if let Some(time)=self.input_frame_time() {self.apply_scroll(true,time,body.index);}
+        self.scroll_measured_rows(&body, &mut cache, before, section.header_height);
         let offset=self.scroll_position(&body);
         let top=cache.tops.partition_point(|y| *y<=offset-before).saturating_sub(1).min(section.count);
         let bottom=cache.tops.partition_point(|y| *y<offset+height-before).min(section.count);
@@ -9378,19 +9375,7 @@ impl Ui {
         assert!(estimate_h > 0.0, "Ui.list_measured {label}: the estimate needs a positive height");
         let body = self.node_ref(label, &Node { flags: Flags::SCROLL | Flags::CLIP, w: Size::Grow, h: Size::Grow, scroll_step: estimate_h, role: Role::List, ..Node::DEFAULT });
         let mut cache = self.list_heights.remove(&body.box_key).unwrap_or_default();
-        if cache.heights.len() != count {
-            cache.heights.resize(count, estimate_h);
-            cache.dirty = true;
-        }
-        if cache.dirty || cache.tops.len() != count + 1 {
-            cache.tops.clear();
-            cache.tops.push(0.0);
-            for k in 0..count {
-                let top = cache.tops[k] + cache.heights[k];
-                cache.tops.push(top);
-            }
-            cache.dirty = false;
-        }
+        self.prepare_measured_rows(body.box_key, &mut cache, count, estimate_h);
         cache.frame = self.frame_number;
         let seen = self.slots[body.box_slot].rh;
         // a list never laid out guesses the window's height; one laid out to no height stays so (no rebuild every frame)
@@ -9398,9 +9383,7 @@ impl Ui {
         self.expect(body.box_slot, f32::NAN, height);
         self.set_l_h(&body, height);
         self.set_l_content(&body, cache.tops[count] + padding.t + padding.b);
-        if let Some(t) = self.input_frame_time() {
-            self.apply_scroll(true, t, body.index);
-        }
+        self.scroll_measured_rows(&body, &mut cache, 0.0, 0.0);
         let offset = self.scroll_offset(&body);
         // the row at the offset, and the one past the bottom edge
         let top = cache.tops.partition_point(|y| *y <= offset).saturating_sub(1).min(count);

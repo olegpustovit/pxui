@@ -221,6 +221,13 @@ export!(pub unsafe fn pxui_ui_reveal_descendant(ui: *mut PxuiUi, scroll: *const 
     0
 });
 
+export!(pub unsafe fn pxui_ui_keep_scroll_on_prepend(ui: *mut PxuiUi, list: *const PxuiBox, count: usize) -> i32 {
+    let (engine, list) = match unsafe { boxed(ui, list) } { Ok(v) => v, Err(code) => return code };
+    if count > 1_000_000 { return unsafe { fail(ui, "too many prepended rows") }; }
+    engine.keep_scroll_on_prepend(&list, count);
+    0
+});
+
 // ABI 1.38: read, and with `in_` set, request a node's touch gestures; `commands` bit 0 closes a swiped
 // row, bit 1 ends a refresh. Every argument is checked before the node changes.
 export!(pub unsafe fn pxui_ui_gesture(ui: *mut PxuiUi, box_: *const PxuiBox, in_: *const pxui_types::ffi::PxuiGestureIn, commands: u32, out: *mut pxui_types::ffi::PxuiGestureOut) -> i32 {

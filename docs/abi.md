@@ -160,3 +160,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.28 | Added secure mode in byte 1 of `PxuiTextFieldDesc.reserved_variant`, `pxui_ui_secure_text_input` and the secure accessibility state (bit 21). |
 | 2.29 | Added `pxui_ui_request_media_paste`, the paste preference in byte 0 of `PxuiPlatformOut.reserved`, and `PXUI_CLIPBOARD_MEDIA` (32). |
 | 2.30 | Added `pxui_ui_reveal_descendant` to reveal a built descendant in a scroll view. |
+| 2.31 | Added `pxui_ui_keep_scroll_on_prepend` to keep the reader position when a measured list grows at the start. |
