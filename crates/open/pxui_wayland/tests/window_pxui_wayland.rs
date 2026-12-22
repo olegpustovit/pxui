@@ -232,7 +232,7 @@ fn window_wayland_damage_pacing() {
     let dir = std::env::temp_dir().join(format!("pxui-wayland-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let mut compositor = Command::new(weston).args(["--backend=headless", "--socket=pxui-test", "--width=640", "--height=480", "--idle-time=0"])
+    let mut compositor = Command::new(weston).args(["--backend=headless", "--renderer=gl", "--socket=pxui-test", "--width=640", "--height=480", "--idle-time=0"])
         .env("XDG_RUNTIME_DIR", &dir).env_remove("WAYLAND_DISPLAY").env_remove("DISPLAY").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let started = std::time::Instant::now();
     while !dir.join("pxui-test.lock").exists() || !dir.join("pxui-test").exists() {
