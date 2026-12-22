@@ -754,12 +754,14 @@ fn integral_origins_draw_the_same_quads_as_a_walk() {
     let mut walked = Text::new(&[&pragma()]);
     walked.set_glyph_cache(false);
     let draw = GlyphPaint { clip: [0, 1, 40, 60], view: 7, color: [1, 2, 3, 99], opacity: 1.0, growing: false };
+    // Exercise repeated glyphs, spaces and phase changes in the fresh and cached draws.
+    let source = "Hamburg ilfo: A a A a 0123456789".repeat(3);
     for text in [&mut cached, &mut walked] {
-        text.layout(1, "Hamburg ilfo", &Style { size: 13.0, ..Style::default() }, 0.0);
+        text.layout(1, &source, &Style { size: 13.0, ..Style::default() }, 0.0);
     }
-    let mut actual = Vec::with_capacity(32);
+    let mut actual = Vec::with_capacity(source.len());
     let mut breaks = Vec::new();
-    let mut expected = Vec::with_capacity(32);
+    let mut expected = Vec::with_capacity(source.len());
     for density in [1, 2, 3] {
         let scale = density as f32;
         for (i, at) in [(0.0, 0.0), (0.0, 0.0), (55.0, 0.0), (55.5, 0.0), (-21.0, 4.0), (1919.0, -2.5), (7.375, 14.0)].into_iter().enumerate() {

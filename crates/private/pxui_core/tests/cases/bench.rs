@@ -332,12 +332,17 @@ fn growing_measured_row_paints_its_settled_glyphs() {
                 ui.node("marker".into(), Node::DEFAULT.w(Size::Px(16.0)).h(Size::Px(16.0))
                     .look(Look::NONE.fill(pxui_core::geom::Rgba::rgb(20, 20, 20))));
             });
+            let pane = ui.node("pane".into(), Node::column().w(Size::Grow).h(Size::Px(1000.0)));
+            let parent = ui.enter(&pane);
             ui.list_measured("transcript", 1, 24.0, &mut |ui, _| {
                 ui.node("offset".into(), Node::DEFAULT.h(Size::Px(36.0 + variant as f32 * 4.0)));
                 let label = ui.node("reply".into(), Node::DEFAULT.w(Size::Px(880.0)).h(Size::Fit));
                 let style = Style { line_height: 18.0, wrap: pxui_core::text::Wrap::Word, ..Style::default() };
                 assert!(ui.text_line_box(&label, &text[..len], &style, &[]));
             });
+            ui.leave(parent);
+            ui.node("marker-after-text".into(), Node { at: Some((900.0 + variant as f32 * 8.0, 1200.0)).into(),
+                w: Size::Px(4.0), h: Size::Px(4.0), look: Look::NONE.fill(pxui_core::geom::Rgba::rgb(20, 20, 20)), ..Node::DEFAULT });
         });
         if tick >= 4 {
             assert_eq!(mem_sys::local_alloc_count(), 0);
@@ -349,6 +354,11 @@ fn growing_measured_row_paints_its_settled_glyphs() {
         assert_eq!(glyphs.len(), len);
         for glyph in previous.iter().chain(&glyphs) {
             assert!(out.damage.covers(*glyph), "missed glyph {glyph:?}");
+        }
+        if tick > 0 {
+            for x in [900.0, 908.0] {
+                assert!(out.damage.covers(Rect::new(x, 1200.0, 4.0, 4.0)), "missed marker outside the text clip");
+            }
         }
         previous = glyphs;
         ui.drawn(0);
