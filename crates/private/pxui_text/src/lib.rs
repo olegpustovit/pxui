@@ -1266,6 +1266,8 @@ impl Text {
             for line in &mut b.lines {
                 let end=offset+line.text().len();
                 let mut list=AttrsList::new(&attrs);
+                // Shaping compares a word only with spans, so plain text needs one too or it takes the style its word starts with.
+                list.add_span(0..line.text().len(), &attrs);
                 for span in spans.iter().filter(|span| changes_font(span)) {
                     let (start,stop)=((span.start as usize).max(offset),(span.end as usize).min(end));
                     if start>=stop { continue; }
@@ -2017,6 +2019,8 @@ mod layout_cache_tests {
         assert_eq!(plain.h, sized.h);
         let glyphs: Vec<_> = text.entries[&2].buf.layout_runs().next().unwrap().glyphs.to_vec();
         assert_eq!(glyphs[2].font_size, 12.0);
+        text.layout_spans(3, "foo.", &style, 200.0, &[TextSpan::new(0, 3).code(pxui_types::geom::Rgba::BLACK).size(12.0)]).unwrap();
+        assert_ne!(text.entries[&3].buf.layout_runs().next().unwrap().glyphs[3].font_id, glyphs[2].font_id, "the end of a word keeps its own face");
         let mut boxes = Vec::new();
         text.decorations(2, false, &mut |mark| boxes.push(mark.rect));
         assert_eq!(boxes.len(), 1);
