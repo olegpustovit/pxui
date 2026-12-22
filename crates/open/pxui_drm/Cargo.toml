@@ -1,0 +1,21 @@
+[package]
+name = "pxui_drm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+input = { path = "../input" }
+ogpu_core = { path = "../ogpu_core" }
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ogpu_vulkan = { path = "../ogpu_vulkan" }
+
+[dev-dependencies]
+mem_sys = { path = "../mem_sys", features = ["counting"] }
+
+[lints]
+workspace = true

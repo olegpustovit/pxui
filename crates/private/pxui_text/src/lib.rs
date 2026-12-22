@@ -1069,6 +1069,7 @@ impl Text {
 
     /// Whether a previous frame's plain layout can be moved to an appended value at the same width.
     pub fn can_rekey_append(&self, key: u64, text: &str, style: &Style, width: f32) -> bool {
+        let width = if width.is_finite() && width > 0.0 { width } else { f32::INFINITY };
         self.entries.get(&key).is_some_and(|entry| {
             entry.frame != self.frame && entry.width == width.to_bits() && entry.style == *style
                 && entry.rich.is_empty() && !entry.text.is_empty() && text.starts_with(&entry.text)

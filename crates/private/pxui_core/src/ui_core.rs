@@ -3345,8 +3345,7 @@ impl Ui {
     fn modal_target(&mut self, target: i64) -> i64 {
         match self.modal_key {
             Some(modal) => {
-                let extra = self.modal_extra.clone();
-                if !(self.hit_within(target, modal) || extra.iter().any(|e| self.hit_within(target, *e))) {
+                if !(self.hit_within(target, modal) || (0..self.modal_extra.len()).any(|i| self.hit_within(target, self.modal_extra[i]))) {
                     modal
                 } else {
                     target
