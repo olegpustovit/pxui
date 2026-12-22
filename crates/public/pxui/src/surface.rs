@@ -2104,7 +2104,7 @@ fn inline_canvas_styles_keep_independent_caches_and_reject_invalid_ranges() {
     let label=crate::Label::BODY.size(20.0);
     let red={ let mut record = TextSpan::new(0, 2); record.flags = TextSpan::COLOR|TextSpan::UNDERLINE; record.color = Rgba::rgba(255,0,0,255); record.underline = Rgba::rgba(255,0,0,255); record };
     let green={ let mut record = red; record.color = Rgba::rgba(0,255,0,255); record.underline = Rgba::rgba(0,255,0,255); record };
-    for bad in [{ let mut record = red; record.start = 1; record.end = 2; record },{ let mut record = red; record.end = 99; record },{ let mut record = red; record.flags = 8; record }] {
+    for bad in [{ let mut record = red; record.start = 1; record.end = 2; record },{ let mut record = red; record.end = 99; record },{ let mut record = red; record.flags = 1 << 6; record }] {
         assert!(ui.text_service().measure_spans("é!",label,None,&[bad]).is_err());
     }
     assert!(ui.text_service().measure_spans("abcdefghij",label,None,&[red;9]).is_err());
@@ -3531,8 +3531,9 @@ fn marked_text_replaces_the_selection_and_tracks_unicode_caret_without_warm_allo
     };
     ui.frame(&input(),&mut build).unwrap();
     let key=|kind,n: crate::KeyCode|Event::key(kind, n.wire());
-    let focus=[key(Event::KEY_PRESSED,crate::KeyCode::Tab),key(Event::KEY_RELEASED,crate::KeyCode::Tab),key(Event::KEY_PRESSED,crate::KeyCode::Meta),
-        Event::key(Event::KEY_PRESSED, 'a' as u32),key(Event::KEY_RELEASED,crate::KeyCode::Meta)];
+    let command=if ui.platform()==crate::Platform::Apple {crate::KeyCode::Meta} else {crate::KeyCode::Ctrl};
+    let focus=[key(Event::KEY_PRESSED,crate::KeyCode::Tab),key(Event::KEY_RELEASED,crate::KeyCode::Tab),key(Event::KEY_PRESSED,command),
+        Event::key(Event::KEY_PRESSED, 'a' as u32),key(Event::KEY_RELEASED,command)];
     ui.frame(&{
         let mut frame = input();
         frame.events = &focus[..];
