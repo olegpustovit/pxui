@@ -211,16 +211,9 @@ impl Graphics {
         self.draw_inner(window, ui, trace, true)
     }
 
-    fn draw_inner(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>, force: bool) -> Result<bool, Error> {
-        self.acquire_wall = std::time::Duration::ZERO;
-        let count = || if trace.is_some() { mem_sys::local_alloc_count() } else { 0 };
-        let before = count();
-        if !self.can_draw() { return Ok(false); }
-        if self.surface.is_some() && !window.frame_ready() && !force { return Ok(false); }
-        self.reconfigure(window)?;
-        let size = [self.extent.drawable.0 as u32, self.extent.drawable.1 as u32];
+    /// Keeps what this build changed until a frame shows it.
+    fn hold(&mut self, ui: &Ui) {
         let viewport = Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32);
-        if size[0] == 0 || size[1] == 0 { self.held = Some(DamageList::full(viewport)); return Ok(false); }
         let reported = ui.damage_list();
         let count_rects = usize::from(reported.count);
         if reported.full != 0 || count_rects > reported.rects.len() || (self.full_damage && count_rects != 0) {
@@ -231,6 +224,24 @@ impl Graphics {
                 held.add(Rect::new(x, y, w, h), viewport);
             }
         }
+    }
+
+    fn draw_inner(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>, force: bool) -> Result<bool, Error> {
+        self.acquire_wall = std::time::Duration::ZERO;
+        let count = || if trace.is_some() { mem_sys::local_alloc_count() } else { 0 };
+        let before = count();
+        if !self.can_draw() { return Ok(false); }
+        if self.surface.is_some() && !window.frame_ready() && !force {
+            // Its damage is gone by the next build, and only `needs_present` brings the host back once the callback comes.
+            self.hold(ui);
+            self.present_debt |= self.presented_revision != Some(ui.draw_revision());
+            return Ok(false);
+        }
+        self.reconfigure(window)?;
+        let size = [self.extent.drawable.0 as u32, self.extent.drawable.1 as u32];
+        let viewport = Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32);
+        if size[0] == 0 || size[1] == 0 { self.held = Some(DamageList::full(viewport)); return Ok(false); }
+        self.hold(ui);
         let revision = ui.draw_revision();
         let promoted = ui.promoted();
         let has_layers = !self.no_layers && !promoted.is_empty();
