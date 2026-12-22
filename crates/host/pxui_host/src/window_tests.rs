@@ -78,6 +78,30 @@ fn window_direct_draw_matches_canvas_and_reuses_warm_frames() {
     let memory = direct.renderer_memory();
     assert_eq!(memory.retained_canvas_bytes, 0);
     assert_eq!(memory.drawable_bytes, 320 * 200 * 4 * 2);
+
+    let extent = window.extent();
+    assert_eq!(window.presentation(), Some(0));
+    window.show_prepared(&mut |window| {
+        assert_eq!(window.presentation(), Some(0));
+        assert_eq!(window.extent().logical, extent.logical);
+        assert_eq!(window.extent().drawable, extent.drawable);
+        assert!(direct.draw(window, &ui, None).unwrap());
+        Ok(())
+    }).unwrap();
+    pxui_sdl::test_order_front(&window.token().unwrap(), false);
+    let mut events = Vec::new();
+    let deadline = window.time() + 0.5;
+    loop {
+        assert!(window.pump(&mut events));
+        if window.presentation().is_some() { break; }
+        assert!(window.time() < deadline, "prepared window must become exposed");
+        events.clear();
+        window.wait(Some(deadline));
+    }
+    assert_ne!(window.presentation(), Some(0));
+    assert_eq!(window.extent().logical, extent.logical);
+    assert_eq!(window.extent().drawable, extent.drawable);
+    assert!(direct.draw(&mut window, &ui, None).unwrap());
     direct.close().unwrap();
     window.destroy().unwrap();
 }

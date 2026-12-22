@@ -724,12 +724,39 @@ impl Window {
         self.live()?;
         reveal(&self.handle).map_err(fail)?;
         #[cfg(target_os = "macos")]
-        {
-            self.offscreen = false;
-            if let Some(pacing) = &self.pacing { pacing.refresh_visibility(); }
-        }
+        self.finish_show();
+        #[cfg(not(target_os = "macos"))]
         self.announce_change();
         self.sync()
+    }
+
+    /// Shows a window opened hidden for first-frame preparation, keeping its position and size.
+    /// Call once after setting up the renderer. The callback can draw into the newly shown window
+    /// before AppKit delivers exposure. Subsequent frames follow native visibility.
+    ///
+    /// ```
+    /// # #[cfg(target_os = "macos")]
+    /// fn show(window: &mut pxui_sdl::Window, paint: &mut dyn FnMut(&mut pxui_sdl::Window) -> Result<(), String>) -> Result<(), String> {
+    ///     window.show_prepared(paint)
+    /// }
+    /// ```
+    #[cfg(target_os = "macos")]
+    pub fn show_prepared(&mut self, paint: &mut dyn FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        self.live()?;
+        if !self.offscreen { return Err("a prepared window must be opened hidden".into()); }
+        self.handle.show().map_err(fail)?;
+        let painted = self.handle.raise_window().map_err(fail)
+            .and_then(|_| self.sync())
+            .and_then(|_| paint(self));
+        self.finish_show();
+        painted
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish_show(&mut self) {
+        self.offscreen = false;
+        if let Some(pacing) = &self.pacing { pacing.refresh_visibility(); }
+        self.announce_change();
     }
 
     /// Hides the window. A later call to `show` can return it to the display.
