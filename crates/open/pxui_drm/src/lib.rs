@@ -486,6 +486,19 @@ impl Window {
         }
         true
     }
+    /// The seat's XKB text, once, excluding the terminating zero. Layout changes travel as modifiers.
+    pub fn take_keymap(&mut self) -> Option<&[u8]> {
+        unsafe extern "C" {
+            fn pxui_drm_take_keymap(host: *mut c_void) -> *const std::ffi::c_char;
+        }
+        let map = unsafe { pxui_drm_take_keymap(self.live().ok()?) };
+        // The serialized keymap survives until close. The borrow prevents close while it is in use.
+        if map.is_null() {
+            None
+        } else {
+            Some(unsafe { std::ffi::CStr::from_ptr(map) }.to_bytes())
+        }
+    }
     /// Ask the seat manager to change VT. Keep pumping until it reports the session disabled.
     pub fn switch_session(&mut self, vt: u8) -> Result<(), Error> {
         if unsafe { pxui_drm_switch(self.live()?, vt.into()) } != 0 {
