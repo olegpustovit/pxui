@@ -78,7 +78,7 @@ impl Flags {
     /// scrolls sideways (the wheel's and the trackpad's horizontal motion); with `SCROLL` on both axes
     pub const SCROLL_X: Flags = Flags(32768);
     /// a flow child of a scroll box that stops at its top edge instead of scrolling out (CSS sticky);
-    /// it paints over its siblings
+    /// it paints over its siblings. Deeper inside one it stops there until its parent's end carries it out
     pub const STICKY: Flags = Flags(65536);
     /// with `CLIP`: the children's clip takes the corner radius of the node's look (CSS `overflow:
     /// hidden` with `border-radius`); without it a clip is square

@@ -362,6 +362,29 @@ pub fn layout_scroll_sticky() {
     ui.destroy();
 }
 
+/// A sticky title inside a group of a scroll box stops `margin.t` under its top, and leaves with the group.
+pub fn layout_scroll_sticky_nested() {
+    let mut ui = new_ui(None);
+    let mut build = |ui: &mut Ui| {
+        let p = ui.node("p".into(), px(100.0, 100.0).flags(Flags::SCROLL | Flags::CLIP).scroll_step(10.0).at(0.0, 0.0));
+        let saved = ui.enter(&p);
+        let group = ui.node("group".into(), Node { axis: Axis::Row, ..px(100.0, 80.0) });
+        let within = ui.enter(&group);
+        let head = ui.node("head".into(), px(40.0, 20.0).flags(Flags::STICKY).margin(Edges { t: 5.0, ..Edges::ZERO }));
+        ui.leave(within);
+        ui.node("rest".into(), px(100.0, 300.0));
+        ui.leave(saved);
+        vec![p, group, head]
+    };
+    let r = lay(&mut ui, 0.0, vec![Event::PointerMoved((50.0, 50.0))], &mut build);
+    eq(r[2], 0.0, 5.0, 40.0, 20.0, "in place at rest");
+    let r = lay(&mut ui, 0.1, vec![Event::Scrolled((0.0, -3.0))], &mut build);
+    eq(r[2], 0.0, 5.0, 40.0, 20.0, "held under the top");
+    let r = lay(&mut ui, 0.2, vec![Event::Scrolled((0.0, -4.0))], &mut build);
+    eq(r[2], 0.0, r[1].y + 60.0, 40.0, 20.0, "carried out by its group's end");
+    ui.destroy();
+}
+
 /// Overlay scrollers (`Environment::scrollers`, Apple's style): a scrolling box keeps no gutter, its thumb shows only once the offset
 /// moves and for `SCROLLER_HOLD` after (the frame waking to hide it), then nothing more is drawn or asked for; legacy keeps both.
 pub fn layout_overlay_scrollers_hide_at_rest() {
@@ -1215,6 +1238,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("layout_stack_order", layout_stack_order),
     ("layout_anchored_flip", layout_anchored_flip),
     ("layout_scroll_sticky", layout_scroll_sticky),
+    ("layout_scroll_sticky_nested", layout_scroll_sticky_nested),
     ("layout_overlay_scrollers_hide_at_rest", layout_overlay_scrollers_hide_at_rest),
     ("layout_rtl", layout_rtl),
     ("layout_scroll_x_elastic", layout_scroll_x_elastic),
