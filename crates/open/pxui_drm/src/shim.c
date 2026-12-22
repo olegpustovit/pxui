@@ -1,0 +1,590 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <gbm.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+#include <drm_fourcc.h>
+#include <libseat.h>
+#include <libinput.h>
+#include <libudev.h>
+#include <xkbcommon/xkbcommon.h>
+
+#define COUNT(a) (sizeof(a)/sizeof((a)[0]))
+enum { FB, CRTC, SX, SY, SW, SH, X, Y, W, H, IN, DAMAGE, FORMATS, TYPE, NPROP };
+static const char *names[NPROP] = {"FB_ID","CRTC_ID","SRC_X","SRC_Y","SRC_W","SRC_H",
+    "CRTC_X","CRTC_Y","CRTC_W","CRTC_H","IN_FENCE_FD","FB_DAMAGE_CLIPS","IN_FORMATS","type"};
+struct plane { uint32_t id, prop[NPROP]; uint64_t old[NPROP]; };
+struct output {
+    uint32_t conn, route, crtc, active, mode, out, vrr;
+    bool capable;
+    drmModeModeInfo timing;
+    struct plane primary, cursor, overlay;
+    uint64_t mods[128]; unsigned count;
+};
+
+static uint32_t property(int fd, uint32_t id, uint32_t type, const char *name, uint64_t *value) {
+    drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(fd,id,type);
+    uint32_t found = 0;
+    if (!props) return 0;
+    for (unsigned i=0; i<props->count_props && !found; i++) {
+        drmModePropertyPtr p = drmModeGetProperty(fd,props->props[i]);
+        if (!p) continue;
+        if (!strcmp(p->name,name)) {
+            found=p->prop_id;
+            if (value) *value=props->prop_values[i];
+        }
+        drmModeFreeProperty(p);
+    }
+    drmModeFreeObjectProperties(props);
+    return found;
+}
+
+static int preferred(const drmModeModeInfo *m, int n) {
+    for (int i=0;i<n;i++) if (m[i].type & DRM_MODE_TYPE_PREFERRED) return i;
+    return n ? 0 : -1;
+}
+
+static void assign(struct output *o, struct plane p, bool rgb, bool argb) {
+    for (int i=0;i<=H;i++) if (!p.prop[i]) return;
+    if (p.old[CRTC] && p.old[CRTC]!=o->crtc) return;
+    struct plane *slot = NULL;
+    switch (p.old[TYPE]) {
+    case DRM_PLANE_TYPE_PRIMARY: if (rgb) slot=&o->primary; break;
+    case DRM_PLANE_TYPE_CURSOR: if (argb) slot=&o->cursor; break;
+    case DRM_PLANE_TYPE_OVERLAY: if (rgb || argb) slot=&o->overlay; break;
+    }
+    if (slot && (!slot->id || p.old[CRTC])) *slot=p;
+}
+
+static bool planes(int fd, struct output *o, int index) {
+    drmModePlaneResPtr res=drmModeGetPlaneResources(fd);
+    if (!res) return false;
+    for (unsigned i=0;i<res->count_planes;i++) {
+        drmModePlanePtr raw=drmModeGetPlane(fd,res->planes[i]);
+        if (!raw) continue;
+        if (raw->possible_crtcs & (1u<<index)) {
+            struct plane p={.id=raw->plane_id};
+            bool rgb=false,argb=false;
+            for (unsigned j=0;j<raw->count_formats;j++) {
+                rgb |= raw->formats[j]==DRM_FORMAT_XRGB8888;
+                argb |= raw->formats[j]==DRM_FORMAT_ARGB8888;
+            }
+            for (int j=0;j<NPROP;j++) p.prop[j]=property(fd,p.id,DRM_MODE_OBJECT_PLANE,names[j],&p.old[j]);
+            if (p.prop[TYPE]) assign(o,p,rgb,argb);
+        }
+        drmModeFreePlane(raw);
+    }
+    drmModeFreePlaneResources(res);
+    if (!o->primary.id) return false;
+    uint64_t cap=0;
+    drmGetCap(fd,DRM_CAP_ADDFB2_MODIFIERS,&cap);
+    if (cap && o->primary.old[FORMATS]) {
+        drmModePropertyBlobPtr blob=drmModeGetPropertyBlob(fd,o->primary.old[FORMATS]);
+        if (blob) {
+            drmModeFormatModifierIterator it={0};
+            while (drmModeFormatModifierBlobIterNext(blob,&it))
+                if (it.fmt==DRM_FORMAT_XRGB8888 && o->count<COUNT(o->mods)) o->mods[o->count++]=it.mod;
+            drmModeFreePropertyBlob(blob);
+        }
+    }
+    return true;
+}
+
+static bool discover(int fd, struct output *o) {
+    if (drmSetClientCap(fd,DRM_CLIENT_CAP_ATOMIC,1)) return false;
+    drmModeResPtr r=drmModeGetResources(fd);
+    if (!r) return false;
+    bool ok=false;
+    for (int i=0;i<r->count_connectors && !ok;i++) {
+        drmModeConnectorPtr c=drmModeGetConnectorCurrent(fd,r->connectors[i]);
+        if (!c) continue;
+        int mode=preferred(c->modes,c->count_modes);
+        if (c->connection==DRM_MODE_CONNECTED && mode>=0) {
+            uint32_t mask=0;
+            for (int j=0;j<c->count_encoders;j++) {
+                drmModeEncoderPtr e=drmModeGetEncoder(fd,c->encoders[j]);
+                if (e) { mask|=e->possible_crtcs; drmModeFreeEncoder(e); }
+            }
+            uint64_t current=0,cap=0;
+            uint32_t route=property(fd,c->connector_id,DRM_MODE_OBJECT_CONNECTOR,"CRTC_ID",&current);
+            property(fd,c->connector_id,DRM_MODE_OBJECT_CONNECTOR,"vrr_capable",&cap);
+            for (int j=0;j<r->count_crtcs && j<32 && !ok;j++) {
+                uint32_t id=r->crtcs[j];
+                if (!(mask&(1u<<j)) || (current && current!=id)) continue;
+                *o=(struct output){.conn=c->connector_id,.route=route,.crtc=id,.timing=c->modes[mode],.capable=cap};
+                uint64_t busy=0;
+                o->active=property(fd,id,DRM_MODE_OBJECT_CRTC,"ACTIVE",&busy);
+                if (busy && !current) continue;
+                o->mode=property(fd,id,DRM_MODE_OBJECT_CRTC,"MODE_ID",NULL);
+                o->out=property(fd,id,DRM_MODE_OBJECT_CRTC,"OUT_FENCE_PTR",NULL);
+                o->vrr=property(fd,id,DRM_MODE_OBJECT_CRTC,"VRR_ENABLED",NULL);
+                ok=route && o->active && o->mode && planes(fd,o,j);
+            }
+        }
+        drmModeFreeConnector(c);
+    }
+    drmModeFreeResources(r);
+    return ok;
+}
+
+static struct gbm_bo *allocate(struct gbm_device *dev, const struct output *o) {
+    unsigned flags=GBM_BO_USE_SCANOUT|GBM_BO_USE_RENDERING;
+    int w=o->timing.hdisplay,h=o->timing.vdisplay;
+    if (o->count) {
+        struct gbm_bo *bo=gbm_bo_create_with_modifiers2(dev,w,h,GBM_FORMAT_XRGB8888,o->mods,o->count,flags);
+        if (bo) return bo;
+    }
+    return gbm_bo_create(dev,w,h,GBM_FORMAT_XRGB8888,flags);
+}
+
+int pd_probe(int card,int render) {
+    struct output o={0};
+    if (card<0) { o.timing.hdisplay=3840; o.timing.vdisplay=2160; }
+    else if (!discover(card,&o)) return 1;
+    else
+    fprintf(stderr,"%s@%u crtc=%u primary=%u cursor=%u overlay=%u modifiers=%u in=%u out=%u damage=%u vrr=%d\n",
+        o.timing.name,o.timing.vrefresh,o.crtc,o.primary.id,o.cursor.id,o.overlay.id,o.count,
+        o.primary.prop[IN],o.out,o.primary.prop[DAMAGE],o.capable && o.vrr);
+    struct gbm_device *dev=gbm_create_device(render);
+    if (!dev) return 2;
+    struct gbm_bo *bo=allocate(dev,&o);
+    int handle=bo ? gbm_bo_get_fd(bo) : -1;
+    if (bo) {
+        fprintf(stderr,"%s pitch=%u modifier=%#llx planes=%d\n",gbm_device_get_backend_name(dev),gbm_bo_get_stride(bo),
+            (unsigned long long)gbm_bo_get_modifier(bo),gbm_bo_get_plane_count(bo));
+        gbm_bo_destroy(bo);
+    }
+    if (handle>=0) close(handle);
+    gbm_device_destroy(dev);
+    return handle>=0 ? 0 : 3;
+}
+
+int pd_choices(void) {
+    drmModeModeInfo modes[2]={{0},{.type=DRM_MODE_TYPE_PREFERRED}};
+    struct output o={.crtc=5};
+    struct plane p={.id=1};
+    for (int i=0;i<=H;i++) p.prop[i]=i+1;
+    p.old[TYPE]=DRM_PLANE_TYPE_PRIMARY;
+    assign(&o,p,true,false);
+    p.id=2; p.old[CRTC]=6;
+    assign(&o,p,true,false);
+    p.old[TYPE]=DRM_PLANE_TYPE_CURSOR; p.old[CRTC]=0;
+    assign(&o,p,false,true);
+    return preferred(modes,2)==1 && preferred(modes,1)==0 && preferred(modes,0)==-1 && o.primary.id==1 && o.cursor.id==2;
+}
+
+#include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <dirent.h>
+
+// One atomic request covers one connector, one CRTC and at most three planes.
+// Avoid drmModeAtomicCommit's request duplication and sorting on every flip.
+struct batch {
+    uint32_t objects[5], counts[5], keys[48], n, used;
+    uint64_t values[48];
+};
+static void add(struct batch *b,uint32_t id,uint32_t key,uint64_t value) {
+    if (!key) return;
+    if (!b->n || b->objects[b->n-1]!=id) b->objects[b->n++]=id;
+    b->counts[b->n-1]++;
+    b->keys[b->used]=key;
+    b->values[b->used++]=value;
+}
+static int submit(int fd,struct batch *b,unsigned flags,uint64_t tag) {
+    struct drm_mode_atomic req={.flags=flags,.user_data=tag,.count_objs=b->n,
+        .objs_ptr=(uintptr_t)b->objects,.count_props_ptr=(uintptr_t)b->counts,
+        .props_ptr=(uintptr_t)b->keys,.prop_values_ptr=(uintptr_t)b->values};
+    return drmIoctl(fd,DRM_IOCTL_MODE_ATOMIC,&req);
+}
+static void place(struct batch *b,const struct plane *p,uint32_t crtc,uint32_t fb,int x,int y,unsigned w,unsigned h) {
+    if (!p->id) return;
+    uint64_t v[]={fb,fb?crtc:0,0,0,w<<16,h<<16,x,y,w,h};
+    for (int i=0;i<=(fb?H:CRTC);i++) add(b,p->id,p->prop[i],v[i]);
+}
+struct buffer { struct gbm_bo *bo; uint32_t fb, dumb; };
+struct device { int id,fd; };
+struct host {
+    struct libseat *seat;
+    struct udev *udev;
+    struct libinput *input;
+    struct device devices[128];
+    struct xkb_context *ctx;
+    struct xkb_keymap *map;
+    struct xkb_state *keys;
+    bool enabled,failed,started,pending,dirty;
+    struct device card;
+    struct output output;
+    drmModeCrtcPtr saved;
+    struct gbm_device *gbm;
+    uint32_t mode,generation;
+    struct buffer frames[2], cursors[4];
+    unsigned shape;
+    int x,y;
+    uint64_t tag,flips,stamp;
+};
+
+static bool make_frame(struct host *s,struct buffer *f) {
+    const struct output *o=&s->output;
+    struct gbm_bo *bo=f->bo=allocate(s->gbm,o);
+    if (!bo || gbm_bo_get_plane_count(bo)!=1) return false;
+    uint32_t handles[4]={gbm_bo_get_handle(bo).u32}, pitches[4]={gbm_bo_get_stride(bo)}, offsets[4]={gbm_bo_get_offset(bo,0)};
+    uint64_t mods[4]={gbm_bo_get_modifier(bo)};
+    int fd=s->card.fd,w=o->timing.hdisplay,h=o->timing.vdisplay;
+    if (mods[0]!=DRM_FORMAT_MOD_INVALID && !drmModeAddFB2WithModifiers(fd,w,h,DRM_FORMAT_XRGB8888,
+        handles,pitches,offsets,mods,&f->fb,DRM_MODE_FB_MODIFIERS)) return true;
+    // Never reinterpret a tiled NVIDIA allocation as implicit linear scanout.
+    return (mods[0]==DRM_FORMAT_MOD_INVALID || mods[0]==DRM_FORMAT_MOD_LINEAR) &&
+        !drmModeAddFB2(fd,w,h,DRM_FORMAT_XRGB8888,handles,pitches,offsets,&f->fb,0);
+}
+
+static bool glyph(unsigned shape,int x,int y) {
+    if (!shape) return x>=0 && y>=0 && y<22 && (x<=y/2 || (y>=14 && x<=y/2+2 && x>=y/2-1)) && (y<15 || x>=y/2-2);
+    int a=abs(x-12), b=abs(y-12);
+    if (shape==3) return (a<2 && b<11) || (a<6 && b>=9 && b<11);
+    if (shape==2) { int t=a; a=b; b=t; }
+    return (a<=11 && b<=1) || (a>=6 && a+b<=11);
+}
+static bool make_cursor(int fd,struct buffer *f,unsigned shape) {
+    struct drm_mode_create_dumb d={.width=64,.height=64,.bpp=32};
+    if (drmIoctl(fd,DRM_IOCTL_MODE_CREATE_DUMB,&d)) return false;
+    f->dumb=d.handle;
+    struct drm_mode_map_dumb m={.handle=d.handle};
+    if (drmIoctl(fd,DRM_IOCTL_MODE_MAP_DUMB,&m)) return false;
+    char *ptr=mmap(NULL,d.size,PROT_WRITE,MAP_SHARED,fd,m.offset);
+    if (ptr==MAP_FAILED) return false;
+    for (int y=0;y<64;y++) for (int x=0;x<64;x++) {
+        bool edge=glyph(shape,x-1,y)||glyph(shape,x+1,y)||glyph(shape,x,y-1)||glyph(shape,x,y+1);
+        ((uint32_t *)(ptr+y*d.pitch))[x]=glyph(shape,x,y)?0xffffffff:edge?0xff000000:0;
+    }
+    munmap(ptr,d.size);
+    uint32_t handles[4]={d.handle},pitches[4]={d.pitch},offsets[4]={0};
+    return !drmModeAddFB2(fd,64,64,DRM_FORMAT_ARGB8888,handles,pitches,offsets,&f->fb,0);
+}
+static void release(int fd,struct buffer *f) {
+    if (f->fb) drmModeRmFB(fd,f->fb);
+    if (f->bo) gbm_bo_destroy(f->bo);
+    if (f->dumb) {
+        struct drm_mode_destroy_dumb d={.handle=f->dumb};
+        drmIoctl(fd,DRM_IOCTL_MODE_DESTROY_DUMB,&d);
+    }
+    *f=(struct buffer){0};
+}
+static void cursor(struct host *s,struct batch *b) {
+    struct output *o=&s->output;
+    int hot=s->shape?12:0;
+    place(b,&o->cursor,o->crtc,s->cursors[s->shape].fb,s->x-hot,s->y-hot,64,64);
+}
+int pd_cursor(struct host *s,unsigned shape,int x,int y) {
+    if (shape>=4 || !s->output.cursor.id) return -1;
+    s->x=x; s->y=y; s->shape=shape; s->dirty=true;
+    if (!s->started || s->pending) return 0;
+    struct batch b={0};
+    cursor(s,&b);
+    if (submit(s->card.fd,&b,0,0)) return -1;
+    s->dirty=false;
+    return 0;
+}
+
+static bool readable(int fd,int timeout) {
+    struct pollfd p={fd,POLLIN,0};
+    int rc;
+    do { rc=poll(&p,1,timeout); } while (rc<0 && errno==EINTR);
+    return rc>0 && (p.revents&POLLIN);
+}
+static void layout(struct batch *b,struct output *o,uint32_t mode,uint32_t route) {
+    add(b,o->conn,o->route,route);
+    add(b,o->crtc,o->mode,mode);
+    add(b,o->crtc,o->active,mode!=0);
+}
+static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsigned count,int *out) {
+    int fd=s->card.fd;
+    struct output *o=&s->output;
+    struct plane *p=&o->primary;
+    if (fence>=0 && !p->prop[IN] && !readable(fence,1000)) return -1;
+    uint32_t blob=0;
+    if (p->prop[DAMAGE] && count && s->started)
+        drmModeCreatePropertyBlob(fd,damage,count*sizeof(struct drm_mode_rect),&blob);
+    struct batch b={0};
+    unsigned flags=DRM_MODE_PAGE_FLIP_EVENT;
+    if (!s->started) {
+        layout(&b,o,s->mode,o->crtc);
+        flags|=DRM_MODE_ATOMIC_ALLOW_MODESET;
+    } else flags|=DRM_MODE_ATOMIC_NONBLOCK;
+    add(&b,o->crtc,o->out,(uintptr_t)out);
+    place(&b,p,o->crtc,fb,0,0,o->timing.hdisplay,o->timing.vdisplay);
+    if (fence>=0) add(&b,p->id,p->prop[IN],fence);
+    add(&b,p->id,p->prop[DAMAGE],blob);
+    if (!s->started || s->dirty) cursor(s,&b);
+    int rc=submit(fd,&b,flags,++s->tag);
+    if (blob) drmModeDestroyPropertyBlob(fd,blob);
+    if (!rc) { s->started=s->pending=true; s->dirty=false; }
+    return rc;
+}
+int pd_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out) {
+    if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
+    return commit(s,s->frames[index].fb,fence,damage,count,out);
+}
+int pd_export(struct host *s,unsigned index,uint32_t *pitch,uint32_t *offset,uint64_t *modifier) {
+    if (index>=2 || !s->frames[index].bo) return -1;
+    struct gbm_bo *bo=s->frames[index].bo;
+    *pitch=gbm_bo_get_stride(bo); *offset=gbm_bo_get_offset(bo,0); *modifier=gbm_bo_get_modifier(bo);
+    return gbm_bo_get_fd(bo);
+}
+static void events(struct host *s) {
+    union { struct drm_event_vblank align; char bytes[4096]; } buf;
+    ssize_t len=read(s->card.fd,buf.bytes,sizeof(buf.bytes));
+    for (ssize_t i=0;i+sizeof(struct drm_event)<= (size_t)(len>0?len:0);) {
+        struct drm_event_vblank v={0};
+        memcpy(&v.base,buf.bytes+i,sizeof(v.base));
+        if (v.base.length<sizeof(v.base) || v.base.length>len-i) break;
+        if (v.base.type==DRM_EVENT_FLIP_COMPLETE && v.base.length>=sizeof(v)) {
+            memcpy(&v,buf.bytes+i,sizeof(v));
+            if (s->pending && v.user_data==s->tag) {
+                s->pending=false; s->flips++;
+                s->stamp=(uint64_t)v.tv_sec*1000000000+v.tv_usec*1000;
+            }
+        }
+        i+=v.base.length;
+    }
+}
+static void restore(struct host *s) {
+    struct output *o=&s->output;
+    int fd=s->card.fd;
+    if (!s->started || !s->saved) return;
+    if (s->pending && readable(fd,100)) events(s);
+    uint32_t mode=0;
+    if (s->saved->mode_valid && drmModeCreatePropertyBlob(fd,&s->saved->mode,sizeof(s->saved->mode),&mode)) return;
+    struct batch b={0};
+    layout(&b,o,mode,mode?o->crtc:0);
+    struct plane *planes[]={&o->primary,&o->cursor,&o->overlay};
+    for (unsigned j=0;j<COUNT(planes);j++) {
+        struct plane *p=planes[j];
+        if (p->id) for (int i=0;i<=H;i++) add(&b,p->id,p->prop[i],p->old[i]);
+    }
+    if (submit(fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0) && mode)
+        drmModeSetCrtc(fd,o->crtc,s->saved->buffer_id,s->saved->x,s->saved->y,&o->conn,1,&s->saved->mode);
+    if (mode) drmModeDestroyPropertyBlob(fd,mode);
+}
+static void disconnect(struct host *s) {
+    int fd=s->card.fd;
+    if (fd<0) return;
+    restore(s);
+    s->pending=s->started=false;
+    if (s->saved) drmModeFreeCrtc(s->saved);
+    s->saved=NULL;
+    for (unsigned i=0;i<2;i++) release(fd,&s->frames[i]);
+    for (unsigned i=0;i<4;i++) release(fd,&s->cursors[i]);
+    if (s->gbm) gbm_device_destroy(s->gbm);
+    if (s->mode) drmModeDestroyPropertyBlob(fd,s->mode);
+    s->mode=0; s->gbm=NULL; s->output=(struct output){0};
+    libseat_close_device(s->seat,s->card.id);
+    close(fd); s->card.fd=-1;
+}
+static bool setup(struct host *s) {
+    int fd=s->card.fd;
+    struct output *o=&s->output;
+    if (!discover(fd,o)) return false;
+    s->saved=drmModeGetCrtc(fd,o->crtc);
+    s->gbm=gbm_create_device(fd);
+    if (!s->saved || !s->gbm || drmModeCreatePropertyBlob(fd,&o->timing,sizeof(o->timing),&s->mode)) return false;
+    for (unsigned i=0;i<2;i++) if (!make_frame(s,&s->frames[i])) return false;
+    if (o->cursor.id) for (unsigned i=0;i<4;i++) if (!make_cursor(fd,&s->cursors[i],i)) {
+        o->cursor.id=0; break;
+    }
+    struct batch b={0};
+    layout(&b,o,s->mode,o->crtc);
+    place(&b,&o->primary,o->crtc,s->frames[0].fb,0,0,o->timing.hdisplay,o->timing.vdisplay);
+    unsigned flags=DRM_MODE_ATOMIC_ALLOW_MODESET|DRM_MODE_ATOMIC_TEST_ONLY;
+    if (submit(fd,&b,flags,0)) return false;
+    cursor(s,&b);
+    if (o->cursor.id && submit(fd,&b,flags,0)) o->cursor.id=0;
+    s->generation++;
+    return true;
+}
+static bool connect_output(struct host *s) {
+    DIR *dir=opendir("/dev/dri");
+    if (!dir) return false;
+    struct dirent *entry;
+    while ((entry=readdir(dir))) {
+        if (strncmp(entry->d_name,"card",4)) continue;
+        char path[300];
+        snprintf(path,sizeof(path),"/dev/dri/%s",entry->d_name);
+        int fd=-1,id=libseat_open_device(s->seat,path,&fd);
+        if (id<0) continue;
+        s->card=(struct device){id,fd};
+        if (setup(s)) break;
+        disconnect(s);
+    }
+    closedir(dir);
+    return s->card.fd>=0;
+}
+static int input_open(const char *path,int flags,void *data) {
+    struct host *s=data;
+    for (unsigned i=0;i<COUNT(s->devices);i++) if (s->devices[i].fd<0) {
+        int fd=-1,id=libseat_open_device(s->seat,path,&fd);
+        if (id<0) return -errno;
+        s->devices[i]=(struct device){id,fd};
+        fcntl(fd,F_SETFL,flags&O_NONBLOCK);
+        fcntl(fd,F_SETFD,FD_CLOEXEC);
+        return fd;
+    }
+    return -EMFILE;
+}
+static void input_close(int fd,void *data) {
+    struct host *s=data;
+    for (unsigned i=0;i<COUNT(s->devices);i++) if (s->devices[i].fd==fd) {
+        libseat_close_device(s->seat,s->devices[i].id);
+        s->devices[i].fd=-1;
+        close(fd); return;
+    }
+}
+static const struct libinput_interface interface={input_open,input_close};
+static void enable(struct libseat *seat,void *data) { (void)seat; ((struct host *)data)->enabled=true; }
+static void disable(struct libseat *seat,void *data) {
+    struct host *s=data;
+    s->enabled=false;
+    if (s->input) libinput_unref(s->input);
+    s->input=NULL;
+    disconnect(s);
+    if (libseat_disable_seat(seat)) s->failed=true;
+}
+static const struct libseat_seat_listener listener={enable,disable};
+static bool activate(struct host *s) {
+    if (s->keys) xkb_state_unref(s->keys);
+    s->keys=xkb_state_new(s->map);
+    s->input=libinput_udev_create_context(&interface,s,s->udev);
+    return s->keys && s->input && !libinput_udev_assign_seat(s->input,libseat_seat_name(s->seat)) && connect_output(s);
+}
+void pd_close(struct host *s) {
+    if (s->input) libinput_unref(s->input);
+    disconnect(s);
+    if (s->seat) libseat_close_seat(s->seat);
+    if (s->keys) xkb_state_unref(s->keys);
+    if (s->map) xkb_keymap_unref(s->map);
+    if (s->ctx) xkb_context_unref(s->ctx);
+    if (s->udev) udev_unref(s->udev);
+    free(s);
+}
+struct host *pd_open(void) {
+    struct host *s=calloc(1,sizeof(*s));
+    if (!s) return NULL;
+    s->card.fd=-1;
+    for (unsigned i=0;i<COUNT(s->devices);i++) s->devices[i].fd=-1;
+    s->udev=udev_new();
+    s->ctx=xkb_context_new(0);
+    if (!s->ctx || !s->udev) goto fail;
+    s->map=xkb_keymap_new_from_names(s->ctx,NULL,0);
+    s->seat=libseat_open_seat(&listener,s);
+    if (!s->map || !s->seat) goto fail;
+    if (!s->enabled && libseat_dispatch(s->seat,1000)<0) goto fail;
+    if (!s->enabled || !activate(s)) goto fail;
+    return s;
+fail:
+    pd_close(s); return NULL;
+}
+struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,active; };
+int pd_pump(struct host *s,struct snapshot *state) {
+    if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
+    if (s->enabled && !s->input && !activate(s)) return -1;
+    if (s->input && libinput_dispatch(s->input)) return -1;
+    if (s->card.fd>=0 && readable(s->card.fd,0)) events(s);
+    if (s->dirty && s->started && !s->pending) pd_cursor(s,s->shape,s->x,s->y);
+    drmModeModeInfo *m=&s->output.timing;
+    uint64_t ns=m->clock? (uint64_t)m->htotal*m->vtotal*1000000/m->clock : 0;
+    if (m->flags&DRM_MODE_FLAG_INTERLACE) ns/=2;
+    if (m->flags&DRM_MODE_FLAG_DBLSCAN) ns*=2;
+    if (m->vscan>1) ns*=m->vscan;
+    *state=(struct snapshot){s->flips,s->stamp,ns,s->generation,m->hdisplay,m->vdisplay,s->card.fd>=0};
+    return 0;
+}
+void pd_wait(struct host *s,int wake,int extra,int64_t ns) {
+    if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return;
+    struct pollfd fds[]={{wake,POLLIN,0},{extra,POLLIN,0},{s->card.fd,POLLIN,0},
+        {libseat_get_fd(s->seat),POLLIN,0},{s->input?libinput_get_fd(s->input):-1,POLLIN,0}};
+    struct timespec timeout={ns/1000000000,ns%1000000000};
+    ppoll(fds,COUNT(fds),ns<0?NULL:&timeout,NULL);
+}
+struct raw {
+    uint64_t us;
+    double x,y,dx,dy;
+    uint32_t kind,code,down,sym,utf32,mods[4];
+    int32_t steps[2];
+};
+static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
+    enum libinput_event_type type=libinput_event_get_type(e);
+    *r=(struct raw){0};
+    if (type==LIBINPUT_EVENT_KEYBOARD_KEY) {
+        struct libinput_event_keyboard *k=libinput_event_get_keyboard_event(e);
+        r->kind=1; r->us=libinput_event_keyboard_get_time_usec(k);
+        r->code=libinput_event_keyboard_get_key(k);
+        r->down=libinput_event_keyboard_get_key_state(k)==LIBINPUT_KEY_STATE_PRESSED;
+        if (libinput_event_keyboard_get_seat_key_count(k)!=r->down) return false;
+        unsigned key=r->code+8;
+        const xkb_keysym_t *syms;
+        if (xkb_keymap_key_get_syms_by_level(s->map,key,xkb_state_key_get_layout(s->keys,key),0,&syms)>0) r->sym=syms[0];
+        r->utf32=xkb_keysym_to_utf32(r->sym);
+        xkb_state_update_key(s->keys,key,r->down?XKB_KEY_DOWN:XKB_KEY_UP);
+        r->mods[0]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_DEPRESSED);
+        r->mods[1]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LATCHED);
+        r->mods[2]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LOCKED);
+        r->mods[3]=xkb_state_serialize_layout(s->keys,XKB_STATE_LAYOUT_EFFECTIVE);
+        return true;
+    }
+    if (type<LIBINPUT_EVENT_POINTER_MOTION || type>LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS) return false;
+    struct libinput_event_pointer *p=libinput_event_get_pointer_event(e);
+    r->us=libinput_event_pointer_get_time_usec(p);
+    switch (type) {
+    case LIBINPUT_EVENT_POINTER_MOTION:
+        r->kind=2; r->x=libinput_event_pointer_get_dx(p); r->y=libinput_event_pointer_get_dy(p);
+        r->dx=libinput_event_pointer_get_dx_unaccelerated(p); r->dy=libinput_event_pointer_get_dy_unaccelerated(p); break;
+    case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
+        r->kind=3; r->x=libinput_event_pointer_get_absolute_x_transformed(p,s->output.timing.hdisplay);
+        r->y=libinput_event_pointer_get_absolute_y_transformed(p,s->output.timing.vdisplay); break;
+    case LIBINPUT_EVENT_POINTER_BUTTON:
+        r->kind=4; r->code=libinput_event_pointer_get_button(p);
+        r->down=libinput_event_pointer_get_button_state(p)==LIBINPUT_BUTTON_STATE_PRESSED;
+        return libinput_event_pointer_get_seat_button_count(p)==r->down;
+    case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
+    case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
+    case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
+        r->kind=type==LIBINPUT_EVENT_POINTER_SCROLL_WHEEL?5:type==LIBINPUT_EVENT_POINTER_SCROLL_FINGER?6:7;
+        for (int i=0;i<2;i++) {
+            enum libinput_pointer_axis a=i?LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL:LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL;
+            if (!libinput_event_pointer_has_axis(p,a)) continue;
+            double value=libinput_event_pointer_get_scroll_value(p,a);
+            if (i) r->y=value; else r->x=value;
+            if (r->kind==5) r->steps[i]=libinput_event_pointer_get_scroll_value_v120(p,a);
+        }
+        break;
+    default: return false;
+    }
+    return true;
+}
+int pd_next(struct host *s,struct raw *r) {
+    struct libinput_event *e;
+    while (s->input && (e=libinput_get_event(s->input))) {
+        bool got=translate(s,e,r);
+        libinput_event_destroy(e);
+        if (got) return 1;
+    }
+    return 0;
+}
+// Exercise the real event decoder and atomic property layout without opening a device.
+int pd_fake(int fd) {
+    struct host s={.card.fd=fd,.tag=9,.pending=true};
+    struct batch b={0};
+    struct plane p={.id=2};
+    for (int i=0;i<=H;i++) p.prop[i]=i+1;
+    place(&b,&p,5,7,-4,1,640,480);
+    if (b.used!=10 || b.values[FB]!=7 || b.values[SW]!=(640u<<16) || (int)b.values[X]!=-4) return 0;
+    events(&s);
+    return !s.pending && s.flips==1 && s.stamp==1000002000;
+}

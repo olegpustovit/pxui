@@ -1,0 +1,18 @@
+[package]
+name = "pxui_drm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+input = { path = "../input" }
+ogpu_core = { path = "../ogpu_core" }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+mem_sys = { path = "../mem_sys", features = ["counting"] }
+
+[lints]
+workspace = true

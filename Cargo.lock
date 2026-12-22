@@ -314,6 +314,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pxui_drm"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "input",
+ "mem_sys",
+ "ogpu_core",
+]
+
+[[package]]
 name = "pxui_dylib"
 version = "0.1.0"
 dependencies = [

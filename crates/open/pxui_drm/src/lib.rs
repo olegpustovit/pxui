@@ -1,0 +1,630 @@
+//! Atomic KMS screen host. Linux only.
+#![cfg(target_os = "linux")]
+use input::{Event, ScrollPhase};
+use ogpu_core::damage::{self, DrmClip};
+pub use ogpu_core::render_pass::Rect;
+use std::{
+    ffi::c_void,
+    os::{
+        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        unix::net::UnixDatagram,
+    },
+    sync::Arc,
+    time::Instant,
+};
+mod key;
+
+pub type Error = &'static str;
+/// Window size in logical points and drawable size in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent {
+    pub logical: (i64, i64),
+    pub drawable: (i64, i64),
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    pub callbacks: u64,
+    pub requests: u64,
+    pub presented: u64,
+    pub discarded: u64,
+    pub presented_ns: u64,
+    pub refresh_ns: u64,
+    pub flags: u32,
+    pub clock: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorShape {
+    Default,
+    HorizontalResize,
+    VerticalResize,
+    Text,
+}
+/// The fd is a new reference. Import each index once per output generation.
+#[derive(Debug)]
+pub struct Dmabuf {
+    pub fd: OwnedFd,
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub modifier: u64,
+}
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct Snapshot {
+    flips: u64,
+    stamp: u64,
+    period: u64,
+    generation: u32,
+    width: u32,
+    height: u32,
+    active: u32,
+}
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct Raw {
+    us: u64,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    kind: u32,
+    code: u32,
+    down: u32,
+    sym: u32,
+    utf32: u32,
+    mods: [u32; 4],
+    steps: [i32; 2],
+}
+
+/// One seat event. Motion keeps accelerated deltas, unaccelerated deltas and screen coordinates together.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum Input {
+    Key {
+        time: u32,
+        key: u32,
+        pressed: bool,
+        modifiers: [u32; 4],
+    },
+    Motion {
+        time_us: u64,
+        position: (f64, f64),
+        delta: (f64, f64),
+        unaccelerated: (f64, f64),
+    },
+    Button {
+        time: u32,
+        button: u32,
+        pressed: bool,
+    },
+    Scroll {
+        time: u32,
+        dx: f64,
+        dy: f64,
+        discrete120: (i32, i32),
+        axis: Axis,
+        stop: bool,
+    },
+}
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum Axis {
+    Wheel,
+    Finger,
+    Continuous,
+}
+
+// The window owns the opaque pointer. Native calls borrow it synchronously on the opening thread.
+unsafe extern "C" {
+    fn pd_open() -> *mut c_void;
+    fn pd_close(host: *mut c_void);
+    fn pd_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
+    fn pd_next(host: *mut c_void, event: *mut Raw) -> i32;
+    fn pd_wait(host: *mut c_void, wake: i32, extra: i32, ns: i64);
+    fn pd_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
+    fn pd_export(
+        host: *mut c_void,
+        index: u32,
+        pitch: *mut u32,
+        offset: *mut u32,
+        modifier: *mut u64,
+    ) -> i32;
+    fn pd_present(
+        host: *mut c_void,
+        index: u32,
+        fence: i32,
+        damage: *const DrmClip,
+        count: u32,
+        out: *mut i32,
+    ) -> i32;
+}
+
+#[derive(Default)]
+struct Pointer {
+    pos: (f64, f64),
+    motion: (f64, f64),
+    touching: bool,
+    relative: bool,
+}
+impl Pointer {
+    fn event(&mut self, r: Raw, size: (i64, i64), events: &mut Vec<Event>) -> Input {
+        let time = (r.us / 1000) as u32;
+        let pressed = r.down != 0;
+        match r.kind {
+            1 => {
+                let k = key::key(r.code, r.sym, r.utf32);
+                events.push(if pressed {
+                    Event::KeyPressed(k)
+                } else {
+                    Event::KeyReleased(k)
+                });
+                Input::Key {
+                    time,
+                    key: r.code,
+                    pressed,
+                    modifiers: r.mods,
+                }
+            }
+            2 | 3 => {
+                let (x, y) = self.pos;
+                let (delta, unaccelerated) = if r.kind == 2 {
+                    ((r.x, r.y), (r.dx, r.dy))
+                } else {
+                    ((r.x - x, r.y - y), (r.x - x, r.y - y))
+                };
+                if self.relative {
+                    self.motion.0 += unaccelerated.0;
+                    self.motion.1 += unaccelerated.1;
+                } else {
+                    self.pos = (
+                        (x + delta.0).clamp(0., (size.0 - 1).max(0) as f64),
+                        (y + delta.1).clamp(0., (size.1 - 1).max(0) as f64),
+                    );
+                    events.push(Event::PointerMoved(self.pos));
+                }
+                Input::Motion {
+                    time_us: r.us,
+                    position: self.pos,
+                    delta,
+                    unaccelerated,
+                }
+            }
+            4 => {
+                if let Some(b) = key::button(r.code as i32) {
+                    events.push(if pressed {
+                        Event::PointerPressed(b, self.pos)
+                    } else {
+                        Event::PointerReleased(b, self.pos)
+                    });
+                }
+                Input::Button {
+                    time,
+                    button: r.code,
+                    pressed,
+                }
+            }
+            _ => {
+                let [sx, sy] = r.steps;
+                let axis = match r.kind {
+                    5 => Axis::Wheel,
+                    6 => Axis::Finger,
+                    _ => Axis::Continuous,
+                };
+                let stop = r.x == 0. && r.y == 0. && axis != Axis::Wheel;
+                match axis {
+                    Axis::Finger => {
+                        let phase = if stop {
+                            ScrollPhase::Lifted
+                        } else if self.touching {
+                            ScrollPhase::Moved
+                        } else {
+                            ScrollPhase::Touched
+                        };
+                        self.touching = !stop;
+                        events.push(Event::TrackpadScrolled {
+                            delta: (r.x, -r.y),
+                            phase,
+                            time: r.us as f64 / 1e6,
+                        });
+                    }
+                    Axis::Wheel => {
+                        events.push(Event::Scrolled((sx as f64 / 120., -(sy as f64) / 120.)))
+                    }
+                    Axis::Continuous => events.push(Event::Scrolled((r.x / 10., -r.y / 10.))),
+                }
+                Input::Scroll {
+                    time,
+                    dx: r.x,
+                    dy: r.y,
+                    discrete120: (sx, sy),
+                    axis,
+                    stop,
+                }
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct Frames {
+    state: Snapshot,
+    stats: FrameStats,
+    back: u32,
+    requested: bool,
+    pending: bool,
+}
+impl Frames {
+    fn update(&mut self, next: Snapshot) {
+        if next.active == 0 || next.generation != self.state.generation {
+            self.stats.discarded += u64::from(self.pending);
+            self.pending = false;
+            self.requested = false;
+            self.back = 0;
+        } else if next.flips != self.state.flips && self.pending {
+            self.pending = false;
+            self.back ^= 1;
+            self.stats.presented += 1;
+            self.stats.callbacks += 1;
+            self.stats.presented_ns = next.stamp;
+            self.stats.flags = 7;
+        }
+        self.stats.clock = 1;
+        self.stats.refresh_ns = next.period;
+        self.state = next;
+    }
+    fn ready(&self) -> bool {
+        self.state.active != 0 && !self.requested && !self.pending
+    }
+}
+
+#[derive(Clone)]
+pub struct Waker(Arc<UnixDatagram>);
+impl Waker {
+    pub fn wake(&self) {
+        let _ = self.0.send(&[1]);
+    }
+}
+
+pub struct Window {
+    host: *mut c_void,
+    started: Instant,
+    wake: Waker,
+    receiver: UnixDatagram,
+    extra: i32,
+    frames: Frames,
+    pointer: Pointer,
+    cursor: CursorShape,
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.destroy();
+    }
+}
+impl Window {
+    /// Acquire the seat and preferred mode. The connector determines both dimensions.
+    pub fn open(title: &str, width: i64, height: i64) -> Result<Self, Error> {
+        Self::open_with(title, width, height, true, false, false)
+    }
+    pub fn open_with(
+        _title: &str,
+        _width: i64,
+        _height: i64,
+        _vsync: bool,
+        _hidden: bool,
+        _high_density: bool,
+    ) -> Result<Self, Error> {
+        let (sender, receiver) = UnixDatagram::pair().map_err(|_| "wake pair")?;
+        sender.set_nonblocking(true).map_err(|_| "wake sender")?;
+        receiver
+            .set_nonblocking(true)
+            .map_err(|_| "wake receiver")?;
+        let host = unsafe { pd_open() };
+        if host.is_null() {
+            return Err("open seat, input or atomic output");
+        }
+        let mut window = Self {
+            host,
+            started: Instant::now(),
+            wake: Waker(Arc::new(sender)),
+            receiver,
+            extra: -1,
+            frames: Frames::default(),
+            pointer: Pointer::default(),
+            cursor: CursorShape::Default,
+        };
+        window.refresh()?;
+        Ok(window)
+    }
+    fn live(&self) -> Result<*mut c_void, Error> {
+        if self.host.is_null() {
+            Err("closed window")
+        } else {
+            Ok(self.host)
+        }
+    }
+    pub fn destroy(&mut self) -> Result<(), Error> {
+        if !self.host.is_null() {
+            unsafe { pd_close(self.host) };
+            self.host = std::ptr::null_mut();
+            self.frames.state.active = 0;
+        }
+        Ok(())
+    }
+    fn refresh(&mut self) -> Result<(), Error> {
+        let mut next = Snapshot::default();
+        if unsafe { pd_pump(self.live()?, &mut next) } != 0 {
+            return Err("seat dispatch");
+        }
+        self.frames.update(next);
+        Ok(())
+    }
+    pub fn pump(&mut self, events: &mut Vec<Event>) -> bool {
+        self.pump_with(events, &mut |_| {})
+    }
+    /// As pump, delivering evdev codes and relative motion in libinput order. Reserve events before use.
+    pub fn pump_with(&mut self, events: &mut Vec<Event>, raw: &mut dyn FnMut(Input)) -> bool {
+        let old = self.frames.state;
+        if self.refresh().is_err() {
+            events.push(Event::Closed);
+            return false;
+        }
+        let next = self.frames.state;
+        if old.active != next.active || old.generation != next.generation {
+            if old.active != 0 {
+                events.push(Event::FocusLost);
+            }
+            if next.active != 0 {
+                events.push(Event::FocusGained);
+                events.push(Event::Resized(self.size()));
+                events.push(Event::PixelSizeChanged(self.size()));
+            }
+            self.pointer.touching = false;
+        }
+        let mut r = Raw::default();
+        let pos = self.pointer.pos;
+        while unsafe { pd_next(self.host, &mut r) } != 0 {
+            raw(self.pointer.event(r, self.size(), events));
+        }
+        if pos != self.pointer.pos || old.generation != next.generation {
+            let _ = self.set_cursor(self.cursor);
+        }
+        true
+    }
+    pub fn set_relative_mouse(&mut self, enabled: bool) -> Result<(), Error> {
+        self.live()?;
+        self.pointer.relative = enabled;
+        self.pointer.motion = (0., 0.);
+        Ok(())
+    }
+    pub fn take_motion(&mut self) -> (f64, f64) {
+        std::mem::take(&mut self.pointer.motion)
+    }
+    pub fn set_cursor(&mut self, shape: CursorShape) -> Result<(), Error> {
+        self.cursor = shape;
+        let (x, y) = self.pointer.pos;
+        if unsafe { pd_cursor(self.live()?, shape as u32, x as i32, y as i32) } != 0 {
+            return Err("cursor plane unavailable");
+        }
+        Ok(())
+    }
+    pub fn waker(&self) -> Waker {
+        self.wake.clone()
+    }
+    pub fn set_wake_fd(&mut self, fd: i32) {
+        self.extra = fd;
+    }
+    pub fn wait(&mut self, deadline: Option<f64>) {
+        let Ok(host) = self.live() else { return };
+        let ns = deadline.map_or(-1, |d| ((d - self.time()).max(0.) * 1e9) as i64);
+        unsafe { pd_wait(host, self.receiver.as_raw_fd(), self.extra, ns) };
+        while self.receiver.recv(&mut [0]).is_ok() {}
+    }
+    pub fn frame_ready(&self) -> bool {
+        self.frames.ready()
+    }
+    pub fn request_frame(&mut self) {
+        if self.frame_ready() {
+            self.frames.requested = true;
+        }
+    }
+    pub fn frame_stats(&self) -> FrameStats {
+        self.frames.stats
+    }
+    pub fn generation(&self) -> u32 {
+        self.frames.state.generation
+    }
+    pub fn back_index(&self) -> u32 {
+        self.frames.back
+    }
+    pub fn size(&self) -> (i64, i64) {
+        let s = self.frames.state;
+        (s.width.into(), s.height.into())
+    }
+    pub fn extent(&self) -> Extent {
+        Extent {
+            logical: self.size(),
+            drawable: self.size(),
+        }
+    }
+    pub fn scale(&self) -> f64 {
+        1.
+    }
+    pub fn unit(&self) -> f64 {
+        1.
+    }
+    pub fn vsync(&self) -> bool {
+        true
+    }
+    pub fn pixel_density(&self) -> Result<f64, Error> {
+        self.live()?;
+        Ok(self.scale())
+    }
+    pub fn time(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+    pub fn visible(&mut self) -> Result<bool, Error> {
+        self.live()?;
+        Ok(self.frames.state.active != 0)
+    }
+    pub fn export(&self, index: u32) -> Result<Dmabuf, Error> {
+        let (mut stride, mut offset, mut modifier) = (0, 0, 0);
+        let fd = unsafe { pd_export(self.live()?, index, &mut stride, &mut offset, &mut modifier) };
+        if fd < 0 {
+            return Err("export GBM buffer");
+        }
+        let s = self.frames.state;
+        Ok(Dmabuf {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            width: s.width,
+            height: s.height,
+            fourcc: u32::from_le_bytes(*b"XR24"),
+            stride,
+            offset,
+            modifier,
+        })
+    }
+    /// Submit back_index after rendering. The optional returned sync_file retires the previous front buffer.
+    pub fn present(
+        &mut self,
+        fence: Option<BorrowedFd<'_>>,
+        damage: Option<&[Rect]>,
+    ) -> Result<Option<OwnedFd>, Error> {
+        self.frames.requested = false;
+        if !self.frame_ready() {
+            return Err("output busy");
+        }
+        let mut clips = [DrmClip::default(); damage::MAX_RECTS];
+        let count = damage::drm_clips(
+            damage.filter(|d| d.len() <= damage::MAX_RECTS),
+            self.size(),
+            &mut clips,
+        );
+        let mut out = -1;
+        let rc = unsafe {
+            pd_present(
+                self.live()?,
+                self.frames.back,
+                fence.map_or(-1, |f| f.as_raw_fd()),
+                clips.as_ptr(),
+                count as u32,
+                &mut out,
+            )
+        };
+        let fd = (out >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out) });
+        if rc != 0 {
+            return Err("atomic commit");
+        }
+        self.frames.pending = true;
+        self.frames.stats.requests += 1;
+        Ok(fd)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn pd_choices() -> i32;
+        fn pd_probe(card: i32, render: i32) -> i32;
+    }
+    #[test]
+    fn mode_and_plane_selection() {
+        assert_eq!(unsafe { pd_choices() }, 1);
+    }
+    #[test]
+    fn window_render_node() {
+        if std::env::var_os("PXUI_DRM_PROBE").is_none() {
+            return;
+        }
+        let card = std::env::var_os("PXUI_DRM_CARD").map(|path| std::fs::File::open(path).unwrap());
+        let render = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/dri/renderD128")
+            .unwrap();
+        assert_eq!(
+            unsafe {
+                pd_probe(
+                    card.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    render.as_raw_fd(),
+                )
+            },
+            0
+        );
+    }
+    use super::*;
+    #[test]
+    fn fake_flip_suspend_resume_and_input_allocate_nothing() {
+        unsafe extern "C" {
+            fn pd_fake(fd: i32) -> i32;
+        }
+        let (writer, reader) = UnixDatagram::pair().unwrap();
+        let mut events = Vec::with_capacity(8);
+        let mut ptr = Pointer::default();
+        let mut frames = Frames::default();
+        let mut snapshot = Snapshot {
+            active: 1,
+            generation: 1,
+            width: 640,
+            height: 480,
+            ..Default::default()
+        };
+        frames.update(snapshot);
+        let mut bytes = [0u8; 64];
+        for (i, word) in [2u32, 32, 8, 0, 0, 0, 0, 0, 2, 32, 9, 0, 1, 2, 7, 0]
+            .into_iter()
+            .enumerate()
+        {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+        }
+        mem_sys::local_reset();
+        for _ in 0..1000 {
+            events.clear();
+            for kind in 1..=7 {
+                let r = Raw {
+                    kind,
+                    x: 2.,
+                    y: 3.,
+                    dx: 1.,
+                    dy: 2.,
+                    code: if kind == 1 { 30 } else { 0x110 },
+                    down: 1,
+                    steps: [0, 120],
+                    ..Default::default()
+                };
+                let event = ptr.event(r, (640, 480), &mut events);
+                if kind == 2 {
+                    assert!(matches!(
+                        event,
+                        Input::Motion {
+                            unaccelerated: (1., 2.),
+                            ..
+                        }
+                    ));
+                }
+            }
+            assert_eq!(events[0], Event::KeyPressed(input::Key::KeyChar('a')));
+            assert_eq!(events[4], Event::Scrolled((0., -1.)));
+            assert!(frames.ready());
+            frames.pending = true;
+            assert!(!frames.ready());
+            writer.send(&bytes).unwrap();
+            assert_eq!(unsafe { pd_fake(reader.as_raw_fd()) }, 1);
+            let front = frames.back;
+            snapshot.flips += 1;
+            snapshot.stamp = 1000002000;
+            frames.update(snapshot);
+            assert_ne!(frames.back, front);
+        }
+        frames.pending = true;
+        snapshot.active = 0;
+        frames.update(snapshot);
+        assert!(!frames.ready());
+        assert_eq!(frames.stats.discarded, 1);
+        snapshot.active = 1;
+        snapshot.generation += 1;
+        frames.update(snapshot);
+        assert!(frames.ready());
+        assert_eq!(frames.stats.presented, 1000);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+}
