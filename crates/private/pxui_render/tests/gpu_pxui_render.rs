@@ -1723,11 +1723,16 @@ fn shared_backdrop_blur_case(prepared: bool, reenter: bool, large: bool) {
         let index=(frame as usize-1)%targets.len();
         let target=&targets[index];
         let clear=[[0.8,0.3,0.1],[0.1,0.7,0.3],[0.3,0.1,0.8]][index];
-        let commands = ok(be::begin_commands(&queue));
+        // A Metal host reopens its pass through adopted commands. A Vulkan host that owns its queue records on with its own.
+        let commands = match host_commands.take() {
+            Some(kept) if cfg!(not(target_os="macos")) => { ok(be::rebegin_commands(&kept)); kept }
+            kept => { host_commands=kept; ok(be::begin_commands(&queue)) }
+        };
         let native=ok(be::native_commands(&commands));
         let native=be::NativeCommands { frame_serial:frame, ..native };
         ok(be::retire(&queue,frame-1));
         let adopted=match host_commands.take() {
+            _ if cfg!(not(target_os="macos"))=>commands.clone(),
             Some(kept) if ok(be::readopt_commands(&kept,native))=>kept,
             _=>ok(be::adopt_commands(&queue,native)),
         };
@@ -1784,7 +1789,7 @@ fn shared_backdrop_blur_case(prepared: bool, reenter: bool, large: bool) {
         assert!(prepared, "an unprepared blur must fail before recording its passes");
         assert_eq!(splits, 2, "each blurred view splits the app pass once");
         ok(be::end_render(&open_pass));
-        be::settle_commands(&adopted);
+        if cfg!(target_os="macos") { be::settle_commands(&adopted); }
         host_commands=Some(adopted);
         let submitted = ok(be::commit(&commands));
         ok(be::complete_through(&queue, submitted.epoch));

@@ -39,9 +39,6 @@ pub struct Drawn {
     pub damage: DamageList,
 }
 
-/// Where a frame goes from the canvas.
-enum Output<'a> { Canvas, Window(&'a mut Window, &'a be::Frame), Target(usize) }
-
 pub struct Graphics {
     images: crate::images::ImageCache,
     pub(crate) surfaces: Surfaces,
@@ -335,8 +332,8 @@ impl Graphics {
         };
 
         let mut prepared_count = before;
-        let output = frame.as_ref().map_or(Output::Canvas, |frame| Output::Window(window, frame));
-        if let Err(error) = self.submit(ui, output, has_layers, &mut || prepared_count = count()) {
+        let present = frame.as_ref().map(|frame| (window, frame));
+        if let Err(error) = self.submit(ui, None, present, has_layers, &mut || prepared_count = count()) {
             if let Some(frame) = &frame { let _ = be::discard(frame); }
             return Err(error);
         }
@@ -352,7 +349,7 @@ impl Graphics {
     /// Draws what changed since the last frame into the canvas; false when nothing did, and nothing was submitted.
     /// Allocates: never on a warm frame.
     pub fn render(&mut self, ui: &Ui) -> Result<bool, Error> {
-        self.windowless(ui, Output::Canvas)
+        self.windowless(ui, None)
     }
 
     /// Adds a scanout buffer the size of the canvas. Its format needs `Modifier::render` in [`Graphics::dmabuf_formats`].
@@ -381,7 +378,7 @@ impl Graphics {
     pub fn render_to(&mut self, ui: &Ui, target: TargetId) -> Result<Option<Drawn>, Error> {
         let at = target.0 as usize;
         if self.targets.get(at).is_none_or(Option::is_none) { return Err(Error::InvalidInput); }
-        if !self.windowless(ui, Output::Target(at))? { return Ok(None); }
+        if !self.windowless(ui, Some(at))? { return Ok(None); }
         Ok(Some(Drawn { fence: self.fence_for(self.submission)?, damage: self.drawn_px }))
     }
 
@@ -395,11 +392,11 @@ impl Graphics {
     }
 
     /// Submits a frame; `false` when the canvas is up to date.
-    fn windowless(&mut self, ui: &Ui, output: Output) -> Result<bool, Error> {
+    fn windowless(&mut self, ui: &Ui, target: Option<usize>) -> Result<bool, Error> {
         if self.surface.is_some() { return Err(Error::State); }
         if self.presented_revision.is_none() { self.held = Some(DamageList::full(Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32))); }
         if !self.wants_render(ui) { self.reap()?; return Ok(false); }
-        self.submit(ui, output, false, &mut || {})?;
+        self.submit(ui, target, None, false, &mut || {})?;
         self.presented_revision = Some(ui.draw_revision());
         Ok(true)
     }
@@ -461,16 +458,16 @@ impl Graphics {
         }
     }
 
-    /// Records and submits the held damage to the canvas and on to `output`.
-    fn submit(&mut self, ui: &Ui, output: Output, has_layers: bool, prepared: &mut dyn FnMut()) -> Result<(), Error> {
+    /// Records and submits the held damage to the canvas, and from there to a target or a window's frame.
+    fn submit(&mut self, ui: &Ui, target: Option<usize>, present: Option<(&mut Window, &be::Frame)>, has_layers: bool, prepared: &mut dyn FnMut()) -> Result<(), Error> {
         let at = self.flight()?;
-        let shared = (matches!(output, Output::Target(_)) || self.surfaces.shares()) && be::external(&self.device).sync_file_export;
+        let shared = (target.is_some() || self.surfaces.shares()) && be::external(&self.device).sync_file_export;
         let commands = match self.commands.take() {
             Some(commands) => be::rebegin_commands(&commands).map(|()| commands),
             None => be::begin_commands(&self.queue),
         }.map_err(|_| Error::Host("could not begin commands"))?;
         if shared { be::fence_next_commit(&self.queue).map_err(|_| Error::Host("could not ask for a fence"))?; }
-        let receipt = match self.record_frame(ui, &commands, output, has_layers, prepared) {
+        let receipt = match self.record_frame(ui, &commands, target, present, has_layers, prepared) {
             Ok(receipt) => receipt,
             Err(error) => { let _ = be::abandon(&commands); return Err(error); }
         };
@@ -484,7 +481,7 @@ impl Graphics {
     }
 
     fn record_frame(
-        &mut self, ui: &Ui, commands: &be::Commands, output: Output, has_layers: bool, prepared: &mut dyn FnMut(),
+        &mut self, ui: &Ui, commands: &be::Commands, target: Option<usize>, present: Option<(&mut Window, &be::Frame)>, has_layers: bool, prepared: &mut dyn FnMut(),
     ) -> Result<be::Receipt, Error> {
         let size = [self.extent.drawable.0 as u32, self.extent.drawable.1 as u32];
         let whole = self.canvas_px();
@@ -557,8 +554,8 @@ impl Graphics {
         for target in self.targets.iter_mut().flatten() {
             for &r in changed.rects() { target.stale.add(r, whole); }
         }
-        match output {
-            Output::Window(window, frame) => {
+        match (present, target) {
+            (Some((window, frame)), _) => {
                 window.request_frame();
                 let mut rects = [scissor([0; 4]); 8];
                 let rects = match damage {
@@ -571,7 +568,7 @@ impl Graphics {
                 };
                 be::commit_present_damage(commands, present_from, frame, rects).map_err(|_| Error::Host("could not present"))
             }
-            Output::Target(at) => {
+            (None, Some(at)) => {
                 let target = self.targets[at].as_mut().ok_or(Error::InvalidInput)?;
                 let mut rects = [scissor([0; 4]); 8];
                 for (to, r) in rects.iter_mut().zip(target.stale.rects()) { *to = scissor([r.x, r.y, r.w, r.h].map(|v| v as u32)); }
@@ -580,7 +577,7 @@ impl Graphics {
                 (target.stale, target.used) = (DamageList::default(), self.submission);
                 Ok(receipt)
             }
-            Output::Canvas => be::commit(commands).map_err(|_| Error::Host("could not submit")),
+            (None, None) => be::commit(commands).map_err(|_| Error::Host("could not submit")),
         }
     }
 
