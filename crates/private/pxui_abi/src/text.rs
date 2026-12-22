@@ -115,16 +115,16 @@ pub(crate) fn metrics(value: pxui_text::Metrics) -> TextMetrics {
 }
 
 /// A text shaper of its own, for text laid out off the `Ui` (on any thread): its own font system and no GPU atlas.
-pub struct PxuiShaper { text: Text, raster_glyphs: Vec<pxui_text::Glyph>, pub(crate) poisoned: bool }
+pub struct PxuiShaper { text: Text, last_prepared: Option<u64>, raster_glyphs: Vec<pxui_text::Glyph>, pub(crate) poisoned: bool }
 
 /// Owned entirely by the library. Installation replaces its contents with retired UI storage.
-pub struct PxuiPreparedText { prepared: pxui_text::Prepared }
+pub struct PxuiPreparedText { prepared: Option<pxui_text::Prepared> }
 
 export!(pub unsafe fn pxui_text_fork(ui:*mut PxuiUi)->*mut PxuiShaper {
     let Some(state)=(unsafe { crate::state::get(ui) }) else { return core::ptr::null_mut() };
     if state.shared().in_frame { return core::ptr::null_mut(); }
     let text=unsafe { &mut *state.engine }.text_mut().preparer();
-    Box::into_raw(Box::new(PxuiShaper { text, raster_glyphs: Vec::new(), poisoned: false }))
+    Box::into_raw(Box::new(PxuiShaper { text, last_prepared: None, raster_glyphs: Vec::new(), poisoned: false }))
 });
 
 export!(object pub unsafe fn pxui_shaper_prepare(shaper:*mut PxuiShaper,value:Str,style_:*const TextStyle,max_width:f32,spans:*const TextSpans,out:*mut *mut PxuiPreparedText,out_metrics:*mut TextMetrics)->i32 {
@@ -132,8 +132,22 @@ export!(object pub unsafe fn pxui_shaper_prepare(shaper:*mut PxuiShaper,value:St
     let (Some(shaper),Some(value),Some(style),Some(spans))=(unsafe { shaper.as_mut() },unsafe { utf8(value) },unsafe { read_style(style_) },unsafe { span_packet(spans) }) else { return PXUI_ERR_ARGUMENT };
     let Some(prepared)=shaper.text.prepare(value,&style,max_width,spans) else { return PXUI_ERR_ARGUMENT };
     let measured=metrics(prepared.metrics());
-    let record=Box::into_raw(Box::new(PxuiPreparedText { prepared }));
+    let record=Box::into_raw(Box::new(PxuiPreparedText { prepared: Some(prepared) }));
     unsafe { out.write(record); out_metrics.write(measured); }
+    0
+});
+
+export!(object pub unsafe fn pxui_shaper_prepare_reusing(shaper:*mut PxuiShaper,value:Str,style_:*const TextStyle,max_width:f32,spans:*const TextSpans,old:*mut PxuiPreparedText,out:*mut *mut PxuiPreparedText,out_metrics:*mut TextMetrics,replace_previous:u8)->i32 {
+    if out.is_null() || !metrics_out(out_metrics) || replace_previous > 1 { return PXUI_ERR_ARGUMENT; }
+    let (Some(shaper),Some(value),Some(style),Some(spans))=(unsafe { shaper.as_mut() },unsafe { utf8(value) },unsafe { read_style(style_) },unsafe { span_packet(spans) }) else { return PXUI_ERR_ARGUMENT };
+    let mut empty = None;
+    let slot = unsafe { old.as_mut() }.map_or(&mut empty, |old| &mut old.prepared);
+    if slot.as_ref().is_some_and(pxui_text::Prepared::is_ready) { return crate::PXUI_ERR_STATE; }
+    let Some(prepared) = shaper.text.prepare_reusing(value, &style, max_width, spans, slot, &mut shaper.last_prepared, replace_previous != 0) else { return PXUI_ERR_ARGUMENT };
+    let measured = metrics(prepared.metrics());
+    *slot = Some(prepared);
+    let prepared = if old.is_null() { Box::into_raw(Box::new(PxuiPreparedText { prepared: empty })) } else { old };
+    unsafe { out.write(prepared); out_metrics.write(measured); }
     0
 });
 
@@ -141,7 +155,7 @@ export!(pub unsafe fn pxui_text_install(ui:*mut PxuiUi,record:*mut PxuiPreparedT
     let Some(state)=(unsafe { crate::state::get(ui) }) else { return PXUI_ERR_ARGUMENT };
     if state.shared().in_frame { return crate::PXUI_ERR_STATE; }
     let Some(record)=(unsafe { record.as_mut() }) else { return PXUI_ERR_ARGUMENT };
-    if unsafe { &mut *state.engine }.text_mut().install(&mut record.prepared) { 0 } else { crate::PXUI_ERR_STATE }
+    if record.prepared.as_mut().is_some_and(|prepared| unsafe { &mut *state.engine }.text_mut().install(prepared)) { 0 } else { crate::PXUI_ERR_STATE }
 });
 
 export!(bare pub unsafe fn pxui_prepared_destroy(record:*mut PxuiPreparedText) {
@@ -249,7 +263,7 @@ export!(bare pub unsafe fn pxui_shaper_create(fonts: *const Str, count: usize) -
     if font_bytes.iter().map(|font| font.len()).sum::<usize>() > pxui_text::MAX_FONT_TOTAL_BYTES { return core::ptr::null_mut(); }
     let text = Text::new(&font_bytes);
     if text.font_count() != font_bytes.len() { return core::ptr::null_mut(); }
-    Box::into_raw(Box::new(PxuiShaper { text, raster_glyphs: Vec::new(), poisoned: false }))
+    Box::into_raw(Box::new(PxuiShaper { text, last_prepared: None, raster_glyphs: Vec::new(), poisoned: false }))
 });
 
 export!(bare pub unsafe fn pxui_shaper_destroy(shaper: *mut PxuiShaper) { if !shaper.is_null() { drop(unsafe { Box::from_raw(shaper) }); } });

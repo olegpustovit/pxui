@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 34u)
+#define PXUI_ABI_BUILT ((2u << 16) | 35u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -984,6 +984,8 @@ PxuiShaper *pxui_text_fork(PxuiUi *ui);
 /* Worker-only shaping, <=1 MiB UTF-8 and <=4 MiB glyph-list capacity per record.
    Both outputs remain unchanged on failure. Spans follow the usual eight-range validation. */
 int32_t pxui_shaper_prepare(PxuiShaper *shaper, PxuiStr value, const PxuiTextStyle *style, float max_width, const PxuiTextSpans *spans, PxuiPreparedText **out, PxuiTextMetrics *out_metrics);
+/* old is null or a retired record. On success out receives the prepared record and owns old. replace_previous may retire the prior layout from this shaper. */
+int32_t pxui_shaper_prepare_reusing(PxuiShaper *shaper, PxuiStr value, const PxuiTextStyle *style, float max_width, const PxuiTextSpans *spans, PxuiPreparedText *old, PxuiPreparedText **out, PxuiTextMetrics *out_metrics, uint8_t replace_previous);
 /* Between frames, swap a ready record into its originating UI without shaping/allocation.
    Success turns the SAME record into retired storage: send it back to the worker and destroy it.
    Failure leaves it ready and unchanged. Foreign/stale fonts, retired records and callbacks refuse.

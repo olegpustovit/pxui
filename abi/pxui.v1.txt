@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 34
+minor 35
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -45,6 +45,7 @@ function pxui_shaper_create PxuiShaper * pxui_shaper_create ( const PxuiStr * fo
 function pxui_shaper_destroy void pxui_shaper_destroy ( PxuiShaper * shaper ) ;
 function pxui_shaper_measure int32_t pxui_shaper_measure ( PxuiShaper * shaper , uint64_t key , PxuiStr value , const PxuiTextStyle * style , float max_width , const PxuiTextSpans * spans , PxuiTextMetrics * out ) ;
 function pxui_shaper_prepare int32_t pxui_shaper_prepare ( PxuiShaper * shaper , PxuiStr value , const PxuiTextStyle * style , float max_width , const PxuiTextSpans * spans , PxuiPreparedText * * out , PxuiTextMetrics * out_metrics ) ;
+function pxui_shaper_prepare_reusing int32_t pxui_shaper_prepare_reusing ( PxuiShaper * shaper , PxuiStr value , const PxuiTextStyle * style , float max_width , const PxuiTextSpans * spans , PxuiPreparedText * old , PxuiPreparedText * * out , PxuiTextMetrics * out_metrics , uint8_t replace_previous ) ;
 function pxui_shaper_rasterize_rgba size_t pxui_shaper_rasterize_rgba ( PxuiShaper * shaper , uint64_t key , PxuiStr value , const PxuiTextStyle * style , float max_width , float scale , uint8_t color_r , uint8_t color_g , uint8_t color_b , uint8_t color_a , uint32_t * width , uint32_t * height , uint8_t * out , size_t capacity ) ;
 function pxui_shaper_system_fonts int32_t pxui_shaper_system_fonts ( PxuiShaper * shaper ) ;
 function pxui_supports uint32_t pxui_supports ( uint32_t id ) ;

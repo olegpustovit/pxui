@@ -22,6 +22,8 @@ use std::thread::JoinHandle;
 pub const QUEUE_ROWS: usize = 128;
 /// Bytes of request text one flush of one attached text carries; also the longest text one request takes.
 pub const QUEUE_BYTES: usize = 16 << 10;
+/// Inline style spans one flush carries alongside its text.
+const QUEUE_SPANS: usize = 1024;
 /// Delivered layouts one attached text installs per frame.
 pub const INSTALLS_PER_FRAME: usize = 32;
 /// Keys whose preparation failed, remembered so they are not requested again.
@@ -36,6 +38,8 @@ struct Request {
     width: f32,
     start: usize,
     len: usize,
+    span_start: usize,
+    span_len: usize,
 }
 
 /// One attached text's share of the mailbox.
@@ -43,6 +47,7 @@ struct Lane {
     id: u64,
     requests: Vec<Request>,
     bytes: String,
+    spans: Vec<TextSpan>,
     ready: Vec<(u64, Option<Prepared>)>,
     retired: Vec<Prepared>,
     /// a fork of the text's fonts for the worker to adopt (attaching, a font change)
@@ -123,6 +128,7 @@ struct Shaper {
     text: Option<Text>,
     requests: Vec<Request>,
     bytes: String,
+    spans: Vec<TextSpan>,
     retired: Vec<Prepared>,
 }
 
@@ -166,7 +172,7 @@ fn run(shared: Arc<Shared>) {
                     }
                     (Some(text), None) => {
                         let (requests, bytes, retired) = (Vec::with_capacity(QUEUE_ROWS), String::with_capacity(QUEUE_BYTES), Vec::with_capacity(2 * QUEUE_ROWS));
-                        shapers.push(Shaper { id, text: Some(text), requests, bytes, retired });
+                        shapers.push(Shaper { id, text: Some(text), requests, bytes, spans: Vec::with_capacity(QUEUE_SPANS), retired });
                         Some(shapers.len() - 1)
                     }
                     (None, local) => local,
@@ -175,6 +181,7 @@ fn run(shared: Arc<Shared>) {
                     let shaper = &mut shapers[local];
                     std::mem::swap(&mut shaper.requests, &mut lane.requests);
                     std::mem::swap(&mut shaper.bytes, &mut lane.bytes);
+                    std::mem::swap(&mut shaper.spans, &mut lane.spans);
                     std::mem::swap(&mut shaper.retired, &mut lane.retired);
                 }
                 at += 1;
@@ -202,7 +209,7 @@ fn run(shared: Arc<Shared>) {
                 let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     #[cfg(test)]
                     assert!(value != PANIC_PREPARING, "injected preparation panic");
-                    text.prepare(value, &request.style, request.width, &[])
+                    text.prepare(value, &request.style, request.width, &shaper.spans[request.span_start..request.span_start + request.span_len])
                 }));
                 // a panic may have left the fork's caches inconsistent: drop it, the text reforks
                 let panicked = prepared.is_err();
@@ -217,6 +224,7 @@ fn run(shared: Arc<Shared>) {
             }
             shaper.requests.clear();
             shaper.bytes.clear();
+            shaper.spans.clear();
         }
     }
 }
@@ -228,6 +236,7 @@ pub(crate) struct Queue {
     /// requested since the last flush
     requests: Vec<Request>,
     bytes: String,
+    spans: Vec<TextSpan>,
     /// every key requested and not yet delivered
     flight: Vec<u64>,
     failed: [u64; FAILED],
@@ -285,6 +294,7 @@ impl Text {
             id,
             requests: Vec::with_capacity(QUEUE_ROWS),
             bytes: String::with_capacity(QUEUE_BYTES),
+            spans: Vec::with_capacity(QUEUE_SPANS),
             ready: Vec::with_capacity(QUEUE_ROWS),
             retired: Vec::with_capacity(2 * QUEUE_ROWS),
             preparer: Some(preparer),
@@ -298,6 +308,7 @@ impl Text {
             id,
             requests: Vec::with_capacity(QUEUE_ROWS),
             bytes: String::with_capacity(QUEUE_BYTES),
+            spans: Vec::with_capacity(QUEUE_SPANS),
             flight: Vec::with_capacity(QUEUE_ROWS),
             failed: [0; FAILED],
             failed_at: 0,
@@ -317,24 +328,27 @@ impl Text {
     }
 
     /// Ahead of need: attached to a running worker, a layout this cache does not hold is requested from the worker instead of
-    /// shaped now, and the caller uses empty metrics this frame (`true`). `false` (lay it out now): no running worker, inline
-    /// spans, a cached key, text over `QUEUE_BYTES`, or a key whose preparation failed. A full lane defers without requesting;
+    /// shaped now, and the caller uses empty metrics this frame (`true`). `false` (lay it out now): no running worker,
+    /// a cached key, text over `QUEUE_BYTES`, or a key whose preparation failed. A full lane defers without requesting;
     /// a later frame asks again. Allocates: never.
     pub fn defer(&mut self, key: u64, text: &str, style: &Style, width: f32, spans: &[TextSpan]) -> bool {
         if !self.queue_running() {
             return false;
         }
         let Some(queue) = self.queue.as_deref_mut() else { return false };
-        if !spans.is_empty() || text.len() > QUEUE_BYTES || self.entries.contains_key(&key) || queue.failed.contains(&key) {
+        if spans.len() > QUEUE_SPANS || text.len() > QUEUE_BYTES || self.entries.contains_key(&key) || queue.failed.contains(&key) {
             return false;
         }
         queue.deferred += 1;
-        if queue.flight.contains(&key) || queue.flight.len() == QUEUE_ROWS || queue.bytes.len() + text.len() > QUEUE_BYTES {
+        if queue.flight.contains(&key) || queue.flight.len() == QUEUE_ROWS || queue.bytes.len() + text.len() > QUEUE_BYTES
+            || queue.spans.len() + spans.len() > QUEUE_SPANS {
             return true;
         }
         let start = queue.bytes.len();
         queue.bytes.push_str(text);
-        queue.requests.push(Request { key, style: *style, width, start, len: text.len() });
+        let span_start = queue.spans.len();
+        queue.spans.extend_from_slice(spans);
+        queue.requests.push(Request { key, style: *style, width, start, len: text.len(), span_start, span_len: spans.len() });
         queue.flight.push(key);
         true
     }
@@ -406,6 +420,7 @@ impl Text {
             if lane.requests.is_empty() {
                 std::mem::swap(&mut queue.requests, &mut lane.requests);
                 std::mem::swap(&mut queue.bytes, &mut lane.bytes);
+                std::mem::swap(&mut queue.spans, &mut lane.spans);
             }
             if preparer.is_some() {
                 lane.preparer = preparer;
@@ -438,6 +453,25 @@ mod tests {
         text.end_frame();
         delivered(text);
         text.install_queued();
+    }
+
+    #[test]
+    fn styled_list_text_is_prepared_on_the_worker() {
+        let worker = Worker::start().unwrap();
+        let mut text = Text::new(&[PRAGMASEVKA]);
+        assert!(text.attach(Some(&worker)));
+        let value = "Work in progress";
+        let style = Style::default();
+        let mut span = TextSpan::new(0, 4);
+        span.weight = 700;
+        let spans = [span];
+        let key = content_key(&style, 100.0, value, &spans);
+        let layouts = text.layout_count();
+        assert!(text.defer(key, value, &style, 100.0, &spans));
+        round(&mut text);
+        assert!(text.layout_spans(key, value, &style, 100.0, &spans).unwrap().w > 0.0);
+        assert_eq!(text.layout_count(), layouts);
+        assert_eq!(text.queue_counts(), (1, 1));
     }
 
     /// The unbounded layout stands for every width at least its natural one (nothing can wrap or be cut), for left-aligned text;

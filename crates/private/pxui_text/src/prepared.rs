@@ -14,6 +14,7 @@ const MAX_INSTALLED: usize = 256;
 pub struct Prepared {
     font_generation: Arc<()>,
     key: u64,
+    replaces: Option<u64>,
     entry: Entry,
     spare: Vec<CachedGlyph>,
     ready: bool,
@@ -46,12 +47,32 @@ impl Text {
 
     /// Worker only. A result owns its source text, original shaping and reusable glyph storage.
     pub fn prepare(&mut self, text: &str, style: &Style, width: f32, spans: &[TextSpan]) -> Option<Prepared> {
+        self.prepare_reusing(text, style, width, spans, &mut None, &mut None, false)
+    }
+
+    /// Use retired storage for the next layout. Consecutive layouts can replace each other on install.
+    pub fn prepare_reusing(&mut self, text: &str, style: &Style, width: f32, spans: &[TextSpan],
+        recycled: &mut Option<Prepared>, previous: &mut Option<u64>, replace_previous: bool,
+    ) -> Option<Prepared> {
         if text.len() > MAX_PREPARED_BYTES || !width.is_finite() || !valid_spans(text, spans)
             || !style.size.is_finite() || style.size <= 0.0 || !style.line_height.is_finite()
             || !style.tracking.is_finite() || style.features & !pxui_types::ffi::PxuiTextStyle::FEATURES_ALL != 0 {
             return None;
         }
         let key = content_key(style, width, text, spans);
+        if let Some(record) = recycled.take() {
+            if Arc::ptr_eq(&record.font_generation, &self.font_generation) && self.keys.len() < MAX_LAYOUTS && !self.entries.contains_key(&key) {
+                let mut entry = record.entry;
+                if entry.glyphs.capacity() < record.spare.capacity() {
+                    entry.glyphs = record.spare;
+                }
+                (entry.list, entry.row, entry.view) = (0, 0, 0);
+                self.layout_bytes += layout_cost(entry.text.len());
+                self.cache_bytes += entry.glyphs.capacity() * size_of::<CachedGlyph>();
+                self.keys.push(key);
+                self.entries.insert(key, entry);
+            }
+        }
         self.layout_spans(key, text, style, width, spans)?;
         let mut entry = self.entries.remove(&key)?;
         self.layout_bytes -= layout_cost(entry.text.len());
@@ -63,9 +84,14 @@ impl Text {
         let glyphs = entry.buf.layout_runs().map(|run| run.glyphs.len()).sum::<usize>();
         let parts = 2 * spans.iter().filter(|span| span.flags & TextSpan::COLOR != 0).count() + 1;
         let capacity = glyphs.checked_mul(parts)?;
-        if capacity > CACHE_BYTES / size_of::<CachedGlyph>() { return None; }
-        entry.glyphs.try_reserve_exact(capacity).ok()?;
-        Some(Prepared { font_generation: self.font_generation.clone(), key, entry, spare: Vec::new(), ready: true })
+        let cache_limit = CACHE_BYTES / size_of::<CachedGlyph>();
+        entry.cacheable = capacity <= cache_limit;
+        if entry.cacheable && entry.glyphs.capacity() < capacity {
+            let growth = entry.glyphs.capacity().saturating_mul(2).min(cache_limit);
+            entry.glyphs.try_reserve_exact(capacity.max(growth)).ok()?;
+        }
+        let replaces = previous.replace(key).filter(|old| replace_previous && *old != key);
+        Some(Prepared { font_generation: self.font_generation.clone(), key, replaces, entry, spare: Vec::new(), ready: true })
     }
 
     /// Between frames. On success the record owns retired storage and can only be destroyed.
@@ -90,7 +116,14 @@ impl Text {
             .filter(|e| self.list_distance(e).map_or(self.view_owned(e), |d| d <= LIST_KEEP_ROWS))
             .map_or((0, 0, 0, self.frame), |e| (e.list, e.row, e.view, if self.view_owned(e) { e.frame } else { self.frame }));
         if !self.entries.contains_key(&record.key) {
-            let empty = if self.keys.len() == MAX_LAYOUTS {
+            let replaced = record.replaces.and_then(|key| {
+                let at = self.keys.iter().position(|&old| old == key)?;
+                self.keys.swap_remove(at);
+                self.entries.remove(&key)
+            });
+            let empty = if let Some(entry) = replaced {
+                entry
+            } else if self.keys.len() == MAX_LAYOUTS {
                 let at = self.victim();
                 let old = self.keys.swap_remove(at);
                 self.entries.remove(&old).expect("layout keys match their entries")

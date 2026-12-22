@@ -18,6 +18,7 @@ const NO_SPANS: TextSpans<'static> = TextSpans::new(&[]);
 library!(lib {
     fn pxui_text_fork(ui:*mut PxuiUi)->*mut PxuiShaper;
     fn pxui_shaper_prepare(shaper:*mut PxuiShaper,value:Str,style:*const PxuiTextStyle,max_width:f32,spans:*const TextSpans,out:*mut *mut PxuiPreparedText,out_metrics:*mut TextMetrics)->i32;
+    fn pxui_shaper_prepare_reusing(shaper:*mut PxuiShaper,value:Str,style:*const PxuiTextStyle,max_width:f32,spans:*const TextSpans,old:*mut PxuiPreparedText,out:*mut *mut PxuiPreparedText,out_metrics:*mut TextMetrics,replace_previous:u8)->i32;
     fn pxui_text_install(ui:*mut PxuiUi,record:*mut PxuiPreparedText)->i32;
     fn pxui_text_worker_create()->*mut PxuiTextWorker;
     fn pxui_text_worker_destroy(worker:*mut PxuiTextWorker);
@@ -219,6 +220,34 @@ impl Text {
         let rc=unsafe { lib::pxui_shaper_prepare(self.0.as_ptr(),as_text(value),&style.0,max_width,&spans,&mut raw,&mut metrics) };
         if rc!=0 { return Err(Error::from_code(rc)); }
         Ok(PreparedText { raw:NonNull::new(raw).expect("pxui: preparation succeeded without storage"),metrics })
+    }
+    /// Prepares text on a worker, using storage returned by an earlier install when provided.
+    /// Set `replace_previous` when only the new layout will be drawn. A matching append keeps the shaping of complete paragraphs.
+    /// A changed style, width or prefix shapes afresh.
+    /// Allocates: initially and as storage grows. Shaping a changed paragraph can also allocate.
+    /// Panics: never.
+    /// Errors: as in `Text::prepare`; a returned storage record remains safe to destroy on failure.
+    ///
+    /// ```
+    /// let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    /// let style = ui.resolve(&pxui::Label::BODY);
+    /// let mut text = ui.text_service().fork().unwrap();
+    /// let prepared = text.prepare_reusing("first", &style, 100.0, &[], &mut None, false).unwrap();
+    /// let mut retired = ui.text_service().install(prepared).ok();
+    /// assert!(text.prepare_reusing("first line", &style, 100.0, &[], &mut retired, true).is_ok());
+    /// ```
+    pub fn prepare_reusing(&mut self, value: &str, style: &TextStyle, max_width: f32, spans: &[TextSpan],
+        retired: &mut Option<RetiredText>, replace_previous: bool,
+    ) -> Result<PreparedText, Error> {
+        let spans = TextSpans::new(spans);
+        let old = retired.as_ref().map_or(core::ptr::null_mut(), |record| record.0.as_ptr());
+        let mut raw = core::ptr::null_mut();
+        let mut metrics = TextMetrics::default();
+        let rc = unsafe { lib::pxui_shaper_prepare_reusing(self.0.as_ptr(), as_text(value), &style.0, max_width,
+            &spans, old, &mut raw, &mut metrics, u8::from(replace_previous)) };
+        if rc != 0 { return Err(Error::from_code(rc)); }
+        core::mem::forget(retired.take());
+        NonNull::new(raw).map(|raw| PreparedText { raw, metrics }).ok_or(Error::State)
     }
     /// Enables the platform's font fallback for this shaper (Apple); the first missing character can discover and map a font file.
     /// Call it before the first use. A shaper with explicit fonts only stays deterministic without it.
