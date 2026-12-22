@@ -1026,6 +1026,9 @@ fn gpu_private_texture_transfers() {
     let source: Vec<u8> = (0..write.length()).map(|i| (i % 251) as u8).collect();
     let mut destination = vec![0xa5; write.length()];
     let read = layout().into_destination(&mut destination).unwrap();
+    let pixel = ogpu_core::validation::admit_texture_read(texture.admitted_descriptor(), full_region(1, 1), 0, 0, 4, 4).unwrap();
+    texture.write_bytes(&pixel, &[0; 4]).unwrap();
+    let before = device.current_allocated_size().unwrap();
     reject(ErrorKind::InvalidArgument, texture.write_bytes(&write, &source[..3]).err());
     for round in 0..3 {
         mem_sys::local_reset();
@@ -1037,13 +1040,14 @@ fn gpu_private_texture_transfers() {
             assert!(destination[y * row + 4096..(y + 1) * row].iter().all(|&byte| byte == 0xa5));
         }
     }
+    let after = device.current_allocated_size().unwrap();
+    assert!(after.saturating_sub(before) < 3 * 1024 * 1024, "large transfer retained GPU scratch: {before} → {after}");
     let owned = texture.read_bytes(&write).unwrap();
     assert_eq!(&owned[..4096], &source[..4096]);
     let queue = CommandQueue::create(&device).unwrap();
     let commands = CommandBuffer::create(&queue).unwrap();
     reject(ErrorKind::InvalidArgument, commands.write_texture(&texture, &write, &source[..3]).err());
     commands.write_texture(&texture, &write, &source).unwrap();
-    let pixel = ogpu_core::validation::admit_texture_read(texture.admitted_descriptor(), full_region(1, 1), 0, 0, 4, 4).unwrap();
     let mut colour = [39, 81, 177, 255];
     commands.write_texture(&texture, &pixel, &colour).unwrap();
     colour.fill(0);

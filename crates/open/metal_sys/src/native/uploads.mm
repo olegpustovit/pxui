@@ -12,6 +12,7 @@ struct PXUIMetalUploads {
     id<MTLBuffer> buffer;
 };
 constexpr NSUInteger upload_limit = 4 * 1024 * 1024;
+constexpr NSUInteger retained_upload_limit = 1024 * 1024;
 }
 
 extern "C" int32_t rays_metal_uploads_create(MetalHandle *device_handle, void **out, const char **message) {
@@ -48,12 +49,14 @@ int32_t rays_metal_uploads_copy(void *raw, void *texture_pointer, uint8_t *bytes
         const NSUInteger pitch = (row_bytes + 255) & ~NSUInteger(255);
         const NSUInteger rows = std::min(region.size.height, upload_limit / pitch);
         const NSUInteger length = rows * pitch;
-        if (uploads->buffer.length < length) {
-            id<MTLBuffer> buffer = [texture.device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        // A large synchronous transfer (for example the initial atlas clear) should not pin its scratch for the device lifetime.
+        id<MTLBuffer> buffer = length <= retained_upload_limit ? uploads->buffer : nil;
+        if (buffer.length < length) {
+            buffer = [texture.device newBufferWithLength:length options:MTLResourceStorageModeShared];
             if (!buffer) return rays_metal_set_error(message, "could not allocate texture upload scratch");
-            uploads->buffer = buffer;
+            if (length <= retained_upload_limit) uploads->buffer = buffer;
         }
-        auto *scratch = static_cast<uint8_t *>(uploads->buffer.contents);
+        auto *scratch = static_cast<uint8_t *>(buffer.contents);
         for (NSUInteger plane = 0; plane < region.size.depth; ++plane) {
             for (NSUInteger row = 0; row < region.size.height; row += rows) {
                 const NSUInteger count = std::min(rows, region.size.height - row);
@@ -64,10 +67,10 @@ int32_t rays_metal_uploads_copy(void *raw, void *texture_pointer, uint8_t *bytes
                 if (!commands || !encoder) return rays_metal_set_error(message, "could not encode texture transfer");
                 const MTLSize size = MTLSizeMake(region.size.width, count, 1);
                 const MTLOrigin origin = MTLOriginMake(region.origin.x, region.origin.y + row, region.origin.z + plane);
-                if (write) [encoder copyFromBuffer:uploads->buffer sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * count sourceSize:size
+                if (write) [encoder copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * count sourceSize:size
                     toTexture:texture destinationSlice:slice destinationLevel:mip destinationOrigin:origin];
                 else [encoder copyFromTexture:texture sourceSlice:slice sourceLevel:mip sourceOrigin:origin sourceSize:size
-                    toBuffer:uploads->buffer destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:pitch * count];
+                    toBuffer:buffer destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:pitch * count];
                 [encoder endEncoding];
                 [commands commit];
                 [commands waitUntilCompleted];

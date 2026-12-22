@@ -1,4 +1,4 @@
-//! Retained device scratch for synchronous private-texture transfers.
+//! Synchronous private-texture transfers retain at most 1 MiB of scratch per device.
 use super::{Error, Handle};
 use std::{
     ffi::{c_char, c_void},
