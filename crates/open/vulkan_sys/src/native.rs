@@ -207,7 +207,7 @@ struct NativeGeometry { kind:i32,buffer:*mut c_void,offset:u64,stride:u64,count:
 struct NativeAccelSizes { structure:u64,build_scratch:u64,update_scratch:u64 }
 
 unsafe extern "C" {
-    fn rv_device_create(validation: bool, fatal: bool, out: *mut *mut c_void) -> i32;
+    fn rv_device_create(validation: bool, fatal: bool, rays: bool, out: *mut *mut c_void) -> i32;
     fn rv_device_adopt(native: *const NativeHandles, out: *mut *mut c_void) -> i32;
     fn rv_validation_messages() -> i32;
     fn rv_device_facts(device: *mut c_void, out: *mut NativeFacts) -> i32;
@@ -309,8 +309,8 @@ impl Drop for DeviceInner { fn drop(&mut self) { unsafe { rv_device_destroy(self
 #[derive(Clone)]
 pub struct Device { inner: Arc<DeviceInner> }
 impl Device {
-    pub fn create(validation: bool, fatal: bool) -> Result<Self, Error> {
-        let mut raw = std::ptr::null_mut(); Error::status(unsafe { rv_device_create(validation, fatal, &mut raw) })?;
+    pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> {
+        let mut raw = std::ptr::null_mut(); Error::status(unsafe { rv_device_create(validation, fatal, rays, &mut raw) })?;
         let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;
         Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()) }) })
     }

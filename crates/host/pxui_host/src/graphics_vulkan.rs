@@ -128,7 +128,7 @@ impl Graphics {
     fn create(ui: &mut Ui, extent: Extent, scale: f32, configuration: Option<Configuration>) -> Result<Self, Error> {
         ogpu_core::impl_::select(ogpu_core::impl_::Impl {
             backend: ogpu_vulkan::impl_::BACKEND,
-            create_driver: ogpu_vulkan::backend::create,
+            create_driver: ogpu_vulkan::backend::create_for_ui,
             live_handles: ogpu_vulkan::impl_::live_handles,
         });
         let driver = ogpu_core::impl_::create_driver().map_err(|_| Error::Host("could not create graphics driver"))?;

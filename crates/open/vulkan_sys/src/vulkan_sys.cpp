@@ -297,11 +297,14 @@ VkResult create_allocator(Device *d) {
   VmaVulkanFunctions functions{}; functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr; functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
   VmaAllocatorCreateInfo ai{}; ai.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT | (d->budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
   ai.physicalDevice = d->physical; ai.device = d->device; ai.pVulkanFunctions = &functions; ai.instance = d->instance; ai.vulkanApiVersion = VK_API_VERSION_1_3;
+  // VMA opens with an eighth of this and doubles. Its default, 256 MB, keeps 32 MB resident for the 1 MB a UI stages.
+  ai.preferredLargeHeapBlockSize = VkDeviceSize{64} << 20;
   VkPhysicalDeviceMemoryProperties m{}; vkGetPhysicalDeviceMemoryProperties(d->physical, &m);
   for (uint32_t i = 0; i < m.memoryHeapCount; ++i) if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) d->local_bytes += m.memoryHeaps[i].size;
   return vmaCreateAllocator(&ai, &d->allocator);
 }
-int create_device(bool validation, bool fatal, Device **out) {
+// `rays`: enable ray tracing where the GPU has it. NVIDIA's driver then loads its ray tracing and CUDA libraries, tens of megabytes.
+int create_device(bool validation, bool fatal, bool rays, Device **out) {
   std::lock_guard<std::mutex> global(process_mutex);
   validation_fatal = fatal;
   VkResult r = volkInitialize();
@@ -373,7 +376,7 @@ int create_device(bool validation, bool fatal, Device **out) {
       enabled[enabled_count++] = VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME; d->incremental = true;
     }
   }
-  d->ray_tracing = !failure;
+  d->ray_tracing = rays && !failure;
   for (const char *name : ray_extensions) d->ray_tracing = d->ray_tracing && has_extension(available, available_count, name);
   if (d->ray_tracing) {
     for (const char *name : ray_extensions) enabled[enabled_count++] = name;
@@ -748,7 +751,7 @@ VkResult staged_write(Buffer *b, VkDeviceSize offset, const void *src, VkDeviceS
 
 extern "C" {
 struct rv_facts { uint64_t max_buffer, max_texture_1d, max_texture_2d, max_texture_3d, max_texture_cube, max_array_layers, device_local_bytes; uint32_t sample_counts, color_sample_counts, depth_sample_counts, max_invocations, api_version, ray_tracing, cpu_device, standard_sample_positions; };
-int32_t rv_device_create(bool validation, bool fatal, void **out) { return create_device(validation, fatal, reinterpret_cast<Device **>(out)); }
+int32_t rv_device_create(bool validation, bool fatal, bool rays, void **out) { return create_device(validation, fatal, rays, reinterpret_cast<Device **>(out)); }
 int32_t rv_validation_messages() { return validation_messages.load(std::memory_order_relaxed); }
 int32_t rv_device_facts(void *handle, rv_facts *out) {
   auto *d = static_cast<Device *>(handle); auto *l = &d->properties.limits; VkPhysicalDeviceMemoryProperties m{}; vkGetPhysicalDeviceMemoryProperties(d->physical, &m);
