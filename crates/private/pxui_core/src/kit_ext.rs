@@ -76,7 +76,8 @@ pub(crate) fn default_line_field(this: &mut Ui, c: &LineFieldConfig, shown: &str
 
 impl Ui {
     /// A focused search row (the label is its placeholder and key) over the `(label, detail)` rows
-    /// for the current query, windowed to `limit` (default 10) around the cursor. Rows are
+    /// for the current query, windowed to `limit` (default 10) around the cursor, which the arrow keys
+    /// and a moving pointer place. Rows are
     /// recomputed as typing changes the query, so indices refer to the rows of the returned query.
     /// Returns the edited query and at most one result: `Pick` on Enter or a row click, `Submit` on
     /// Enter with no rows, `Delete` on a second Delete over the same (red, armed) row, `Back` on
@@ -203,6 +204,9 @@ fn picker_body(this: &mut Ui, o: &PickerOpts, (mark, off_fn, image_fn): crate::o
     let row_height = this.row_px() as f32;
     let body = body_of!(this, picker);
     let rows_ref = &rows;
+    // a pointer that moves takes the cursor to the row under it; one at rest leaves it to the keys
+    let pointing = this.frame_events().iter().any(|event| matches!(event, Event::PointerMoved(_)));
+    let mut pointed = cursor;
     let section = pxui_types::ui::SectionList::new(rows.len()).row_h(row_height).measured();
     let max_height = o.limit as f32 * row_height;
     let list = this.section_rows_measured("rows", &section, None, false, max_height, &mut |this, index, _| {
@@ -231,6 +235,7 @@ fn picker_body(this: &mut Ui, o: &PickerOpts, (mark, off_fn, image_fn): crate::o
         if result == Pick::None && row_signal.clicked && !off(index) {
             result = Pick::Pick(index);
         }
+        if pointing && row_signal.hovered && !off(index) { pointed = index; }
         let current = index == cursor;
         let doomed = index == armed;
         let unavailable = off(index);
@@ -272,6 +277,7 @@ fn picker_body(this: &mut Ui, o: &PickerOpts, (mark, off_fn, image_fn): crate::o
         this.edit_work = edit.text;
     }
     if moved && count > 0 { this.reveal(&list, cursor as usize); }
+    if pointed != cursor { (cursor, armed) = (pointed, -1); this.request_frame(); }
     this.set_state(&search, cursor);
     this.set_state(&frame, armed);
     this.picker_rows = rows;
