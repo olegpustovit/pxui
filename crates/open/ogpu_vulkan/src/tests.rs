@@ -1963,8 +1963,13 @@ fn dmabuf_device() -> Option<(Device, ogpu_core::dmabuf::External)> {
     Some((device, external))
 }
 
-/// The linux-dmabuf format table: every listed modifier is importable somehow, linear RGBA8 is both
-/// texture and render target, and without VK_EXT_image_drm_format_modifier only linear is listed.
+#[cfg(target_os = "linux")]
+#[path = "../../../../tools/t/gbm.rs"]
+mod gbm;
+
+/// The linux-dmabuf format table: every listed modifier is importable somehow, RGBA8 is a texture when linear and
+/// both texture and render target in some layout (NVIDIA renders to its own only), and without
+/// VK_EXT_image_drm_format_modifier only linear is listed.
 #[cfg(target_os = "linux")]
 #[test]
 fn gpu_dmabuf_format_table() {
@@ -1981,8 +1986,8 @@ fn gpu_dmabuf_format_table() {
         }
     }
     let abgr = formats.iter().find(|f| f.fourcc == dmabuf::ABGR8888).expect("ABGR8888 is listed");
-    require(abgr.modifiers.iter().any(|m| m.modifier == dmabuf::MOD_LINEAR && m.texture && m.render && m.max_width >= 4),
-        "linear ABGR8888 imports as texture and render target");
+    require(abgr.modifiers.iter().any(|m| m.modifier == dmabuf::MOD_LINEAR && m.texture), "linear ABGR8888 imports as a texture");
+    require(abgr.modifiers.iter().any(|m| m.texture && m.render && m.max_width >= 4), "ABGR8888 imports as texture and render target");
     finish(&device);
 }
 
@@ -1997,15 +2002,19 @@ fn gpu_dmabuf_render_target_fence_and_texture() {
     const SIZE: usize = 64;
     const ROW: usize = SIZE * 4;
     let Some((device, external)) = dmabuf_device() else { return };
-    // The buffer: shared memory in a file. Without GBM, a DRM node or /dev/udmabuf (WSL has none) and with
-    // lavapipe exporting no dmabufs, this is what the CPU driver imports as one: it maps the fd.
-    // ponytail: GPU drivers need a real dmabuf; allocate through /dev/udmabuf or GBM when this runs on hardware.
+    // The buffer: GBM's, in a layout the device renders to. A CPU driver has neither GBM nor a render node (WSL); lavapipe
+    // imports shared memory in a file as one: it maps the fd.
+    let layouts: Vec<u64> = be::dmabuf_formats(&device).iter().filter(|f| f.fourcc == dmabuf::ABGR8888).flat_map(|f| &f.modifiers)
+        .filter(|m| m.texture && m.render && m.planes == 1).map(|m| m.modifier).collect();
+    let real = if be::capabilities(&device).cpu_device { None } else { gbm::allocate(SIZE as u32, SIZE as u32, dmabuf::ABGR8888, &layouts) };
     let path = std::env::temp_dir().join(format!("rays-dmabuf-{}", std::process::id()));
     let memory = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("buffer file");
     std::fs::remove_file(&path).unwrap();
     memory.set_len((ROW * SIZE) as u64).unwrap();
-    let planes = [Plane { fd: memory.as_fd(), offset: 0, stride: ROW as u32 }];
-    let shape = Dmabuf { width: SIZE as u32, height: SIZE as u32, fourcc: dmabuf::ABGR8888, modifier: dmabuf::MOD_LINEAR, planes: &planes };
+    let planes = [real.as_ref().map_or(Plane { fd: memory.as_fd(), offset: 0, stride: ROW as u32 }, |b| Plane { fd: b.fd.as_fd(), offset: b.offset, stride: b.stride })];
+    let modifier = real.as_ref().map_or(dmabuf::MOD_LINEAR, |b| b.modifier);
+    let (width, height, fourcc) = real.as_ref().map_or((SIZE as u32, SIZE as u32, dmabuf::ABGR8888), |b| (b.width, b.height, b.fourcc));
+    let shape = Dmabuf { width, height, fourcc, modifier, planes: &planes };
     let target = match be::import_dmabuf(&device, &shape, true) {
         Ok(target) => target,
         Err(failure) if failure.kind == ErrorKind::Io => {
@@ -2016,7 +2025,7 @@ fn gpu_dmabuf_render_target_fence_and_texture() {
         }
         Err(failure) => die(failure),
     };
-    refused(be::import_dmabuf(&device, &Dmabuf { modifier: 0x0100_0000_0000_0001, ..shape }, true).err(), ErrorKind::Unsupported,
+    refused(be::import_dmabuf(&device, &Dmabuf { modifier: 0x0bad_0000_0000_0001, ..shape }, true).err(), ErrorKind::Unsupported,
         "an unlisted modifier was imported");
 
     let queue = be::create_queue(&device).unwrap_or_else(|failure| die(failure));
@@ -2082,7 +2091,7 @@ fn gpu_dmabuf_render_target_fence_and_texture() {
     be::end_render(&encoder).unwrap_or_else(|failure| die(failure));
     poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
 
-    // Blue everywhere but one red quadrant: the buffer's memory, read straight from the fd, then each view
+    // Blue everywhere but one red quadrant: the buffer's memory where the CPU can read it straight from the fd, then each view
     // read back (the sampled copy may be flipped vertically).
     let check = |label: &str, pixels: &[u8]| {
         let red: Vec<(usize, usize)> = (0..SIZE * SIZE).filter(|i| pixels[i * 4..i * 4 + 4] == [255, 0, 0, 255]).map(|i| (i % SIZE, i / SIZE)).collect();
@@ -2091,9 +2100,11 @@ fn gpu_dmabuf_render_target_fence_and_texture() {
         require(red.len() == SIZE * SIZE / 4 && blue == SIZE * SIZE * 3 / 4 && half(&|p| p.0) && half(&|p| p.1),
             &format!("{label}: {} red and {blue} blue pixels, expected one red quadrant", red.len()));
     };
-    let mut mapped = vec![0; ROW * SIZE];
-    memory.read_exact_at(&mut mapped, 0).unwrap();
-    check("dmabuf memory", &mapped);
+    if real.is_none() {
+        let mut mapped = vec![0; ROW * SIZE];
+        memory.read_exact_at(&mut mapped, 0).unwrap();
+        check("dmabuf memory", &mapped);
+    }
     for (label, view) in [("render target", &target), ("texture import", &texture), ("sampled copy", &copy)] {
         check(label, &be::read_texture(view, ROW as i64).unwrap_or_else(|failure| die(failure)));
     }

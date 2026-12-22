@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 38
+minor 39
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -17,6 +17,7 @@ function pxui_paint_color PxuiColor pxui_paint_color ( PxuiPaint * paint , uint1
 function pxui_paint_icon float pxui_paint_icon ( PxuiPaint * paint , float x , float y , uint16_t font , float size , uint32_t codepoint , PxuiColor color ) ;
 function pxui_paint_icon_word uint32_t pxui_paint_icon_word ( PxuiPaint * paint ) ;
 function pxui_paint_image int32_t pxui_paint_image ( PxuiPaint * paint , const PxuiImage * image , float x , float y , float width , float height , uint32_t fit , PxuiColor tint ) ;
+function pxui_paint_image_region int32_t pxui_paint_image_region ( PxuiPaint * paint , const PxuiImage * image , const PxuiRect * rect , const PxuiRect * source , const float * radii , PxuiColor tint ) ;
 function pxui_paint_input_region void pxui_paint_input_region ( PxuiPaint * paint , float cursor , float x , float y , float w , float h ) ;
 function pxui_paint_label PxuiTextMetrics pxui_paint_label ( PxuiPaint * paint , float x , float y , const PxuiLabelStyle * style , float width , PxuiStr text ) ;
 function pxui_paint_label_chars float pxui_paint_label_chars ( PxuiPaint * paint , float x , float y , const PxuiLabelStyle * style , PxuiStr text ) ;
@@ -39,6 +40,7 @@ function pxui_renderer_draw_damage_rects int32_t pxui_renderer_draw_damage_rects
 function pxui_renderer_exclude_promoted int32_t pxui_renderer_exclude_promoted ( PxuiRenderer * renderer , uint8_t exclude ) ;
 function pxui_renderer_forget_image int32_t pxui_renderer_forget_image ( PxuiRenderer * renderer , const PxuiImage * image , uint64_t completed ) ;
 function pxui_renderer_prepare int32_t pxui_renderer_prepare ( PxuiRenderer * renderer , const PxuiCommands * commands , uint64_t frame , uint64_t completed ) ;
+function pxui_renderer_redirect_image int32_t pxui_renderer_redirect_image ( PxuiRenderer * renderer , const PxuiImage * image , const PxuiImage * current ) ;
 function pxui_renderer_resize int32_t pxui_renderer_resize ( PxuiRenderer * renderer , uint32_t width , uint32_t height ) ;
 function pxui_shaper_add_font uint32_t pxui_shaper_add_font ( PxuiShaper * shaper , PxuiStr font ) ;
 function pxui_shaper_create PxuiShaper * pxui_shaper_create ( const PxuiStr * fonts , size_t count ) ;
@@ -93,6 +95,7 @@ function pxui_ui_context_menu_with_context int32_t pxui_ui_context_menu_with_con
 function pxui_ui_copy_selected_rows int32_t pxui_ui_copy_selected_rows ( PxuiUi * ui , const PxuiBox * scroll , size_t count , uint64_t revision , PxuiRowTextFn provide , void * user , PxuiRowTextReceiveFn receive ) ;
 function pxui_ui_create PxuiUi * pxui_ui_create ( const PxuiUiDesc * desc , const PxuiStr * fonts , size_t count , int32_t * status ) ;
 function pxui_ui_create_static PxuiUi * pxui_ui_create_static ( const PxuiUiDesc * desc , const PxuiStr * fonts , size_t count , int32_t * status ) ;
+function pxui_ui_damage_image int32_t pxui_ui_damage_image ( PxuiUi * ui , const PxuiImage * image , const PxuiRect * rects , size_t count , uint8_t * visible ) ;
 function pxui_ui_damage_list int32_t pxui_ui_damage_list ( PxuiUi * ui , PxuiDamageList * out ) ;
 function pxui_ui_density int64_t pxui_ui_density ( PxuiUi * ui ) ;
 function pxui_ui_destroy int32_t pxui_ui_destroy ( PxuiUi * ui ) ;

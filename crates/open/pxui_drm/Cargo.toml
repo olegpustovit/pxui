@@ -12,6 +12,7 @@ ogpu_core = { path = "../ogpu_core" }
 cc = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+pxui_wayland = { path = "../pxui_wayland" }
 ogpu_vulkan = { path = "../ogpu_vulkan" }
 
 [dev-dependencies]

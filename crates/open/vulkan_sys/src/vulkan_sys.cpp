@@ -131,6 +131,7 @@ struct Device {
   VkPhysicalDevice physical{};
   VkDevice device{};
   VmaAllocator allocator{};
+  uint64_t local_bytes{};  // of the device-local heaps
   VkQueue main_queue{}, transfer_queue{};
   uint32_t main_family{}, transfer_family{};
   VkPhysicalDeviceProperties properties{};
@@ -163,6 +164,7 @@ struct Device {
   std::recursive_mutex qlock;
   Queue *upload_queue{};
   Command *upload{};
+  uint64_t upload_bytes{};
   // The adopted command buffer (outside a pass) the app is recording now: a texture made while it is open takes its
   // layout transition there, since the secondary upload buffer only runs at the next adoption.
   Command *adopted_open{};
@@ -295,6 +297,8 @@ VkResult create_allocator(Device *d) {
   VmaVulkanFunctions functions{}; functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr; functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
   VmaAllocatorCreateInfo ai{}; ai.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT | (d->budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
   ai.physicalDevice = d->physical; ai.device = d->device; ai.pVulkanFunctions = &functions; ai.instance = d->instance; ai.vulkanApiVersion = VK_API_VERSION_1_3;
+  VkPhysicalDeviceMemoryProperties m{}; vkGetPhysicalDeviceMemoryProperties(d->physical, &m);
+  for (uint32_t i = 0; i < m.memoryHeapCount; ++i) if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) d->local_bytes += m.memoryHeaps[i].size;
   return vmaCreateAllocator(&ai, &d->allocator);
 }
 int create_device(bool validation, bool fatal, Device **out) {
@@ -634,7 +638,7 @@ VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaph
   VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2}; si.waitSemaphoreInfoCount = wn; si.pWaitSemaphoreInfos = wi;
   si.commandBufferInfoCount = cbn; si.pCommandBufferInfos = cbs; si.signalSemaphoreInfoCount = sn; si.pSignalSemaphoreInfos = sigs;
   VkResult r = vkQueueSubmit2(d->main_queue, 1, &si, VK_NULL_HANDLE);
-  if (r == VK_SUCCESS) { *tick = d->next_tick++; d->wait_count = 0; if (fenced) { d->fence_wanted = false; r = fence_fd(d, d->fence, &d->fence_fd); } if (upload) { d->upload = nullptr; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } } }
+  if (r == VK_SUCCESS) { *tick = d->next_tick++; d->wait_count = 0; if (fenced) { d->fence_wanted = false; r = fence_fd(d, d->fence, &d->fence_fd); } if (upload) { d->upload = nullptr; d->upload_bytes = 0; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } } }
   return r;
 }
 void queue_free(Queue *q) {
@@ -789,7 +793,7 @@ int32_t rv_device_adopt(const rv_native_handles *native, void **out) {
 }
 // The app finished every frame through `completed`: free what those frames could still read.
 int32_t rv_device_retire(void *handle, uint64_t completed) {
-  auto *d = static_cast<Device *>(handle); if (!d->borrowed_device) return RV_BORROWED;
+  auto *d = static_cast<Device *>(handle); if (!d->borrowed_device) { drain_garbage(d); return VK_SUCCESS; }  // our own submits tell
   { std::lock_guard<std::recursive_mutex> lock(d->qlock); if (completed > d->retired) d->retired = completed; }
   drain_garbage(d); return VK_SUCCESS;
 }
@@ -913,6 +917,8 @@ static int32_t create_buffer(void *device, uint64_t size, int32_t kind, VkDevice
       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
   bi.sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE; bi.queueFamilyIndexCount = concurrent ? 2 : 0; bi.pQueueFamilyIndices = families;
+  // No buffer larger than the card's memory: NVIDIA takes seconds to find that out from the host's.
+  if (kind != 0 && size > d->local_bytes) { delete b; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
   VmaAllocationCreateInfo ai{}; ai.usage = VMA_MEMORY_USAGE_AUTO;
   if (kind == 0) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; else ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   VmaAllocationInfo out_info{}; VkResult r = vmaCreateBufferWithAlignment(d->allocator, &bi, &ai, alignment, &b->buffer, &b->allocation, &out_info);
@@ -1248,7 +1254,7 @@ static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, c
   // Rows are staged tight: a narrow damaged column of a wide buffer costs its own texels, not whole rows.
   const VkDeviceSize row = static_cast<VkDeviceSize>(a->width) * a->texel, rows = static_cast<VkDeviceSize>(a->height) * a->depth, total = row * rows;
   VkBuffer chunk{}; VkDeviceSize at{}; char *room = u ? arena(u, total, 16, &chunk, &at) : nullptr;
-  if (!room) return VK_ERROR_OUT_OF_DEVICE_MEMORY; 
+  if (!room) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
   if (a->bytes_per_row == row) memcpy(room, bytes, total);
   else for (VkDeviceSize y = 0; y < rows; ++y) memcpy(room + y * row, static_cast<const char *>(bytes) + y * a->bytes_per_row, row);
   VkBufferImageCopy r{}; r.bufferOffset = at; r.bufferRowLength = a->width; r.imageSubresource = {t->aspect,a->mip,0,1};
@@ -1257,7 +1263,11 @@ static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, c
 }
 int32_t rv_texture_write(void *texture, const void *bytes, const rv_blit_desc *a) {
   auto *t = static_cast<Texture *>(texture); Device *d = t->device; std::lock_guard<std::recursive_mutex> lock(d->qlock);
-  return record_texture_write(upload_cmd(d), t, bytes, a);
+  int32_t r = record_texture_write(upload_cmd(d), t, bytes, a);
+  // Uploads ride along with the next frame; without one (a covered video window) their memory must not pile up.
+  d->upload_bytes += static_cast<uint64_t>(a->width) * a->height * a->texel;
+  if (r == VK_SUCCESS && d->upload_bytes > (64u << 20) && !d->borrowed_device) { uint64_t tick{}; r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); }
+  return r;
 }
 // The same staged write recorded into `commands` (an adopted app command buffer outside a pass).
 int32_t rv_cmd_write_texture(void *commands, void *texture, const void *bytes, const rv_blit_desc *a) {

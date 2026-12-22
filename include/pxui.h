@@ -253,6 +253,9 @@ typedef struct {
     void (*release_owner)(void *owner_token);
 } PxuiGpu;
 typedef struct { uint32_t size; void *vk_command_buffer, *mtl_command_buffer; } PxuiCommands;
+/* format: 0 R8, 1 RGBA8, 2 BGRA8, 3 BGRA8 sRGB, 4 RGBA16F, 5 RGBA32F, or'ed with how its alpha reads; neither flag is straight alpha */
+#define PXUI_IMAGE_OPAQUE (1u<<8)
+#define PXUI_IMAGE_PREMULTIPLIED (1u<<9)
 typedef struct { uint32_t size; void *vk_image_view, *mtl_texture; uint32_t width,height,format; } PxuiImage;
 typedef struct PxuiPass PxuiPass;
 typedef int32_t (*PxuiPassRecord)(void *user, const PxuiImage *target);

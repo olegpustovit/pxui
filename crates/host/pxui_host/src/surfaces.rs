@@ -3,7 +3,7 @@
 //! without the Ui being rebuilt.
 use crate::graphics_vulkan::Graphics;
 use ogpu_core::backend as be;
-use ogpu_core::dmabuf::{self, Dmabuf};
+use ogpu_core::dmabuf::{self, Dmabuf, Pixels};
 use ogpu_core::types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage};
 use pxui::{Error, Image, Rect, Ui};
 use std::os::fd::OwnedFd;
@@ -24,16 +24,6 @@ pub struct Shown {
     pub rebuild: bool,
     /// Some of the change can be seen, so there is something to draw.
     pub visible: bool,
-}
-
-/// Pixels in host memory, such as a `wl_shm` buffer: rows `stride` bytes apart in a 32-bit DRM format, colours premultiplied.
-#[derive(Clone, Copy, Debug)]
-pub struct Pixels<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub fourcc: u32,
-    pub stride: u32,
-    pub bytes: &'a [u8],
 }
 
 struct Buffer {
@@ -241,7 +231,7 @@ impl Graphics {
         Ok(Shown { rebuild, visible: ui.damage_image(&image, rects)? })
     }
 
-    /// The window is gone: the picture shows nothing from now on and its id is dead. Its buffer is released like a replaced one.
+    /// The window is gone: the picture shows nothing (black where it was opaque) until the Ui is built without it, and its id is dead. Its buffer is released like a replaced one.
     /// Allocates: the first time, an empty texel.
     pub fn remove_picture(&mut self, ui: &mut Ui, id: PictureId) -> Result<(), Error> {
         let blank = match self.surfaces.blank {

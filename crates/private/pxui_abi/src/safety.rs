@@ -1343,7 +1343,7 @@ fn enum_values_are_range_checked_on_input() {
         let rc = in_frame(ui, &mut |ui| { let mut open = 0u8; unsafe { pxui_ui_modal(ui, &pxui_types::ffi::PxuiKeyedDesc::new("m", ""), &sheet, None, core::ptr::null_mut(), &mut open, &mut PxuiBox::default()) } });
         assert_eq!(rc == 0, accepted, "sheet present {present}: {}", error(ui));
     }
-    for (target, accepted) in [(3u32, true), (4, false)] {
+    for (target, accepted) in [(4u32, true), (5, false)] {
         let mut key: PxuiKeyframeDesc = unsafe { core::mem::zeroed() };
         key.size = core::mem::size_of::<PxuiKeyframeDesc>() as u32;
         (key.target, key.look, key.curve) = (target, pxui_types::ffi::PxuiLookDesc::default(), pxui_types::ffi::PxuiCurveDesc { kind: 2, omega: 20.0, ..pxui_types::ffi::PxuiCurveDesc::default() });

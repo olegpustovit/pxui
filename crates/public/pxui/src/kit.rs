@@ -370,6 +370,7 @@ impl Ui {
                 Target::Opacity(value) => (1, [value, 0.0, 0.0, 0.0], encode_look(Look::NONE)),
                 Target::Look(value) => (2, [0.0; 4], encode_look(value)),
                 Target::Scale { x, y, anchor } => (3, [x, y, anchor.0, anchor.1], encode_look(Look::NONE)),
+                Target::Reveal(cut) => (4, cut, encode_look(Look::NONE)),
             };
             *out = KeyframeDesc { size: core::mem::size_of::<KeyframeDesc>() as u32, time: key.time(), target, reserved: 0, values, look, curve: PxuiCurveDesc::from(key.segment()) };
         }

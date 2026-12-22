@@ -18,6 +18,8 @@ struct CachedTexture {
     texture: Texture, used: u64, image: Option<std::rc::Weak<dyn std::any::Any>>,
     /// named by `pxui_renderer_redirect_image`: kept until the host forgets it, so a buffer that comes round again costs nothing
     pinned: bool,
+    /// how many images are redirected to it now
+    shown: u32,
 }
 impl Drop for CachedTexture {
     fn drop(&mut self) { let _=gpu_backend::destroy_texture(&self.texture); }
@@ -258,7 +260,7 @@ export!(pub unsafe fn pxui_renderer_forget_image(renderer:*mut PxuiRenderer, raw
     if renderer.textures.get(&key).into_iter().chain(renderer.blur_sources.get(&key)).any(|entry|entry.used>completed) {
         return renderer.fail(PXUI_ERR_STATE,"image still has an incomplete GPU frame");
     }
-    if renderer.redirects.values().any(|target|*target==key) { return renderer.fail(PXUI_ERR_STATE,"another image is redirected to this one"); }
+    if renderer.textures.get(&key).is_some_and(|entry|entry.shown!=0) { return renderer.fail(PXUI_ERR_STATE,"another image is redirected to this one"); }
     if let Err(error)=gpu_backend::retire(&renderer.queue,completed) { return renderer.fail_gpu(error); }
     renderer.completed=completed;
     let released:Result<(),ogpu_core::error::Error>=(|| {
@@ -287,10 +289,12 @@ export!(pub unsafe fn pxui_renderer_redirect_image(renderer:*mut PxuiRenderer, i
         None=>{
             let native=ogpu_core::backend::NativeTexture { size: core::mem::size_of::<ogpu_core::backend::NativeTexture>() as u32, vk_image_view: current.vk_image_view, mtl_texture: current.mtl_texture, width: current.width, height: current.height, format: current.texel_format() };
             let texture=match gpu_backend::wrap_texture(&renderer.device,native) { Ok(texture)=>texture, Err(e)=>return renderer.fail_gpu(e) };
-            renderer.textures.insert(key,CachedTexture { texture, used:0, image:None, pinned:true });
+            renderer.textures.insert(key,CachedTexture { texture, used:0, image:None, pinned:true, shown:0 });
         }
     }
-    renderer.redirects.insert(crate::image::handle_key(&image),key);
+    let before=renderer.redirects.insert(crate::image::handle_key(&image),key);
+    if let Some(entry)=renderer.textures.get_mut(&key) { entry.shown+=1; }
+    if let Some(entry)=before.and_then(|before|renderer.textures.get_mut(&before)) { entry.shown-=1; }
     0
 });
 
@@ -322,7 +326,7 @@ extern "C" fn record_blur(user: *mut c_void, target: *const pxui_types::Image) -
             std::collections::hash_map::Entry::Occupied(entry)=>entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry)=>{
                 let texture=gpu_backend::wrap_texture(unsafe { &*rec.renderer_device }, ogpu_core::backend::NativeTexture { size: core::mem::size_of::<ogpu_core::backend::NativeTexture>() as u32, vk_image_view: t.vk_image_view, mtl_texture: t.mtl_texture, width: t.width, height: t.height, format: t.format })?;
-                entry.insert(CachedTexture { texture, used:rec.serial, image:None, pinned:false })
+                entry.insert(CachedTexture { texture, used:rec.serial, image:None, pinned:false, shown:0 })
             }
         };
         entry.used=rec.serial;
@@ -465,7 +469,7 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
                         vk_image_view: image.vk_image_view, mtl_texture: image.mtl_texture,
                         width: image.width, height: image.height, format: image.format,
                     }).map(|texture| {
-                        entry.insert(CachedTexture { texture: texture.clone(), used: renderer.frame_serial, image: None, pinned: false });
+                        entry.insert(CachedTexture { texture: texture.clone(), used: renderer.frame_serial, image: None, pinned: false, shown: 0 });
                         Some((texture, damage))
                     })
                 }
@@ -538,7 +542,7 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
                     Some(entry)=>entry.used=renderer.frame_serial,
                     None=>{
                         let texture=match crate::image::adopt_texture(&renderer.device,image) { Ok(texture)=>texture, Err(())=>return renderer.fail(PXUI_ERR_GPU, "an app image could not be wrapped") };
-                        renderer.textures.insert(key,CachedTexture { texture, used:renderer.frame_serial, image:Some(std::rc::Rc::downgrade(&image.handle)), pinned:false });
+                        renderer.textures.insert(key,CachedTexture { texture, used:renderer.frame_serial, image:Some(std::rc::Rc::downgrade(&image.handle)), pinned:false, shown:0 });
                     }
                 }
             }

@@ -1,0 +1,215 @@
+//! A compositor's drawing without a screen: client buffers in, scanout buffers out.
+#[path = "../../../../tools/t/gbm.rs"]
+mod gbm;
+
+use crate::dmabuf::{self, Dmabuf, Plane};
+use crate::{BufferId, Graphics, PictureId, Pixels, TargetId};
+use pxui::{Fill, FrameIn, Image, Node, Rect, Rgba, Ui};
+use std::os::fd::AsFd;
+
+const WHITE: Rgba = Rgba::rgb(255, 255, 255);
+
+fn ui() -> Ui {
+    mem_sys::set_peer(pxui::library_counter);
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    ui.set_theme(&pxui::ThemeHandle::parse("tokens.panel = #204060").unwrap()).unwrap();
+    ui
+}
+
+/// One view per window, the last on top, as a compositor's Ui has them.
+fn desk(ui: &mut Ui, size: (f32, f32), windows: &[(Image, Rect)]) {
+    ui.frame(&FrameIn::new(size.0, size.1), &mut |ui| {
+        for (at, (image, rect)) in windows.iter().enumerate() {
+            let image = *image;
+            let node = ui.node(at as u64, Node::stack().at(rect.x, rect.y).w_px(rect.w).h_px(rect.h));
+            ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., image.width as f32, image.height as f32), [0.; 4], WHITE).unwrap());
+        }
+    }).unwrap();
+}
+
+fn pixel(graphics: &mut Graphics, x: usize, y: usize) -> [u8; 4] {
+    let (width, _, pixels) = graphics.read_canvas().unwrap();
+    pixels[(y * width as usize + x) * 4..][..4].try_into().unwrap()
+}
+
+fn solid(size: u32, color: [u8; 4]) -> Vec<u8> { color.repeat((size * size) as usize) }
+
+fn pixels(size: u32, fourcc: u32, bytes: &[u8]) -> Pixels<'_> { Pixels { width: size, height: size, fourcc, stride: size * 4, bytes } }
+
+fn picture(graphics: &mut Graphics, ui: &mut Ui, size: u32, fourcc: u32, color: [u8; 4]) -> PictureId {
+    let id = graphics.add_picture(ui).unwrap();
+    assert!(graphics.show_pixels(ui, id, &pixels(size, fourcc, &solid(size, color)), &[]).unwrap().rebuild);
+    id
+}
+
+pub(crate) fn gpu_shared_memory_shows_opaque_and_premultiplied_pixels() {
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    // Memory order B G R A. XRGB has a zero alpha byte that must not matter; ARGB is half covered, premultiplied.
+    let opaque = picture(&mut graphics, &mut ui, 16, dmabuf::XRGB8888, [10, 20, 200, 0]);
+    let half = picture(&mut graphics, &mut ui, 16, dmabuf::ARGB8888, [0, 0, 128, 128]);
+    let windows = [(graphics.picture(opaque).unwrap(), Rect::new(0., 0., 16., 16.)), (graphics.picture(half).unwrap(), Rect::new(32., 0., 16., 16.))];
+    desk(&mut ui, (64., 64.), &windows);
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 8, 8), [200, 20, 10, 255]);
+    let blended = pixel(&mut graphics, 40, 8);
+    // red 128 over #204060 at half
+    for (is, want) in blended.iter().zip([144u8, 32, 48, 255]) { assert!(is.abs_diff(want) <= 2, "{blended:?}"); }
+    assert_eq!(pixel(&mut graphics, 60, 60), [0x20, 0x40, 0x60, 255]);
+    assert!(!graphics.render(&ui).unwrap(), "nothing changed, nothing drawn");
+
+    // Pixels change, the Ui does not: a small part redraws, and only it is uploaded.
+    let red = solid(16, [0, 0, 255, 0]);
+    let shown = graphics.show_pixels(&mut ui, opaque, &pixels(16, dmabuf::XRGB8888, &red), &[[4, 4, 4, 4]]).unwrap();
+    assert!(shown.visible && !shown.rebuild);
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&mut graphics, 12, 12), [200, 20, 10, 255]);
+    assert!(graphics.verify_canvas(&ui, 1.0).unwrap(), "a partial repaint equals a full one");
+
+    // A removed window's pixels are gone even before the Ui is built without it; an opaque one leaves black.
+    graphics.remove_picture(&mut ui, opaque).unwrap();
+    assert!(graphics.picture(opaque).is_none());
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 8, 8), [0, 0, 0, 255]);
+    let next = graphics.add_picture(&mut ui).unwrap();
+    assert_ne!(next, opaque, "the Ui still paints the old slot");
+}
+
+pub(crate) fn gpu_covered_windows_cost_no_frame() {
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let below = picture(&mut graphics, &mut ui, 32, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let above = picture(&mut graphics, &mut ui, 48, dmabuf::XRGB8888, [0, 255, 0, 0]);
+    let windows = [(graphics.picture(below).unwrap(), Rect::new(8., 8., 32., 32.)), (graphics.picture(above).unwrap(), Rect::new(0., 0., 48., 48.))];
+    desk(&mut ui, (64., 64.), &windows);
+    assert!(graphics.render(&ui).unwrap());
+    let blue = solid(32, [255, 0, 0, 0]);
+    let shown = graphics.show_pixels(&mut ui, below, &pixels(32, dmabuf::XRGB8888, &blue), &[]).unwrap();
+    assert!(!shown.visible && !shown.rebuild);
+    assert!(!graphics.render(&ui).unwrap(), "a covered window needs no frame");
+    assert_eq!(pixel(&mut graphics, 16, 16), [0, 255, 0, 255]);
+    // Uncovered, it shows what it was given meanwhile.
+    desk(&mut ui, (64., 64.), &windows[..1]);
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 16, 16), [0, 0, 255, 255]);
+    assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+}
+
+/// A GBM buffer this device can render to and sample, or None after a printed skip.
+fn buffer(graphics: &Graphics, size: (u32, u32), fourcc: u32) -> Option<gbm::Buffer> {
+    let formats = graphics.dmabuf_formats();
+    let modifiers: Vec<u64> = formats.iter().filter(|f| f.fourcc == fourcc).flat_map(|f| &f.modifiers)
+        .filter(|m| m.render && m.texture && m.planes == 1).map(|m| m.modifier).collect();
+    let buffer = gbm::allocate(size.0, size.1, fourcc, &modifiers);
+    if buffer.is_none() { println!("RAYS_TEST_SKIP: pxui_host dmabuf: no GBM buffer in a layout of this device"); }
+    buffer
+}
+
+fn target(graphics: &mut Graphics, buffer: &gbm::Buffer) -> TargetId {
+    let planes = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+    graphics.add_target(&Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &planes }).unwrap()
+}
+
+fn import(graphics: &mut Graphics, buffer: &gbm::Buffer) -> BufferId {
+    let planes = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+    graphics.import_buffer(&Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &planes }).unwrap()
+}
+
+/// A client (its own device, headless Graphics drawing into GBM buffers) and the compositor that shows those buffers.
+pub(crate) fn gpu_client_dmabufs_show_and_release_by_fence() {
+    let mut client_ui = ui();
+    let mut client = Graphics::headless(&mut client_ui, (32, 32), 1.0).unwrap();
+    let Some(first) = buffer(&client, (32, 32), dmabuf::XRGB8888) else { return };
+    let second = buffer(&client, (32, 32), dmabuf::XRGB8888).unwrap();
+    let targets: Vec<TargetId> = [&first, &second].map(|b| target(&mut client, b)).to_vec();
+    let mut paint = |target: TargetId, color: Rgba| {
+        client_ui.frame(&FrameIn::new(32., 32.), &mut |ui| {
+            let node = ui.node("fill", Node::stack().w_px(32.).h_px(32.));
+            ui.canvas(&node, move |paint, rect| paint.fill(rect, Fill::new(color)));
+        }).unwrap();
+        client.render_to(&client_ui, target).unwrap().expect("a change").fence.expect("a sync_file")
+    };
+    let red = paint(targets[0], Rgba::rgb(255, 0, 0));
+    let green = paint(targets[1], Rgba::rgb(0, 255, 0));
+
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let buffers = [&first, &second].map(|b| import(&mut graphics, b));
+    let window = graphics.add_picture(&mut ui).unwrap();
+    graphics.wait_fence(red).unwrap();
+    assert!(graphics.show_buffer(&mut ui, window, buffers[0], &[]).unwrap().rebuild);
+    desk(&mut ui, (64., 64.), &[(graphics.picture(window).unwrap(), Rect::new(16., 16., 32., 32.))]);
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 20, 20), [255, 0, 0, 255]);
+
+    // The next buffer, without building the Ui; the first one is released by the frame that read it last.
+    graphics.wait_fence(green).unwrap();
+    let shown = graphics.show_buffer(&mut ui, window, buffers[1], &[[0, 0, 32, 32]]).unwrap();
+    assert!(shown.visible && !shown.rebuild);
+    assert!(graphics.release_fence(buffers[0]).unwrap().is_none(), "read_canvas has waited for its frame");
+    assert!(graphics.render(&ui).unwrap());
+    if let Some(fence) = graphics.release_fence(buffers[1]).unwrap() { drop(fence); }
+    assert_eq!(pixel(&mut graphics, 20, 20), [0, 255, 0, 255]);
+    assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+    graphics.forget_buffer(buffers[0]);
+    assert!(graphics.show_buffer(&mut ui, window, buffers[0], &[]).is_err());
+}
+
+/// Two scanout buffers that take turns each hold the whole picture, whatever changed while the other was on screen.
+pub(crate) fn gpu_scanout_buffers_take_turns() {
+    let mut desk_ui = ui();
+    let mut graphics = Graphics::headless(&mut desk_ui, (64, 64), 1.0).unwrap();
+    let Some(first) = buffer(&graphics, (64, 64), dmabuf::XRGB8888) else { return };
+    let second = buffer(&graphics, (64, 64), dmabuf::XRGB8888).unwrap();
+    let screens = [&first, &second].map(|b| target(&mut graphics, b));
+    let window = picture(&mut graphics, &mut desk_ui, 32, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    desk(&mut desk_ui, (64., 64.), &[(graphics.picture(window).unwrap(), Rect::new(16., 16., 32., 32.))]);
+    assert!(graphics.render_to(&desk_ui, screens[0]).unwrap().unwrap().damage.is_full());
+    let blue = solid(32, [255, 0, 0, 0]);
+    let mut last = None;
+    for (screen, at) in [(1, 0), (0, 8), (1, 16), (0, 24)] {
+        graphics.show_pixels(&mut desk_ui, window, &pixels(32, dmabuf::XRGB8888, &blue), &[[at, at, 4, 4]]).unwrap();
+        let drawn = graphics.render_to(&desk_ui, screens[screen]).unwrap().unwrap();
+        let damage = drawn.damage.rects();
+        assert!(damage.len() == 1 && damage[0].w <= 8.0 && damage[0].h <= 8.0, "{damage:?}");
+        last = drawn.fence;
+    }
+    assert!(graphics.render_to(&desk_ui, screens[1]).unwrap().is_none(), "nothing changed");
+    // Look at the last buffer as a screen would: the canvas and it are the same picture.
+    let mut screen_ui = ui();
+    let mut screen = Graphics::headless(&mut screen_ui, (64, 64), 1.0).unwrap();
+    let import = import(&mut screen, &first);
+    let view = screen.add_picture(&mut screen_ui).unwrap();
+    screen.wait_fence(last.unwrap()).unwrap();
+    screen.show_buffer(&mut screen_ui, view, import, &[]).unwrap();
+    desk(&mut screen_ui, (64., 64.), &[(screen.picture(view).unwrap(), Rect::new(0., 0., 64., 64.))]);
+    assert!(screen.render(&screen_ui).unwrap());
+    assert_eq!(screen.read_canvas().unwrap(), graphics.read_canvas().unwrap());
+    graphics.remove_target(screens[0]).unwrap();
+    assert!(graphics.render_to(&desk_ui, screens[0]).is_err());
+}
+
+pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() {
+    let mut ui = ui();
+    const SIZE: (u32, u32) = (640, 360);
+    let mut graphics = Graphics::headless(&mut ui, SIZE, 1.0).unwrap();
+    let screens: Vec<gbm::Buffer> = (0..2).filter_map(|_| buffer(&graphics, SIZE, dmabuf::XRGB8888)).collect();
+    let screens: Vec<TargetId> = screens.iter().map(|b| target(&mut graphics, b)).collect();
+    let ids: Vec<PictureId> = (0..20).map(|i| picture(&mut graphics, &mut ui, 100, dmabuf::ARGB8888, [i * 10, 0, 128, 128])).collect();
+    let windows: Vec<(Image, Rect)> = ids.iter().enumerate()
+        .map(|(i, id)| (graphics.picture(*id).unwrap(), Rect::new(i as f32 * 25., i as f32 * 12., 100., 100.))).collect();
+    let bytes = solid(100, [90, 40, 128, 200]);
+    let frame = |round: usize, graphics: &mut Graphics, ui: &mut Ui| {
+        if round % 5 == 4 { desk(ui, (SIZE.0 as f32, SIZE.1 as f32), &windows); }
+        let at = (round % 20) as i32;
+        graphics.show_pixels(ui, ids[round % 20], &pixels(100, dmabuf::ARGB8888, &bytes), &[[at, at, 30, 10], [60, 60, 8, 8]]).unwrap();
+        if screens.is_empty() { graphics.render(ui).unwrap(); } else { graphics.render_to(ui, screens[round % 2]).unwrap(); }
+    };
+    desk(&mut ui, (SIZE.0 as f32, SIZE.1 as f32), &windows);
+    for round in 0..60 { frame(round, &mut graphics, &mut ui); }
+    mem_sys::local_reset();
+    for round in 0..60 { frame(round, &mut graphics, &mut ui); }
+    assert_eq!(mem_sys::local_alloc_count(), 0, "warm frames allocated");
+    assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+}

@@ -108,8 +108,10 @@ fn centralized_validation() {
     .unwrap();
     // R8Unorm is the glyph-atlas format: a sampled, copy-destination texture is admitted.
     validation::validate_texture(&capabilities, &texture(TextureFormat::R8Unorm, vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst])).unwrap();
+    // Bgra8Unorm is what Wayland clients hand over in shared memory: sampled and written, never drawn to.
+    validation::validate_texture(&capabilities, &texture(TextureFormat::Bgra8Unorm, vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst])).unwrap();
+    assert!(validation::validate_texture(&capabilities, &texture(TextureFormat::Bgra8Unorm, vec![TextureUsage::RenderAttachment])).is_err());
     for format in [
-        TextureFormat::Bgra8Unorm,
         TextureFormat::Bgra8UnormSrgb,
         TextureFormat::Depth32Float,
     ] {
