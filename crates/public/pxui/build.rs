@@ -8,8 +8,9 @@ fn main() {
     if let Some(dir) = std::env::var_os("PXUI_LIB_DIR") {
         println!("cargo:rustc-link-search=native={}", PathBuf::from(dir).display());
     }
-    // OUT_DIR is target/<profile>/build/<package>-<hash>/out
-    if let Some(profile_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from).and_then(|out| out.ancestors().nth(3).map(PathBuf::from)) {
+    // OUT_DIR is target/<profile>/build/<package>-<hash>/out, or build/<package>/<hash>/out from Cargo 1.100
+    if let Some(profile_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from)
+        .and_then(|out| out.ancestors().find(|path| path.ends_with("build")).and_then(|build| build.parent()).map(PathBuf::from)) {
         println!("cargo:rustc-link-search=native={}", profile_dir.display());
     }
 }
