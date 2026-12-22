@@ -120,6 +120,7 @@ unsafe extern "C" {
     fn pd_now() -> u64;
     fn pd_vrr(host: *mut c_void, on: i32) -> i32;
     fn pd_open() -> *mut c_void;
+    fn pd_suspend(host: *mut c_void, suspend: i32);
     fn pd_close(host: *mut c_void);
     fn pd_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
     fn pd_next(host: *mut c_void, event: *mut Raw) -> i32;
@@ -410,8 +411,12 @@ impl Window {
     pub fn pump(&mut self, events: &mut Vec<Event>) -> bool {
         self.pump_with(events, &mut |_| {})
     }
-    /// As pump, delivering evdev codes and relative motion in libinput order. Reserve events before use.
+    /// Deliver evdev codes and relative motion in libinput order. Clear events between pumps.
+    /// A burst beyond the caller's capacity remains queued. Reserve at least four slots to avoid startup growth.
     pub fn pump_with(&mut self, events: &mut Vec<Event>, raw: &mut dyn FnMut(Input)) -> bool {
+        if events.capacity() - events.len() < 4 {
+            events.reserve(256);
+        }
         let old = self.frames.state;
         if self.refresh().is_err() {
             events.push(Event::Closed);
@@ -431,13 +436,25 @@ impl Window {
         }
         let mut r = Raw::default();
         let pos = self.pointer.pos;
-        while unsafe { pd_next(self.host, &mut r) } != 0 {
+        // At most one portable event per raw packet. Leave a burst in libinput until the next pump.
+        while events.len() < events.capacity() && unsafe { pd_next(self.host, &mut r) } != 0 {
             raw(self.pointer.event(r, self.size(), events));
         }
         if pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
         }
         true
+    }
+    /// Forward PrepareForSleep notifications. Pump after waking and reimport on generation change.
+    pub fn set_suspended(&mut self, suspended: bool) -> Result<(), Error> {
+        unsafe { pd_suspend(self.live()?, i32::from(suspended)) };
+        if suspended {
+            self.frames.update(Snapshot {
+                generation: self.generation(),
+                ..Default::default()
+            });
+        }
+        Ok(())
     }
     pub fn set_relative_mouse(&mut self, enabled: bool) -> Result<(), Error> {
         self.live()?;
@@ -505,9 +522,11 @@ impl Window {
     pub fn frame_stats(&self) -> FrameStats {
         self.frames.stats
     }
+    /// Changes when the seat or connector acquires new scanout buffers, even at the same extent.
     pub fn generation(&self) -> u32 {
         self.frames.state.generation
     }
+    /// Render to this index only while frame_ready. Each completed composited flip advances it.
     pub fn back_index(&self) -> u32 {
         self.frames.back
     }

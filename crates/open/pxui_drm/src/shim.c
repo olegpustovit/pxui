@@ -1,3 +1,5 @@
+/* Atomic screen host. The hot path uses fixed storage for KMS objects and properties.
+ * Device discovery, GBM surface construction and keyboard maps belong to the seat activation path. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <sys/stat.h>
@@ -17,6 +19,13 @@
 #include <libinput.h>
 #include <libudev.h>
 #include <xkbcommon/xkbcommon.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <dirent.h>
+#include <linux/kd.h>
+#include <linux/vt.h>
+#include <sys/sysmacros.h>
+#include <signal.h>
 
 // Count only this shim's heap requests. System libraries own their internal allocations.
 static _Thread_local uint64_t allocations;
@@ -164,14 +173,28 @@ int pd_probe(int card,int render,uint32_t *info,uint64_t *modifier) {
     struct gbm_device *dev=gbm_create_device(render);
     if (!dev) return -1;
     struct gbm_bo *bo=allocate(dev,&o);
-    int handle=bo ? gbm_bo_get_fd(bo) : -1;
+    // With no card access, first learn a native modifier and then exercise the explicit list path.
+    if (bo && card<0 && gbm_bo_get_modifier(bo)!=DRM_FORMAT_MOD_INVALID) {
+        o.mods[0]=gbm_bo_get_modifier(bo); o.count=1;
+        gbm_bo_destroy(bo);
+        bo=gbm_bo_create_with_modifiers2(dev,3840,2160,GBM_FORMAT_XRGB8888,o.mods,1,
+                GBM_BO_USE_SCANOUT|GBM_BO_USE_RENDERING);
+    }
+    int handle=bo && gbm_bo_get_plane_count(bo)==1 ? gbm_bo_get_fd(bo) : -1;
     if (bo) {
         info[0]=gbm_bo_get_width(bo); info[1]=gbm_bo_get_height(bo); info[2]=gbm_bo_get_stride(bo); info[3]=gbm_bo_get_offset(bo,0); *modifier=gbm_bo_get_modifier(bo);
         fprintf(stderr,"%s pitch=%u modifier=%#llx planes=%d\n",gbm_device_get_backend_name(dev),gbm_bo_get_stride(bo),
             (unsigned long long)gbm_bo_get_modifier(bo),gbm_bo_get_plane_count(bo));
         gbm_bo_destroy(bo);
+        if (handle>=0) {
+            struct gbm_import_fd_modifier_data data={.width=info[0],.height=info[1],.format=GBM_FORMAT_XRGB8888,
+                .num_fds=1,.fds={handle},.strides={info[2]},.offsets={info[3]},.modifier=*modifier};
+            struct gbm_bo *import=gbm_bo_import(dev,GBM_BO_IMPORT_FD_MODIFIER,&data,GBM_BO_USE_SCANOUT);
+            fprintf(stderr,"GBM scanout reimport: %s\n", import?"ok":"unsupported");
+            if (import) gbm_bo_destroy(import);
+            else { close(handle); handle=-1; }
+        }
     }
-
     gbm_device_destroy(dev);
     return handle;
 }
@@ -190,9 +213,6 @@ int pd_choices(void) {
     return preferred(modes,2)==1 && preferred(modes,1)==0 && preferred(modes,0)==-1 && o.primary.id==1 && o.cursor.id==2;
 }
 
-#include <sys/mman.h>
-#include <sys/ioctl.h>
-#include <dirent.h>
 
 // One atomic request covers one connector, one CRTC and at most three planes.
 // Avoid drmModeAtomicCommit's request duplication and sorting on every flip.
@@ -240,7 +260,7 @@ struct host {
     struct xkb_context *ctx;
     struct xkb_keymap *map;
     struct xkb_state *keys;
-    bool enabled,failed,started,pending,dirty;
+    bool enabled,failed,started,pending,dirty,suspended;
     struct device card;
     struct output output;
     drmModeCrtcPtr saved;
@@ -524,13 +544,24 @@ static void input_close(int fd,void *data) {
 }
 static const struct libinput_interface interface={input_open,input_close};
 static void enable(struct libseat *seat,void *data) { (void)seat; ((struct host *)data)->enabled=true; }
+static void deactivate(struct host *s) {
+    struct libinput *input=s->input;
+    s->input=NULL;
+    if (input) libinput_unref(input);
+    disconnect(s);
+}
 static void disable(struct libseat *seat,void *data) {
     struct host *s=data;
     s->enabled=false;
-    if (s->input) libinput_unref(s->input);
-    s->input=NULL;
-    disconnect(s);
+    deactivate(s);
     if (libseat_disable_seat(seat)) s->failed=true;
+}
+// The session owner can also signal PrepareForSleep. Reopen devices on the first awake pump,
+// including a fresh mode and modifier query after GPU power loss.
+void pd_suspend(struct host *s,int suspend) {
+    s->suspended=suspend;
+    if (!suspend) return;
+    deactivate(s);
 }
 static const struct libseat_seat_listener listener={enable,disable};
 static bool activate(struct host *s) {
@@ -540,8 +571,7 @@ static bool activate(struct host *s) {
     return s->keys && s->input && !libinput_udev_assign_seat(s->input,libseat_seat_name(s->seat));
 }
 void pd_close(struct host *s) {
-    if (s->input) libinput_unref(s->input);
-    disconnect(s);
+    deactivate(s);
     if (s->seat) libseat_close_seat(s->seat);
     if (s->keys) xkb_state_unref(s->keys);
     if (s->map) xkb_keymap_unref(s->map);
@@ -600,11 +630,11 @@ struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,
 int pd_pump(struct host *s,struct snapshot *state) {
     if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
     bool changed=hotplug(s);
-    if (s->enabled && !s->input) {
+    if (s->enabled && !s->suspended && !s->input) {
         if (!activate(s)) return -1;
         changed=true;
     }
-    if (changed && s->enabled) {
+    if (changed && s->enabled && !s->suspended) {
         disconnect(s);
         // No connector is a resting state. The monitor wakes us when one reappears.
         connect_output(s);
@@ -621,6 +651,7 @@ int pd_pump(struct host *s,struct snapshot *state) {
     return 0;
 }
 void pd_wait(struct host *s,int wake,int extra,int64_t ns) {
+    if (s->enabled && !s->suspended && !s->input) return;
     if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return;
     struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{s->card.fd,POLLIN,0},
         {libseat_get_fd(s->seat),POLLIN,0},{s->input?libinput_get_fd(s->input):-1,POLLIN,0}};
@@ -743,11 +774,7 @@ int pd_fake(int fd) {
     return !s.pending && s.flips==1 && s.stamp==1000002000;
 }
 
-#include <linux/kd.h>
-#include <linux/vt.h>
 
-#include <sys/sysmacros.h>
-#include <signal.h>
 // Used only by the diagnostic supervisor. Refuse ptys, inactive VTs and graphical sessions.
 struct console { int fd, keyboard; sigset_t saved; };
 void pd_restore(struct console *c) {
