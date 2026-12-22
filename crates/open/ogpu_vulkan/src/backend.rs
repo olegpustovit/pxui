@@ -1513,35 +1513,26 @@ impl DriverRenderEncoder for Render {
 
 fn render_encoder(cmds: &Rc<Cmds>, target: &DriverRenderTarget) -> Result<Box<dyn DriverRenderEncoder>, Error> {
     const OP: &str = QUEUE_OP;
-    let mut colors = Vec::new();
+    let mut attachments = Vec::with_capacity(target.target_colors.len());
     for color in &target.target_colors {
-        let texture = texture_entry(OP, &*color.color)?.clone();
+        let texture = texture_entry(OP, &*color.color)?.texture.clone();
         let resolve = match &color.color_resolve {
             None => None,
-            Some(resolve) => Some(texture_entry(OP, &**resolve)?.clone()),
+            Some(resolve) => Some(texture_entry(OP, &**resolve)?.texture.clone()),
         };
-        colors.push((texture, resolve, color.color_load, color.color_store, color.color_clear));
+        let (r, g, b, a) = color.color_clear;
+        attachments.push(vk::ColorAttachment {
+            texture, resolve, load: load_index(color.color_load), store: store_index(color.color_store),
+            clear: [r, g, b, a],
+        });
     }
-    let depth = match &target.target_depth {
+    let depth_attachment = match &target.target_depth {
         None => None,
-        Some(depth) => Some((texture_entry(OP, &*depth.depth)?.clone(), depth.depth_load, depth.depth_store, depth.depth_clear)),
+        Some(depth) => Some(vk::DepthAttachment {
+            texture: texture_entry(OP, &*depth.depth)?.texture.clone(),
+            load: load_index(depth.depth_load), store: store_index(depth.depth_store), clear: depth.depth_clear,
+        }),
     };
-    let attachments: Vec<vk::ColorAttachment> = colors
-        .iter()
-        .map(|(texture, resolve, load, store, (r, g, b, a))| vk::ColorAttachment {
-            texture: texture.texture.clone(),
-            resolve: resolve.as_ref().map(|t| t.texture.clone()),
-            load: load_index(*load),
-            store: store_index(*store),
-            clear: [*r, *g, *b, *a],
-        })
-        .collect();
-    let depth_attachment = depth.as_ref().map(|(texture, load, store, clear)| vk::DepthAttachment {
-        texture: texture.texture.clone(),
-        load: load_index(*load),
-        store: store_index(*store),
-        clear: *clear,
-    });
     let size = vk::Size { width: target.target_width as u32, height: target.target_height as u32 };
     cmds.run(OP, &mut |c| c.render_begin(&attachments, depth_attachment.clone(), size))?;
     Ok(Box::new(Render { cmds: cmds.clone(), borrowed: false, width: size.width, height: size.height, scale: 1.0, attachments, depth:depth_attachment }))

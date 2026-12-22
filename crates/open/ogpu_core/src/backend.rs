@@ -1353,6 +1353,12 @@ pub fn configure(surface: &Surface, configuration: Configuration) -> Result<(), 
     Ok(())
 }
 pub fn acquire_sync(surface: &Surface) -> Result<AcquireResult, Error> {
+    acquire_sync_reusing(surface, &mut None)
+}
+
+/// Acquire a frame and keep its storage for reuse after presentation or discard.
+/// A live frame or an outstanding clone keeps its original identity.
+pub fn acquire_sync_reusing(surface: &Surface, cached: &mut Option<Frame>) -> Result<AcquireResult, Error> {
     const OP: &str = "Backend.acquire_sync";
     if surface.0.dead.get() { return Err(make_error(OP, ErrorKind::StaleHandle, "surface is destroyed")); }
     if surface.0.frames.get() >= surface.0.configuration.borrow().max_acquired {
@@ -1361,7 +1367,14 @@ pub fn acquire_sync(surface: &Surface) -> Result<AcquireResult, Error> {
     match surface.0.raw().acquire_sync()? {
         DriverAcquire::Acquired(raw) => {
             surface.0.frames.set(surface.0.frames.get() + 1);
-            Ok(AcquireResult::Acquired(Frame(Rc::new(FrameInner { raw, surface: surface.clone(), consumed: Cell::new(false) }))))
+            let next = FrameInner { raw, surface: surface.clone(), consumed: Cell::new(false) };
+            if let Some(frame) = cached.as_mut() {
+                if let Some(inner) = Rc::get_mut(&mut frame.0).filter(|inner| inner.consumed.get()) {
+                    *inner = next;
+                    return Ok(AcquireResult::Acquired(frame.clone()));
+                }
+            }
+            Ok(AcquireResult::Acquired(cached.insert(Frame(Rc::new(next))).clone()))
         }
         DriverAcquire::Timeout => Ok(AcquireResult::Timeout),
         DriverAcquire::Occluded => Ok(AcquireResult::Occluded),

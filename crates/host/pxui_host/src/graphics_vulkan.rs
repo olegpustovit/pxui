@@ -15,6 +15,9 @@ pub struct Graphics {
     device: be::Device,
     queue: be::Queue,
     surface: Option<Surface>,
+    frame: Option<be::Frame>,
+    commands: Option<be::Commands>,
+    passes: Passes,
     canvas: be::Texture,
     composed: Option<be::Texture>,
     extent: Extent,
@@ -31,6 +34,15 @@ pub struct Graphics {
     hidden: bool,
     check: Option<be::Texture>,
     extras: Vec<be::Texture>,
+}
+
+#[derive(Default)]
+struct Passes {
+    target: RenderTarget,
+    canvas: Option<be::PreparedRenderTarget>,
+    backdrop: Option<be::PreparedRenderTarget>,
+    composite: Option<be::PreparedRenderTarget>,
+    composite_load: Option<be::PreparedRenderTarget>,
 }
 
 fn configuration(window: &mut Window) -> Configuration {
@@ -93,6 +105,7 @@ impl Graphics {
         )?;
         let host = Self {
             images: crate::images::ImageCache::default(), renderer: Some(renderer), device, queue, surface,
+            frame: None, commands: None, passes: Passes::default(),
             canvas, composed: None, extent, submission: 0, completed: 0, acquire_wall: std::time::Duration::ZERO,
             held: None,
             full_damage: std::env::var_os("PXUI_FULL_DAMAGE").as_deref() == Some(std::ffi::OsStr::new("1")),
@@ -170,6 +183,7 @@ impl Graphics {
         if let Some(surface) = &self.surface {
             be::configure(surface, configuration(window)).map_err(|_| Error::Host("could not reconfigure surface"))?;
         }
+        self.passes = Passes::default();
         if let Some(target) = self.composed.take() { let _ = be::destroy_texture(&target); }
         let _ = be::destroy_texture(&self.canvas);
         self.canvas = offscreen(&self.device, self.extent.drawable)?;
@@ -228,71 +242,34 @@ impl Graphics {
         if !wanted { return Ok(false); }
 
         let frame = match self.surface.as_ref() {
-            Some(surface) => match be::acquire_sync(surface).map_err(|_| Error::Host("could not acquire swapchain image"))? {
+            Some(surface) => match be::acquire_sync_reusing(surface, &mut self.frame).map_err(|_| Error::Host("could not acquire swapchain image"))? {
                 AcquireResult::Acquired(frame) => Some(frame),
                 _ => return Ok(false),
             },
             None => None,
         };
 
-        let renderer = self.renderer.as_mut().expect("Live graphics renderer");
-        let ground = ui.theme().tokens.panel;
-        let scale = window.scale() as f32;
-        let animation_only = !self.canvas_pending && has_layers && self.composed.is_some();
-        let damage = animation_only.then(|| layer_damage(ui, scale, size));
-
-        let commands = be::begin_commands(&self.queue).map_err(|_| Error::Host("could not begin commands"))?;
-        let prepared = (|| {
-            renderer.exclude_promoted(has_layers)?;
-            let native = be::native_commands(&commands).map_err(|_| Error::Host("could not read command buffer"))?;
-            let ui_commands = Commands { size: core::mem::size_of::<Commands>() as u32, vk_command_buffer: native.vk_command_buffer, mtl_command_buffer: native.mtl_command_buffer };
-            self.submission = self.submission.saturating_add(1);
-            renderer.prepare(&ui_commands, self.submission, self.completed)
-        })();
-        if let Err(error) = prepared {
-            return Err(error);
-        }
-        let prepared_count = count();
-
-        let open = |target: &be::Texture, load: Load| -> Result<RenderEncoder, Error> {
-            be::render_encoder(&commands, &RenderTarget {
-                colors: vec![ColorAttachment {
-                    texture: target.clone(), resolve: None, load, store: Store::Store,
-                    clear: (ground.r as f64 / 255.0, ground.g as f64 / 255.0, ground.b as f64 / 255.0, 1.0),
-                }],
-                depth: None,
-            }).map_err(|_| Error::Host("could not open render pass"))
-        };
-
-        if !animation_only {
-            let encoder = open(&self.canvas, Load::Clear)?;
-            let pass = Self::pass(&commands, &encoder, size, scale)?;
-            let canvas_ref = self.canvas.clone();
-            renderer.draw_with_split(&pass, &mut |record| split_backdrop(&commands, &encoder, &canvas_ref, pass, record))?;
-            be::end_render(&encoder).map_err(|_| Error::Host("could not end render pass"))?;
-        }
-        let present_from = if has_layers {
-            if self.composed.is_none() { self.composed = Some(offscreen(&self.device, (size[0] as i64, size[1] as i64))?); }
-            let target = self.composed.as_ref().ok_or(Error::Host("composed target missing"))?;
-            let encoder = open(target, if animation_only { Load::Load } else { Load::DontCare })?;
-            let pass = Self::pass(&commands, &encoder, size, scale)?;
-            let canvas = be::native_texture(&self.canvas).map_err(|_| Error::Host("could not read canvas texture"))?;
-            let image = pxui::Image::rgba8(canvas.width, canvas.height, canvas.vk_image_view, canvas.mtl_texture);
-            renderer.composite(&pass, Some(&image), damage)?;
-            be::end_render(&encoder).map_err(|_| Error::Host("could not end composite pass"))?;
-            target
-        } else { &self.canvas };
-
-        let receipt = match frame {
-            Some(frame) => {
-                window.request_frame();
-                let scissor = damage.map(|[x, y, w, h]| ogpu_core::render_pass::Rect { x: x as i64, y: y as i64, width: w as i64, height: h as i64 });
-                be::commit_present_damage(&commands, present_from, &frame, scissor.as_ref().map(std::slice::from_ref))
-                    .map_err(|_| Error::Host("could not present"))?
+        let mut prepared_count = before;
+        let commands = match self.commands.take() {
+            Some(commands) => be::rebegin_commands(&commands).map(|()| commands),
+            None => be::begin_commands(&self.queue),
+        }.map_err(|_| Error::Host("could not begin commands"));
+        let submitted = commands.and_then(|commands| {
+            let result = self.record_frame(window, ui, &commands, frame.as_ref(), size, has_layers, &mut || {
+                prepared_count = count();
+            });
+            if result.is_err() { let _ = be::abandon(&commands); }
+            result.map(|receipt| (commands, receipt))
+        });
+        let (commands, receipt) = match submitted {
+            Ok(submitted) => submitted,
+            Err(error) => {
+                if let Some(frame) = &frame { let _ = be::discard(frame); }
+                return Err(error);
             }
-            None => be::commit(&commands).map_err(|_| Error::Host("could not submit"))?, 
         };
         be::complete_through(&self.queue, receipt.epoch).map_err(|_| Error::Host("could not complete GPU work"))?;
+        self.commands = Some(commands);
         self.completed = self.submission;
         self.images.submitted(self.submission);
         self.retire_images(self.completed)?;
@@ -305,6 +282,58 @@ impl Graphics {
             *trace = [prepared_count - before, 0, after - prepared_count, 0];
         }
         Ok(true)
+    }
+
+    fn record_frame(
+        &mut self, window: &mut Window, ui: &Ui, commands: &be::Commands, frame: Option<&be::Frame>,
+        size: [u32; 2], has_layers: bool, prepared: &mut dyn FnMut(),
+    ) -> Result<be::Receipt, Error> {
+        let renderer = self.renderer.as_mut().expect("Live graphics renderer");
+        let ground = ui.theme().tokens.panel;
+        let scale = window.scale() as f32;
+        let animation_only = !self.canvas_pending && has_layers && self.composed.is_some();
+        let damage = animation_only.then(|| layer_damage(ui, scale, size));
+        renderer.exclude_promoted(has_layers)?;
+        let native = be::native_commands(commands).map_err(|_| Error::Host("could not read command buffer"))?;
+        let ui_commands = Commands { size: core::mem::size_of::<Commands>() as u32, vk_command_buffer: native.vk_command_buffer, mtl_command_buffer: native.mtl_command_buffer };
+        self.submission = self.submission.saturating_add(1);
+        renderer.prepare(&ui_commands, self.submission, self.completed)?;
+        prepared();
+
+        let passes = &mut self.passes;
+        let clear = (ground.r as f64 / 255.0, ground.g as f64 / 255.0, ground.b as f64 / 255.0, 1.0);
+        if !animation_only {
+            let color = color_attachment(&self.canvas, Load::Clear, clear);
+            let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas, color)?;
+            let pass = Self::pass(commands, &encoder, size, scale)?;
+            draw_canvas(renderer, commands, &self.canvas, encoder, pass, &mut || {
+                let color = color_attachment(&self.canvas, Load::Load, (0.0, 0.0, 0.0, 1.0));
+                open_pass(&self.device, commands, &mut passes.target, &mut passes.backdrop, color)
+            })?;
+        }
+        let present_from = if has_layers {
+            if self.composed.is_none() { self.composed = Some(offscreen(&self.device, (size[0] as i64, size[1] as i64))?); }
+            let target = self.composed.as_ref().ok_or(Error::Host("composed target missing"))?;
+            let (cached, load) = if animation_only { (&mut passes.composite_load, Load::Load) } else { (&mut passes.composite, Load::DontCare) };
+            let color = color_attachment(target, load, (0.0, 0.0, 0.0, 1.0));
+            let encoder = open_pass(&self.device, commands, &mut passes.target, cached, color)?;
+            let pass = Self::pass(commands, &encoder, size, scale)?;
+            let canvas = be::native_texture(&self.canvas).map_err(|_| Error::Host("could not read canvas texture"))?;
+            let image = Image::rgba8(canvas.width, canvas.height, canvas.vk_image_view, canvas.mtl_texture);
+            renderer.composite(&pass, Some(&image), damage)?;
+            be::end_render(&encoder).map_err(|_| Error::Host("could not end composite pass"))?;
+            target
+        } else { &self.canvas };
+
+        match frame {
+            Some(frame) => {
+                window.request_frame();
+                let scissor = damage.map(|[x, y, w, h]| ogpu_core::render_pass::Rect { x: x as i64, y: y as i64, width: w as i64, height: h as i64 });
+                be::commit_present_damage(commands, present_from, frame, scissor.as_ref().map(std::slice::from_ref))
+                    .map_err(|_| Error::Host("could not present"))
+            }
+            None => be::commit(commands).map_err(|_| Error::Host("could not submit")),
+        }
     }
 
     pub fn screenshot(&mut self, window: &mut Window, ui: &Ui) -> Result<(u32, u32, Vec<u8>), Error> {
@@ -349,17 +378,16 @@ impl Graphics {
         };
         self.submission = self.submission.saturating_add(1);
         renderer.prepare(&ui_commands, self.submission, self.completed)?;
-        let encoder = be::render_encoder(&commands, &RenderTarget {
-            colors: vec![ColorAttachment {
-                texture: check.clone(), resolve: None, load: Load::Clear, store: Store::Store,
-                clear: (ground.r as f64 / 255.0, ground.g as f64 / 255.0, ground.b as f64 / 255.0, 1.0),
-            }],
-            depth: None,
-        }).map_err(|_| Error::Host("could not open canvas check pass"))?;
+        let open = |load, clear| {
+            be::render_encoder(&commands, &RenderTarget {
+                colors: vec![color_attachment(check, load, clear)],
+                depth: None,
+            }).map_err(|_| Error::Host("could not open canvas check pass"))
+        };
+        let clear = (ground.r as f64 / 255.0, ground.g as f64 / 255.0, ground.b as f64 / 255.0, 1.0);
+        let encoder = open(Load::Clear, clear)?;
         let pass = Self::pass(&commands, &encoder, size, scale)?;
-        let canvas_ref = self.canvas.clone();
-        renderer.draw_with_split(&pass, &mut |record| split_backdrop(&commands, &encoder, &canvas_ref, pass, record))?;
-        be::end_render(&encoder).map_err(|_| Error::Host("could not end canvas check pass"))?;
+        draw_canvas(renderer, &commands, check, encoder, pass, &mut || open(Load::Load, (0.0, 0.0, 0.0, 1.0)))?;
         let receipt = be::commit(&commands).map_err(|_| Error::Host("could not submit canvas check"))?;
         be::complete_through(&self.queue, receipt.epoch)
             .map_err(|_| Error::Host("could not finish canvas check"))?;
@@ -407,6 +435,9 @@ impl Drop for Graphics {
     fn drop(&mut self) {
         let _ = be::complete_through(&self.queue, i64::try_from(self.submission).unwrap_or(i64::MAX));
         drop(self.renderer.take());
+        self.passes = Passes::default();
+        self.commands = None;
+        self.frame = None;
         let _ = self.images.destroy();
         if let Some(target) = self.composed.take() { let _ = be::destroy_texture(&target); }
         if let Some(target) = self.check.take() { let _ = be::destroy_texture(&target); }
@@ -418,27 +449,35 @@ impl Drop for Graphics {
     }
 }
 
-fn split_backdrop(
-    commands: &be::Commands,
-    encoder: &RenderEncoder,
-    canvas: &be::Texture,
-    mut pass: Pass,
-    record: pxui::Recorder<'_>,
-) -> Result<Pass, Error> {
-    be::end_render(encoder).map_err(|_| Error::Host("could not end render pass for backdrop"))?;
-    let native = be::native_texture(canvas).map_err(|_| Error::Host("could not read canvas for backdrop"))?;
-    record(&Image::rgba8(native.width, native.height, native.vk_image_view, native.mtl_texture))?;
-    let resumed = be::render_encoder(commands, &RenderTarget {
-        colors: vec![ColorAttachment {
-            texture: canvas.clone(), resolve: None, load: Load::Load, store: Store::Store,
-            clear: (0.0, 0.0, 0.0, 1.0),
-        }],
-        depth: None,
-    }).map_err(|_| Error::Host("could not resume render pass for backdrop"))?;
-    let native_pass = be::native_pass(&resumed).map_err(|_| Error::Host("could not read resumed pass"))?;
-    pass.vk_command_buffer = native_pass.vk_command_buffer;
-    pass.mtl_render_encoder = native_pass.mtl_render_encoder;
-    Ok(pass)
+fn color_attachment(texture: &be::Texture, load: Load, clear: (f64, f64, f64, f64)) -> ColorAttachment {
+    ColorAttachment { texture: texture.clone(), resolve: None, load, store: Store::Store, clear }
+}
+
+fn open_pass(
+    device: &be::Device, commands: &be::Commands, target: &mut RenderTarget,
+    cached: &mut Option<be::PreparedRenderTarget>, color: ColorAttachment,
+) -> Result<RenderEncoder, Error> {
+    target.colors.clear();
+    target.colors.push(color);
+    if let Some(pass) = cached.as_mut().filter(|pass| pass.compatible(target)) {
+        return be::render_prepared(commands, pass).map_err(|_| Error::Host("could not reopen render pass"));
+    }
+    let pass = be::prepare_render_target(device, target.clone()).map_err(|_| Error::Host("could not prepare render target"))?;
+    be::render_prepared(commands, cached.insert(pass)).map_err(|_| Error::Host("could not open render pass"))
+}
+
+fn draw_canvas(
+    renderer: &mut Renderer, commands: &be::Commands, canvas: &be::Texture, mut encoder: RenderEncoder,
+    pass: Pass, resume: &mut dyn FnMut() -> Result<RenderEncoder, Error>,
+) -> Result<(), Error> {
+    renderer.draw_with_split(&pass, &mut |record| {
+        be::end_render(&encoder).map_err(|_| Error::Host("could not end render pass for backdrop"))?;
+        let native = be::native_texture(canvas).map_err(|_| Error::Host("could not read canvas for backdrop"))?;
+        record(&Image::rgba8(native.width, native.height, native.vk_image_view, native.mtl_texture))?;
+        encoder = resume()?;
+        Graphics::pass(commands, &encoder, [pass.width_px, pass.height_px], pass.scale)
+    })?;
+    be::end_render(&encoder).map_err(|_| Error::Host("could not end render pass"))
 }
 
 fn layer_damage(ui: &Ui, scale: f32, size: [u32; 2]) -> [u32; 4] {

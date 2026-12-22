@@ -1073,6 +1073,29 @@ fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
 
 
 #[cfg(target_os = "linux")]
+fn window_vulkan_presents_without_warm_allocations() {
+    use crate::{Graphics, Window};
+    use pxui::{FrameIn, Ui};
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    mem_sys::set_peer(pxui::library_counter);
+    let mut window = Window::open_with("PXUI Vulkan present", 160, 100, false, false, true).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    ui.frame(&FrameIn::new(160., 100.), &mut |ui| { ui.label("warm", pxui::Label::DEFAULT); }).unwrap();
+    for _ in 0..3 {
+        assert!(graphics.draw_forced(&mut window, &ui, None).unwrap());
+    }
+    mem_sys::local_reset();
+    assert!(graphics.draw_forced(&mut window, &ui, None).unwrap());
+    assert_eq!(mem_sys::local_alloc_count(), 0, "warm Vulkan present allocated");
+    drop(graphics);
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "linux")]
 fn linux_worker_waker_wakes_idle_window_with_zero_warm_allocations() {
     use crate::{Accessibility, Events, Graphics, Platform, Waker, Window};
     use pxui::{FrameIn, Ui};
@@ -1171,6 +1194,7 @@ pub(crate) fn main() {
         ("first_resume_batch_reuses_the_cold_event_reserve", crate::events::tests::first_resume_batch_reuses_the_cold_event_reserve),
         ("touch_payload_growth_owns_full_identities_and_reuses_warm_storage", crate::events::tests::touch_payload_growth_owns_full_identities_and_reuses_warm_storage),
         ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
+        ("window_vulkan_presents_without_warm_allocations", window_vulkan_presents_without_warm_allocations),
         ("linux_worker_waker_wakes_idle_window_with_zero_warm_allocations", linux_worker_waker_wakes_idle_window_with_zero_warm_allocations),
     ]);
 }
