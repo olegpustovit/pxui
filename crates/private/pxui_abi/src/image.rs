@@ -66,6 +66,7 @@ pub(crate) type HandleKey = (usize, usize);
 
 pub(crate) fn handle_key(raw: &pxui_types::Image) -> HandleKey { (raw.vk_image_view as usize, raw.mtl_texture as usize) }
 
+#[cfg(test)]
 pub(crate) fn texture_key(image: &CoreImage) -> Option<TextureKey> {
     let raw = image.handle.downcast_ref::<ForeignImage>()?.0;
     Some(image_key(&raw))
