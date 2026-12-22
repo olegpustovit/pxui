@@ -251,14 +251,23 @@ fn window_wayland_damage_pacing() {
     // The toplevel is the first surface made; follow its requests phase by phase.
     let surface = log.lines().find_map(|l| l.split("create_surface(new id ").nth(1)).and_then(|r| r.split(')').next()).expect("a surface").to_owned();
     let (mut phase, mut phases): (String, Vec<(String, usize, Vec<[i64; 4]>)>) = (String::new(), Vec::new());
+    // NVIDIA's driver follows each vsynced present with a commit of its own: no buffer, no damage, only a
+    // wp_fifo_v1.wait_barrier that holds back the next present. It costs the compositor no frame, so count the
+    // commits that carry something, and accept an empty one only for such a barrier.
+    let (mut content, mut barrier) = (false, false);
     for line in log.lines() {
+        barrier |= line.contains(" -> wp_fifo_v1#") && line.ends_with(".wait_barrier()");
         if let Some(marker) = line.strip_prefix("R8MARK ") {
             phase = marker.to_owned();
             phases.push((phase.clone(), 0, Vec::new()));
         } else if let Some(entry) = phases.last_mut().filter(|_| line.contains(&format!(" -> {surface}."))) {
             if line.ends_with(".commit()") {
-                entry.1 += 1;
-            } else if let Some(args) = line.split(".damage_buffer(").nth(1) {
+                entry.1 += usize::from(content || !barrier);
+                (content, barrier) = (false, false);
+                continue;
+            }
+            content = true;
+            if let Some(args) = line.split(".damage_buffer(").nth(1) {
                 let v: Vec<i64> = args.trim_end_matches(')').split(", ").map(|n| n.parse().unwrap()).collect();
                 entry.2.push([v[0], v[1], v[2], v[3]]);
             }
