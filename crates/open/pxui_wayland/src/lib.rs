@@ -59,6 +59,18 @@ pub enum CursorShape {
     HorizontalResize,
     VerticalResize,
     Text,
+    /// Something here can be dragged (the open hand).
+    Grab,
+    /// It is being dragged (the closed hand).
+    Grabbing,
+    /// The top left or bottom right corner.
+    NwseResize,
+    /// The top right or bottom left corner.
+    NeswResize,
+    /// No cursor over this window.
+    Hidden,
+    /// Any `wp_cursor_shape_device_v1.shape` code, as a compositor's own client asked for it.
+    Native(u32),
 }
 
 /// Which optional protocols the compositor offered, for logs and tests.
@@ -183,6 +195,7 @@ unsafe extern "C" {
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
     fn rw_clipboard_set(window: *mut c_void, text: *const c_char) -> i32;
+    fn rw_clipboard_has_text(window: *mut c_void) -> i32;
     fn rw_request_paste(window: *mut c_void, media: i32) -> i32;
     fn rw_clipboard_get(window: *mut c_void, timeout_ms: i32) -> *mut c_char;
     fn rw_set_relative(window: *mut c_void, enabled: i32) -> i32;
@@ -658,6 +671,12 @@ impl Window {
             CursorShape::Text => 9,
             CursorShape::HorizontalResize => 26,
             CursorShape::VerticalResize => 27,
+            CursorShape::Grab => 16,
+            CursorShape::Grabbing => 17,
+            CursorShape::NeswResize => 28,
+            CursorShape::NwseResize => 29,
+            CursorShape::Hidden => 0,
+            CursorShape::Native(code) => i32::try_from(code).ok().filter(|code| (1..=34).contains(code)).unwrap_or(1),
         };
         // SAFETY: a live window.
         unsafe { rw_set_cursor(raw, native) };
@@ -723,6 +742,14 @@ impl Window {
         let copied = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
         unsafe { rw_event_free(text) };
         Ok(copied)
+    }
+
+    /// Whether the clipboard holds text a paste would deliver, without reading it. A window without keyboard focus
+    /// only knows its own text.
+    /// Allocates: never.
+    pub fn clipboard_has_text(&self) -> bool {
+        // SAFETY: a live window.
+        self.raw.is_some_and(|raw| unsafe { rw_clipboard_has_text(raw.as_ptr()) } != 0)
     }
 
     /// Asks for the clipboard's text: exactly one `Event::Paste` arrives with a later `pump` (empty when the

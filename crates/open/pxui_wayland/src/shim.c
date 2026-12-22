@@ -333,7 +333,7 @@ static const struct wl_output_listener output_listener = {
 /* The XCursor theme's cursor for the current shape (XCURSOR_THEME/XCURSOR_SIZE, at the outputs' integer scale), or
  * NULL: no wl_shm, no theme, or none of the shape's names in it. */
 static struct wl_cursor *theme_cursor(rw *w) {
-  if (!w->shm) return NULL;
+  if (!w->shm || !w->cursor_shape) return NULL;
   int32_t scale = integer_scale(w);
   if (!w->cursor_theme || w->theme_scale != scale) {
     if (w->cursor_theme) wl_cursor_theme_destroy(w->cursor_theme);
@@ -343,19 +343,24 @@ static struct wl_cursor *theme_cursor(rw *w) {
     w->theme_scale = scale;
   }
   if (!w->cursor_theme) return NULL;
-  /* cursor-shape-v1 codes to the CSS names, then the X11 core names older themes use */
-  const char *names[3] = {"default", "left_ptr", NULL};
-  if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT) { names[0] = "text"; names[1] = "xterm"; }
-  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE) { names[0] = "ew-resize"; names[1] = "sb_h_double_arrow"; names[2] = "col-resize"; }
-  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE) { names[0] = "ns-resize"; names[1] = "sb_v_double_arrow"; names[2] = "row-resize"; }
-  for (int i = 0; i < 3 && names[i]; ++i) {
+  /* cursor-shape-v1 codes to the CSS names, then the X11 core names older themes use, then the arrow */
+  static const char *const css[] = {NULL, "default", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair",
+    "text", "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize", "n-resize",
+    "ne-resize", "nw-resize", "s-resize", "se-resize", "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize",
+    "nwse-resize", "col-resize", "row-resize", "all-scroll", "zoom-in", "zoom-out"};
+  const char *names[4] = {css[w->cursor_shape], css[w->cursor_shape], "default", "left_ptr"};
+  if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT) names[1] = "xterm";
+  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE) names[1] = "sb_h_double_arrow";
+  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE) names[1] = "sb_v_double_arrow";
+  else if (w->cursor_shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER) names[1] = "hand2";
+  for (int i = 0; i < 4; ++i) {
     struct wl_cursor *c = wl_cursor_theme_get_cursor(w->cursor_theme, names[i]);
     if (c && c->image_count) return c;
   }
   return NULL;
 }
 static void set_cursor_now(rw *w) {
-  if (w->relative && w->pointer && w->pointer_serial) { wl_pointer_set_cursor(w->pointer, w->pointer_serial, NULL, 0, 0); return; }
+  if ((w->relative || !w->cursor_shape) && w->pointer && w->pointer_serial) { wl_pointer_set_cursor(w->pointer, w->pointer_serial, NULL, 0, 0); return; }
   if (!w->pointer || !w->pointer_serial) return;
   if (w->cursor_manager) {
     if (!w->cursor_device) w->cursor_device = wp_cursor_shape_manager_v1_get_pointer(w->cursor_manager, w->pointer);
@@ -1014,7 +1019,8 @@ void rw_set_resizable(rw *w, int32_t enabled) {
   xdg_toplevel_set_max_size(w->toplevel, enabled ? 0 : w->width, enabled ? 0 : w->height);
   wl_surface_commit(w->surface);
 }
-/* 0 set by cursor-shape-v1, 2 from the XCursor theme (or remembered for the next pointer enter); 1 neither. */
+/* shape is a cursor-shape-v1 code, or 0 to hide the cursor.
+ * 0 set by cursor-shape-v1, 2 from the XCursor theme (or remembered for the next pointer enter); 1 neither. */
 int32_t rw_set_cursor(rw *w, int32_t shape) {
   w->cursor_shape = shape;
   set_cursor_now(w);
@@ -1059,6 +1065,10 @@ int32_t rw_clipboard_set(rw *w, const char *text) {
   wl_data_device_set_selection(w->data_device, w->source, w->serial);
   wl_display_flush(w->display);
   return 0;
+}
+int32_t rw_clipboard_has_text(rw *w) {
+  if (!w->selection) return w->source_text != NULL;
+  return ((intptr_t)wl_data_offer_get_user_data(w->selection) & (URI_LIST - 1)) != 0;
 }
 /* Starts reading the selection; an RW_PASTE event follows (empty text when there is none). Returns where the text
  * comes from: 0 the compositor's selection offer, 1 this window's own source (no offer was sent to it), 2 none. */
