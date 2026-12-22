@@ -52,15 +52,19 @@ are separate from the warm Rust allocator checks.
 
 `pxui_host::Events` retains the ABI event span and its UTF-8 bytes. Clear and reuse the app's
 input batch, call the fallible `Platform::pump`, feed `Events::encode` and
-`Platform::environment()` and `Platform::keyboard()` into `Ui::frame`, then call
+`Platform::frame_input` into `Ui::frame`, then call
 `Platform::apply` once per completed UI frame for cursor, keyboard/IME, background and clipboard
 requests. Numeric input and unchanged focused IME geometry allocate no Rust objects once warm;
 new text and clipboard contents are separate paths.
 
 `pxui_sdl::app::run` shares the callback contract across desktop and iOS, including Finish and
-capture cleanup before window destruction on errors. `Window::preferences` caches Apple system
-appearance and reduced motion through native notifications; read its copied snapshot and drop
-the monitor before the window.
+capture cleanup before window destruction on errors. `Platform::frame_input` supplies cached system
+appearance and reduced motion along with the safe area and keyboard. AppKit and UIKit notify the
+window of changes. Wayland reads the desktop portal Settings asynchronously and listens for changes
+on the session bus. Changed settings interrupt an idle wait and yield `EnvironmentChanged` in the
+next pump. Until a provider supplies an appearance, `Platform::appearance` returns `Unknown`.
+Construct with `Platform::new(&mut window)` to read cached appearance before the first pump. The
+window owns the monitor and releases it at teardown. Low-level Apple hosts can still use `Window::preferences`.
 
 On iOS, `pxui_sdl::ios::run` owns the window and callback. UIKit drives its display link;
 worker wakes signal the run-loop source without SDL user events.

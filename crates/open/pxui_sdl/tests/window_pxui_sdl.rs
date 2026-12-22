@@ -618,11 +618,26 @@ fn window_background_api_uses_the_full_metal_view_and_preserves_resize() {
     assert!(sdl3_sys::chrome::background_state(&token).is_none());
 }
 
+#[cfg(target_os = "macos")]
+fn window_preferences_snapshot_and_notifications() {
+    let mut window = Window::open_with("PXUI preferences", 160, 100, false, true, false).unwrap();
+    let initial = window.system_preferences();
+    assert!(matches!(initial.0, 1 | 2));
+    assert!(sdl3_sys::preferences::verify_notifications());
+    mem_sys::local_reset();
+    for _ in 0..100 { assert_eq!(window.system_preferences(), initial); }
+    assert_eq!(mem_sys::local_alloc_count(), 0);
+    window.destroy().unwrap();
+    assert_eq!(window.system_preferences(), (0, false));
+}
+
 fn main() {
     if let Ok(mode) = std::env::var("RAYS_RUNTIME_FATAL_CHILD") {
         fatal_child(&mode);
     }
     common::run(&[
+        #[cfg(target_os = "macos")]
+        ("window_preferences_snapshot_and_notifications", window_preferences_snapshot_and_notifications),
         #[cfg(target_os = "macos")]
         ("window_background_api_uses_the_full_metal_view_and_preserves_resize", window_background_api_uses_the_full_metal_view_and_preserves_resize),
         #[cfg(target_os = "macos")]

@@ -8,6 +8,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+pub(crate) mod settings;
+
 #[repr(C)]
 struct RawConn(c_void);
 #[repr(C)]

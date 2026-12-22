@@ -2,6 +2,8 @@
  * so Rust never lays out DBusMessageIter. pxui_atspi's shim (src/shim.c there) with a pd_ prefix, so both link into
  * one binary; the portal protocol lives in Rust (src/portal.rs). Strings come from Rust as (pointer, length). */
 #include <dbus/dbus.h>
+#include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +38,7 @@ static pd_msg *wrap(DBusMessage *m, int reading) {
 }
 
 DBusConnection *pd_open(const char *address, char *err, size_t errlen) {
+  if (!dbus_threads_init_default()) return NULL;
   DBusError e;
   dbus_error_init(&e);
   DBusConnection *c = dbus_connection_open_private(address, &e);
@@ -57,6 +60,14 @@ void pd_close(DBusConnection *c) {
 int pd_fd(DBusConnection *c) {
   int fd = -1;
   return dbus_connection_get_unix_fd(c, &fd) ? fd : -1;
+}
+
+/* Sleep until the bus is readable or the monitor's owner closes its stop socket. */
+int pd_wait_settings(int bus, int stop) {
+  struct pollfd fds[] = {{.fd = bus, .events = POLLIN}, {.fd = stop, .events = POLLIN}};
+  int ready;
+  do { ready = poll(fds, 2, -1); } while (ready < 0 && errno == EINTR);
+  return ready > 0 && !fds[1].revents && fds[0].revents;
 }
 
 const char *pd_unique_name(DBusConnection *c) { return dbus_bus_get_unique_name(c); }

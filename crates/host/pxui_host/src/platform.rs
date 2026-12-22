@@ -1,7 +1,7 @@
 use crate::{ClipboardMedia, Window};
 use pxui::Error;
 
-/// One UI/window pair's platform output and pending clipboard input: one per surface.
+/// Native input and platform output for one UI/window pair.
 #[derive(Default)]
 pub struct Platform {
     applied: Option<(usize, u64)>,
@@ -14,6 +14,8 @@ pub struct Platform {
     clipboard_id: u32,
     environment: pxui::Environment,
     keyboard: pxui::Keyboard,
+    appearance: u32,
+    reduced_motion: bool,
     #[cfg(target_os = "ios")]
     ios_clock: Option<f64>,
 }
@@ -87,6 +89,37 @@ pub(crate) fn clipboard_media_is_taken_only_by_its_token() {
     assert!(platform.take_clipboard_media(4).is_none());
 }
 
+#[cfg(test)]
+pub(crate) fn preferences_wake_frames_without_warm_allocations() {
+    let mut platform = Platform::default();
+    let mut events = Vec::with_capacity(input::EVENT_RESERVE);
+    let mut wire = crate::Events::default();
+    let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let frame = pxui::FrameIn::new(100., 100.);
+    ui.frame(&platform.frame_input(frame), &mut |_| {}).unwrap();
+    assert_eq!(ui.system_appearance(), pxui::Appearance::Unknown);
+    assert!(!ui.wants_frame(&[], 1.));
+
+    for (appearance, motion, expected) in [(2, true, pxui::Appearance::Dark), (1, false, pxui::Appearance::Light)] {
+        platform.update_preferences(appearance, motion, &mut events);
+        assert_eq!(events, [input::Event::EnvironmentChanged]);
+        assert!(ui.wants_frame(wire.encode(&events), 1.));
+        let input = platform.frame_input(frame.events(wire.encode(&events)));
+        assert_eq!(input.wire.reduced_motion, u32::from(motion));
+        ui.frame(&input, &mut |ui| assert_eq!(ui.system_appearance(), expected)).unwrap();
+        events.clear();
+    }
+
+    mem_sys::local_reset();
+    for _ in 0..100 {
+        platform.update_preferences(1, false, &mut events);
+        let input = platform.frame_input(frame.events(wire.encode(&events)));
+        assert_eq!(input.wire.appearance, pxui::Appearance::Light as u32);
+        assert!(events.is_empty());
+    }
+    assert_eq!(mem_sys::local_alloc_count(), 0);
+}
+
 #[cfg(target_os = "linux")]
 fn valid_url_scheme(url: &str) -> bool {
     if url.is_empty() || url.as_bytes().contains(&0) {
@@ -104,6 +137,23 @@ fn valid_url_scheme(url: &str) -> bool {
 }
 
 impl Platform {
+    /// Starts monitoring the window's native preferences. Use this to choose a theme before its first pump.
+    /// Allocates: to start the monitor.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn platform(window: &mut pxui_host::Window) -> pxui_host::Platform {
+    ///     pxui_host::Platform::new(window)
+    /// }
+    /// let _ = platform;
+    /// ```
+    pub fn new(window: &mut Window) -> Self {
+        let (appearance, reduced_motion) = window.system_preferences();
+        Self { appearance, reduced_motion, ..Self::default() }
+    }
+
+    /// Pumps native events and caches system preferences. Preference changes append an
+    /// `EnvironmentChanged` event so a waiting host can render the updated frame input.
     pub fn pump(
         &mut self,
         window: &mut Window,
@@ -112,6 +162,10 @@ impl Platform {
         self.clipboard = None;
         events.append(&mut self.pending);
         let open = window.pump(events);
+        if open {
+            let (appearance, reduced_motion) = window.system_preferences();
+            self.update_preferences(appearance, reduced_motion, events);
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let media = self.pending_clipboard.take();
         #[cfg(target_os = "linux")]
@@ -157,6 +211,43 @@ impl Platform {
             }
         }
         Ok(open)
+    }
+
+    fn update_preferences(&mut self, appearance: u32, reduced_motion: bool, events: &mut Vec<input::Event>) {
+        if (appearance, reduced_motion) != (self.appearance, self.reduced_motion) {
+            (self.appearance, self.reduced_motion) = (appearance, reduced_motion);
+            events.push(input::Event::EnvironmentChanged);
+        }
+    }
+
+    /// Appearance cached at construction or by the last pump. Linux can report Unknown until the portal replies.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert_eq!(pxui_host::Platform::default().appearance(), pxui::Appearance::Unknown);
+    /// ```
+    pub fn appearance(&self) -> pxui::Appearance {
+        match self.appearance {
+            1 => pxui::Appearance::Light,
+            2 => pxui::Appearance::Dark,
+            _ => pxui::Appearance::Unknown,
+        }
+    }
+
+    /// Supplies the current appearance, reduced motion, safe area and keyboard to a frame.
+    /// Call after `pump`, before building the UI.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let platform = pxui_host::Platform::default();
+    /// let frame = platform.frame_input(pxui::FrameIn::new(640.0, 480.0));
+    /// assert_eq!(frame.wire.appearance, pxui::Appearance::Unknown as u32);
+    /// ```
+    pub fn frame_input<'a>(&self, frame: pxui::FrameIn<'a>) -> pxui::FrameIn<'a> {
+        frame.appearance(self.appearance()).reduced_motion(self.reduced_motion)
+            .environment(self.environment).keyboard(self.keyboard)
     }
 
     /// Moves the image or file capabilities announced by `input::Event::ClipboardMedia(id)`.

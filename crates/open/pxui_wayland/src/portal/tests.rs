@@ -53,6 +53,72 @@ fn private_bus() -> Option<(Daemon, String)> {
     Some((Daemon(child), line.trim().to_owned()))
 }
 
+fn settings_changed(fake: &Conn, namespace: &str, key: &str, value: u32) {
+    // SAFETY: NUL-terminated static names, with the wrapped message owned by Rust.
+    let mut signal = Msg(NonNull::new(unsafe {
+        pd_new_signal(c"/org/freedesktop/portal/desktop".as_ptr(), c"org.freedesktop.portal.Settings".as_ptr(), c"SettingChanged".as_ptr())
+    }).unwrap());
+    signal.s(namespace).s(key).open(b'v', "u").u(value).close();
+    fake.send(signal).expect("setting change sent");
+}
+
+#[test]
+fn settings_portal_wakes_only_for_changes() {
+    use crate::{WakeInner, Waker};
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland settings: no dbus-daemon to run a fake portal on");
+        return;
+    };
+    let fake = Conn::open(&address).unwrap();
+    let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+    request.s(DESKTOP).u(4);
+    assert_eq!(fake.call(request, 1000).unwrap().read_u32(), Some(1));
+
+    let (sender, receiver) = UnixDatagram::pair().unwrap();
+    sender.set_nonblocking(true).unwrap();
+    receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let waker = Waker { inner: Arc::new(WakeInner { sender, pending: AtomicBool::new(false), alive: AtomicBool::new(true) }) };
+    let preferences = super::settings::Preferences::start(address, waker.clone()).unwrap();
+    assert_eq!(preferences.snapshot(), (0, false));
+
+    let mut call = next_call(&fake);
+    assert_eq!(call.member(), "ReadAll");
+    assert!(call.enter());
+    let namespace = "org.freedesktop.appearance";
+    assert_eq!(call.read_str(), Some(namespace));
+    // SAFETY: a reply to the live call.
+    let mut reply = Msg(NonNull::new(unsafe { pd_new_reply(call.0.as_ptr()) }).unwrap());
+    reply.open(b'a', "{sa{sv}}").open(b'e', "").s(namespace).open(b'a', "{sv}");
+    option(&mut reply, "color-scheme", "u", &mut |m| { m.u(1); });
+    option(&mut reply, "reduced-motion", "u", &mut |m| { m.u(1); });
+    reply.close().close().close();
+    fake.send(reply).expect("initial settings sent");
+    let wake = |appearance| {
+        assert_eq!(receiver.recv(&mut [0]).unwrap(), 1);
+        waker.inner.pending.store(false, Ordering::Release);
+        assert_eq!(preferences.snapshot(), appearance);
+    };
+    wake((2, true));
+    settings_changed(&fake, namespace, "color-scheme", 2);
+    wake((1, true));
+    settings_changed(&fake, namespace, "reduced-motion", 0);
+    wake((1, false));
+
+    settings_changed(&fake, namespace, "color-scheme", 2);
+    settings_changed(&fake, "org.freedesktop.unrelated", "color-scheme", 1);
+    receiver.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    assert_eq!(receiver.recv(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(preferences.snapshot(), (1, false));
+
+    receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    drop(fake);
+    wake((0, false));
+}
+
 /// What the fake portal read from one request.
 #[derive(Debug, Default, PartialEq)]
 struct Seen {
@@ -75,20 +141,24 @@ fn flag(m: &mut Msg) -> bool {
     m.get(b'b').is_some_and(|v| v[..4] != [0; 4])
 }
 
-/// Reads the next FileChooser call on `fake`, replies with its request handle and answers on that request with
-/// `code` and `uris`.
-fn serve(fake: &Conn, code: u32, uris: &[&str]) -> Seen {
+fn next_call(fake: &Conn) -> Msg {
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut call = loop {
+    loop {
         assert!(Instant::now() < deadline, "the fake portal got no call");
         let mut connected = 0;
         // SAFETY: a live connection; the popped message is ours.
         if let Some(m) = NonNull::new(unsafe { pd_wait(fake.0.as_ptr(), 50, &mut connected) }).map(Msg)
             && m.kind() == 1
         {
-            break m;
+            return m;
         }
-    };
+    }
+}
+
+/// Reads the next FileChooser call on `fake`, replies with its request handle and answers on that request with
+/// `code` and `uris`.
+fn serve(fake: &Conn, code: u32, uris: &[&str]) -> Seen {
+    let mut call = next_call(fake);
     let mut seen = Seen { member: call.member().to_owned(), ..Seen::default() };
     // SAFETY: the call is live; the sender string is copied at once.
     let sender = text(unsafe { pd_sender(call.0.as_ptr()) }).trim_start_matches(':').replace('.', "_");

@@ -35,7 +35,7 @@ provision() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y --no-install-recommends \
-      build-essential pkg-config curl ca-certificates git \
+      build-essential pkg-config curl ca-certificates git dbus-daemon \
       libvulkan-dev mesa-vulkan-drivers vulkan-tools \
       glslang-tools spirv-tools vulkan-validationlayers \
       libwayland-dev wayland-protocols libdbus-1-dev libxkbcommon-dev weston

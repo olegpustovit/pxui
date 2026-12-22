@@ -961,6 +961,7 @@ fn worker_waker_wakes_idle_window_with_zero_warm_allocations() {
 pub(crate) fn main() {
     harness::run(&[
         ("clipboard_media_is_taken_only_by_its_token", crate::platform::clipboard_media_is_taken_only_by_its_token),
+        ("preferences_wake_frames_without_warm_allocations", crate::platform::preferences_wake_frames_without_warm_allocations),
         ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage",crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
         ("mip_chain_halves_by_alpha_weight_down_to_one_texel",crate::images::tests::mip_chain_halves_by_alpha_weight_down_to_one_texel),
         ("first_resume_batch_reuses_the_cold_event_reserve",crate::events::tests::first_resume_batch_reuses_the_cold_event_reserve),
@@ -1111,6 +1112,7 @@ fn linux_worker_waker_wakes_idle_window_with_zero_warm_allocations() {
 pub(crate) fn main() {
     harness::run(&[
         ("clipboard_media_is_taken_only_by_its_token", crate::platform::clipboard_media_is_taken_only_by_its_token),
+        ("preferences_wake_frames_without_warm_allocations", crate::platform::preferences_wake_frames_without_warm_allocations),
         ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage", crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
         ("mip_chain_halves_by_alpha_weight_down_to_one_texel", crate::images::tests::mip_chain_halves_by_alpha_weight_down_to_one_texel),
         ("first_resume_batch_reuses_the_cold_event_reserve", crate::events::tests::first_resume_batch_reuses_the_cold_event_reserve),

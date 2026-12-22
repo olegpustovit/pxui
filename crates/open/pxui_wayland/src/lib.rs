@@ -272,6 +272,7 @@ pub struct Window {
     started: Instant,
     /// The desktop portal's bus, from the first file dialog on.
     portal: Option<portal::Portal>,
+    system_preferences: Option<Option<portal::settings::Preferences>>,
     /// The surrounding text last sent to the input method and the cursor's byte offset in it.
     surrounding: Option<(String, usize)>,
 }
@@ -339,6 +340,7 @@ impl Window {
             motion: (0.0, 0.0),
             started: Instant::now(),
             portal: None,
+            system_preferences: None,
             surrounding: None,
         };
         window.read_state();
@@ -782,6 +784,24 @@ impl Window {
         Ok(())
     }
 
+    /// Starts the session portal monitor on first use and returns its cached appearance
+    /// (0 unknown, 1 light, 2 dark) and reduced motion. Changes wake the window's event loop.
+    /// Allocates: to start the monitor.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn current(window: &mut pxui_wayland::Window) -> (u32, bool) { window.system_preferences() }
+    /// let _ = current;
+    /// ```
+    pub fn system_preferences(&mut self) -> (u32, bool) {
+        if self.raw.is_none() { return (0, false); }
+        if self.system_preferences.is_none() {
+            self.system_preferences = Some(portal::settings::Preferences::open(self.waker()));
+        }
+        self.system_preferences.as_ref().and_then(Option::as_ref)
+            .map_or((0, false), portal::settings::Preferences::snapshot)
+    }
+
     /// Opens a file dialog through the XDG desktop portal and returns at once with its id, as pxui_sdl does; a later
     /// `pump` delivers `Event::FileDialog` with the same id: the chosen paths, none when cancelled, or an error.
     /// `pattern` lists extensions separated by semicolons ("png;jpg"), or "*". At most 8 dialogs are open at once.
@@ -811,6 +831,7 @@ impl Window {
     /// Invalidates the token and closes the window. GPU surfaces made from the token must be destroyed first.
     pub fn destroy(&mut self) -> Result<(), Error> {
         self.waker.inner.alive.store(false, Ordering::Release);
+        drop(self.system_preferences.take());
         if let Some(raw) = self.raw.take() {
             self.token.invalidate();
             // SAFETY: the window is live and no longer reachable from self.

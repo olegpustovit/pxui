@@ -199,6 +199,8 @@ pub struct Window {
     polled: Vec<sdl3::Event>,
     drops: drops::Drops,
     dialog_selections: Vec<(i64, Vec<FileSelection>)>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    system_preferences: Option<Option<Preferences>>,
     /// the AppKit sample source behind `gestures`, opened by its first call
     #[cfg(target_os = "macos")]
     gesture_source: Option<pointing::Pointing>,
@@ -294,6 +296,28 @@ impl Window {
         Preferences::open(self.handle.id().map_err(|e| e.to_string())?, wake)
             .map_err(|e| e.to_string())
     }
+
+    /// Starts the window's notification monitor on first use and returns its cached appearance
+    /// (0 unknown, 1 light, 2 dark) and reduced motion. Changes wake the window's event loop.
+    /// Allocates: to start the monitor.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn current(window: &mut pxui_sdl::Window) -> (u32, bool) { window.system_preferences() }
+    /// let _ = current;
+    /// ```
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn system_preferences(&mut self) -> (u32, bool) {
+        extern "C" fn changed() { wake(); }
+        if self.dead { return (0, false); }
+        if self.system_preferences.is_none() {
+            self.system_preferences = Some(self.preferences(changed).ok());
+        }
+        self.system_preferences.as_ref().and_then(Option::as_ref).map_or((0, false), |preferences| {
+            let snapshot = preferences.snapshot();
+            (snapshot.appearance, snapshot.reduced_motion != 0)
+        })
+    }
     /// A visible, vsynced, high-density window.
     pub fn open(title: &str, width: i64, height: i64) -> Result<Window, Error> {
         Window::open_with(title, width, height, true, false, true)
@@ -382,6 +406,8 @@ impl Window {
                 polled: Vec::with_capacity(256),
                 drops: drops::Drops::default(),
                 dialog_selections: Vec::with_capacity(8),
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                system_preferences: None,
                 #[cfg(target_os = "macos")]
                 gesture_source: None,
             })
@@ -804,6 +830,8 @@ impl Window {
             return Ok(());
         }
         self.dead = true;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        drop(self.system_preferences.take());
         // An in-flight worker push must finish before SDL can tear down its queue.
         *self.waker.state.alive.lock().unwrap_or_else(PoisonError::into_inner) = false;
         router::unregister(self.id);
@@ -840,6 +868,8 @@ impl Window {
 impl Drop for Window {
     /// A window dropped without `destroy` stops receiving events; its native handles release themselves.
     fn drop(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        drop(self.system_preferences.take());
         router::unregister(self.id);
         #[cfg(target_os = "macos")]
         drop(self.pacing.take());
