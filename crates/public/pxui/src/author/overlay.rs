@@ -47,7 +47,7 @@ impl Ui {
 
     /// Declares a modal sheet centred in the content area, `Overlay::w` wide (320 by default), builds `f` in it and reports its root and open state.
     ///
-    /// Escape, window focus loss or a press outside it dismisses it: `f` is skipped and `false` returned. Build it before the body it
+    /// Escape or a press outside it dismisses it, and it stays while another window has the focus: `f` is skipped and `false` returned. Build it before the body it
     /// shields, at the root level; it paints on top. Named by `Overlay::name` (none without).
     /// Allocates: never on a warm frame.
     /// Identity: `key` is unique among its siblings, resolved under the parent's seed (see `Key`); never the name.
