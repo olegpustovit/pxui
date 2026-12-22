@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 33u)
+#define PXUI_ABI_BUILT ((2u << 16) | 34u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -568,6 +568,8 @@ typedef struct { uint32_t size; uint8_t selected, enabled, focused, held; PxuiBo
 typedef void (*PxuiListCell)(void *user, void *ui, size_t index, const PxuiCellState *cell);
 typedef void (*PxuiTableCellBuild)(void *user, void *ui, size_t row, size_t column, const PxuiCellState *cell);
 typedef struct { uint32_t size; uint8_t overlay_scrollbar, measured, reorder, reserved; size_t count; float row_height, leading_height, header_height, trailing_height; } PxuiSectionListDesc;
+/* In PxuiSectionListDesc.reserved. Scroll input, reveal and prepend requests take priority. Other bits are zero. */
+#define PXUI_SECTION_LIST_FOLLOW_END (1u << 0)
 typedef struct { uint32_t size, reserved; PxuiBox handle, row; size_t activated, selected, secondary, anchor, drop_at, moved_from, moved_to; } PxuiListResult;
 /* rows: one flag byte a row (1 selected, written by the list; 2 disabled, 4 live and 8 no drop (with has_drop_look the row is no drop zone and keeps its look), written by the caller), at least count; anchor SIZE_MAX: none.
    with has_revision 1 a row is kept (its body and cells not built) while revision, its key and its selected, disabled and focused state hold;

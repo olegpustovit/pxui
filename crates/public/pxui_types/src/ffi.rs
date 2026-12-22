@@ -2550,7 +2550,7 @@ pub type PxuiListCell = Option<extern "C" fn(*mut core::ffi::c_void, *mut core::
 pub type PxuiTableCellBuild = Option<extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, usize, usize, *const PxuiCellState)>;
 
 /// A section list's geometry for `pxui_ui_section_list` (ABI 1.87): the build is given the lead-in (`usize::MAX`), the heading
-/// (`usize::MAX - 1`), each row in view and the trailer (`usize::MAX - 2`, with `trailing_height` > 0). The caller sets `size`; a shorter record and non-zero `reserved` are refused.
+/// (`usize::MAX - 1`), each row in view and the trailer (`usize::MAX - 2`, with `trailing_height` > 0). The caller sets `size`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PxuiSectionListDesc {
@@ -2562,7 +2562,7 @@ pub struct PxuiSectionListDesc {
     pub measured: u8,
     /// 1 (ABI 1.88): a payload carried between the rows shows the insertion line and its drop reports `drop_at`.
     pub reorder: u8,
-    /// Zero.
+    /// Bit 0 (ABI 2.34) pins a measured section to its end. Other bits must be zero.
     pub reserved: u8,
     /// Rows (at most a million).
     pub count: usize,
@@ -2575,6 +2575,9 @@ pub struct PxuiSectionListDesc {
     /// The trailer's height in points (finite, not negative).
     pub trailing_height: f32,
 }
+
+/// The flag in `PxuiSectionListDesc::reserved` that pins a measured section to its end.
+pub const SECTION_LIST_FOLLOW_END: u8 = 1;
 
 /// What a list reports (ABI 1.87; library-written up to the caller's `size`, which must cover this record): indices are
 /// `usize::MAX` for none.

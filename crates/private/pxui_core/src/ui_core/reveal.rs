@@ -17,6 +17,8 @@ pub(super) struct Geometry {
     padding: Edges,
 }
 impl Geometry {
+    pub(super) fn top_inset(self) -> f32 { self.padding.t + self.header }
+
     pub(super) fn rows(body: &Handle, count: usize, stride: f32, before: f32, header: f32, after: f32, padding: Edges) -> Self {
         Self { slot: body.box_slot, generation: body.generation, count, stride, across: 0.0, before, header, after, horizontal: false, padding }
     }
@@ -30,16 +32,20 @@ pub(super) struct PrependAnchor {
 }
 
 impl RowHeights {
+    pub(super) fn invalidate_from(&mut self, row: usize) {
+        self.dirty_from = Some(self.dirty_from.map_or(row, |first| first.min(row)));
+    }
+
     fn update_tops(&mut self) {
-        if !self.dirty && self.tops.len() == self.heights.len() + 1 { return; }
-        self.tops.clear();
-        self.tops.push(0.0);
-        let mut top = 0.0;
-        for &height in &self.heights {
+        if self.tops.is_empty() { self.tops.push(0.0); }
+        let Some(first) = self.dirty_from.take() else { return };
+        let first = first.min(self.heights.len()).min(self.tops.len() - 1);
+        self.tops.truncate(first + 1);
+        let mut top = self.tops[first];
+        for &height in &self.heights[first..] {
             top += height;
             self.tops.push(top);
         }
-        self.dirty = false;
     }
 }
 
@@ -52,6 +58,7 @@ impl Ui {
         let cache = self.list_heights.entry(body.box_key).or_default();
         cache.geometry = geometry;
         cache.frame = self.frame_number;
+        cache.end = None;
     }
 
     /// Applies the public scroll setter and rebuilds a virtual window already chosen this build.
@@ -172,12 +179,27 @@ impl Ui {
             cache.heights.resize(count, estimate);
             cache.heights.copy_within(..old_count, prepended);
             cache.heights[..prepended].fill(estimate);
-            cache.dirty = true;
+            cache.invalidate_from(0);
         } else if old_count != count {
             cache.heights.resize(count, estimate);
-            cache.dirty = true;
+            cache.invalidate_from(old_count.min(count));
         }
         cache.update_tops();
+    }
+
+    pub(super) fn follow_measured_end(&mut self, body: &Handle, cache: &mut RowHeights, follow: bool) -> bool {
+        if !follow || cache.end_cancelled_at == Some(self.first_build) { return false; }
+        let slot = body.box_slot;
+        let same_box = cache.geometry.slot == slot && cache.geometry.generation == body.generation;
+        if cache.anchor.is_some() || self.slots[slot].reveal != usize::MAX || self.glides[0][slot].moving()
+            || (same_box && cache.end.as_ref().is_some_and(|end| end.offset != self.scroll_y[slot]))
+            || self.signals.get(&body.box_key).is_some_and(|s| s.scroll_wheel != 0.0 || s.scroll_drag != 0.0 || s.scroll_touch || s.scroll_lift)
+        {
+            cache.end_cancelled_at = Some(self.first_build);
+            return false;
+        }
+        self.set_scroll_offset(body, (self.l_content[body.index] - self.l_h[body.index]).max(0.0));
+        true
     }
 
     pub(super) fn scroll_measured_rows(&mut self, body: &Handle, cache: &mut RowHeights, before: f32, header: f32) {
@@ -240,7 +262,7 @@ impl Ui {
         let across = if g.horizontal { slot.rh - p.t - p.b } else { slot.rw - p.l - p.r };
         let per = if g.across > 0.0 { ((across / g.across).floor() as usize).max(1) } else { 1 };
         let measured = g.stride == 0.0;
-        let dirty = measured && cache.dirty;
+        let dirty = measured && cache.dirty_from.is_some();
         if dirty { cache.update_tops(); }
         let (top, bottom, total) = if measured {
             let Some(pair) = cache.tops.get(index..=index + 1) else { return; };

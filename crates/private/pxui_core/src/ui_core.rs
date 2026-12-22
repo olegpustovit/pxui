@@ -410,11 +410,18 @@ pub fn expand_blur_damage(damage: &mut DamageList, blurs: &[BlurOut], viewport: 
 struct RowHeights {
     heights: Vec<f32>,
     tops: Vec<f32>,
-    dirty: bool,
+    dirty_from: Option<usize>,
     frame: i64,
     geometry: ListGeometry,
     prepended: usize,
     anchor: Option<reveal::PrependAnchor>,
+    end: Option<MeasuredEnd>,
+    end_cancelled_at: Option<i64>,
+}
+
+struct MeasuredEnd {
+    first: usize,
+    offset: f32,
 }
 
 /// A cached subtree (`Ui::view`): when it was built, where its output lives and how it is shown.
@@ -5495,6 +5502,11 @@ impl Ui {
                     self.label.clear(); self.label.extend(stored.text.chars().map(|c|c.to_ascii_uppercase()));
                     self.label.as_str()
                 } else {stored.text.as_str()};
+                let grow_width = if line_box && matches!(n.h, Size::Fit) && n.w.is_grow() && stored.rw <= 0.0 {
+                    self.measured_end_width(index).unwrap_or(self.view_w)
+                } else {
+                    self.view_w
+                };
                 let text=self.text.as_mut().expect("Ui: the text engine is lent out");
                 let spans=rich.map_or(&[][..], |r|r.spans(&self.span_arena));
                 let ahead=self.boxes[index].ahead;
@@ -5509,6 +5521,7 @@ impl Ui {
                         Size::Px(w)=>clamp(w,n.min_w,n.max_w),
                         _ if stored.rw>0.0=>stored.rw,
                         Size::Fit=>clamp(natural,n.min_w,n.max_w),
+                        Size::Grow=>grow_width,
                         _=>self.view_w,
                     };
                     // an ahead row's first layout guesses the width (the window's): nothing to prepare until it is placed
@@ -5551,6 +5564,32 @@ impl Ui {
                 self.mark_view(self.slots[slot].owner);
             }
         }
+    }
+
+    /// A newly appended wrapping label can measure against the previously arranged rows viewport.
+    /// Width-dependent layouts outside a column of unconstrained Grow nodes still settle normally.
+    fn measured_end_width(&self, mut index: usize) -> Option<f32> {
+        let mut inset = 0.0;
+        while index != 0 {
+            let node = self.nd(index);
+            if !node.w.is_grow() || node.min_w != 0.0 || node.max_w != f32::INFINITY || !self.flow(index) {
+                return None;
+            }
+            let parent = self.boxes[index].parent;
+            let pane = self.nd(parent);
+            if pane.axis != Axis::Column || pane.grid.is_some() || pane.wrap || pane.flags.any(Flags::SCROLL | Flags::SCROLL_X) {
+                return None;
+            }
+            inset += node.margin.l + node.margin.r + pane.padding.l + pane.padding.r;
+            let (list, _) = self.slots[self.boxes[index].slot].row_of;
+            if list != 0 {
+                let width = self.slots[self.boxes[parent].slot].rw;
+                return (width > 0.0 && self.list_heights.get(&list).is_some_and(|cache| cache.end.is_some()))
+                    .then_some((width - inset).max(0.0));
+            }
+            index = parent;
+        }
+        None
     }
 
     /// The extent of a row, column or stack's flow children (margins and gaps in, padding out). A
@@ -8524,13 +8563,19 @@ impl Ui {
             let (key, row, index) = self.list_rows[k];
             let height = self.screen(index).h;
             let slot = self.boxes[index].slot;
-            if let Some(cache) = self.list_heights.get_mut(&key)
-                && let Some(old) = cache.heights.get_mut(row)
+            let Some(cache) = self.list_heights.get_mut(&key) else { continue };
+            if let Some(end) = &mut cache.end && row == end.first {
+                let body = self.boxes[self.boxes[index].parent].parent;
+                end.offset = self.scroll_y[self.boxes[body].slot];
+                // A shrinking tail can expose an unbuilt row above the retained prefix.
+                changed |= row > 0 && self.l_y[index] > self.l_y[body] + cache.geometry.top_inset() + 0.01;
+            }
+            if let Some(old) = cache.heights.get_mut(row)
                 && (*old - height).abs() > 0.01 && self.slots[slot].key != 0
             {
                 *old = height;
-                cache.dirty = true;
-                changed = true;
+                cache.invalidate_from(row);
+                changed |= cache.end.is_none();
             }
         }
         self.list_rows.clear();
@@ -9502,13 +9547,16 @@ impl Ui {
         self.expect(body.box_slot,f32::NAN,height);
         self.set_l_h(&body,height);
         self.set_l_content(&body,total+padding.t+padding.b);
+        let follow = self.follow_measured_end(&body, &mut cache, section.follow_end && !section.reorder);
         self.scroll_measured_rows(&body, &mut cache, before, section.header_height);
         let offset=self.scroll_position(&body);
         let top=cache.tops.partition_point(|y| *y<=offset-before).saturating_sub(1).min(section.count);
         let bottom=cache.tops.partition_point(|y| *y<offset+height-before).min(section.count);
         // A picker is a short, capped popover. Shape its visible rows as the cursor or scroll
         // reveals them. The full-height measured lists still prepare rows outside the viewport.
-        let (first, last) = if max_height.is_finite() {
+        let (first, last) = if follow {
+            (top.saturating_sub(OVERSCAN), section.count)
+        } else if max_height.is_finite() {
             (top, bottom)
         } else {
             (top.saturating_sub(OVERSCAN), bottom.saturating_add(OVERSCAN + 1).min(section.count))
@@ -9520,9 +9568,12 @@ impl Ui {
                 let inner=self.enter(&part); f(self,index,if index==usize::MAX {0.0} else {section.leading_height}); self.leave(inner);
             }
         }
-        let extent=self.node("rows".into(),Node {w:Size::Grow,h:Size::Px(rows_h),..Node::DEFAULT});
+        let extent=self.node("rows".into(),if follow { Node::column() } else { Node {w:Size::Grow,h:Size::Px(rows_h),..Node::DEFAULT} });
         let inner=self.enter(&extent);
         self.slots[extent.box_slot].holds_rows = true;
+        if follow && first != 0 {
+            self.node("prefix".into(), Node::DEFAULT.h_px(cache.tops[first]));
+        }
         self.text_mut().list_window(body.box_key as u64,first,last);
         let (outer,mut line)=((self.ahead,self.out_of_view),None);
         let mut moves=(section.reorder|core::mem::take(&mut self.row_moves)).then(|| self.rows_move_begin(&body,&extent,rows_h,section.count));
@@ -9531,7 +9582,7 @@ impl Ui {
             self.ahead_row(outer,&(top..bottom),true,index);
             self.out_of_view&=Some(index)!=lifted;
             let at=cache.tops[index];
-            let node=Node {w:Size::Grow,h:Size::Fit,at:Some((0.0,at)).into(),role:Role::ListItem,..Node::DEFAULT};
+            let node=Node {w:Size::Grow,h:Size::Fit,at:(!follow).then_some((0.0,at)).into(),role:Role::ListItem,..Node::DEFAULT};
             let row=self.list_row(body.box_key,index,row_key,node);
             self.slots[row.box_slot].row_of = (body.box_key, index as u32);
             self.list_rows.push((body.box_key,index,row.index));
@@ -9547,6 +9598,12 @@ impl Ui {
             if trailer {let inner=self.enter(&t); f(self,usize::MAX-2,before+rows_h); self.leave(inner);}
         }
         self.leave(saved);
+        if follow {
+            // Arrange clamps against the extent of the newly measured flow children.
+            self.set_scroll_offset(&body, f32::MAX);
+        }
+        // With no built rows, the estimate already equals the arranged extent.
+        cache.end = follow.then_some(MeasuredEnd { first, offset });
         cache.geometry=ListGeometry::rows(&body,section.count,0.0,before,section.header_height,section.trailing_height,padding);
         self.list_heights.insert(body.box_key,cache);
         body
@@ -9563,6 +9620,7 @@ impl Ui {
         let body = self.node_ref(label, &Node { flags: Flags::SCROLL | Flags::CLIP, w: Size::Grow, h: Size::Grow, scroll_step: estimate_h, role: Role::List, ..Node::DEFAULT });
         let mut cache = self.list_heights.remove(&body.box_key).unwrap_or_default();
         self.prepare_measured_rows(body.box_key, &mut cache, count, estimate_h);
+        cache.end = None;
         cache.frame = self.frame_number;
         let seen = self.slots[body.box_slot].rh;
         // a list never laid out guesses the window's height; one laid out to no height stays so (no rebuild every frame)

@@ -163,3 +163,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.31 | Added `pxui_ui_keep_scroll_on_prepend` to keep the reader position when a measured list grows at the start. |
 | 2.32 | Added `pxui_ui_create_static` to borrow process-lifetime font bytes while selecting the kit face and fallback order at creation. |
 | 2.33 | Added read-only label selection with `pxui_ui_selectable_text` and `PXUI_A11Y_SELECTABLE_TEXT`. |
+| 2.34 | Defined bit 0 of `PxuiSectionListDesc.reserved` (`PXUI_SECTION_LIST_FOLLOW_END`). A measured section can lay out its visible tail and settle its end position in the same pass. The descriptor layout is unchanged. |

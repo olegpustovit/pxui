@@ -223,6 +223,12 @@ direction. A `SCROLL_X` box moves sideways by the same model on its own axis (th
 horizontal steps, the fingers' sideways travel, stretch, spring-back, coast and bounce; right to
 left the content follows the fingers mirrored). The scrollbar shows the bounded offset.
 
+A measured section can follow its end. It chooses the visible suffix from the retained
+row estimates, lays that suffix out after the estimated prefix, and clamps to the new
+end before painting. Growth and appending at a stable width need a single build. If
+the suffix shrinks enough to expose unbuilt rows, the frame settles with a wider window.
+Scrolling, explicit reveals and prepending take priority over following for that frame.
+
 Typed Touch contacts use the same widget capture and elastic scroll mechanism. Inside scrolling
 content, a pending tap commits on release within 10 points; axis choice locks after 8 points.
 Scrolling retains its ancestor key, so retiring virtual rows cannot cancel it. A touch catches

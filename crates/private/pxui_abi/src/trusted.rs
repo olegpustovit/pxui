@@ -1134,9 +1134,10 @@ fn write_head(h: &pxui_core::ui_lists::HeadResult, sort: Option<(i64, bool)>, ou
 #[inline]
 pub unsafe fn section_list(ui: *mut PxuiUi, key: &str, desc: &PxuiSectionListDesc, ids: Option<&dyn Fn(usize) -> i64>, f: &mut dyn FnMut(&mut Ui, usize, &ListCell), out: &mut PxuiListResult) -> i32 {
     enter!(ui);
-    if bad_key(key) || desc.overlay_scrollbar > 1 || desc.measured > 1 || desc.reorder > 1 || desc.reserved != 0
+    let follow_end = pxui_types::ffi::SECTION_LIST_FOLLOW_END;
+    if bad_key(key) || desc.overlay_scrollbar > 1 || desc.measured > 1 || desc.reorder > 1 || desc.reserved & !follow_end != 0
         || !geometry_ok(desc.count, desc.row_height, [desc.leading_height, desc.header_height, desc.trailing_height]) { return unsafe { fail(ui, "invalid section list descriptor") }; }
-    let section = pxui_types::ui::SectionList { count: desc.count, row_height: desc.row_height, leading_height: desc.leading_height, header_height: desc.header_height, trailing_height: desc.trailing_height, overlay_scrollbar: desc.overlay_scrollbar != 0, measured: desc.measured != 0, reorder: desc.reorder != 0 };
+    let section = pxui_types::ui::SectionList { count: desc.count, row_height: desc.row_height, leading_height: desc.leading_height, header_height: desc.header_height, trailing_height: desc.trailing_height, overlay_scrollbar: desc.overlay_scrollbar != 0, measured: desc.measured != 0, reorder: desc.reorder != 0, follow_end: desc.reserved & follow_end != 0 };
     // a row builds inside its box (the entered node); the other parts get the empty box
     let body = unsafe { engine(ui) }.section_list(key, &section, ids, true, &mut |e, index, y| {
         let handle = if index < usize::MAX - 2 { e.entered() } else { Default::default() };

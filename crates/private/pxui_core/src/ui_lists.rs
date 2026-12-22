@@ -477,7 +477,7 @@ impl Ui {
         let mut rows = Rows { reorder: list.reorder, drop_look: list.drop_look, late: false, mode: list.mode, open_on_click: list.open_on_click, focused, c, moved: None, out: ListResult { selected: changed, activated: enter.then_some(c), ..ListResult::default() }, kind: ITEM_LIST, role: Role::ListItem, inset: self.space(2), side: self.space(2), gap: 4.0, states: self.theme().listbox, line: list.drop_look.unwrap_or(Look { fill: self.theme().tokens.accent, ..Look::NONE }),
             revision: revision.map(|v| mix(v, u64::from(self.bodies.variant))) };
         // the rows take drops themselves (their body draws the line), so the section draws none
-        let section = SectionList { count, row_height: list.row_height, leading_height: list.leading_height, header_height: list.header_height, trailing_height: list.trailing_height, overlay_scrollbar: list.overlay_scrollbar, measured: list.measured, reorder: false };
+        let section = SectionList { count, row_height: list.row_height, leading_height: list.leading_height, header_height: list.header_height, trailing_height: list.trailing_height, overlay_scrollbar: list.overlay_scrollbar, measured: list.measured, reorder: false, follow_end: false };
         let saved = self.enter(&frame);
         let mut part = |ui: &mut Ui, index: usize, y: f32| {
             if index < usize::MAX - 2 { return build_row(ui, &mut rows, flags, anchor, index, y, cell); }

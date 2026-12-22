@@ -770,7 +770,7 @@ fn section_list_validates_before_callbacks_and_builds_every_part() {
             row_height: 20.0, leading_height: 30.0, header_height: 20.0, trailing_height: 40.0 };
         let mut out = PxuiListResult { selected: 7, ..PxuiListResult::EMPTY };
         let mut bad = [valid; 12];
-        bad[0].size -= 1; bad[1].overlay_scrollbar = 2; bad[2].reserved = 1; bad[3].measured = 2; bad[4].count = 1_000_001;
+        bad[0].size -= 1; bad[1].overlay_scrollbar = 2; bad[2].reserved = 2; bad[3].measured = 2; bad[4].count = 1_000_001;
         bad[5].row_height = 0.0; bad[6].leading_height = -1.0; bad[7].header_height = f32::NAN; bad[8].trailing_height = f32::INFINITY;
         bad[9].row_height = f32::MAX; bad[10].row_height = -20.0; bad[11].reorder = 2;
         let before = unsafe { (*user.cast::<Seen>()).0 };

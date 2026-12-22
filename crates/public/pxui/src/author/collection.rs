@@ -1848,6 +1848,72 @@ mod tests {
     }
 
     #[test]
+    fn measured_section_follows_growth_without_allocating_or_rebuilding() {
+        let count = Cell::new(10_000);
+        let height = Cell::new(30.0);
+        let builds = Cell::new(0);
+        let visited = Cell::new(0);
+        let body = Cell::new(None);
+        let tail = Cell::new(None);
+        let mut build = |ui: &mut Ui| {
+            builds.set(builds.get() + 1);
+            visited.set(0);
+            body.set(Some(ui.section_list("log", &SectionList::new(count.get()).measured().follow_end(true).trail(2.0),
+                &|index| index as i64, &mut |ui, part, _| match part {
+                    SectionPart::Row(index) => {
+                        visited.set(visited.get() + 1);
+                        let h = if index + 1 == count.get() { height.get() } else { 20.0 + (index % 8) as f32 };
+                        ui.node("message", Node::DEFAULT.h_px(h));
+                    }
+                    SectionPart::Trailing => tail.set(Some(ui.node("tail", Node::DEFAULT.h_px(2.0)))),
+                    _ => {}
+                }).handle));
+        };
+        let mut ui = crate::doc::frames(4, &mut build);
+        let assert_frame = |ui: &Ui| {
+            assert_eq!(builds.get(), 1);
+            assert!((1..40).contains(&visited.get()));
+            let list = ui.rect(&body.get().unwrap());
+            let end = ui.rect(&tail.get().unwrap());
+            assert!((end.y + end.h - list.y - list.h).abs() < 0.1);
+        };
+        count.set(10_001);
+        builds.set(0);
+        testing::frame(&mut ui, &[], &mut build);
+        assert_frame(&ui);
+        mem_sys::set_peer(crate::library_counter);
+        for i in 0..8 {
+            builds.set(0);
+            height.set(30.0 + (i % 2) as f32 * 8.0);
+            mem_sys::local_reset();
+            testing::frame(&mut ui, &[], &mut build);
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+            assert_frame(&ui);
+        }
+        let last = ui.scroll(&body.get().unwrap()).settled;
+        testing::frame(&mut ui, &[
+            crate::Event::pointer(crate::Event::POINTER_MOVED, 0, 100.0, 100.0),
+            crate::Event { kind: crate::Event::SCROLLED, y: 1.0, ..Default::default() },
+        ], &mut build);
+        assert!(ui.scroll(&body.get().unwrap()).settled < last, "wheel input takes priority over following");
+    }
+
+    #[test]
+    fn empty_measured_section_yields_to_an_explicit_scroll() {
+        let body = Cell::new(None);
+        let mut build = |ui: &mut Ui| {
+            let section = SectionList::new(0).measured().trail(800.0).follow_end(true);
+            body.set(Some(ui.section_list("log", &section, &|_| 0, &mut |_, _, _| {}).handle));
+        };
+        let mut ui = crate::doc::frames(4, &mut build);
+        let list = body.get().unwrap();
+        assert!(ui.scroll(&list).settled > 0.0);
+        ui.set_scroll_offset(&list, 0.0);
+        testing::frame(&mut ui, &[], &mut build);
+        assert_eq!(ui.scroll(&list).settled, 0.0);
+    }
+
+    #[test]
     fn measured_list_prepend_keeps_the_same_row_and_partial_offset() {
         let first = Cell::new(3);
         let list = Cell::new(None);

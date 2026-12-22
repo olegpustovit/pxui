@@ -28,6 +28,8 @@ pub struct SectionList {
     /// actions; a payload carried between rows shows the engine's insertion line in the drop look (`ListResponse::moved`,
     /// `ListResponse::drop_at`).
     pub reorder: bool,
+    /// Keep a measured section at the end until the caller turns following off.
+    pub follow_end: bool,
 }
 
 impl SectionList {
@@ -41,7 +43,7 @@ impl SectionList {
     /// assert_eq!(SONGS.row_height, 44.0);
     /// ```
     pub const fn new(count: usize) -> SectionList {
-        SectionList { count, row_height: 24.0, leading_height: 0.0, header_height: 0.0, trailing_height: 0.0, overlay_scrollbar: false, measured: false, reorder: false }
+        SectionList { count, row_height: 24.0, leading_height: 0.0, header_height: 0.0, trailing_height: 0.0, overlay_scrollbar: false, measured: false, reorder: false, follow_end: false }
     }
 
     /// Sets each row's height in points (positive and finite; the estimate until built when `measured`).
@@ -99,6 +101,17 @@ impl SectionList {
     /// assert!(pxui_types::ui::SectionList::new(3).measured().measured);
     /// ```
     pub const fn measured(mut self) -> SectionList { self.measured = true; self }
+
+    /// Pins a measured section to its end as rows grow or arrive. Scroll input, a pending reveal, or a prepend anchor takes
+    /// priority in that frame. Pass false on subsequent frames while the reader is away from the end. Ignored for fixed or
+    /// reorderable sections. Part offsets are estimates until layout.
+    /// Allocates: never here; the same height cache as a measured section.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(pxui_types::ui::SectionList::new(3).measured().follow_end(true).follow_end);
+    /// ```
+    pub const fn follow_end(mut self, follow: bool) -> SectionList { self.follow_end = follow; self }
 
     /// Makes the rows reorderable (`true`) or not: a drag that starts on a row's `Part::HANDLE` lifts the row, the rows between make
     /// room with the theme's move animation, and the release reports `ListResponse::moved` (the app moves its item); Alt with Up or
