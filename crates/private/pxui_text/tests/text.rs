@@ -883,3 +883,10 @@ fn appended_text_matches_fresh_layout_across_split_line_endings() {
         reference = Text::new(&[&pragma()]);
     }
 }
+
+#[test]
+fn a_tab_is_four_spaces_wide() {
+    let mut t = Text::new(&[&pragma()]);
+    let style = Style::default();
+    assert_eq!(t.layout(1, "\tx", &style, 0.0).w, t.layout(2, "    x", &style, 0.0).w);
+}

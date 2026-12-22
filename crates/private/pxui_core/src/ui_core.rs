@@ -279,6 +279,11 @@ struct Keys {
 }
 
 impl Keys {
+    fn same_run(&self, other: &Keys) -> bool {
+        let play = |keys: &Keys| (keys.repeat, keys.autoreverse, keys.offset, keys.rate);
+        let n = self.n;
+        n == other.n && self.t[..n] == other.t[..n] && self.pose[..n] == other.pose[..n] && self.curve[..n] == other.curve[..n] && play(self) == play(other)
+    }
     fn cycle(&self) -> f64 { f64::from(self.t[self.n - 1]) * if self.autoreverse { 2.0 } else { 1.0 } }
     fn finished(&self, elapsed: f64) -> bool {
         // Preserve the existing single-run finish precision at authored f32 deadlines.
@@ -1491,6 +1496,8 @@ pub struct Ui {
     pub(crate) edit_scroll_x: f32,
     window_ground: Option<Rgba>,
     gesture_key: i64,
+    /// the fingers have not moved since they touched
+    gesture_resting: bool,
     gesture_time: f64,
     /// the fingers' release velocity, down and sideways
     gesture_velocity: (f64, f64),
@@ -1838,6 +1845,7 @@ impl Ui {
             edit_scroll_x: 0.0,
             window_ground: None,
             gesture_key: 0,
+            gesture_resting: false,
             gesture_time: f64::NAN,
             gesture_velocity: (0.0, 0.0),
             touches: touch::Touches::EMPTY,
@@ -3263,6 +3271,13 @@ impl Ui {
         self.scroll_target_flags(point, Flags::SCROLL | Flags::SCROLL_X)
     }
 
+    /// The scroll box a motion of `delta` goes to: one that moves along its larger axis when there is one, so the page under
+    /// a row that scrolls only sideways still moves up and down.
+    fn scroll_target_along(&mut self, point: (f32, f32), delta: (f64, f64)) -> i64 {
+        let axis = if delta.0.abs() > delta.1.abs() { Flags::SCROLL_X } else { Flags::SCROLL };
+        match if delta == (0.0, 0.0) { 0 } else { self.scroll_target_flags(point, axis) } { 0 => self.scroll_target(point), key => key }
+    }
+
     fn scroll_target_flags(&mut self, point: (f32, f32), wanted: Flags) -> i64 {
         let mut blocker = 0;
         let mut index = self.hit_count as i64 - 1;
@@ -3457,7 +3472,7 @@ impl Ui {
                         let target = match self.active {
                             Some(target) => target,
                             None => {
-                                let scroll = self.scroll_target(self.pointer);
+                                let scroll = self.scroll_target_along(self.pointer, if let Event::Scrolled(delta) = event { *delta } else { (0.0, 0.0) });
                                 let fallback = if scroll != 0 { scroll } else { self.topmost(self.pointer) };
                                 self.modal_target(fallback)
                             }
@@ -3619,7 +3634,7 @@ impl Ui {
                         }
                     }
                     Event::Scrolled((horizontal, vertical)) => {
-                        let scroll = self.scroll_target(self.pointer);
+                        let scroll = self.scroll_target_along(self.pointer, (*horizontal, *vertical));
                         let target = self.modal_target(scroll);
                         if target != 0 {
                             let value = self.accumulator(target);
@@ -3643,11 +3658,20 @@ impl Ui {
                         self.lift();
                     }
                     Event::TrackpadScrolled { delta: (horizontal, vertical), phase, time } => {
-                        if *phase == ScrollPhase::Touched || self.gesture_key == 0 {
-                            let scroll = self.scroll_target(self.pointer);
-                            self.gesture_key = self.modal_target(scroll);
-                            self.gesture_time = f64::NAN;
-                            self.gesture_velocity = (0.0, 0.0);
+                        let mut touched = *phase == ScrollPhase::Touched;
+                        // Fingers that rest first choose their box again when they first move, by the way they go.
+                        if touched || self.gesture_key == 0 || self.gesture_resting {
+                            let scroll = self.scroll_target_along(self.pointer, (*horizontal, *vertical));
+                            let target = self.modal_target(scroll);
+                            if touched || self.gesture_key == 0 {
+                                self.gesture_time = f64::NAN;
+                                self.gesture_velocity = (0.0, 0.0);
+                            } else if target != self.gesture_key {
+                                self.lift();
+                                touched = true;
+                            }
+                            self.gesture_key = target;
+                            self.gesture_resting = (*horizontal, *vertical) == (0.0, 0.0);
                         }
                         let dt = time - self.gesture_time;
                         self.gesture_velocity = if dt > 0.0 { (-vertical / dt, -horizontal / dt) } else { (0.0, 0.0) };
@@ -3655,7 +3679,7 @@ impl Ui {
                         if self.gesture_key != 0 {
                             let key = self.gesture_key;
                             let value = self.accumulator(key);
-                            if *phase == ScrollPhase::Touched {
+                            if touched {
                                 value.scroll_touch = true;
                                 value.scroll_lift = false;
                                 value.scroll_velocity = (0.0, 0.0);
@@ -8622,7 +8646,10 @@ impl Ui {
             {
                 *old = height;
                 cache.invalidate_from(row);
-                changed |= cache.end.is_none();
+                let moved = cache.end.is_none();
+                changed |= moved;
+                // The view that keeps the list placed its rows by the old heights.
+                if moved { self.mark_view(self.slots[slot].owner); }
             }
         }
         self.list_rows.clear();
@@ -9004,6 +9031,8 @@ impl Ui {
             (k.t[j], k.pose[j], k.curve[j]) = (t, at, curve);
         }
         let last = if self.theme().tokens.reduced_motion { 0.0 } else { k.t[k.n - 1] };
+        // A widget declares its endless run every frame: the run under way goes on.
+        if repeat == 0 && last > 0.0 && self.tween_of(slot).is_some_and(|i| self.tweens[i].keys != NO_KEYS && self.keyframes[self.tweens[i].keys as usize].same_run(&k)) { return true; }
         if autoreverse { at = if k.t[0] == 0.0 { k.pose[0] } else { from }; }
         self.start_tween(slot, Curve::Bezier { duration: last, points: [0.0, 0.0, 1.0, 1.0] }, from, at);
         let tween = self.tween_of(slot).expect("the run just started");

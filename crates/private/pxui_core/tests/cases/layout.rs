@@ -395,6 +395,35 @@ pub fn layout_overlay_scrollers_hide_at_rest() {
     }
 }
 
+/// The wheel and the fingers move the page around a row that scrolls only sideways, and move that row when they go sideways.
+pub fn layout_scroll_picks_the_box_that_moves_that_way() {
+    use input::ScrollPhase::*;
+    let mut ui = new_ui(None);
+    let mut build = |ui: &mut Ui| {
+        let page = ui.node("page".into(), px(100.0, 100.0).flags(Flags::SCROLL | Flags::CLIP).at(0.0, 0.0));
+        let saved = ui.enter(&page);
+        let row = ui.node("row".into(), px(100.0, 400.0).flags(Flags::SCROLL_X | Flags::CLIP));
+        let inner = ui.enter(&row);
+        let body = ui.node("body".into(), px(300.0, 400.0));
+        ui.leave(inner);
+        ui.leave(saved);
+        vec![body]
+    };
+    lay(&mut ui, 0.0, vec![Event::PointerMoved((50.0, 50.0))], &mut build);
+    lay(&mut ui, 0.1, vec![Event::Scrolled((0.0, -1.0))], &mut build);
+    let down = lay(&mut ui, 0.5, vec![], &mut build)[0];
+    check(down.y < 0.0 && down.x == 0.0, &format!("the wheel moves the page: {down:?}"));
+    lay(&mut ui, 1.0, vec![Event::Scrolled((-1.0, 0.0))], &mut build);
+    let side = lay(&mut ui, 1.5, vec![], &mut build)[0];
+    check(side.x < 0.0, &format!("a sideways wheel moves the row: {side:?}"));
+    let mut pad = |delta, phase, time| lay(&mut ui, time, vec![Event::TrackpadScrolled { delta, phase, time }], &mut build)[0];
+    pad((0.0, 0.0), Touched, 2.0);
+    let moved = pad((0.0, -20.0), Moved, 2.1);
+    check(moved.y < side.y && moved.x == side.x, &format!("fingers that rested first move the page: {moved:?}"));
+    pad((0.0, 0.0), Lifted, 2.5);
+    ui.destroy();
+}
+
 /// Sideways scrolling stretches past an edge and springs back, and coasts and bounces off the far
 /// edge, as down does; right to left the fingers move the content as they move.
 pub fn layout_scroll_x_elastic() {
@@ -1218,6 +1247,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("layout_overlay_scrollers_hide_at_rest", layout_overlay_scrollers_hide_at_rest),
     ("layout_rtl", layout_rtl),
     ("layout_scroll_x_elastic", layout_scroll_x_elastic),
+    ("layout_scroll_picks_the_box_that_moves_that_way", layout_scroll_picks_the_box_that_moves_that_way),
     ("layout_grid_list", layout_grid_list),
     ("layout_split_drag", layout_split_drag),
     ("layout_cached_view_not_rerun", layout_cached_view_not_rerun),
