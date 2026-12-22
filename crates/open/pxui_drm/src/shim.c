@@ -24,7 +24,7 @@ static const char *names[NPROP] = {"FB_ID","CRTC_ID","SRC_X","SRC_Y","SRC_W","SR
 struct plane { uint32_t id, prop[NPROP]; uint64_t old[NPROP]; };
 struct output {
     uint32_t conn, route, crtc, active, mode, out, vrr;
-    bool capable;
+    bool capable; uint64_t old_vrr;
     drmModeModeInfo timing;
     struct plane primary, cursor, overlay;
     uint64_t mods[128]; unsigned count;
@@ -98,13 +98,13 @@ static bool planes(int fd, struct output *o, int index) {
     return true;
 }
 
-static bool discover(int fd, struct output *o) {
+static bool discover(int fd, struct output *o, bool probe) {
     if (drmSetClientCap(fd,DRM_CLIENT_CAP_ATOMIC,1)) return false;
     drmModeResPtr r=drmModeGetResources(fd);
     if (!r) return false;
     bool ok=false;
     for (int i=0;i<r->count_connectors && !ok;i++) {
-        drmModeConnectorPtr c=drmModeGetConnectorCurrent(fd,r->connectors[i]);
+        drmModeConnectorPtr c=probe?drmModeGetConnector(fd,r->connectors[i]):drmModeGetConnectorCurrent(fd,r->connectors[i]);
         if (!c) continue;
         int mode=preferred(c->modes,c->count_modes);
         if (c->connection==DRM_MODE_CONNECTED && mode>=0) {
@@ -125,7 +125,7 @@ static bool discover(int fd, struct output *o) {
                 if (busy && !current) continue;
                 o->mode=property(fd,id,DRM_MODE_OBJECT_CRTC,"MODE_ID",NULL);
                 o->out=property(fd,id,DRM_MODE_OBJECT_CRTC,"OUT_FENCE_PTR",NULL);
-                o->vrr=property(fd,id,DRM_MODE_OBJECT_CRTC,"VRR_ENABLED",NULL);
+                o->vrr=property(fd,id,DRM_MODE_OBJECT_CRTC,"VRR_ENABLED",&o->old_vrr);
                 ok=route && o->active && o->mode && planes(fd,o,j);
             }
         }
@@ -148,7 +148,7 @@ static struct gbm_bo *allocate(struct gbm_device *dev, const struct output *o) {
 int pd_probe(int card,int render,uint32_t *info,uint64_t *modifier) {
     struct output o={0};
     if (card<0) { o.timing.hdisplay=3840; o.timing.vdisplay=2160; }
-    else if (!discover(card,&o)) return -1;
+    else if (!discover(card,&o,false)) return -1;
     else
     fprintf(stderr,"%s@%u crtc=%u primary=%u cursor=%u overlay=%u modifiers=%u in=%u out=%u damage=%u vrr=%d\n",
         o.timing.name,o.timing.vrefresh,o.crtc,o.primary.id,o.cursor.id,o.overlay.id,o.count,
@@ -215,6 +215,8 @@ struct device { int id,fd; };
 struct host {
     struct libseat *seat;
     struct udev *udev;
+    struct udev_monitor *monitor;
+    bool vrr;
     struct libinput *input;
     struct device devices[128];
     struct xkb_context *ctx;
@@ -319,6 +321,7 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
         layout(&b,o,s->mode,o->crtc);
         flags|=DRM_MODE_ATOMIC_ALLOW_MODESET;
     } else flags|=DRM_MODE_ATOMIC_NONBLOCK;
+    add(&b,o->crtc,o->vrr,s->vrr);
     add(&b,o->crtc,o->out,(uintptr_t)out);
     place(&b,p,o->crtc,fb,0,0,o->timing.hdisplay,o->timing.vdisplay);
     if (fence>=0) add(&b,p->id,p->prop[IN],fence);
@@ -365,6 +368,7 @@ static void restore(struct host *s) {
     if (s->saved->mode_valid && drmModeCreatePropertyBlob(fd,&s->saved->mode,sizeof(s->saved->mode),&mode)) return;
     struct batch b={0};
     layout(&b,o,mode,mode?o->crtc:0);
+    add(&b,o->crtc,o->vrr,o->old_vrr);
     struct plane *planes[]={&o->primary,&o->cursor,&o->overlay};
     for (unsigned j=0;j<COUNT(planes);j++) {
         struct plane *p=planes[j];
@@ -385,14 +389,14 @@ static void disconnect(struct host *s) {
     for (unsigned i=0;i<4;i++) release(fd,&s->cursors[i]);
     if (s->gbm) gbm_device_destroy(s->gbm);
     if (s->mode) drmModeDestroyPropertyBlob(fd,s->mode);
-    s->mode=0; s->gbm=NULL; s->output=(struct output){0};
+    s->mode=0; s->vrr=false; s->gbm=NULL; s->output=(struct output){0};
     libseat_close_device(s->seat,s->card.id);
     close(fd); s->card.fd=-1;
 }
 static bool setup(struct host *s) {
     int fd=s->card.fd;
     struct output *o=&s->output;
-    if (!discover(fd,o)) return false;
+    if (!discover(fd,o,true)) return false;
     s->saved=drmModeGetCrtc(fd,o->crtc);
     s->gbm=gbm_create_device(fd);
     if (!s->saved || !s->gbm || drmModeCreatePropertyBlob(fd,&o->timing,sizeof(o->timing),&s->mode)) return false;
@@ -462,7 +466,7 @@ static bool activate(struct host *s) {
     if (s->keys) xkb_state_unref(s->keys);
     s->keys=xkb_state_new(s->map);
     s->input=libinput_udev_create_context(&interface,s,s->udev);
-    return s->keys && s->input && !libinput_udev_assign_seat(s->input,libseat_seat_name(s->seat)) && connect_output(s);
+    return s->keys && s->input && !libinput_udev_assign_seat(s->input,libseat_seat_name(s->seat));
 }
 void pd_close(struct host *s) {
     if (s->input) libinput_unref(s->input);
@@ -471,6 +475,7 @@ void pd_close(struct host *s) {
     if (s->keys) xkb_state_unref(s->keys);
     if (s->map) xkb_keymap_unref(s->map);
     if (s->ctx) xkb_context_unref(s->ctx);
+    if (s->monitor) udev_monitor_unref(s->monitor);
     if (s->udev) udev_unref(s->udev);
     free(s);
 }
@@ -482,19 +487,57 @@ struct host *pd_open(void) {
     s->udev=udev_new();
     s->ctx=xkb_context_new(0);
     if (!s->ctx || !s->udev) goto fail;
+    s->monitor=udev_monitor_new_from_netlink(s->udev,"udev");
+    if (!s->monitor || udev_monitor_filter_add_match_subsystem_devtype(s->monitor,"drm",NULL)<0 ||
+        udev_monitor_enable_receiving(s->monitor)<0) goto fail;
     s->map=xkb_keymap_new_from_names(s->ctx,NULL,0);
     s->seat=libseat_open_seat(&listener,s);
     if (!s->map || !s->seat) goto fail;
     if (!s->enabled && libseat_dispatch(s->seat,1000)<0) goto fail;
-    if (!s->enabled || !activate(s)) goto fail;
+    if (!s->enabled || !activate(s) || !connect_output(s)) goto fail;
     return s;
 fail:
     pd_close(s); return NULL;
 }
+uint64_t pd_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    return (uint64_t)now.tv_sec*1000000000+now.tv_nsec;
+}
+int pd_vrr(struct host *s,int on) {
+    if (!s->output.capable || !s->output.vrr || s->pending) return -1;
+    struct batch b={0};
+    add(&b,s->output.crtc,s->output.vrr,on);
+    if (submit(s->card.fd,&b,DRM_MODE_ATOMIC_TEST_ONLY,0)) return -1;
+    s->vrr=on;
+    return 0;
+}
+static bool hotplug(struct host *s) {
+    if (!readable(udev_monitor_get_fd(s->monitor),0)) return false;
+    struct udev_device *d;
+    bool changed=false;
+    while ((d=udev_monitor_receive_device(s->monitor))) {
+        const char *action=udev_device_get_action(d);
+        const char *name=udev_device_get_sysname(d);
+        if (name && !strncmp(name,"card",4) && action && (!strcmp(action,"add") ||
+            !strcmp(action,"remove") || !strcmp(action,"change"))) changed=true;
+        udev_device_unref(d);
+    }
+    return changed;
+}
 struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,active; };
 int pd_pump(struct host *s,struct snapshot *state) {
     if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
-    if (s->enabled && !s->input && !activate(s)) return -1;
+    bool changed=hotplug(s);
+    if (s->enabled && !s->input) {
+        if (!activate(s)) return -1;
+        changed=true;
+    }
+    if (changed && s->enabled) {
+        disconnect(s);
+        // No connector is a resting state. The monitor wakes us when one reappears.
+        connect_output(s);
+    }
     if (s->input && libinput_dispatch(s->input)) return -1;
     if (s->card.fd>=0 && readable(s->card.fd,0)) events(s);
     if (s->dirty && s->started && !s->pending) pd_cursor(s,s->shape,s->x,s->y);
@@ -508,7 +551,7 @@ int pd_pump(struct host *s,struct snapshot *state) {
 }
 void pd_wait(struct host *s,int wake,int extra,int64_t ns) {
     if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return;
-    struct pollfd fds[]={{wake,POLLIN,0},{extra,POLLIN,0},{s->card.fd,POLLIN,0},
+    struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{s->card.fd,POLLIN,0},
         {libseat_get_fd(s->seat),POLLIN,0},{s->input?libinput_get_fd(s->input):-1,POLLIN,0}};
     struct timespec timeout={ns/1000000000,ns%1000000000};
     ppoll(fds,COUNT(fds),ns<0?NULL:&timeout,NULL);

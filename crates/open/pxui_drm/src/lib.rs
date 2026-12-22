@@ -117,6 +117,8 @@ pub enum Axis {
 
 // The window owns the opaque pointer. Native calls borrow it synchronously on the opening thread.
 unsafe extern "C" {
+    fn pd_now() -> u64;
+    fn pd_vrr(host: *mut c_void, on: i32) -> i32;
     fn pd_open() -> *mut c_void;
     fn pd_close(host: *mut c_void);
     fn pd_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
@@ -245,6 +247,29 @@ impl Pointer {
         }
     }
 }
+/// Peak render time with gradual decay. Margin tracks deviations from the previous estimate.
+#[derive(Default)]
+struct Pacing {
+    cost: u64,
+    jitter: u64,
+}
+impl Pacing {
+    fn sample(&mut self, ns: u64) {
+        let ns = ns.min(100_000_000);
+        if self.cost != 0 {
+            self.jitter = (7 * self.jitter + self.cost.abs_diff(ns)) / 8;
+        }
+        self.cost = ns.max((self.cost * 15 + ns) / 16);
+    }
+    fn delay(&self, last: u64, period: u64, now: u64) -> u64 {
+        if last == 0 || period == 0 || self.cost == 0 || last > now {
+            return 0;
+        }
+        let lead = self.cost + 250_000 + self.jitter.min(period / 4);
+        let remaining = period - (now - last) % period;
+        remaining.saturating_sub(lead)
+    }
+}
 #[derive(Default)]
 struct Frames {
     state: Snapshot,
@@ -252,6 +277,8 @@ struct Frames {
     back: u32,
     requested: bool,
     pending: bool,
+    pacing: Pacing,
+    vrr: bool,
 }
 impl Frames {
     fn update(&mut self, next: Snapshot) {
@@ -260,6 +287,9 @@ impl Frames {
             self.pending = false;
             self.requested = false;
             self.back = 0;
+            self.pacing = Pacing::default();
+            self.vrr = false;
+            self.stats.presented_ns = 0;
         } else if next.flips != self.state.flips && self.pending {
             self.pending = false;
             self.back ^= 1;
@@ -269,7 +299,7 @@ impl Frames {
             self.stats.flags = 7;
         }
         self.stats.clock = 1;
-        self.stats.refresh_ns = next.period;
+        self.stats.refresh_ns = if self.vrr { 0 } else { next.period };
         self.state = next;
     }
     fn ready(&self) -> bool {
@@ -419,6 +449,32 @@ impl Window {
         unsafe { pd_wait(host, self.receiver.as_raw_fd(), self.extra, ns) };
         while self.receiver.recv(&mut [0]).is_ok() {}
     }
+    /// Enable variable refresh on the next flip if connector and driver accept it.
+    pub fn set_vrr(&mut self, enabled: bool) -> Result<(), Error> {
+        if unsafe { pd_vrr(self.live()?, i32::from(enabled)) } != 0 {
+            return Err("VRR unavailable or flip pending");
+        }
+        self.frames.vrr = enabled;
+        Ok(())
+    }
+    /// Record elapsed time through GPU completion including submission, in nanoseconds.
+    pub fn record_render_time(&mut self, ns: u64) {
+        self.frames.pacing.sample(ns);
+    }
+    /// Pass to wait only with work queued. None means a flip or output is pending.
+    pub fn frame_deadline(&self) -> Option<f64> {
+        if !self.frame_ready() {
+            return None;
+        }
+        let f = &self.frames;
+        let delay = if f.vrr {
+            0
+        } else {
+            f.pacing
+                .delay(f.stats.presented_ns, f.state.period, unsafe { pd_now() })
+        };
+        Some(self.time() + delay as f64 / 1e9)
+    }
     pub fn frame_ready(&self) -> bool {
         self.frames.ready()
     }
@@ -524,6 +580,22 @@ mod tests {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn pd_choices() -> i32;
+    }
+    #[test]
+    fn deadline_tracks_render_and_jitter() {
+        let mut p = Pacing::default();
+        mem_sys::local_reset();
+        p.sample(2_000_000);
+        assert_eq!(p.delay(1, 10_000_000, 1), 7_750_000);
+        assert_eq!(p.delay(1, 10_000_000, 38_000_001), 0);
+        p.sample(6_000_000);
+        assert_eq!(p.delay(1, 10_000_000, 1), 3_250_000);
+        for _ in 0..100 {
+            p.sample(2_000_000);
+        }
+        assert!(p.delay(1, 10_000_000, 1) > 7_000_000);
+        assert_eq!(p.delay(1, 0, 1), 0);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
     }
     #[test]
     fn mode_and_plane_selection() {
