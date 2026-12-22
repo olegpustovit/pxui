@@ -44,24 +44,51 @@ export!(pub unsafe fn pxui_ui_view_size(ui: *mut PxuiUi, out: *mut pxui_types::g
 // first font is the theme's). Null, with `*status` (when `status` is not null) set to why: PXUI_ERR_ARGUMENT for a record, font or count that
 // is invalid, PXUI_ERR_VERSION for an app built for another major or a newer minor than this library; 0 on success.
 export!(bare pub unsafe fn pxui_ui_create(desc: *const PxuiUiDesc, fonts: *const Str, count: usize, status: *mut i32) -> *mut PxuiUi {
+    unsafe { create_ui(desc, fonts, count, status, false) }
+});
+
+// Like pxui_ui_create, but borrows the font bytes for the lifetime of the process.
+export!(bare pub unsafe fn pxui_ui_create_static(desc: *const PxuiUiDesc, fonts: *const Str, count: usize, status: *mut i32) -> *mut PxuiUi {
+    unsafe { create_ui(desc, fonts, count, status, true) }
+});
+
+unsafe fn create_ui(desc: *const PxuiUiDesc, fonts: *const Str, count: usize, status: *mut i32, borrow: bool) -> *mut PxuiUi {
     let refuse = |code: i32| { if !status.is_null() { unsafe { *status = code; } } core::ptr::null_mut() };
     if desc.is_null() || count > pxui_core::text::MAX_FONTS || (count != 0 && fonts.is_null()) { return refuse(PXUI_ERR_ARGUMENT); }
     let Some(desc) = read_desc!(desc, PxuiUiDesc) else { return refuse(PXUI_ERR_ARGUMENT); };
     if !valid_desc(&desc) { return refuse(PXUI_ERR_ARGUMENT); }
     if !served_version(&desc) { return refuse(crate::PXUI_ERR_VERSION); }
-    let mut bytes = Vec::with_capacity(count.max(1));
+    let fonts = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(fonts, count) } };
     let mut total = 0usize;
-    if count == 0 { bytes.push(pxui_core::text::PRAGMASEVKA); }
-    for font in if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(fonts, count) } } {
+    for font in fonts {
         total = total.saturating_add(font.len);
         if font.len == 0 || font.len > pxui_core::text::MAX_FONT_BYTES || total > pxui_core::text::MAX_FONT_TOTAL_BYTES || font.ptr.is_null() { return refuse(PXUI_ERR_ARGUMENT); }
-        bytes.push(unsafe { std::slice::from_raw_parts(font.ptr, font.len) });
     }
-    let ui = unsafe { create_ui(desc, &bytes) };
-    if ui.is_null() { return refuse(PXUI_ERR_ARGUMENT); }
+    let mut text = pxui_core::text::Text::new(&[]);
+    if fonts.is_empty() && text.add_static_font(pxui_core::text::PRAGMASEVKA).is_none() {
+        return refuse(PXUI_ERR_ARGUMENT);
+    }
+    for font in fonts {
+        let added = if borrow {
+            // The static entry requires immutable, process-lifetime bytes, including for forked text workers.
+            text.add_static_font(unsafe { std::slice::from_raw_parts(font.ptr, font.len) })
+        } else {
+            text.add_font(unsafe { std::slice::from_raw_parts(font.ptr, font.len) })
+        };
+        if added.is_none() { return refuse(PXUI_ERR_ARGUMENT); }
+    }
+    #[cfg(debug_assertions)]
+    { text.reporter = Some(mem_sys::report); }
+    let platform = match desc.platform { 0 => platform(), 1 => Platform::Apple, _ => Platform::Other };
+    let font_size = (desc.font_size != 0).then_some(desc.font_size as f32);
+    let ui = Ui::create(platform, font_size, text);
+    let engine = Box::into_raw(Box::new(ui));
+    let shared = Box::into_raw(Box::new(Shared::new()));
+    let owner = Box::into_raw(Box::new(PxuiUi { theme: core::ptr::null(), engine, shared, owner: true }));
+    unsafe { (*shared).current = owner; (*shared).owner = owner; }
     if !status.is_null() { unsafe { *status = 0; } }
-    ui
-});
+    owner
+}
 
 /// A `PxuiUiDesc` is read whole (its size covers it, else `PXUI_ERR_ARGUMENT`); its numbers must be in range.
 fn valid_desc(desc: &PxuiUiDesc) -> bool { desc.font_size >= 0 && desc.platform <= 2 }
@@ -84,23 +111,6 @@ export!(bare pub unsafe fn pxui_supports(id: u32) -> u32 {
         _ => false,
     }) as u32
 });
-
-unsafe fn create_ui(desc: PxuiUiDesc, fonts: &[&[u8]]) -> *mut PxuiUi {
-    #[allow(unused_mut)]
-    let mut text = pxui_core::text::Text::new(fonts);
-    // an unparseable font refuses the Ui
-    if text.font_count() != fonts.len() { return core::ptr::null_mut(); }
-    #[cfg(debug_assertions)]
-    { text.reporter = Some(mem_sys::report); }
-    let platform = match desc.platform { 0 => platform(), 1 => Platform::Apple, _ => Platform::Other };
-    let font_size = (desc.font_size != 0).then_some(desc.font_size as f32);
-    let ui = Ui::create(platform, font_size, text);
-    let engine = Box::into_raw(Box::new(ui));
-    let shared = Box::into_raw(Box::new(Shared::new()));
-    let owner = Box::into_raw(Box::new(PxuiUi { theme: core::ptr::null(), engine, shared, owner: true }));
-    unsafe { (*shared).current = owner; (*shared).owner = owner; }
-    owner
-}
 
 // Frees a `Ui`. Fails (and frees nothing) on a borrowed handle or inside a frame. With a renderer still attached the `Ui` goes when the
 // last renderer is destroyed (each reads its engine): the handle is invalid for the caller from this call on either way.

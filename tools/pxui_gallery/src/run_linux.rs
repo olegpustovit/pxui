@@ -10,7 +10,6 @@ use pxui_gallery::bodies_page::{self, BodiesPage};
 use pxui_host::{Accessibility, Events, Graphics, Platform, Window};
 use std::time::Instant;
 
-const PRAGMASEVKA: &[u8] = include_bytes!("../../../assets/fonts/Pragmasevka-Regular.ttf");
 const WINDOW_W: i64 = 1280;
 const WINDOW_H: i64 = 800;
 
@@ -64,7 +63,7 @@ pub fn run() {
         Err(e) => { eprintln!("pxui_gallery: no window: {e}"); std::process::exit(1) }
     };
     let window_ms = window_t.elapsed().as_secs_f64() * 1e3;
-    let mut ui = Ui::new(&pxui::UiDesc::new(pxui::Platform::Other).fonts(&[pxui::FontData(PRAGMASEVKA)])).expect("gallery Ui");
+    let mut ui = Ui::new(&pxui::UiDesc::new(pxui::Platform::Other)).expect("gallery Ui");
     let mut graphics = Graphics::open(&mut win, &mut ui).unwrap_or_else(|e| { eprintln!("pxui_gallery: no GPU: {e}"); std::process::exit(1) });
     if bodies_mode {
         bodies_page::register(&mut ui).unwrap_or_else(|e| { eprintln!("pxui_gallery: bodies: {e}"); std::process::exit(1) });

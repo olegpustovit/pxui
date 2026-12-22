@@ -170,6 +170,7 @@ mod sys {
         pub safe fn pxui_supports(id:u32)->u32;
         pub safe fn pxui_counter(which:u32)->u64;
         pub fn pxui_ui_create(desc:*const PxuiUiDesc,fonts:*const Str,count:usize,status:*mut i32) -> *mut PxuiUi;
+        pub fn pxui_ui_create_static(desc:*const PxuiUiDesc,fonts:*const Str,count:usize,status:*mut i32) -> *mut PxuiUi;
         pub fn pxui_ui_output(ui:*mut PxuiUi)->*const pxui_types::ffi::Output;
         pub fn pxui_ui_set_promotion(ui:*mut PxuiUi,enabled:u8)->i32;
         pub fn pxui_ui_promoted(ui:*mut PxuiUi,ptr:*mut *const pxui_types::ffi::PxuiPromoted,len:*mut usize)->i32;
@@ -740,19 +741,25 @@ pub struct A11yTree<'a> {
 #[repr(transparent)]
 pub struct Ui(NonNull<sys::PxuiUi>);
 
-/// Font bytes borrowed for Ui creation.
+/// Font bytes supplied for Ui creation.
 #[derive(Clone, Copy)]
 pub struct FontData<'a>(
     /// The contents of a font file.
     pub &'a [u8],
 );
 
+#[derive(Clone, Copy)]
+enum InitialFonts<'a> {
+    Copied(&'a [FontData<'a>]),
+    Static(&'a [FontData<'static>]),
+}
+
 /// The platform conventions, kit font size and font data for a new Ui.
 #[derive(Clone, Copy)]
 pub struct UiDesc<'a> {
     platform: Platform,
     font_size: Option<f32>,
-    fonts: &'a [FontData<'a>],
+    fonts: InitialFonts<'a>,
 }
 
 impl<'a> UiDesc<'a> {
@@ -775,7 +782,7 @@ impl<'a> UiDesc<'a> {
     /// assert_eq!(ui.platform(), Platform::Other);
     /// ```
     pub const fn new(platform: Platform) -> UiDesc<'a> {
-        UiDesc { platform, font_size: None, fonts: &[] }
+        UiDesc { platform, font_size: None, fonts: InitialFonts::Copied(&[]) }
     }
 
     /// Sets the kit's logical font size in points.
@@ -797,8 +804,8 @@ impl<'a> UiDesc<'a> {
 
     /// Selects the font files in family order, with the kit face first.
     ///
-    /// An empty slice uses the library's bundled font. Each supplied file is read during
-    /// creation and its borrow can end when `Ui::new` returns.
+    /// An empty slice uses the library's bundled font. Each supplied file is copied as needed
+    /// during creation and its borrow can end when `Ui::new` returns.
     /// Allocates: never.
     /// Panics: never.
     ///
@@ -808,7 +815,24 @@ impl<'a> UiDesc<'a> {
     /// assert!(Ui::new(&UiDesc::DEFAULT.fonts(&fonts)).is_ok());
     /// ```
     pub const fn fonts(mut self, fonts: &'a [FontData<'a>]) -> UiDesc<'a> {
-        self.fonts = fonts;
+        self.fonts = InitialFonts::Copied(fonts);
+        self
+    }
+
+    /// Borrows embedded font files in family order, with the kit face first.
+    ///
+    /// The files' bytes stay available for the process lifetime, including to text workers.
+    /// The list itself is only read during `Ui::new`. An empty list uses the bundled face.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui::{FontData, Ui, UiDesc};
+    /// let fonts = [FontData(pxui::pragmasevka())];
+    /// assert!(Ui::new(&UiDesc::DEFAULT.static_fonts(&fonts)).is_ok());
+    /// ```
+    pub const fn static_fonts(mut self, fonts: &'a [FontData<'static>]) -> UiDesc<'a> {
+        self.fonts = InitialFonts::Static(fonts);
         self
     }
 }
@@ -821,7 +845,7 @@ impl Ui {
     /// or supplied fonts were refused. At most 64 fonts, 32 MiB per font and 256 MiB total
     /// are accepted. Built with `debug_assertions`, the new UI verifies its retained views (`verify_views(true)`: every clean view is
     /// built again each frame and a forgotten revision panics); turn it off on a `Ui` whose test counts rebuilds or frame cost.
-    /// Allocates: the Ui and its owned font storage at creation.
+    /// Allocates: the Ui and its font metadata at creation, plus copied bytes for non-static font files.
     /// Panics: never.
     ///
     /// ```
@@ -843,13 +867,20 @@ impl Ui {
             ..sys::PxuiUiDesc::default()
         };
         // fonts as the library takes them (empty: its default face); at most 64
+        let (files, borrow) = match desc.fonts {
+            InitialFonts::Copied(files) => (files, false),
+            InitialFonts::Static(files) => (files, true),
+        };
         let mut fonts = [Str::default(); 64];
-        let Some(fonts) = fonts.get_mut(..desc.fonts.len()) else { return Err(Error::InvalidInput) };
-        for (out, FontData(bytes)) in fonts.iter_mut().zip(desc.fonts) {
+        let Some(fonts) = fonts.get_mut(..files.len()) else { return Err(Error::InvalidInput) };
+        for (out, FontData(bytes)) in fonts.iter_mut().zip(files) {
             *out = Str { ptr: bytes.as_ptr(), len: bytes.len() };
         }
         let mut code = 0;
-        let ui = unsafe { sys::pxui_ui_create(&raw, fonts.as_ptr(), fonts.len(), &mut code) };
+        let ui = unsafe {
+            if borrow { sys::pxui_ui_create_static(&raw, fonts.as_ptr(), fonts.len(), &mut code) }
+            else { sys::pxui_ui_create(&raw, fonts.as_ptr(), fonts.len(), &mut code) }
+        };
         let ui = NonNull::new(ui).map(Self).ok_or_else(|| Error::from_code(code))?;
         if let Some(points) = exact { ui.set_font_points(points)?; }
         status(unsafe { sys::pxui_ui_add_surface(ui.0.as_ptr(), pxui_types::FrameIn::MAIN) })?;

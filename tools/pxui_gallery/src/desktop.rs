@@ -10,7 +10,6 @@ use pxui_gallery::bodies_page::{self, BodiesPage};
 use pxui_types::{Event, Str};
 use std::time::Instant;
 
-const PRAGMASEVKA: &[u8] = include_bytes!("../../../assets/fonts/Pragmasevka-Regular.ttf");
 
 #[cfg(any(target_os = "macos", windows))]
 mod host {
@@ -171,7 +170,7 @@ pub fn run() {
     // the window system's share of the start (identical in both link modes): the A7 start-up gate subtracts it from main's span
     let window_ms = window_t.elapsed().as_secs_f64() * 1e3;
     let platform = if cfg!(target_os = "macos") { pxui::Platform::Apple } else { pxui::Platform::Other };
-    let mut ui = Ui::new(&pxui::UiDesc::new(platform).fonts(&[pxui::FontData(PRAGMASEVKA)])).expect("gallery Ui");
+    let mut ui = Ui::new(&pxui::UiDesc::new(platform)).expect("gallery Ui");
     if bodies_mode {
         bodies_page::register(&mut ui).unwrap_or_else(|e| { eprintln!("pxui_gallery: bodies: {e}"); std::process::exit(1) });
         s.dusk = true;

@@ -16,7 +16,7 @@ fn linux_gallery_host_spike() {
     let mut platform = Platform::default();
     let mut encoded = Events::default();
     let mut events = Vec::with_capacity(64);
-    let mut ui = Ui::new(&pxui::UiDesc::new(pxui::Platform::Other).fonts(&[pxui::FontData(FONT)])).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::new(pxui::Platform::Other).static_fonts(&[pxui::FontData(FONT)])).unwrap();
     let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
     let mut gallery = Gallery::new();
     gallery.dusk = true;

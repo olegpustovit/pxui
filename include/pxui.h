@@ -51,7 +51,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 31u)
+#define PXUI_ABI_BUILT ((2u << 16) | 32u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -618,9 +618,12 @@ int32_t pxui_ui_diagnostics(PxuiUi *ui, PxuiDiagnostics *io);
    limits below). Returns NULL, with *status (when not NULL) set to PXUI_ERR_ARGUMENT for an invalid record, font or count or PXUI_ERR_VERSION for
    an app built for another major or a newer minor than this library; 0 on success. */
 PxuiUi *pxui_ui_create(const PxuiUiDesc *desc, const PxuiStr *fonts, size_t count, int32_t *status);
-/*  font limits (any entry point that adds a font: this one, pxui_shaper_create, pxui_shaper_add_font, pxui_text_add_font): a font is
-   1 byte to 32 MiB (33,554,432), a text service holds at most 64 fonts and 256 MiB of font bytes in all, and bytes that are not a parseable font
-   are refused (UINT32_MAX / NULL, nothing kept). The bytes are copied and fonts are never removed. */
+/* ABI 2.32: same font order, limits and result as pxui_ui_create. The font list is read during the call. Each font's bytes
+   must stay immutable and accessible for the lifetime of the process, including for shapers forked from this Ui. */
+PxuiUi *pxui_ui_create_static(const PxuiUiDesc *desc, const PxuiStr *fonts, size_t count, int32_t *status);
+/* Font limits apply to all entry points that add fonts. A font is 1 byte to 32 MiB (33,554,432). A text service holds up to
+   64 fonts and 256 MiB of font bytes. Invalid fonts or inputs past a limit are refused (UINT32_MAX / NULL, nothing kept).
+   Entry points copy the bytes unless documented as static. Accepted fonts are never removed. */
 int32_t pxui_ui_destroy(PxuiUi *ui); /* PXUI_ERR_STATE: borrowed handle or inside a frame. A renderer still attached keeps the Ui until the last one is destroyed; the handle is invalid for the caller either way */
 PxuiStr pxui_last_error(const PxuiUi *ui);
 int32_t pxui_ui_environment(PxuiUi *ui, PxuiEnvironment *out);

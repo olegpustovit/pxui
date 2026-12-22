@@ -2616,6 +2616,44 @@ fn fonts_and_renderer_records_are_validated() {
 }
 
 #[test]
+fn static_initial_fonts_save_the_backing_bytes_and_preserve_order() {
+    static INTER: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+    let mut inter = Str::default();
+    inter.ptr = INTER.as_ptr();
+    inter.len = INTER.len();
+    let fonts = [inter, unsafe { pxui_default_font() }];
+    let desc = PxuiUiDesc::default();
+    let measure = |borrow| {
+        let mut status = -1;
+        mem_sys::local_reset();
+        let ui = unsafe {
+            if borrow { pxui_ui_create_static(&desc, fonts.as_ptr(), fonts.len(), &mut status) }
+            else { pxui_ui_create(&desc, fonts.as_ptr(), fonts.len(), &mut status) }
+        };
+        let peak = mem_sys::local_peak_bytes();
+        assert!(!ui.is_null());
+        assert_eq!(status, 0);
+        let text = unsafe { (&mut *(*ui).engine).text_mut() };
+        assert_eq!(text.font_count(), 2);
+        assert!(!text.kit_ascii_cells());
+        let ascents = [text.ascent(0), text.ascent(1)];
+        assert_ne!(ascents[0], ascents[1]);
+        assert_eq!(unsafe { pxui_ui_destroy(ui) }, 0);
+        (peak, ascents)
+    };
+    let (copied, copied_ascents) = measure(false);
+    let (borrowed, borrowed_ascents) = measure(true);
+    assert_eq!(copied_ascents, borrowed_ascents);
+    assert!(copied - borrowed >= INTER.len() as i64, "copied {copied}, borrowed {borrowed}");
+
+    let mut status = 0;
+    let mut malformed = fonts;
+    malformed[1].len = pxui_text::MAX_FONT_BYTES + 1;
+    assert!(unsafe { pxui_ui_create_static(&desc, malformed.as_ptr(), malformed.len(), &mut status) }.is_null());
+    assert_eq!(status, PXUI_ERR_ARGUMENT);
+}
+
+#[test]
 fn every_text_entry_refuses_text_over_the_cap() {
     let ui = create();
     let over = { let mut record = Str::default(); record.ptr = b"x".as_ptr(); record.len = crate::state::MAX_TEXT_BYTES + 1; record };
