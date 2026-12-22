@@ -23,7 +23,7 @@ impl Modifiers {
         } else if down {
             self.give_back(self.lent & !flags, out);
             let missing = flags & 15 & !(self.held | self.lent);
-            send(missing, Event::KeyPressed, out);
+            report(missing, Event::KeyPressed, out);
             self.lent |= missing;
             out.push(Event::KeyPressed(key));
         } else {
@@ -33,12 +33,12 @@ impl Modifiers {
     }
 
     fn give_back(&mut self, bits: u8, out: &mut Vec<Event>) {
-        send(bits, Event::KeyReleased, out);
+        report(bits, Event::KeyReleased, out);
         self.lent &= !bits;
     }
 }
 
-fn send(bits: u8, event: fn(Key) -> Event, out: &mut Vec<Event>) {
+fn report(bits: u8, event: fn(Key) -> Event, out: &mut Vec<Event>) {
     for (at, key) in KEYS.into_iter().enumerate() {
         if bits & 1 << at != 0 { out.push(event(key)); }
     }
