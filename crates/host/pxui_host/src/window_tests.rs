@@ -1083,6 +1083,7 @@ fn window_vulkan_presents_without_warm_allocations() {
     mem_sys::set_peer(pxui::library_counter);
     let mut window = Window::open_with("PXUI Vulkan present", 160, 100, false, false, true).unwrap();
     let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    Graphics::open(&mut window, &mut ui).unwrap().close().expect("closing before any draw");
     let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
     ui.frame(&FrameIn::new(160., 100.), &mut |ui| { ui.label("warm", pxui::Label::DEFAULT); }).unwrap();
     for _ in 0..3 {
@@ -1091,7 +1092,8 @@ fn window_vulkan_presents_without_warm_allocations() {
     mem_sys::local_reset();
     assert!(graphics.draw_forced(&mut window, &ui, None).unwrap());
     assert_eq!(mem_sys::local_alloc_count(), 0, "warm Vulkan present allocated");
-    drop(graphics);
+    assert!(graphics.verify_canvas(&ui, window.scale() as f32).unwrap());
+    graphics.close().expect("closing after every draw completed");
     window.destroy().unwrap();
 }
 

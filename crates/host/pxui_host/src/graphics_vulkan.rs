@@ -353,8 +353,7 @@ impl Graphics {
     pub fn verify_canvas(&mut self, ui: &Ui, scale: f32) -> Result<bool, Error> {
         let size = [self.extent.drawable.0 as u32, self.extent.drawable.1 as u32];
         if size[0] == 0 || size[1] == 0 { return Ok(true); }
-        be::complete_through(&self.queue, i64::try_from(self.submission).map_err(|_| Error::Host("graphics submission out of range"))?)
-            .map_err(|_| Error::Host("could not wait for graphics before canvas check"))?;
+        self.wait().map_err(|_| Error::Host("could not wait for graphics before canvas check"))?;
         let stride = size[0] as i64 * 4;
         let canvas_pixels = be::read_texture(&self.canvas, stride)
             .map_err(|_| Error::Host("could not read canvas"))?;
@@ -414,7 +413,13 @@ impl Graphics {
     }
 
     pub fn close(self) -> Result<(), Error> {
-        be::complete_through(&self.queue, i64::try_from(self.submission).map_err(|_| Error::Host("graphics submission out of range"))?).map_err(|_| Error::Host("could not wait for graphics completion"))
+        self.wait().map_err(|_| Error::Host("could not wait for graphics completion"))
+    }
+
+    /// Waits for submitted work a draw did not already wait for: the backend refuses an epoch that is complete.
+    fn wait(&self) -> Result<(), ogpu_core::error::Error> {
+        let submitted = be::gpu_timing(&self.queue).submitted_epoch;
+        if submitted > be::completed_epoch(&self.queue) { be::complete_through(&self.queue, submitted) } else { Ok(()) }
     }
 
     fn retire_images(&mut self, completed: u64) -> Result<(), pxui::Error> {
@@ -433,7 +438,7 @@ impl Graphics {
 
 impl Drop for Graphics {
     fn drop(&mut self) {
-        let _ = be::complete_through(&self.queue, i64::try_from(self.submission).unwrap_or(i64::MAX));
+        let _ = self.wait();
         drop(self.renderer.take());
         self.passes = Passes::default();
         self.commands = None;
