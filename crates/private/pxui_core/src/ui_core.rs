@@ -9280,13 +9280,15 @@ impl Ui {
     }
 
     /// The authoring view (the wrapper's `Ui::view_of`): a `view` keyed by `key` that fills its parent, so its size comes from the
-    /// enclosing node. On the main axis of a row or column whose size there is `Fit` (where filling leaves nothing to fill) it takes
-    /// its content's size instead, as a content-sized view. `revision` is the hash of what `f` reads; the view keeps its build while it
+    /// enclosing node. On the main axis of a row or column whose size there is `Fit` (where filling leaves nothing to fill), and across a
+    /// row that is as high as its content or aligns by it, it takes its content's size instead, as a content-sized view. `revision` is the hash of what `f` reads; the view keeps its build while it
     /// is unchanged. It always has its own painter table entry.
     pub fn view_of(&mut self, key: &str, revision: &u64, f: &mut dyn FnMut(&mut Ui)) -> Handle {
         let parent = self.nd(self.current_parent());
         let along = |axis: Axis, size: Size| if parent.axis == axis && matches!(size, Size::Fit) { Size::Fit } else { Size::Grow };
-        let (w, h) = (along(Axis::Row, parent.w), along(Axis::Column, parent.h));
+        let (w, mut h) = (along(Axis::Row, parent.w), along(Axis::Column, parent.h));
+        // Neither a row as high as its content nor one that places its children by their height has a height to fill.
+        if parent.axis == Axis::Row && (matches!(parent.h, Size::Fit) || !matches!(parent.align, Align::Start | Align::Stretch)) { h = Size::Fit; }
         self.view_entry(key, *revision, w, h, true, f)
     }
 
