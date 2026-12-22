@@ -8,7 +8,7 @@ use std::rc::Rc;
 unsafe extern "C" {
     fn rays_metal_frames_create(layer: *mut c_void, device: *mut c_void, queue: *mut c_void, direct: bool) -> *mut c_void;
     #[cfg(target_os = "macos")]
-    fn rays_metal_frames_warmup() -> *mut c_void;
+    fn rays_metal_frames_warmup(retained_canvas: bool) -> *mut c_void;
     fn rays_metal_frames_wait_warmup(warmup: *mut c_void);
     fn rays_metal_frames_end_warmup(warmup: *mut c_void);
     fn rays_metal_frames_purge_surface(host: *mut c_void) -> bool;
@@ -48,7 +48,14 @@ impl MetalWarmup {
     /// Opens the Metal device and starts compiling retained-canvas pipelines while the main thread sets up AppKit.
     #[cfg(target_os = "macos")]
     pub fn start() -> Option<Self> {
-        let warmup = unsafe { rays_metal_frames_warmup() };
+        let warmup = unsafe { rays_metal_frames_warmup(true) };
+        (!warmup.is_null()).then(|| Self(warmup))
+    }
+
+    /// Opens the Metal device while AppKit starts, without compiling retained-canvas pipelines.
+    #[cfg(target_os = "macos")]
+    pub fn start_device() -> Option<Self> {
+        let warmup = unsafe { rays_metal_frames_warmup(false) };
         (!warmup.is_null()).then(|| Self(warmup))
     }
 

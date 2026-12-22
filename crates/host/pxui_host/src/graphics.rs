@@ -102,6 +102,15 @@ impl Graphics {
         Self::open_surface(layer, ui, None, false)
     }
 
+    /// Opens an SDL window with two drawables and no retained color target.
+    /// Repaints on damage and draws transformed views in the same pass. The UI must not use
+    /// backdrop blur. Call on the main thread.
+    #[cfg(all(feature = "sdl", target_os = "macos"))]
+    pub fn open_direct(window: &mut Window, ui: &mut Ui) -> Result<Self, Error> {
+        let layer = window.token().map_err(|_| Error::Host("could not get surface token"))?;
+        Self::open_surface(layer, ui, None, true)
+    }
+
     /// Opens an AppKit CAMetalLayer with two synchronized drawables and no retained color target.
     /// Repaints the whole drawable on damage and draws transformed views in the same pass. The UI
     /// must not use backdrop blur. Invalidate the layer token before releasing the window.

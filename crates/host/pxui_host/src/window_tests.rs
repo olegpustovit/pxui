@@ -18,7 +18,7 @@ fn window_direct_draw_matches_canvas_and_reuses_warm_frames() {
     use crate::{MetalSurface, MetalWarmup, Window};
     use pxui::{Fill, FrameIn, Node, Rect, Rgba, Ui, ui::ViewTransform};
 
-    let warmup = MetalWarmup::start();
+    let warmup = MetalWarmup::start_device();
     let mut window = Window::open_with("PXUI direct drawable", 160, 100, true, true, false).unwrap();
     let theme = pxui::ThemeHandle::parse("tokens.panel = #284557").unwrap();
     let mut build = |ui: &mut Ui| {
@@ -39,9 +39,8 @@ fn window_direct_draw_matches_canvas_and_reuses_warm_frames() {
     assert!(memory.retained_canvas_bytes >= u64::from(width) * u64::from(height) * 4);
     canvas.close().unwrap();
 
-    let token = window.token().unwrap();
     let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
-    let mut direct = Graphics::open_layer(token, &mut ui, warmup.as_ref()).unwrap();
+    let mut direct = Graphics::open_direct(&mut window, &mut ui).unwrap();
     drop(warmup);
     ui.set_theme(&theme).unwrap();
     ui.frame(&FrameIn::new(160., 100.), &mut build).unwrap();
@@ -71,6 +70,14 @@ fn window_direct_draw_matches_canvas_and_reuses_warm_frames() {
     direct.test_capture_drawables(true).unwrap();
     assert!(direct.draw_surface(surface, &ui, false, None).unwrap());
     assert_eq!(direct.test_presented_pixels().unwrap().2, expected);
+    direct.test_capture_drawables(false).unwrap();
+    surface.drawable = (320, 200);
+    surface.scale = 2.0;
+    surface.generation = Some(3);
+    assert!(direct.draw_surface(surface, &ui, false, None).unwrap());
+    let memory = direct.renderer_memory();
+    assert_eq!(memory.retained_canvas_bytes, 0);
+    assert_eq!(memory.drawable_bytes, 320 * 200 * 4 * 2);
     direct.close().unwrap();
     window.destroy().unwrap();
 }

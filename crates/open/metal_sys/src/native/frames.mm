@@ -155,14 +155,14 @@ struct PXUIMetalFrames {
 }
 
 #if TARGET_OS_OSX
-void *rays_metal_frames_warmup(void) {
+void *rays_metal_frames_warmup(bool retainedCanvas) {
     auto *warmup = new (std::nothrow) PXUIFrameWarmup{};
     if (!warmup) return NULL;
     warmup->ready = dispatch_group_create();
     dispatch_group_async(warmup->ready, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             warmup->device = MTLCreateSystemDefaultDevice();
-            if (warmup->device) {
+            if (warmup->device && retainedCanvas) {
                 startFramePipelinesCompile(warmup->device);
             }
         }

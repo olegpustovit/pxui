@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 void *rays_metal_frames_create(void *layer, void *device, void *queue, bool direct);
-void *rays_metal_frames_warmup(void);
+void *rays_metal_frames_warmup(bool retained_canvas);
 void rays_metal_frames_wait_warmup(void *warmup);
 void rays_metal_frames_end_warmup(void *warmup);
 bool rays_metal_frames_purge_surface(void *host);
