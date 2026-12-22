@@ -326,6 +326,8 @@ impl Ui {
     }
 
     /// Reports whether input or a pending repaint requires another frame.
+    /// Focus notifications can leave the UI unchanged. A host with its own focus styling can
+    /// still request a frame for that styling.
     ///
     /// Allocates: never.
     /// Panics: when the library refuses the call.

@@ -661,7 +661,40 @@ fn read_only_text_drag_can_scroll_back_from_the_following_tail() {
     assert!(dragged < offset, "edge scrolling must move away from the followed tail");
 }
 
+fn idle_focus_events_only_build_for_ui_changes() {
+    let mut ui = new_ui(None);
+    let mut build = |ui: &mut Ui| { ui.text_field("Name", ""); };
+    ui.frame(&keyboard_frame(vec![], vec![]), &mut build);
+    let loss = Event::FocusLost;
+    let gain = Event::FocusGained;
+    assert!(!ui.wants_frame(std::slice::from_ref(&loss), 2.0));
+    assert!(!ui.wants_frame(std::slice::from_ref(&gain), 2.0));
+    assert!(ui.wants_frame(&[gain.clone(), key_down(Key::Tab)], 2.0));
+
+    ui.focus_box(&ui.input_box().unwrap());
+    ui.frame(&keyboard_frame(vec![], vec![]), &mut build);
+    assert!(ui.text_input_focused());
+    assert!(ui.wants_frame(std::slice::from_ref(&loss), 2.0));
+    let focused = ui.draw_revision();
+    ui.frame(&keyboard_frame(vec![], vec![loss.clone()]), &mut build);
+    assert!(!ui.text_input_focused());
+    assert_ne!(ui.draw_revision(), focused);
+
+    let field = ui.input_box().unwrap();
+    let rect = ui.rect(&field);
+    let point = (f64::from(rect.x + rect.w * 0.5), f64::from(rect.y + rect.h * 0.5));
+    let mut hovered = keyboard_frame(vec![], vec![Event::PointerMoved(point)]);
+    hovered.input.pointer = point;
+    ui.frame(&hovered, &mut build);
+    assert!(ui.wants_frame(std::slice::from_ref(&loss), 2.0));
+    hovered.input.events = vec![loss];
+    ui.frame(&hovered, &mut build);
+    assert!(ui.wants_frame(&[gain], 2.0));
+    ui.destroy();
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("idle_focus_events_only_build_for_ui_changes", idle_focus_events_only_build_for_ui_changes),
     ("read_only_text_drag_can_scroll_back_from_the_following_tail", read_only_text_drag_can_scroll_back_from_the_following_tail),
     ("virtual_read_only_text_selection_survives_scrolling_and_streaming", virtual_read_only_text_selection_survives_scrolling_and_streaming),
     ("selectable_read_only_text_uses_wrapped_glyphs_and_editor_commands", selectable_read_only_text_uses_wrapped_glyphs_and_editor_commands),

@@ -4031,10 +4031,27 @@ impl Ui {
         if self.frame_requested { 0 } else { u32::from(self.repaint_hz) }
     }
 
-    /// The frame gate: build, lay out and paint only for input or a due repaint. A host that gets
-    /// `false` keeps the last frame and waits for input or `repaint_at`.
+    /// The frame gate: build, lay out and paint only for input that affects the UI or a due repaint.
+    /// A host that gets `false` keeps the last frame and waits for input or `repaint_at`.
     pub fn wants_frame(&self, events: &[Event], now: f64) -> bool {
-        !events.is_empty() || self.repaint_at().is_some_and(|at| now >= at)
+        self.repaint_at().is_some_and(|at| now >= at)
+            || events.iter().any(|event| match event {
+                // Focus by itself can leave a settled UI unchanged. Keep focus edges that
+                // resume ambient animation, restore hover or cancel retained interaction.
+                Event::FocusGained if self.frame_number != 0 && self.ambient_hz == 0 => {
+                    !self.touches.using_touch && self.hot != self.topmost(self.pointer)
+                }
+                Event::FocusLost if self.frame_number != 0 && self.ambient_hz == 0 => {
+                    self.hot != 0 || self.focus != 0 || self.keyboard_focus || self.active.is_some()
+                        || self.modal_key.is_some() || self.hover_rest.is_some() || self.payload.is_some()
+                        || self.gesture_key != 0 || self.touches.needs_focus_reset()
+                        || self.edit_focus != 0 || !self.composition.is_empty() || self.read_rows.dragging()
+                        || self.input_frame.as_ref().is_some_and(|frame| {
+                            !frame.input.keys.is_empty() || !frame.input.buttons.is_empty()
+                        })
+                }
+                _ => true,
+            })
     }
 
     /// Ask for a frame: between frames, the next one; while building, the one after this (an
