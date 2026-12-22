@@ -161,7 +161,7 @@ impl Platform {
         window: &mut Window,
         events: &mut Vec<input::Event>,
     ) -> Result<bool, Error> {
-        self.pump_window(window, events, |window, events| window.pump(events))
+        self.pump_window(window, events, &mut |window, events| window.pump(events))
     }
 
     /// As `pump`, also handing each seat event to `seat` as the device sent it, with the length `events` had once it
@@ -177,10 +177,10 @@ impl Platform {
     /// ```
     #[cfg(target_os = "linux")]
     pub fn pump_with(&mut self, window: &mut Window, events: &mut Vec<input::Event>, seat: &mut dyn FnMut(usize, input::seat::Input)) -> Result<bool, Error> {
-        self.pump_window(window, events, |window, events| window.pump_with(events, seat))
+        self.pump_window(window, events, &mut |window, events| window.pump_with(events, seat))
     }
 
-    fn pump_window(&mut self, window: &mut Window, events: &mut Vec<input::Event>, pump: impl FnOnce(&mut Window, &mut Vec<input::Event>) -> bool) -> Result<bool, Error> {
+    fn pump_window(&mut self, window: &mut Window, events: &mut Vec<input::Event>, pump: &mut dyn FnMut(&mut Window, &mut Vec<input::Event>) -> bool) -> Result<bool, Error> {
         self.clipboard = None;
         events.append(&mut self.pending);
         let open = pump(window, events);
