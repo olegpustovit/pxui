@@ -277,8 +277,20 @@ fn atlas(device: &Device, label: &str, format: TextureFormat, (width, height): (
         format, usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
     })?;
     let texel = if format == TextureFormat::R8Unorm { 1 } else { 4 };
-    let zeros = vec![0u8; width as usize * height as usize * texel];
-    backend::write_texture(&texture, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: width as i64, height: height as i64, depth: 1 }, (width as usize * texel) as i64, &zeros)?;
+    let row_bytes = width as usize * texel;
+    let height = height as usize;
+    // Unified Metal admits these atlases as shared textures and writes them without a GPU transfer per chunk.
+    let chunk_rows = if cfg!(target_vendor = "apple") && backend::capabilities(device).unified_memory {
+        (128 * 1024 / row_bytes).clamp(1, height)
+    } else {
+        height
+    };
+    let zeros = vec![0u8; row_bytes * chunk_rows];
+    for y in (0..height).step_by(chunk_rows) {
+        let rows = chunk_rows.min(height - y);
+        backend::write_texture(&texture, None, Origin { x: 0, y: y as i64, z: 0 },
+            Extent { width: width as i64, height: rows as i64, depth: 1 }, row_bytes as i64, &zeros[..row_bytes * rows])?;
+    }
     Ok(texture)
 }
 

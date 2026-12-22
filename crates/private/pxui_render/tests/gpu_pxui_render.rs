@@ -72,6 +72,26 @@ fn painter(device: &Device) -> Painter {
     ok(Painter::new(device, ColorFormat::Rgba8Unorm, DepthFormat::NoDepth, 1, (64, 64), (256, 32)))
 }
 
+#[cfg(target_os = "macos")]
+fn gpu_shared_atlas_initialization_bounds_scratch() {
+    let Some(device) = open() else { return };
+    if be::capabilities(&device).unified_memory {
+        mem_sys::local_reset();
+        let mut painter = ok(Painter::new(&device, ColorFormat::Rgba8Unorm, DepthFormat::NoDepth, 1, (1024, 2049), (1024, 257)));
+        let mask_peak = mem_sys::local_peak_bytes();
+        mem_sys::local_reset();
+        ok(painter.prepare_color());
+        let color_peak = mem_sys::local_peak_bytes();
+        assert!(mask_peak < 512 * 1024 && color_peak < 512 * 1024, "peak atlas setup bytes: {mask_peak} mask, {color_peak} color");
+        for (page, stride) in [(AtlasKind::Mask, 1024), (AtlasKind::Color, 4096)] {
+            let pixels = ok(be::read_texture(painter.atlas(page).unwrap(), stride));
+            assert!(pixels.iter().all(|&pixel| pixel == 0));
+        }
+        println!("ATLAS_SETUP_PEAK mask_bytes={mask_peak} color_bytes={color_peak}");
+    }
+    ok(be::destroy_device(&device));
+}
+
 /// Synthetic atlas content: an 8x8 ring glyph in the mask atlas at (16, 16), a 4x4 checker at (0, 0)
 /// of the colour atlas.
 fn upload_atlases(painter: &mut Painter, glyph: &[u8], checker: &[u8]) {
@@ -176,6 +196,8 @@ fn main() {
         ("gpu_cull_preserves_texture_breaks", gpu_cull_preserves_texture_breaks),
         ("gpu_backdrop_reuse_requires_damage_contract", partial_equals_full::backdrop_reuse),
         ("gpu_scene_golden_and_spot_checks", gpu_scene_golden_and_spot_checks),
+        #[cfg(target_os = "macos")]
+        ("gpu_shared_atlas_initialization_bounds_scratch", gpu_shared_atlas_initialization_bounds_scratch),
         ("gpu_second_atlas_pages_sample_in_one_draw", gpu_second_atlas_pages_sample_in_one_draw),
         ("shared_second_atlas_activates_after_prepare_without_replacing_first_page", shared_second_atlas_activates_after_prepare_without_replacing_first_page),
         ("shared_system_preferences_change_native_pixels_without_warm_allocations", shared_system_preferences_change_native_pixels_without_warm_allocations),
