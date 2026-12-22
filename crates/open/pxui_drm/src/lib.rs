@@ -44,6 +44,8 @@ pub enum CursorShape {
     NwseResize,
     NeswResize,
     Hidden,
+    /// The last `Window::set_cursor_picture`; the default arrow before the first.
+    Picture,
 }
 /// The fd is a new reference. Import each index once per output generation.
 #[derive(Debug)]
@@ -99,6 +101,7 @@ unsafe extern "C" {
     fn pxui_drm_next(host: *mut c_void, event: *mut Raw) -> i32;
     fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64);
     fn pxui_drm_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
+    fn pxui_drm_picture(host: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, w: i32, h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn pxui_drm_export(
         host: *mut c_void,
         index: u32,
@@ -338,6 +341,7 @@ pub struct Window {
     frames: Frames,
     pointer: Seat,
     cursor: CursorShape,
+    cursor_picture: bool,
 }
 impl Drop for Window {
     fn drop(&mut self) {
@@ -387,6 +391,7 @@ impl Window {
             frames: Frames::default(),
             pointer: Seat::default(),
             cursor: CursorShape::Default,
+            cursor_picture: false,
         };
         window.refresh()?;
         Ok(window)
@@ -511,10 +516,31 @@ impl Window {
     pub fn set_cursor(&mut self, shape: CursorShape) -> Result<(), Error> {
         self.cursor = shape;
         let (x, y) = self.pointer.pos;
-        if unsafe { pxui_drm_cursor(self.live()?, shape as u32, x as i32, y as i32) } != 0 {
+        let shown = if shape == CursorShape::Picture && !self.cursor_picture { CursorShape::Default } else { shape };
+        if unsafe { pxui_drm_cursor(self.live()?, shown as u32, x as i32, y as i32) } != 0 {
             return Err("cursor plane unavailable");
         }
         Ok(())
+    }
+    /// The picture `CursorShape::Picture` shows, replacing the last one at once if it is on screen. `pixels` are
+    /// premultiplied ARGB8888 rows `stride` bytes apart, `size` of them at most 256 each way; it covers `logical`
+    /// points with the pointer at `hotspot` in them. Fails when that is more than the cursor plane holds. Allocates
+    /// nothing: the plane's buffers come with the output.
+    pub fn set_cursor_picture(&mut self, pixels: &[u8], stride: usize, size: (u32, u32), logical: (i32, i32), hotspot: (i32, i32)) -> Result<(), Error> {
+        let host = self.live()?;
+        let row = size.0 as usize * 4;
+        let bytes = (size.1 as usize).saturating_sub(1) * stride + row;
+        if size.0 == 0 || size.1 == 0 || size.0 > 256 || size.1 > 256 || stride < row || pixels.len() < bytes || logical.0 < 1 || logical.1 < 1 {
+            return Err("the cursor picture is empty, too large or short of pixels");
+        }
+        let device = |points: i32| (f64::from(points) * self.scale()).round() as i32;
+        // SAFETY: a live host; the rows read lie inside `pixels`, checked above, and the call keeps no pointer.
+        let failed = unsafe { pxui_drm_picture(host, pixels.as_ptr(), stride, size.0 as i32, size.1 as i32, device(logical.0), device(logical.1), device(hotspot.0), device(hotspot.1)) };
+        if failed != 0 {
+            return Err("the cursor plane cannot hold the picture");
+        }
+        self.cursor_picture = true;
+        if self.cursor == CursorShape::Picture { self.set_cursor(CursorShape::Picture) } else { Ok(()) }
     }
     pub fn waker(&self) -> Waker {
         self.wake.clone()
@@ -847,6 +873,13 @@ mod tests {
             fn pxui_drm_test_layout() -> i32;
         }
         assert_eq!(unsafe { pxui_drm_test_layout() }, 1);
+    }
+    #[test]
+    fn cursor_pictures() {
+        unsafe extern "C" {
+            fn pxui_drm_test_picture() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_picture() }, 1);
     }
     #[test]
     fn mode_and_plane_selection() {

@@ -132,7 +132,7 @@ fn damage_pacing_child() {
     use ogpu_core::backend as be;
     use ogpu_core::render_pass::Rect;
     use pxui_render::Instance;
-    use pxui_wayland::Window;
+    use pxui_wayland::{CursorShape, Window};
     let mut window = Window::open("pxui_wayland pacing", 320, 200).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(window.scale(), 1.0, "weston --backend=headless runs at scale 1");
     let mut gpu = gpu::Gpu::open(&mut window, || ogpu_vulkan::backend::create_with_validation((true, true)));
@@ -197,6 +197,19 @@ fn damage_pacing_child() {
         window.pump(&mut events);
         events.clear();
     }
+    // A program's own cursor: a new picture is one commit of the cursor surface, in buffers made with the first.
+    let picture = vec![0x80u8; 40 * 4 * 36];
+    let mut cursor = |i: i32| window.set_cursor_picture(&picture, 160, (36, 36), (24, 24), (i % 2, 3)).unwrap();
+    cursor(0);
+    let before = mem_sys::local_alloc_count();
+    eprintln!("R8MARK cursor");
+    for i in 0..3 {
+        cursor(i);
+    }
+    assert_eq!(mem_sys::local_alloc_count(), before, "a cursor picture allocates");
+    window.set_cursor(CursorShape::Picture).unwrap();
+    assert!(window.set_cursor_picture(&picture, 160, (40, 37), (24, 24), (0, 0)).is_err(), "short of pixels");
+    assert!(window.set_cursor_picture(&picture, 160, (257, 1), (24, 24), (0, 0)).is_err(), "too large");
     // Hidden: a minimised surface gets no frame callbacks, so a frame-paced animation stops after one frame.
     eprintln!("R8MARK hidden");
     window.minimize().unwrap();
@@ -274,6 +287,10 @@ fn window_wayland_damage_pacing() {
         }
     }
     let _ = phase;
+    let cursor: Vec<&str> = log.lines().skip_while(|l| *l != "R8MARK cursor").take_while(|l| *l != "R8MARK hidden").collect();
+    let sent = |request: &str| cursor.iter().filter(|l| l.contains(request)).count();
+    assert_eq!((sent(".attach(wl_buffer"), sent(".commit()"), sent("new id")), (3, 3, 0), "three pictures, three commits, no new object: {cursor:?}");
+    assert_eq!((sent(".set_source(0.00000000, 0.00000000, 36.00000000, 36.00000000)"), sent(".set_destination(24, 24)")), (3, 3), "36 pixels on 24 points: {cursor:?}");
     let damaged: Vec<_> = phases.iter().filter(|p| p.0.starts_with("damage ")).collect();
     assert_eq!(damaged.len(), 6, "six damaged frames: {phases:?}");
     for (marker, commits, rects) in damaged {

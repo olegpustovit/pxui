@@ -72,6 +72,8 @@ pub enum CursorShape {
     Hidden,
     /// Any `wp_cursor_shape_device_v1.shape` code, as a compositor's own client asked for it.
     Native(u32),
+    /// The last `Window::set_cursor_picture`; the default arrow before the first.
+    Picture,
 }
 
 /// Which optional protocols the compositor offered, for logs and tests.
@@ -198,6 +200,7 @@ unsafe extern "C" {
     fn rw_resize(window: *mut c_void, width: i32, height: i32);
     fn rw_set_resizable(window: *mut c_void, enabled: i32);
     fn rw_set_cursor(window: *mut c_void, shape: i32) -> i32;
+    fn rw_set_cursor_picture(window: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, logical_w: i32, logical_h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
     fn rw_clipboard_set(window: *mut c_void, text: *const c_char) -> i32;
@@ -283,6 +286,7 @@ pub struct Window {
     text_input: bool,
     pasted_media: Option<file_access_sys::ClipboardMedia>,
     cursor_shape: Option<CursorShape>,
+    cursor_picture: bool,
     visible: bool,
     /// Opened hidden and not yet `show`n. A Wayland surface maps at its first present, so this is the caller's
     /// promise to present only after `show`, as Rays does.
@@ -357,6 +361,7 @@ impl Window {
             text_input: false,
             pasted_media: None,
             cursor_shape: None,
+            cursor_picture: false,
             visible: true,
             hidden,
             relative: None,
@@ -731,11 +736,34 @@ impl Window {
             CursorShape::NeswResize => 28,
             CursorShape::NwseResize => 29,
             CursorShape::Hidden => 0,
+            CursorShape::Picture => if self.cursor_picture { -1 } else { 1 },
             CursorShape::Native(code) => i32::try_from(code).ok().filter(|code| (1..=34).contains(code)).unwrap_or(1),
         };
         // SAFETY: a live window.
         unsafe { rw_set_cursor(raw, native) };
         self.cursor_shape = Some(shape);
+        Ok(())
+    }
+
+    /// The picture `CursorShape::Picture` shows, replacing the last one at once if it is on screen. `pixels` are
+    /// premultiplied ARGB8888 rows `stride` bytes apart, `size` of them at most 256 each way; it covers `logical`
+    /// points with the pointer at `hotspot` in them. The first picture makes the buffers; later ones allocate nothing.
+    pub fn set_cursor_picture(&mut self, pixels: &[u8], stride: usize, size: (u32, u32), logical: (i32, i32), hotspot: (i32, i32)) -> Result<(), Error> {
+        let raw = self.live()?;
+        let row = size.0 as usize * 4;
+        let bytes = (size.1 as usize).saturating_sub(1) * stride + row;
+        if size.0 == 0 || size.1 == 0 || size.0 > 256 || size.1 > 256 || stride < row || pixels.len() < bytes || logical.0 < 1 || logical.1 < 1 {
+            return Err("the cursor picture is empty, too large or short of pixels".into());
+        }
+        // SAFETY: a live window; the rows read lie inside `pixels`, checked above, and the call keeps no pointer.
+        let failed = unsafe { rw_set_cursor_picture(raw, pixels.as_ptr(), stride, size.0 as i32, size.1 as i32, logical.0, logical.1, hotspot.0, hotspot.1) };
+        if failed != 0 {
+            return Err("the compositor offers no shared memory for a cursor".into());
+        }
+        if !self.cursor_picture && self.cursor_shape == Some(CursorShape::Picture) {
+            self.cursor_shape = None; // the arrow stood in for it
+        }
+        self.cursor_picture = true;
         Ok(())
     }
 
