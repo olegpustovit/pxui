@@ -12,7 +12,7 @@ ogpu_core = { path = "../ogpu_core" }
 cc = "1"
 
 [dev-dependencies]
-mem_sys = { path = "../mem_sys" }
+mem_sys = { path = "../mem_sys", features = ["counting"] }
 
 [lints]
 workspace = true
