@@ -629,7 +629,8 @@ impl Udisks {
     fn objects(&self, m: &mut Msg) {
         m.open(b'a', "{oa{sa{sv}}}");
         for (name, drive, label, usage, system, at) in [("sda1", "ssd", "root", "filesystem", true, "/"), ("sda2", "ssd", "Old", "filesystem", true, ""),
-            ("sdb", "stick", "", "", false, ""), ("sdb1", "stick", "STICK\n1", "filesystem", false, if self.mounted { "/run/media/me/STICK" } else { "" }), ("sdb2", "stick", "", "filesystem", false, "")] {
+            ("sdb", "stick", "", "", false, ""), ("sdb1", "stick", "STICK\n1", "filesystem", false, if self.mounted { "/run/media/me/STICK" } else { "" }), ("sdb2", "stick", "", "filesystem", false, ""),
+            ("sdc1", "card", "CARD", "filesystem", false, ""), ("sdc2", "card", "Data", "filesystem", false, "/data")] {
             let path = format!("{UDISKS_ROOT}/block_devices/{name}");
             m.open(b'e', "").put(b'o', path.as_ptr().cast(), path.len()).open(b'a', "{sa{sv}}");
             m.open(b'e', "").s("org.freedesktop.UDisks2.Block").open(b'a', "{sv}");
@@ -648,7 +649,7 @@ impl Udisks {
             });
             m.close().close().close().close();
         }
-        for (name, model, off) in [("ssd", "Internal", false), ("stick", "Ultra Fit", true)] {
+        for (name, model, off) in [("ssd", "Internal", false), ("stick", "Ultra Fit", true), ("card", "Reader", false)] {
             let path = format!("{UDISKS_ROOT}/drives/{name}");
             m.open(b'e', "").put(b'o', path.as_ptr().cast(), path.len()).open(b'a', "{sa{sv}}").open(b'e', "").s("org.freedesktop.UDisks2.Drive").open(b'a', "{sv}");
             option(m, "Model", "s", &mut |m| { m.s(model); });
@@ -680,7 +681,7 @@ fn disks_are_listed_opened_and_ejected() {
     let mut list = Vec::new();
     service.serve(&mut |_| disks.take().map(|new| list = new).is_some());
     let shown: Vec<_> = list.iter().map(|disk| (disk.name.as_str(), disk.bytes, disk.at.is_some(), disk.removable)).collect();
-    assert_eq!(shown, [("Old", 16_000_000_000, false, false), ("STICK 1", 16_000_000_000, false, true), ("Ultra Fit", 16_000_000_000, false, true)]);
+    assert_eq!(shown, [("Old", 16_000_000_000, false, false), ("STICK 1", 16_000_000_000, false, true), ("Ultra Fit", 16_000_000_000, false, true), ("CARD", 16_000_000_000, false, true)]);
     let (stick, broken) = (list[1].clone(), list[2].clone());
 
     let news = |service: &mut Udisks| { let mut news = None; service.serve(&mut |_| { news = disks.take_news(); news.is_some() }); news.unwrap() };
@@ -707,6 +708,9 @@ fn disks_are_listed_opened_and_ejected() {
     disks.eject(&list[1].id);
     let DiskNews::Failed { ejecting: true, busy: true, reason, .. } = news(&mut service) else { panic!("said to be safe to pull out") };
     assert_eq!(reason, "/dev/sdb3 is mounted");
+    // Nor can one that has no way to be let go, where nothing else would say so.
+    disks.eject(&list[3].id);
+    let DiskNews::Failed { ejecting: true, busy: true, .. } = news(&mut service) else { panic!("said to be safe to pull out") };
     drop(service);
     drop(daemon);
     let end = Instant::now() + Duration::from_secs(5);
