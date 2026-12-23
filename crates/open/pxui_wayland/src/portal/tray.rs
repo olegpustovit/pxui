@@ -21,6 +21,7 @@ const ROWS: usize = 64;
 const NAME: usize = 40;
 const LABEL: usize = 96;
 const BACKLOG: i64 = 16 << 20;
+const TAKEN: &str = "another program already shows it";
 
 const INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node><interface name="org.kde.StatusNotifierWatcher">
@@ -90,7 +91,13 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> { shared.lock().unwrap
 impl Tray {
     /// Keeps the tray of the bus at `address` (`None`: the session bus). Returns at once; `wake` runs on the bus thread when
     /// one of the `take`s has something. It never takes the name from a tray that is already there.
-    pub fn serve(address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> {
+    pub fn serve(address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> { Self::start(address, false, wake) }
+
+    /// The same, but where there is a tray already, this one follows when that ends. Not for a program inside another
+    /// desktop, which would lose its tray for good when that only starts again.
+    pub fn serve_next(address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> { Self::start(address, true, wake) }
+
+    fn start(address: Option<&str>, next: bool, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> {
         let (signal, listen) = UnixStream::pair()?;
         signal.set_nonblocking(true)?;
         listen.set_nonblocking(true)?;
@@ -98,7 +105,7 @@ impl Tray {
         let (published, address) = (shared.clone(), address.map(str::to_owned));
         std::thread::Builder::new().name("tray".to_owned()).spawn(move || {
             let wake: Rc<dyn Fn() + Send> = Rc::from(wake);
-            if let Err(error) = run(address, &listen, &published, &wake) {
+            if let Err(error) = run(address, next, &listen, &published, &wake) {
                 let mut shared = lock(&published);
                 (shared.failure, shared.changed, shared.menu) = (Some(error), true, None);
                 shared.items.clear();
@@ -118,7 +125,7 @@ impl Tray {
     /// The newest menu that arrived since the last call.
     pub fn take_menu(&self) -> Option<TrayMenu> { lock(&self.shared).menu.take() }
 
-    /// Why there is no tray, once.
+    /// Why there is no tray, or not yet, once.
     pub fn take_failure(&self) -> Option<String> { lock(&self.shared).failure.take() }
 
     fn wish(&self, wish: Wish) {
@@ -169,13 +176,17 @@ fn owner_rule(bus: &str) -> String {
     format!("type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{bus}'")
 }
 
-fn run(address: Option<String>, listen: &UnixStream, shared: &Arc<Mutex<Shared>>, wake: &Rc<dyn Fn() + Send>) -> Result<(), String> {
+fn run(address: Option<String>, next: bool, listen: &UnixStream, shared: &Arc<Mutex<Shared>>, wake: &Rc<dyn Fn() + Send>) -> Result<(), String> {
     let address = address.or_else(session_address).ok_or("no session bus")?;
     let conn = Conn::open(&address)?;
     conn.limit(BACKLOG);
     let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
-    request.s(WATCHER).u(4); // Fail rather than queue behind another owner.
-    if conn.call(request, 5000)?.read_u32() != Some(1) { return Err("another program already shows it".to_owned()); }
+    request.s(WATCHER).u(if next { 0 } else { 4 }); // The bus keeps us in line, or we fail rather than wait there.
+    match conn.call(request, 5000)?.read_u32() {
+        Some(1) => {}
+        Some(2) => { lock(shared).failure = Some(TAKEN.to_owned()); wake(); }
+        _ => return Err(TAKEN.to_owned()),
+    }
     let mut service = Service { conn, shared: shared.clone(), wake: wake.clone(), items: Vec::new(), last: 0, asked: Vec::new() };
     loop {
         // Taken before the loop, which would hold the lock that an answer needs.

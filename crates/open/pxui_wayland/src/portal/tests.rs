@@ -687,6 +687,23 @@ fn the_tray_names_programs_and_reads_their_menus() {
     while second.take_failure().is_none_or(|why| why != "another program already shows it") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
     drop(program);
     while tray.take().is_none_or(|items| !items.is_empty()) { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+
+    // The next in line has the name as soon as the first is gone, and takes programs then.
+    let third = Tray::serve_next(Some(&address), wake()).unwrap();
+    while third.take_failure().is_none() { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    let program = Conn::open(&address).unwrap();
+    let owner = || {
+        let mut owner = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "GetNameOwner");
+        owner.s("org.kde.StatusNotifierWatcher");
+        program.call(owner, 2000).ok().and_then(|mut m| m.read_str().map(str::to_owned))
+    };
+    let first = owner().unwrap();
+    drop(tray);
+    while owner().is_none_or(|now| now == first) { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    let mut register = watcher("RegisterStatusNotifierItem");
+    register.s("/StatusNotifierItem");
+    assert!(program.call(register, 2000).is_ok());
+    drop(third);
     drop(daemon);
 }
 
