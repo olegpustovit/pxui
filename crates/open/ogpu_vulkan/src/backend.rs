@@ -2031,7 +2031,11 @@ fn create_device(device_live: &Rc<Cell<bool>>, validation: (bool, bool), rays: b
     if device_live.get() {
         return Err(fail(OP, ErrorKind::InvalidState, "adapter already owns a live device"));
     }
-    let device = vk::Device::create(validation.0, validation.1, rays).map_err(|failure| of_vk(OP, failure))?;
+    let warm = if rays { None } else { take_warm() };
+    let device = match warm {
+        Some(device) => device,
+        None => vk::Device::create(validation.0, validation.1, rays).map_err(|failure| of_vk(OP, failure))?,
+    };
     device_live.set(true);
     let facts = match device.facts().map_err(|failure| of_vk(OP, failure)) {
         Ok(facts) => facts,
@@ -2085,6 +2089,35 @@ pub fn create() -> Box<dyn Driver> {
 /// libraries out of the process.
 pub fn create_for_ui() -> Box<dyn Driver> {
     driver(validation_mode(), false)
+}
+
+type Opening = std::thread::JoinHandle<Result<vk::Device, vk::Error>>;
+static WARM: std::sync::Mutex<Option<Opening>> = std::sync::Mutex::new(None);
+
+/// The device a [`Warmup`] opened, once it is open. None if there is none or it failed: the caller opens its own and reports why.
+fn take_warm() -> Option<vk::Device> {
+    let opening = WARM.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    opening.join().ok()?.ok()
+}
+
+/// A device for [`create_for_ui`] being opened on another thread, which loading the driver makes slow. The next UI device on any
+/// thread takes it. Dropping this waits for the thread and closes a device nobody took, so the process never ends inside the driver.
+pub struct Warmup(());
+
+impl Warmup {
+    /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
+    pub fn start() -> Option<Self> {
+        let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
+        if warm.is_some() { return None; }
+        let (validation, fatal) = validation_mode();
+        *warm = Some(std::thread::Builder::new().name("vulkan-open".into())
+            .spawn(move || vk::Device::create(validation, fatal, false)).ok()?);
+        Some(Self(()))
+    }
+}
+
+impl Drop for Warmup {
+    fn drop(&mut self) { drop(take_warm()); }
 }
 
 /// The same as [`create`] with validation named: (enabled, fatal).

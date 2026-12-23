@@ -102,6 +102,22 @@ pub(crate) fn gpu_resized_pictures_reuse_their_texture() {
     assert_eq!(rebuilds, 1);
 }
 
+/// A device opened ahead draws like any other; one that nobody takes closes with its guard.
+pub(crate) fn gpu_device_opened_ahead_is_used() {
+    drop(crate::VulkanWarmup::start().unwrap());
+    let warmup = crate::VulkanWarmup::start().expect("the unused one is gone");
+    assert!(crate::VulkanWarmup::start().is_none(), "one at a time");
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let another = crate::VulkanWarmup::start().expect("the graphics took the first");
+    drop((warmup, another));
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let image = graphics.picture(window).unwrap();
+    desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
+}
+
 pub(crate) fn gpu_covered_windows_cost_no_frame() {
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
