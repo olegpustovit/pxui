@@ -1,6 +1,6 @@
-//! A session portal Settings stream. All bus I/O stays off the window's thread.
+//! A session portal Settings stream. All bus I/O stays off the owner's thread.
 use super::{Conn, DBUS, DESKTOP, DESKTOP_PATH, METHOD_RETURN, Msg, OWNER_RULE, SIGNAL, session_address};
-use crate::Waker;
+use std::io;
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -21,8 +21,9 @@ unsafe extern "C" {
     fn pd_wait_settings(bus: i32, stop: i32) -> i32;
 }
 
-/// The session portal appearance monitor for one window. Dropping it closes the subscription.
-pub(crate) struct Preferences {
+/// The system's appearance and reduced motion from the desktop portal's settings, for a window or for a program without one.
+/// Dropping it leaves the bus.
+pub struct Preferences {
     value: Arc<AtomicU32>,
     stop: UnixStream,
     worker: JoinHandle<()>,
@@ -30,24 +31,37 @@ pub(crate) struct Preferences {
 }
 
 impl Preferences {
-    pub(crate) fn open(waker: Waker) -> Option<Preferences> {
-        Preferences::start(session_address()?, waker)
+    /// Watches the portal on the session bus, starting it if need be. Returns at once; `wake` runs on the bus thread for each
+    /// change, the first answer included when it is not the default, and nothing runs in between. An error without a session bus.
+    /// Allocates: to start the thread.
+    /// Panics: never.
+    ///
+    /// ```
+    /// if let Ok(preferences) = pxui_wayland::Preferences::open(Box::new(|| {})) { let (_appearance, _reduced_motion) = preferences.snapshot(); }
+    /// ```
+    pub fn open(wake: Box<dyn Fn() + Send>) -> io::Result<Preferences> {
+        let address = session_address().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "there is no session bus"))?;
+        Preferences::start(address, wake)
     }
 
-    pub(super) fn start(address: String, waker: Waker) -> Option<Preferences> {
-        let (stop, listen) = UnixStream::pair().ok()?;
+    pub(super) fn start(address: String, wake: Box<dyn Fn() + Send>) -> io::Result<Preferences> {
+        let (stop, listen) = UnixStream::pair()?;
         let value = Arc::new(AtomicU32::new(0));
         let published = value.clone();
         let worker = std::thread::Builder::new().name("pxui-settings".to_owned()).spawn(move || {
-            run(&address, &listen, &published, &waker);
-        }).ok()?;
-        Some(Preferences { value, stop, worker, started: Instant::now() })
+            run(&address, &listen, &published, &wake);
+        })?;
+        Ok(Preferences { value, stop, worker, started: Instant::now() })
     }
 
     /// The bus failed or went away, long enough ago to ask it again.
     pub(crate) fn ended(&self) -> bool { self.worker.is_finished() && self.started.elapsed() >= RETRY }
 
-    pub(crate) fn snapshot(&self) -> (u32, bool) {
+    /// The appearance (0 unknown, 1 light, 2 dark) and reduced motion: unknown and false until the portal answers, without one,
+    /// and once the session bus closed.
+    /// Allocates: never.
+    /// Panics: never.
+    pub fn snapshot(&self) -> (u32, bool) {
         let value = self.value.load(Ordering::Acquire);
         (value & 3, value & MOTION != 0)
     }
@@ -60,9 +74,9 @@ impl Drop for Preferences {
     }
 }
 
-fn publish(value: &AtomicU32, waker: &Waker, next: u32) {
+fn publish(value: &AtomicU32, wake: &dyn Fn(), next: u32) {
     if value.swap(next, Ordering::AcqRel) != next {
-        waker.wake();
+        wake();
     }
 }
 
@@ -72,7 +86,7 @@ fn read_all(conn: &Conn) -> Option<u32> {
     conn.send(call)
 }
 
-fn run(address: &str, stop: &UnixStream, value: &AtomicU32, waker: &Waker) {
+fn run(address: &str, stop: &UnixStream, value: &AtomicU32, wake: &dyn Fn()) {
     let Ok(conn) = Conn::open(address) else { return };
     let fd = conn.fd();
     if fd < 0 || conn.add_match(OWNER_RULE).is_err() || conn.add_match(SETTINGS_RULE).is_err() {
@@ -106,13 +120,13 @@ fn run(address: &str, stop: &UnixStream, value: &AtomicU32, waker: &Waker) {
                 {
                     current = setting(&mut msg, current);
                 }
-                publish(value, waker, current);
+                publish(value, wake, current);
             }
             // SAFETY: both descriptors remain open until the worker returns; this waits without a timer.
             Ok(None) if unsafe { pd_wait_settings(fd, stop.as_raw_fd()) } != 0 => {}
             Ok(None) => return,
             Err(()) => {
-                publish(value, waker, 0);
+                publish(value, wake, 0);
                 return;
             }
         }
