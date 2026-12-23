@@ -124,6 +124,19 @@ pub fn configure_native_process() -> Result<(), Error> {
     Ok(())
 }
 
+/// Keeps graphics drivers from waiting for the system bus. For the first line of `main`.
+///
+/// NVIDIA's Vulkan driver asks the system bus for its laptop power service inside `vkCreateInstance`, and a bus that does not
+/// answer holds up the first picture for 25 seconds. Nothing in this process finds that bus through libdbus after this call;
+/// our own use of it names the address and has time limits, and programs we start get the environment as it was.
+///
+/// # Safety
+/// No other thread may run yet: the environment changes for a moment.
+pub unsafe fn keep_drivers_off_the_bus() {
+    // SAFETY: the caller's promise.
+    unsafe { portal::pd_no_system_bus() }
+}
+
 fn clipboard_set(raw: *mut c_void, bytes: &[u8], image: Option<&str>) -> Result<(), Error> {
     if image.is_none() && bytes.contains(&0) { return Err("clipboard text contains a NUL byte".to_owned()); }
     let image = image.map(CString::new).transpose().map_err(|_| "an image type contains a NUL byte".to_owned())?;
@@ -960,7 +973,7 @@ impl Window {
     /// ```
     pub fn system_preferences(&mut self) -> (u32, bool) {
         if self.raw.is_none() { return (0, false); }
-        if self.system_preferences.is_none() {
+        if self.system_preferences.as_ref().is_none_or(|monitor| monitor.as_ref().is_some_and(portal::settings::Preferences::ended)) {
             self.system_preferences = Some(portal::settings::Preferences::open(self.waker()));
         }
         self.system_preferences.as_ref().and_then(Option::as_ref)

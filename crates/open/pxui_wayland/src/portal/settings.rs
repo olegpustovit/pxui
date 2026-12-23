@@ -7,11 +7,13 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const SETTINGS: &str = "org.freedesktop.portal.Settings";
 const APPEARANCE: &str = "org.freedesktop.appearance";
 const SETTINGS_RULE: &str = "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Settings',member='SettingChanged',path='/org/freedesktop/portal/desktop',arg0='org.freedesktop.appearance'";
 const MOTION: u32 = 4;
+const RETRY: Duration = Duration::from_secs(30);
 
 unsafe extern "C" {
     fn pd_interface(m: *mut super::RawMsg) -> *const super::c_char;
@@ -23,7 +25,8 @@ unsafe extern "C" {
 pub(crate) struct Preferences {
     value: Arc<AtomicU32>,
     stop: UnixStream,
-    worker: Option<JoinHandle<()>>,
+    worker: JoinHandle<()>,
+    started: Instant,
 }
 
 impl Preferences {
@@ -38,8 +41,11 @@ impl Preferences {
         let worker = std::thread::Builder::new().name("pxui-settings".to_owned()).spawn(move || {
             run(&address, &listen, &published, &waker);
         }).ok()?;
-        Some(Preferences { value, stop, worker: Some(worker) })
+        Some(Preferences { value, stop, worker, started: Instant::now() })
     }
+
+    /// The bus failed or went away, long enough ago to ask it again.
+    pub(crate) fn ended(&self) -> bool { self.worker.is_finished() && self.started.elapsed() >= RETRY }
 
     pub(crate) fn snapshot(&self) -> (u32, bool) {
         let value = self.value.load(Ordering::Acquire);
@@ -49,10 +55,8 @@ impl Preferences {
 
 impl Drop for Preferences {
     fn drop(&mut self) {
+        // Not joined: a bus that does not answer may hold it a while yet, and the window need not wait for that.
         let _ = self.stop.shutdown(Shutdown::Both);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
