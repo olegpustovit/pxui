@@ -538,8 +538,9 @@ impl Window {
         match raw.kind {
             KEY => {
                 let key = translate::key(raw.b as u32, raw.c as u32, raw.x as u32);
-                // Behind another press its text comes in any case: that one may be a shortcut to a text field.
-                let wanted = self.text_input || events.iter().any(|event| matches!(event, Event::KeyPressed(_)));
+                // Text is for a field that has the focus. What came just before may give it to one, which no frame has shown yet: a press
+                // that is a shortcut, a click, the keyboard's return to the window.
+                let wanted = self.text_input || events.iter().any(|event| matches!(event, Event::KeyPressed(_) | Event::PointerPressed(..) | Event::FocusGained));
                 self.modifiers.key(key, raw.e as u8, raw.a != 0, events);
                 if raw.a != 0 {
                     let typed = translate::typed(text, raw.e).filter(|_| wanted).map(input::EventText::from);

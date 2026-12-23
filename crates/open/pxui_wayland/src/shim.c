@@ -148,6 +148,7 @@ typedef struct rw {
   size_t keymap_length;
   int keymap_changed;
   int32_t repeat_rate, repeat_delay;
+  int keyboard_entered;
 
   int text_wanted, text_entered, text_enabled, text_secure;
   int32_t text_rect[4];
@@ -634,11 +635,14 @@ static void keyboard_enter(void *data, struct wl_keyboard *k, uint32_t serial, s
   rw *w = data;
   (void)k; (void)s; (void)keys;
   w->serial = serial;
+  w->keyboard_entered = 1;
   push_kind(w, RW_FOCUS, 1, 0, 0, 0, 0);
 }
 static void keyboard_leave(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s) {
+  rw *w = data;
   (void)k; (void)serial; (void)s;
-  push_kind(data, RW_FOCUS, 0, 0, 0, 0, 0);
+  w->keyboard_entered = 0;
+  push_kind(w, RW_FOCUS, 0, 0, 0, 0, 0);
 }
 /* The keysym that names a key for shortcuts: its unshifted one. A layout of another script, Russian for one, borrows the
    letter from a Latin layout beside it, so that shortcuts stay on their keys. */
@@ -651,11 +655,6 @@ static xkb_keysym_t shortcut_symbol(struct xkb_keymap *map, xkb_keycode_t code, 
     if (xkb_keymap_key_get_syms_by_level(map, code, other, 0, &syms) > 0 && xkb_keysym_to_utf32(syms[0]) - 0x21u < 0x5e) return syms[0];
   return sym;
 }
-/* Another press waits before this one: it may be a shortcut that focuses a text field. */
-static int behind_press(const rw *w) {
-  for (int i = w->queue_head; i < w->queue_len; ++i) if (w->queue[i].kind == RW_KEY && w->queue[i].a) return 1;
-  return 0;
-}
 static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
   rw *w = data;
   (void)k;
@@ -667,12 +666,12 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
   xkb_keysym_t sym = shortcut_symbol(w->keymap, code, xkb_state_key_get_layout(w->xkb_state, code));
   char text[64] = "";
   if (down) xkb_state_key_get_utf8(w->xkb_state, code, text, sizeof text);
-  int mods = 0;
+  int mods = xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 2;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 4;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 8;
   push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = xkb_keymap_key_repeats(w->keymap, code),
-                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && *text && (w->text_wanted || behind_press(w)) ? copy(text) : NULL});
+                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && *text ? copy(text) : NULL});
 }
 static void keyboard_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
   rw *w = data;
@@ -730,6 +729,8 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     w->keyboard = wl_seat_get_keyboard(seat);
     wl_keyboard_add_listener(w->keyboard, &keyboard_listener, w);
   } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && w->keyboard) {
+    /* An unplugged keyboard sends no leave and no release: a key held on it must not repeat. */
+    if (w->keyboard_entered) keyboard_leave(w, w->keyboard, 0, NULL);
     wl_keyboard_destroy(w->keyboard);
     w->keyboard = NULL;
   }

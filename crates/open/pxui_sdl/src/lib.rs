@@ -184,6 +184,8 @@ pub struct Window {
     text_input: bool,
     text_input_options: TextInputOptions,
     ime_area: Option<((i64, i64, i64, i64), i64)>,
+    /// another window has the keyboard
+    away: bool,
     changed: change_flag::ChangeFlag,
     /// window coordinates per logical point: SDL's display scale over its pixel density
     unit: f64,
@@ -410,6 +412,7 @@ impl Window {
                 text_input: false,
                 text_input_options: TextInputOptions::default(),
                 ime_area: None,
+                away: false,
                 changed: change_flag::create(),
                 unit,
                 extent,
@@ -480,7 +483,11 @@ impl Window {
                     };
                     if let Some(event) = event {
                         open &= !matches!(event, input::Event::Closed);
-                        if matches!(event, input::Event::FocusLost) { self.modifiers = Default::default(); }
+                        match event {
+                            input::Event::FocusLost => { self.modifiers = Default::default(); self.away = true; }
+                            input::Event::FocusGained => self.away = false,
+                            _ => {}
+                        }
                         events.push(event);
                     }
                 }
@@ -805,7 +812,9 @@ impl Window {
         if options.autocorrect>1 || options.capitalization>3 || options.action>2 {return Err("Invalid text input options".into());}
         match area {
             None => {
-                if self.text_input {
+                // Not while another window has the keyboard: SDL gives a key its text only with text input on, and the first keys after
+                // the focus comes back may arrive with it, before a frame shows the field again. iOS would show its keyboard for nothing.
+                if self.text_input && (!self.away || cfg!(target_os = "ios")) {
                     sdl3::text_input::stop(&self.handle).map_err(fail)?;
                     self.text_input = false;
                     self.ime_area = None;
