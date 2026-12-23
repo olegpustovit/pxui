@@ -13,6 +13,7 @@ use std::{
     time::Instant,
 };
 mod key;
+mod theme;
 
 pub type Error = &'static str;
 /// Presentation interrupted by seat loss. Pump again to receive focus and output changes.
@@ -50,6 +51,46 @@ pub enum CursorShape {
     Hidden,
     /// The last `Window::set_cursor_picture`; the default arrow before the first.
     Picture,
+    /// A shape by its wp_cursor_shape_device_v1 code, 1 to 34; others are the arrow. Without a cursor theme the
+    /// nearest of the shapes above.
+    Native(u32),
+}
+impl CursorShape {
+    // The wp_cursor_shape_device_v1 code of a theme's shape.
+    fn code(self) -> u32 {
+        match self {
+            Self::HorizontalResize => 26,
+            Self::VerticalResize => 27,
+            Self::Text => 9,
+            Self::Grab => 16,
+            Self::Grabbing => 17,
+            Self::NwseResize => 29,
+            Self::NeswResize => 28,
+            Self::Native(code) if (1..=34).contains(&code) => code,
+            _ => 1,
+        }
+    }
+}
+// The plane's own numbers: our glyphs for the eight shapes above, in their order, then these.
+const HIDDEN: u32 = 8;
+const PICTURE: u32 = 9;
+const THEMED: u32 = 10;
+// Without a theme: the nearest glyph to a shape.
+fn glyph(code: u32) -> u32 {
+    match code {
+        18 | 25 | 26 | 30 => 1,
+        19 | 22 | 27 | 31 => 2,
+        9 | 10 => 3,
+        16 => 4,
+        17 => 5,
+        21 | 23 | 29 => 6,
+        20 | 24 | 28 => 7,
+        _ => 0,
+    }
+}
+fn upload(host: *mut c_void, image: &theme::Image) -> bool {
+    // SAFETY: a live host and width x height pixels, read during the call.
+    unsafe { pxui_drm_themed(host, image.pixels.as_ptr(), image.width as i32, image.height as i32, image.hot.0, image.hot.1) == 0 }
 }
 /// The fd is a new reference. Import each index once per output generation.
 #[derive(Debug)]
@@ -105,6 +146,8 @@ unsafe extern "C" {
     fn pxui_drm_next(host: *mut c_void, event: *mut Raw) -> i32;
     fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64) -> i32;
     fn pxui_drm_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
+    fn pxui_drm_themed(host: *mut c_void, pixels: *const u32, width: i32, height: i32, hot_x: i32, hot_y: i32) -> i32;
+    fn pxui_drm_cursor_side(host: *mut c_void) -> i32;
     fn pxui_drm_picture(host: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, w: i32, h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn pxui_drm_export(
         host: *mut c_void,
@@ -355,6 +398,7 @@ pub struct Window {
     cursor: CursorShape,
     lost_focus: bool,
     cursor_picture: bool,
+    theme: Option<theme::Pointer>,
 }
 impl Drop for Window {
     fn drop(&mut self) {
@@ -408,6 +452,7 @@ impl Window {
             cursor: CursorShape::Default,
             lost_focus: false,
             cursor_picture: false,
+            theme: None,
         };
         window.refresh()?;
         Ok(window)
@@ -490,9 +535,11 @@ impl Window {
             }
             self.pointer.dispatch(self.logical_input(r), self.size(), events, raw);
         }
-        if pos != self.pointer.pos || old.generation != next.generation {
+        let first = self.frames.stats.presented > 0 && self.theme.as_mut().is_some_and(|theme| std::mem::take(&mut theme.waits));
+        if first || pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
         }
+        self.animate();
         true
     }
     /// Replace the seat's comma-separated XKB layouts and options. Empty options disable layout shortcuts.
@@ -613,12 +660,73 @@ impl Window {
     }
     pub fn set_cursor(&mut self, shape: CursorShape) -> Result<(), Error> {
         self.cursor = shape;
-        let (x, y) = self.cursor_pixels();
         let shown = if shape == CursorShape::Picture && !self.cursor_picture { CursorShape::Default } else { shape };
-        if unsafe { pxui_drm_cursor(self.live()?, shown as u32, x, y) } != 0 {
+        let plane = match shown {
+            CursorShape::Hidden => HIDDEN,
+            CursorShape::Picture => PICTURE,
+            shape => self.themed(shape.code())?,
+        };
+        let (x, y) = self.cursor_pixels();
+        if unsafe { pxui_drm_cursor(self.live()?, plane, x, y) } != 0 {
             return Err("cursor plane unavailable");
         }
         Ok(())
+    }
+    /// Draw the pointer's shapes from the Xcursor theme `name` and the themes it inherits, `size` points (KDE's
+    /// cursorSize; 24 is usual), at the output's own pixels: exactly that where the theme ships scalable drawings
+    /// and librsvg is installed, else from its nearest bitmap. Themes are looked for in `XCURSOR_PATH`, else in
+    /// ~/.local/share/icons, ~/.icons and /usr/share/icons. A shape is read when first shown; the first one waits
+    /// for the first frame on screen, so the theme never delays it. An error, keeping the built-in shapes, if there
+    /// is no such theme.
+    pub fn set_cursor_theme(&mut self, name: &str, size: u32) -> Result<(), Error> {
+        self.live()?;
+        self.theme = Some(theme::Pointer::find(name, size, &theme::search_path()).ok_or("no such cursor theme")?);
+        // Without a cursor plane the next set_cursor says so.
+        let _ = self.set_cursor(self.cursor);
+        Ok(())
+    }
+    // What the plane is to show for a theme's shape, having put its picture there if need be.
+    fn themed(&mut self, code: u32) -> Result<u32, Error> {
+        let host = self.live()?;
+        let (scale, now) = (self.scale(), self.time());
+        let Some(theme) = &mut self.theme else { return Ok(glyph(code)) };
+        theme.waits = self.frames.stats.presented == 0;
+        if theme.waits {
+            return Ok(HIDDEN);
+        }
+        // SAFETY: a live host.
+        let side = unsafe { pxui_drm_cursor_side(host) }.max(0) as u32;
+        if side == 0 {
+            return Ok(glyph(code));
+        }
+        Ok(match theme.show(code, scale, side, now) {
+            Ok(None) => THEMED,
+            Ok(Some(image)) if upload(host, image) => THEMED,
+            _ => {
+                theme.forget();
+                glyph(code)
+            }
+        })
+    }
+    // When the next frame of an animated shape is due: only while it is the one being looked at.
+    fn animation_due(&self) -> Option<f64> {
+        let theme = self.theme.as_ref()?;
+        let seen = self.frames.state.active != 0 && !self.frames.blanked
+            && !matches!(self.cursor, CursorShape::Hidden | CursorShape::Picture) && theme.shown == self.cursor.code();
+        theme.due.filter(|_| seen)
+    }
+    fn animate(&mut self) {
+        let now = self.time();
+        if self.host.is_null() || self.animation_due().is_none_or(|due| due > now) {
+            return;
+        }
+        let (x, y) = self.cursor_pixels();
+        if let Some(image) = self.theme.as_mut().and_then(|theme| theme.advance(now))
+            && upload(self.host, image)
+        {
+            // SAFETY: a live host.
+            unsafe { pxui_drm_cursor(self.host, THEMED, x, y) };
+        }
     }
     /// The picture `CursorShape::Picture` shows, replacing the last one at once if it is on screen. `pixels` are
     /// premultiplied ARGB8888 rows `stride` bytes apart, `size` of them at most 256 each way; it covers `logical`
@@ -651,6 +759,10 @@ impl Window {
         self.watch = fd;
     }
     pub fn wait(&mut self, deadline: Option<f64>) {
+        let deadline = match self.animation_due() {
+            Some(due) => Some(deadline.map_or(due, |deadline| deadline.min(due))),
+            None => deadline,
+        };
         let Ok(host) = self.live() else { return };
         let ns = deadline.map_or(-1, |d| ((d - self.time()).max(0.) * 1e9) as i64);
         if unsafe { pxui_drm_wait(host, self.receiver.as_raw_fd(), self.extra, self.watch, ns) } != 0 { self.extra = -1; }
@@ -984,6 +1096,52 @@ mod tests {
         assert!(screen.set_pointer(1.1, false).is_err());
         assert!(screen.set_pointer(f64::NAN, true).is_err());
         assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    /// A theme's shapes on a simulated cursor plane: the first after the first frame, a moving one only while it is looked at, and the
+    /// pump of a still one asks for nothing.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn theme_shapes_take_the_plane_and_rest() {
+        let base = std::env::temp_dir().join(format!("pxui-cursor-window-{}", std::process::id()));
+        let shape = |name: &str, delays: &[u32]| {
+            let mut words = vec![u32::from_le_bytes(*b"Xcur"), 16, 0x1_0000, delays.len() as u32];
+            let at = |i: usize| (16 + delays.len() * 12 + i * (36 + 16)) as u32;
+            (0..delays.len()).for_each(|i| words.extend([0xfffd_0002, 24, at(i)]));
+            delays.iter().for_each(|&delay| words.extend([36, 0xfffd_0002, 24, 1, 2, 2, 1, 1, delay, !0, !0, !0, !0]));
+            let path = base.join("moving/cursors").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        };
+        shape("default", &[0]);
+        shape("wait", &[20, 20]);
+        // SAFETY: every test runs in a process of its own, with no other thread.
+        unsafe { std::env::set_var("PXUI_DRM_TEST_CURSOR", "256"); std::env::set_var("XCURSOR_PATH", &base); }
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        assert!(screen.set_cursor_theme("absent", 24).is_err() && screen.theme.is_none());
+        screen.set_cursor_theme("moving", 24).unwrap();
+        // The program shows its own picture before the first frame is up: the theme is asked for nothing, once.
+        screen.set_cursor_picture(&[255; 16], 8, (2, 2), (2, 2), (0, 0)).unwrap();
+        screen.set_cursor(CursorShape::Picture).unwrap();
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        while screen.frame_stats().presented < 1 { assert!(screen.pump(&mut events)); }
+        assert!(screen.pump(&mut events) && screen.theme.as_ref().is_some_and(|t| !t.waits && t.shown == 0));
+        screen.set_cursor(CursorShape::Default).unwrap();
+        assert!(screen.theme.as_ref().is_some_and(|t| t.shown == 1) && screen.animation_due().is_none());
+        screen.set_cursor(CursorShape::Native(6)).unwrap();
+        let due = screen.animation_due().unwrap();
+        mem_sys::local_reset();
+        screen.wait(None);
+        assert!(screen.time() >= due - 0.002);
+        while screen.animation_due() == Some(due) { assert!(screen.pump(&mut events)); }
+        assert!(screen.animation_due().unwrap() > due);
+        for shape in [CursorShape::Hidden, CursorShape::Picture, CursorShape::Native(4)] {
+            screen.set_cursor(shape).unwrap();
+            assert!(screen.animation_due().is_none(), "{shape:?} does not move");
+            if shape == CursorShape::Picture { assert_eq!(mem_sys::local_alloc_count(), 0); }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
     /// The simulated screen reports the pace PXUI_DRM_TEST_HZ gives it, and shows its frames at that pace.
     #[cfg(feature = "test-device")]
