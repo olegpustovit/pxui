@@ -176,9 +176,9 @@ fn enter_after_a_click_in_the_same_frame_is_the_apps() {
 fn keys_of_one_frame_go_to_the_field_focused_at_each() {
     let [seen, _] = same(&[Click(A), Type("1"), Tab, Type("2"), Click(DONE), Type("3"), Click(SECRET), Type("4"), Click(SEARCH), Type("5"), Click(AREA), Type("7"), Click(B), Type("8")]);
     assert!(seen.starts_with(r#"["one1", "two28", "three3", "four4", "five5", "6", "seven7"] focused ["b"]"#), "{seen}");
-    // back to front, and the caret of the last one
+    // back to front; the second click on the secret is its double click, so the arrow goes to the start of what it selected
     let [_, texts] = same(&[Click(AREA), Type("7"), Click(SECRET), Type("4"), Key(KeyCode::ArrowLeft), Click(A), Type("1"), Click(SECRET), Key(KeyCode::ArrowLeft)]);
-    assert!(texts.starts_with(r#"["one1", "two", "three", "four"#) && texts.contains('8'), "{texts}");
+    assert!(texts.starts_with(r#"["one1", "two", "three", "8four4", "five", "6", "seven7"]"#), "{texts}");
     // a value field opens, takes its digits and commits them
     let [seen, _] = same(&[Click(VALUE), Command('a'), Type("42"), Click(B), Type("2")]);
     assert!(seen.contains(r#""42", "seven"] focused ["b"]"#) && seen.contains("two2"), "{seen}");
