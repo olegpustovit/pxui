@@ -272,6 +272,10 @@ struct raw {
 enum { QUEUE=1024 };
 // How long a new picture waits for a frame to take it along.
 enum { HOLD_NS=50000000 };
+// How long a move waits for a frame to carry it, while the caller drags; a commit this long held its caller up.
+enum { CARRY_NS=25000000, SLOW_NS=4000000 };
+// What the pointer's thread committed, and how long the slow ones took: on some drivers a commit waits a refresh.
+struct pxui_drm_pointer_stats { uint64_t moves,pictures,slow_moves,slow_pictures,longest_ns,carried; };
 // The pointer as the input thread follows it, in logical points, between bounds the caller gave.
 struct track { double x,y,max_x,max_y,scale; bool relative; };
 // What a cursor plane shows: fb 0 nothing.
@@ -343,6 +347,12 @@ struct host {
     // that changes its picture, so one committed alone holds the frame behind it back a refresh.
     bool idle; // the caller sleeps with no frame on its way
     uint64_t parked; // since when a new picture has waited for a frame, or 0
+    // While the caller drags something, the pointer goes out with each frame, where the caller has it, so the two move as
+    // one. With no frame for CARRY_NS (a drag held against an edge) the pointer's thread moves it alone.
+    bool carry,lapsed;
+    int carry_x,carry_y;
+    uint64_t waited; // since when a move has waited for a frame, or 0
+    struct pxui_drm_pointer_stats stats;
 #ifdef PXUI_DRM_TEST_DEVICE
     uint64_t pace, vblank; // ns between simulated refreshes, 0 for a flip that completes at the next pump, and the one a flip waits for
     int script; // a FIFO of input lines, or -1
@@ -570,22 +580,31 @@ static void show(struct host *s,bool now) {
     s->want=s->want && !s->live; // kept for when frames are shown again
     struct placed p={0};
     uint32_t crtc=s->output.crtc;
+    bool picture=false;
     if (go) {
         p=placement(s);
-        if (!now && !s->idle && (p.fb!=s->shown.fb || crtc!=s->shown_crtc)) {
+        if (!now && s->carry) {
+            // The next frame takes it, whether or not the caller sleeps until then; nothing moves before.
+            s->parked=0;
+            if (!s->waited) s->waited=pxui_drm_now();
+            waiting=pxui_drm_now()-s->waited<CARRY_NS;
+            if (waiting) { p=s->shown; p.slot=-1; }
+        } else if (!now && !s->idle && (p.fb!=s->shown.fb || crtc!=s->shown_crtc)) {
             if (!s->parked) s->parked=pxui_drm_now();
             waiting=pxui_drm_now()-s->parked<HOLD_NS;
-        }
-        if (waiting) {
-            // Until a frame takes the new picture along, the old one follows the pointer.
-            p=s->shown; p.slot=-1;
-            if (p.fb) { p.x=s->x-p.hot_x; p.y=s->y-p.hot_y; }
+            if (waiting) {
+                // Until a frame takes the new picture along, the old one follows the pointer.
+                p=s->shown; p.slot=-1;
+                if (p.fb) { p.x=s->x-p.hot_x; p.y=s->y-p.hot_y; }
+            }
         }
         s->committing=p.slot;
-        go=p.fb!=s->shown.fb || p.x!=s->shown.x || p.y!=s->shown.y || crtc!=s->shown_crtc;
+        picture=p.fb!=s->shown.fb || crtc!=s->shown_crtc;
+        go=picture || p.x!=s->shown.x || p.y!=s->shown.y;
     }
     pthread_mutex_unlock(&s->in);
     int rc=-1;
+    uint64_t from=pxui_drm_now();
     if (go) {
 #ifdef PXUI_DRM_TEST_DEVICE
         if (!s->seat) rc=simulated_move(s,&p);
@@ -598,8 +617,14 @@ static void show(struct host *s,bool now) {
             rc=submit(s->card.fd,&b,0,0);
         }
     }
+    uint64_t took=pxui_drm_now()-from;
     pthread_mutex_lock(&s->in);
     if (!rc) cursor_shown(s,&p);
+    if (go) {
+        if (picture) { s->stats.pictures++; if (took>=SLOW_NS) s->stats.slow_pictures++; }
+        else { s->stats.moves++; if (took>=SLOW_NS) s->stats.slow_moves++; }
+        if (took>s->stats.longest_ns) s->stats.longest_ns=took;
+    }
     if (!waiting) s->parked=0;
     s->committing=-1;
     pthread_mutex_unlock(&s->in);
@@ -610,13 +635,16 @@ static void *cursor_thread(void *data) {
     pthread_mutex_lock(&s->in);
     while (!s->quit) {
         if (s->parked && pxui_drm_now()-s->parked>=HOLD_NS) s->want=true;
+        if (s->waited && !s->lapsed && pxui_drm_now()-s->waited>=CARRY_NS) s->lapsed=s->want=true;
+        bool carried=s->waited && !s->lapsed;
         if (s->claimed) pthread_cond_wait(&s->moved,&s->in);
         else if (s->want && s->live) {
             pthread_mutex_unlock(&s->in);
             show(s,false);
             pthread_mutex_lock(&s->in);
-        } else if (s->parked && s->live) {
-            uint64_t due=s->parked+HOLD_NS;
+        } else if ((s->parked || carried) && s->live) {
+            uint64_t due=s->parked?s->parked+HOLD_NS:UINT64_MAX;
+            if (carried && s->waited+CARRY_NS<due) due=s->waited+CARRY_NS;
             struct timespec until={due/1000000000,due%1000000000};
             pthread_cond_timedwait(&s->moved,&s->in,&until);
         } else pthread_cond_wait(&s->moved,&s->in);
@@ -658,10 +686,20 @@ int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
     return 0;
 }
 // Where the caller's pointer is, in points, and the bounds it keeps it in: what the input thread follows it with.
-void pxui_drm_track(struct host *s,double x,double y,double max_x,double max_y,double scale,int relative) {
+void pxui_drm_track(struct host *s,double x,double y,double max_x,double max_y,double scale,int relative,int carry) {
     pthread_mutex_lock(&s->in);
     s->at.max_x=max_x; s->at.max_y=max_y; s->at.scale=scale; s->at.relative=relative!=0;
+    if (carry && !relative && s->output.cursor.id) {
+        s->carry=true; s->carry_x=(int)(x*scale+.5); s->carry_y=(int)(y*scale+.5);
+    } else if (s->carry) {
+        s->carry=s->lapsed=false; s->waited=0; ask(s);
+    }
     if (!moving(s)) { s->at.x=x; s->at.y=y; aim(s); }
+    pthread_mutex_unlock(&s->in);
+}
+void pxui_drm_pointer_stats(struct host *s,struct pxui_drm_pointer_stats *out) {
+    pthread_mutex_lock(&s->in);
+    *out=s->stats;
     pthread_mutex_unlock(&s->in);
 }
 int pxui_drm_rescale(struct host *s,unsigned scale120) {
@@ -777,18 +815,21 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     place(&b,p,o->crtc,fb,0,0,o->timing.hdisplay,o->timing.vdisplay);
     if (!s->basic && fence>=0) add(&b,p->id,p->prop[IN],fence);
     if (!s->basic) add(&b,p->id,p->prop[DAMAGE],blob);
-    // A frame carries the cursor when it sets the mode or has a new picture to take along. Its moves are its own thread's.
+    // A frame carries the cursor when it sets the mode, has a new picture to take along, or while the caller drags.
+    // Otherwise its moves are its own thread's.
     struct placed pointer={.slot=-1};
     bool with=false;
     if (o->cursor.id) {
         pthread_mutex_lock(&s->in);
-        with=!s->started || (s->live && placement(s).fb!=s->shown.fb);
+        with=!s->started || (s->live && (s->carry || placement(s).fb!=s->shown.fb));
         pthread_mutex_unlock(&s->in);
     }
     if (with) {
         claim(s); // no commit of the cursor's beside it
         pthread_mutex_lock(&s->in);
         pointer=placement(s);
+        // Where the caller had it when it drew this frame: the input thread may have it further on already.
+        if (s->carry && pointer.fb) { pointer.x=s->carry_x-pointer.hot_x; pointer.y=s->carry_y-pointer.hot_y; }
         s->committing=pointer.slot;
         pthread_mutex_unlock(&s->in);
         cursor_props(o,&b,&pointer);
@@ -823,7 +864,10 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; }
     if (with) {
         pthread_mutex_lock(&s->in);
-        if (!rc) { cursor_shown(s,&pointer); s->parked=0; }
+        if (!rc) {
+            cursor_shown(s,&pointer); s->parked=0; s->waited=0; s->lapsed=false;
+            if (s->carry) s->stats.carried++;
+        }
         s->committing=-1;
         pthread_mutex_unlock(&s->in);
         pthread_mutex_unlock(&s->kms);
@@ -1914,7 +1958,7 @@ int pxui_drm_test_movement(void) {
     init_locks(s);
     s->card.fd=-1; s->committing=-1; s->script=pipes[0]; s->output.crtc=3; s->output.cursor.id=8; s->started=s->live=true;
     if (!simulated_cursor(s,64) || !start_threads(s)) return 0;
-    pxui_drm_track(s,10,10,99,99,2,0);
+    pxui_drm_track(s,10,10,99,99,2,0,0);
     pxui_drm_cursor(s,0,20,20);
     struct raw r;
     step=2; if (!test_reaches(s,20,20)) goto out;
@@ -1948,11 +1992,44 @@ int pxui_drm_test_movement(void) {
     step=15; if (took<HOLD_NS*4/5 || took>=1000000000) goto out;
     // Relative motion, as for a game that holds the pointer, leaves it where it is.
     while (pxui_drm_next(s,&r)) {}
-    pxui_drm_track(s,20,20,99,99,2,1);
+    pxui_drm_track(s,20,20,99,99,2,1,0);
     step=10; if (write(pipes[1],"m 60 60 0\n",10)!=10) goto out;
     for (int i=0;i<1000 && !queued(s);i++) usleep(100);
     usleep(20000);
-    step=queued(s) && s->shown.x==28 && s->shown.y==28?1:11; // 40, 40 less shape 3's hot spot
+    step=11; if (!queued(s) || s->shown.x!=28 || s->shown.y!=28) goto out; // 40, 40 less shape 3's hot spot
+    // Carried while the caller drags: a move waits for the frame, which takes the pointer where the caller has it.
+    while (pxui_drm_next(s,&r)) {}
+    pxui_drm_track(s,20,20,99,99,2,0,0);
+    pxui_drm_cursor(s,0,40,40);
+    step=16; if (!test_reaches(s,40,40)) goto out;
+    pxui_drm_track(s,20,20,99,99,2,0,1);
+    step=17; if (write(pipes[1],"m 90 90 0\n",10)!=10) goto out;
+    usleep(10000);
+    pthread_mutex_lock(&s->in); bool waits=s->seen_x==40 && s->seen_y==40; pthread_mutex_unlock(&s->in);
+    step=18; if (!waits) goto out;
+    while (pxui_drm_next(s,&r)) {}
+    pxui_drm_track(s,45,45,99,99,2,0,1);
+    s->pending=false;
+    step=19; if (commit(s,1,-1,NULL,0,&out_fence,NULL,simulated_flip) || s->seen_x!=90 || s->seen_y!=90) goto out;
+    s->pending=false;
+    // With no frame it goes alone after a while, the caller asleep or not.
+    idle(s,true);
+    uint64_t from=pxui_drm_now();
+    step=20; if (write(pipes[1],"m 100 100 0\n",12)!=12) goto out;
+    uint64_t at=test_reaches(s,100,100);
+    step=21; if (!at || at-from<CARRY_NS*4/5) goto out;
+    idle(s,false);
+    // Let go: at once again.
+    while (pxui_drm_next(s,&r)) {}
+    pxui_drm_track(s,50,50,99,99,2,0,0);
+    from=pxui_drm_now();
+    step=22; if (write(pipes[1],"m 120 120 0\n",12)!=12) goto out;
+    at=test_reaches(s,120,120);
+    step=23; if (!at || at-from>=CARRY_NS*4/5) goto out;
+    struct pxui_drm_pointer_stats stats;
+    pxui_drm_pointer_stats(s,&stats);
+    step=24; if (!stats.moves || !stats.pictures || stats.carried!=1) goto out;
+    step=1;
 out:
     close(pipes[1]);
     pxui_drm_close(s);

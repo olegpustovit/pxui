@@ -24,6 +24,18 @@ pub struct Extent {
     pub logical: (i64, i64),
     pub drawable: (i64, i64),
 }
+/// What the screen did with the pointer: commits of its own thread, those of them that took 4 ms or more, the longest,
+/// and frames that carried it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PointerStats {
+    pub moves: u64,
+    pub pictures: u64,
+    pub slow_moves: u64,
+    pub slow_pictures: u64,
+    pub longest_ns: u64,
+    pub carried: u64,
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameStats {
     pub callbacks: u64,
@@ -147,7 +159,8 @@ unsafe extern "C" {
     fn pxui_drm_next(host: *mut c_void, event: *mut Raw) -> i32;
     fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64) -> i32;
     fn pxui_drm_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
-    fn pxui_drm_track(host: *mut c_void, x: f64, y: f64, max_x: f64, max_y: f64, scale: f64, relative: i32);
+    fn pxui_drm_track(host: *mut c_void, x: f64, y: f64, max_x: f64, max_y: f64, scale: f64, relative: i32, carry: i32);
+    fn pxui_drm_pointer_stats(host: *mut c_void, out: *mut PointerStats);
     fn pxui_drm_themed(host: *mut c_void, pixels: *const u32, width: i32, height: i32, hot_x: i32, hot_y: i32) -> i32;
     fn pxui_drm_cursor_side(host: *mut c_void) -> i32;
     fn pxui_drm_picture(host: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, w: i32, h: i32, hot_x: i32, hot_y: i32) -> i32;
@@ -407,6 +420,8 @@ pub struct Window {
     lost_focus: bool,
     cursor_picture: bool,
     theme: Option<theme::Pointer>,
+    /// The pointer rides each frame: the caller drags something with it.
+    carry: bool,
 }
 impl Drop for Window {
     fn drop(&mut self) {
@@ -460,6 +475,7 @@ impl Window {
             cursor: CursorShape::Default,
             lost_focus: false,
             cursor_picture: false,
+            carry: false,
             theme: None,
         };
         window.refresh()?;
@@ -876,7 +892,24 @@ impl Window {
         let Ok(host) = self.live() else { return };
         let (x, y) = self.pointer.pos;
         let (max_x, max_y) = self.limit();
-        unsafe { pxui_drm_track(host, x, y, max_x, max_y, self.scale(), i32::from(self.pointer.relative)) }
+        unsafe { pxui_drm_track(host, x, y, max_x, max_y, self.scale(), i32::from(self.pointer.relative), i32::from(self.carry)) }
+    }
+    /// While `on`, the pointer goes out with each frame, where the events taken last put it, so it moves as one with what
+    /// it drags; without it the screen moves the pointer on its own, ahead of the frames. With no frame for 25 ms (a drag
+    /// held against an edge) it moves alone anyway. Relative motion is never carried.
+    pub fn carry_pointer(&mut self, on: bool) {
+        if std::mem::replace(&mut self.carry, on) != on {
+            self.track();
+        }
+    }
+    /// What the screen did with the pointer since it was opened: for a log that finds a driver holding commits up.
+    pub fn pointer_stats(&self) -> PointerStats {
+        let mut stats = PointerStats::default();
+        if let Ok(host) = self.live() {
+            // SAFETY: a live host, and a struct of the layout the host fills.
+            unsafe { pxui_drm_pointer_stats(host, &mut stats) }
+        }
+        stats
     }
     fn logical_input(&self, mut r: Raw) -> Raw {
         // libinput accelerated deltas are in logical units. Absolute devices report mode
