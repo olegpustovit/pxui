@@ -106,6 +106,12 @@ fn image_of(texture: &be::Texture, format: u32) -> Result<Image, Error> {
 }
 
 impl Surfaces {
+    pub(crate) fn sample(&self, id: PictureId) -> Option<(&be::Texture, bool)> {
+        let p = self.pictures.get(id.0 as usize).filter(|p| p.removed.is_none())?;
+        let b = self.buffers[p.buffer?].as_ref()?;
+        Some((&b.texture, b.image.format & Image::FORMAT_OPAQUE != 0))
+    }
+
     /// Draws the video buffers shown since the last frame into their pictures.
     pub(crate) fn convert(&mut self, device: &be::Device, commands: &be::Commands, scratch: &mut be::RenderTarget) -> Result<(), Error> {
         for picture in &mut self.pictures {

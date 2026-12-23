@@ -264,6 +264,10 @@ struct host {
     bool vrr;
     struct libinput *input;
     struct device devices[128];
+    struct libinput_device *pointers[128];
+    double speed;
+    bool natural,configured;
+    unsigned held;
     struct xkb_context *ctx;
     struct xkb_keymap *map;
     char *keymap_text;
@@ -328,7 +332,7 @@ static bool glyph(unsigned shape,int x,int y) {
     if (shape==2) { int t=a; a=b; b=t; }
     return (a<=11 && b<=1) || (a>=6 && a+b<=11);
 }
-// A monitor's identity is queried only on acquisition. The desktop owns scale preferences.
+// A monitor's identity is queried on acquisition and settings changes. The desktop owns scale preferences.
 unsigned pxui_drm_monitor(struct host *s,uint32_t *mm,uint8_t *edid,unsigned capacity) {
     mm[0]=s->output.mm_w; mm[1]=s->output.mm_h;
     if (s->card.fd<0) return 0;
@@ -341,9 +345,9 @@ unsigned pxui_drm_monitor(struct host *s,uint32_t *mm,uint8_t *edid,unsigned cap
     drmModeFreePropertyBlob(blob);
     return n;
 }
-// Only re-rasterize on acquisition, before the first modeset. Keep the hotspot inside the plane.
+// Keep the hotspot inside the plane. Live changes first remove the plane from scanout.
 void pxui_drm_scale(struct host *s,unsigned scale120) {
-    if (!s->output.cursor.id || s->started) return;
+    if (!s->output.cursor.id) return;
     unsigned side=s->cursor_side;
     s->scale120=scale120>side*5?side*5:scale120;
     for (unsigned i=0;i<SHAPES;i++) {
@@ -432,6 +436,18 @@ int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
     cursor(s,&b);
     if (submit(s->card.fd,&b,0,0)) return -1;
     cursor_shown(s);
+    return 0;
+}
+int pxui_drm_rescale(struct host *s,unsigned scale120) {
+    if (!s->output.cursor.id) return 0;
+    if (s->pending || s->blanked) return -1;
+    if (s->started && s->shape<HIDDEN) {
+        unsigned old=s->shape;
+        int rc=pxui_drm_cursor(s,HIDDEN,s->x,s->y);
+        s->shape=old;
+        if (rc) return -1;
+    }
+    pxui_drm_scale(s,scale120);
     return 0;
 }
 // The picture shape PICTURE shows, w x h device pixels scaled from sw x sh. The next cursor call puts it on screen.
@@ -755,6 +771,11 @@ static void enable(struct libseat *seat,void *data) { (void)seat; ((struct host 
 static void deactivate(struct host *s) {
     struct libinput *input=s->input;
     s->input=NULL;
+    s->held=0;
+    for (unsigned i=0;i<COUNT(s->pointers);i++) if (s->pointers[i]) {
+        libinput_device_unref(s->pointers[i]);
+        s->pointers[i]=NULL;
+    }
     if (input) libinput_unref(input);
     disconnect(s);
 }
@@ -800,7 +821,7 @@ void pxui_drm_close(struct host *s) {
     if (s->udev) udev_unref(s->udev);
     free(s);
 }
-// Keep the serialized map alive for the window. A layout toggle changes the group, not the map.
+// Keep the serialized map until replacement or close. A layout toggle changes the group, not the map.
 const char *pxui_drm_take_keymap(struct host *s) {
     if (!s->map || s->keymap_text) return NULL;
     s->keymap_text=xkb_keymap_get_as_string(s->map,XKB_KEYMAP_FORMAT_TEXT_V1);
@@ -937,6 +958,8 @@ static xkb_keysym_t shortcut_symbol(struct xkb_keymap *map, xkb_keycode_t code, 
   return sym;
 }
 static void keyboard(struct host *s,struct raw *r) {
+    if (r->down) s->held++;
+    else if (s->held) s->held--;
     unsigned key=r->code+8;
     r->sym=shortcut_symbol(s->map,key,xkb_state_key_get_layout(s->keys,key));
     r->utf32=xkb_keysym_to_utf32(r->sym);
@@ -954,6 +977,29 @@ void pxui_drm_set_layout(struct host *s,uint32_t group,uint32_t *mods) {
     xkb_state_update_mask(s->keys,mods[0],mods[1],mods[2],base,0,group);
     modifiers(s,mods);
 }
+// Do not split a key press across maps or synthesize an unmatched modifier release.
+int pxui_drm_keymap(struct host *s,const char *layouts,const char *options,uint32_t *mods) {
+    if (s->held) return 1;
+    if (!s->ctx || !layouts || !*layouts || !options) return -1;
+    struct xkb_rule_names rules={.layout=layouts,.variant="",.options=options};
+    struct xkb_keymap *map=xkb_keymap_new_from_names(s->ctx,&rules,0);
+    if (!map) return -1;
+    struct xkb_state *keys=xkb_state_new(map);
+    if (!keys) { xkb_keymap_unref(map); return -1; }
+    if (s->keys) {
+        uint32_t locked=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LOCKED);
+        uint32_t group=xkb_state_serialize_layout(s->keys,XKB_STATE_LAYOUT_LOCKED);
+        xkb_state_update_mask(keys,0,0,locked,0,0,group<xkb_keymap_num_layouts(map)?group:0);
+        xkb_state_unref(s->keys);
+    }
+    if (s->map) xkb_keymap_unref(s->map);
+    free(s->keymap_text);
+    s->keymap_text=NULL;
+    s->keys=keys;
+    s->map=map;
+    modifiers(s,mods);
+    return 0;
+}
 int pxui_drm_test_layout(void) {
     struct host s={0};
     struct xkb_rule_names rules={.layout="us,ru",.options="grp:alt_shift_toggle"};
@@ -965,22 +1011,63 @@ int pxui_drm_test_layout(void) {
         {.code=42},{.code=56},{.code=30,.down=1},{.code=30},{.code=42,.down=1},{.code=30,.down=1}};
     // Chosen from outside, then moved on by its keys from there.
     struct raw chosen[]={{.code=30,.down=1},{.code=30},{.code=56,.down=1},{.code=42,.down=1},{.code=42},{.code=56},{.code=30,.down=1}};
-    uint32_t first[4],bad[4]={9,9,9,9};
+    uint32_t first[4]={0},bad[4]={9,9,9,9};
+    bool deferred=false,changed=false;
     if (s.keys) {
         for (unsigned i=0;i<COUNT(keys);i++) keyboard(&s,&keys[i]);
-        xkb_state_update_key(s.keys,50,XKB_KEY_UP);
+        deferred=pxui_drm_keymap(&s,"us","",bad)==1;
+        keyboard(&s,&(struct raw){.code=30});
+        keyboard(&s,&(struct raw){.code=42});
         pxui_drm_set_layout(&s,0,first);
         pxui_drm_set_layout(&s,2,bad);
         for (unsigned i=0;i<COUNT(chosen);i++) keyboard(&s,&chosen[i]);
+        keyboard(&s,&(struct raw){.code=30});
+        uint32_t next[4];
+        changed=!pxui_drm_keymap(&s,"us","",next) && !next[0] && !next[3];
         xkb_state_unref(s.keys);
     }
     if (s.map) xkb_keymap_unref(s.map);
     xkb_context_unref(s.ctx);
-    return !first[3] && bad[3]==9 && chosen[0].text=='a' && chosen[6].text==0x444 && chosen[6].sym=='a' && keys[0].text=='a' && !keys[1].text && keys[6].mods[3]==1 && keys[6].text==0x444 && keys[9].text==0x424;
+    return deferred && changed && !first[3] && bad[3]==9 && chosen[0].text=='a' && chosen[6].text==0x444 && chosen[6].sym=='a' && keys[0].text=='a' && !keys[1].text && keys[6].mods[3]==1 && keys[6].text==0x444 && keys[9].text==0x424;
+}
+static bool configure_pointer(struct host *s,struct libinput_device *dev) {
+    bool ok=true;
+    if (libinput_device_config_accel_is_available(dev))
+        ok=libinput_device_config_accel_set_speed(dev,s->speed)==LIBINPUT_CONFIG_STATUS_SUCCESS;
+    if (libinput_device_config_scroll_has_natural_scroll(dev))
+        ok&=libinput_device_config_scroll_set_natural_scroll_enabled(dev,s->natural)==LIBINPUT_CONFIG_STATUS_SUCCESS;
+    return ok;
+}
+int pxui_drm_pointer(struct host *s,double speed,int natural) {
+    if (!(speed>=-1. && speed<=1.)) return -1;
+    s->speed=speed;
+    s->natural=natural!=0;
+    s->configured=true;
+    bool ok=true;
+    for (unsigned i=0;i<COUNT(s->pointers);i++) if (s->pointers[i]) ok&=configure_pointer(s,s->pointers[i]);
+    return ok?0:-1;
 }
 static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
     enum libinput_event_type type=libinput_event_get_type(e);
     *r=(struct raw){0};
+    if (type==LIBINPUT_EVENT_DEVICE_ADDED || type==LIBINPUT_EVENT_DEVICE_REMOVED) {
+        struct libinput_device *dev=libinput_event_get_device(e);
+        if (type==LIBINPUT_EVENT_DEVICE_ADDED) {
+            if (!libinput_device_has_capability(dev,LIBINPUT_DEVICE_CAP_POINTER)) return false;
+            if (s->configured) configure_pointer(s,dev);
+            for (unsigned i=0;i<COUNT(s->pointers);i++) if (!s->pointers[i]) {
+                s->pointers[i]=libinput_device_ref(dev);
+                break;
+            }
+        } else {
+            for (unsigned i=0;i<COUNT(s->pointers);i++) if (s->pointers[i]==dev) {
+                libinput_device_unref(dev);
+                s->pointers[i]=NULL;
+                break;
+            }
+        }
+        return false;
+    }
     if (type==LIBINPUT_EVENT_KEYBOARD_KEY) {
         struct libinput_event_keyboard *k=libinput_event_get_keyboard_event(e);
         r->kind=1; r->us=libinput_event_keyboard_get_time_usec(k);

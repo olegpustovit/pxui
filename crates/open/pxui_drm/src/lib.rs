@@ -433,7 +433,7 @@ impl Window {
         let acquired = next.active != 0 && next.generation != self.frames.state.generation;
         self.frames.update(next);
         if acquired && let Some(select) = self.select_scale {
-            self.apply_scale(select);
+            self.reselect_scale(&mut { select })?;
         }
         Ok(())
     }
@@ -493,13 +493,46 @@ impl Window {
         }
         true
     }
-    /// The seat's XKB text, once, excluding the terminating zero. Layout changes travel as modifiers.
+    /// Replace the seat's comma-separated XKB layouts and options. Empty options disable layout shortcuts.
+    /// A held key returns Ok(false): retry after processing its release. On success take_keymap has new text.
+    /// Map compilation and serialization allocate only on a settings change.
+    pub fn set_keymap(&mut self, layouts: &str, options: &str) -> Result<bool, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_keymap(host: *mut c_void, layouts: *const u8, options: *const u8, mods: *mut u32) -> i32;
+        }
+        let mut names = [0; 256];
+        let mut opts = [0; 1024];
+        if layouts.is_empty() || layouts.len() >= names.len() || layouts.contains('\0')
+            || options.len() >= opts.len() || options.contains('\0') {
+            return Err("invalid XKB names");
+        }
+        names[..layouts.len()].copy_from_slice(layouts.as_bytes());
+        opts[..options.len()].copy_from_slice(options.as_bytes());
+        // Both arrays are terminated and live through the synchronous xkbcommon call.
+        match unsafe { pxui_drm_keymap(self.live()?, names.as_ptr(), opts.as_ptr(), self.pointer.modifiers.as_mut_ptr()) } {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err("could not compile XKB map"),
+        }
+    }
+    /// Set libinput speed (-1 to 1) and natural scrolling for current and future pointers.
+    /// Devices without a given option keep their defaults. The settings survive seat suspension.
+    pub fn set_pointer(&mut self, speed: f64, natural: bool) -> Result<(), Error> {
+        unsafe extern "C" {
+            fn pxui_drm_pointer(host: *mut c_void, speed: f64, natural: i32) -> i32;
+        }
+        if unsafe { pxui_drm_pointer(self.live()?, speed, natural.into()) } != 0 {
+            return Err("libinput pointer settings rejected");
+        }
+        Ok(())
+    }
+    /// The seat's XKB text, once per map, excluding the terminating zero. Layout changes travel as modifiers.
     pub fn take_keymap(&mut self) -> Option<&[u8]> {
         unsafe extern "C" {
             fn pxui_drm_take_keymap(host: *mut c_void) -> *const std::ffi::c_char;
         }
         let map = unsafe { pxui_drm_take_keymap(self.live().ok()?) };
-        // The serialized keymap survives until close. The borrow prevents close while it is in use.
+        // The borrow prevents replacement or close while the serialized text is in use.
         if map.is_null() {
             None
         } else {
@@ -675,24 +708,35 @@ impl Window {
             return Err("select output scale before the first frame");
         }
         self.select_scale = Some(select);
-        self.apply_scale(select);
+        self.reselect_scale(&mut { select })?;
         Ok(())
     }
-    fn apply_scale(&mut self, select: ScaleSelector) {
+    /// Re-evaluate the current output using its physical pixels, millimetres and EDID.
+    /// Call between flips on a live output. Returns whether to resize graphics and rebuild the UI.
+    /// The selector is borrowed only for this call. No Rust allocation.
+    pub fn reselect_scale(&mut self, select: &mut dyn FnMut((u32, u32), (u32, u32), &[u8]) -> f64) -> Result<bool, Error> {
         unsafe extern "C" {
             fn pxui_drm_monitor(host: *mut c_void, mm: *mut u32, edid: *mut u8, capacity: u32) -> u32;
-            fn pxui_drm_scale(host: *mut c_void, scale120: u32);
+            fn pxui_drm_rescale(host: *mut c_void, scale120: u32) -> i32;
         }
+        self.live()?;
+        if !self.frame_ready() { return Err("scale change requires an active output between flips"); }
         let mut mm = [0; 2];
         let mut edid = [0; 4096];
         let n = unsafe { pxui_drm_monitor(self.host, mm.as_mut_ptr(), edid.as_mut_ptr(), edid.len() as u32) };
         let s = self.frames.state;
         let scale = select((s.width, s.height), (mm[0], mm[1]), &edid[..n as usize]);
-        self.scale120 = ((scale * 120.).round() as u32).clamp(120, 480);
-        unsafe { pxui_drm_scale(self.host, self.scale120) };
+        let next = ((scale * 120.).round() as u32).clamp(120, 480);
+        let old = self.scale120;
+        // New outputs need the cursor rasters even at an unchanged scale.
+        if unsafe { pxui_drm_rescale(self.host, next) } != 0 { return Err("could not resize cursor plane"); }
+        self.scale120 = next;
+        let ratio = f64::from(old) / f64::from(next);
         let (w, h) = self.size();
-        self.pointer.pos.0 = self.pointer.pos.0.min((w - 1).max(0) as f64);
-        self.pointer.pos.1 = self.pointer.pos.1.min((h - 1).max(0) as f64);
+        self.pointer.pos.0 = (self.pointer.pos.0 * ratio).min((w - 1).max(0) as f64);
+        self.pointer.pos.1 = (self.pointer.pos.1 * ratio).min((h - 1).max(0) as f64);
+        let _ = self.set_cursor(self.cursor);
+        Ok(old != next)
     }
     fn logical_input(&self, mut r: Raw) -> Raw {
         // libinput accelerated deltas are in logical units. Absolute devices report mode
@@ -881,6 +925,37 @@ mod tests {
         type Pump = fn(&mut pxui_wayland::Window, &mut Vec<Event>) -> bool;
         std::hint::black_box(pxui_wayland::Window::pump as Pump);
         std::hint::black_box(Window::pump as fn(&mut Window, &mut Vec<Event>) -> bool);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn runtime_seat_and_scale() {
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        assert!(screen.take_keymap().is_some());
+        assert!(screen.set_keymap("us,ru", "grp:alt_shift_toggle").unwrap());
+        assert!(std::str::from_utf8(screen.take_keymap().unwrap()).unwrap().contains("Russian"));
+        assert!(screen.take_keymap().is_none());
+        screen.set_layout(1);
+        assert_eq!(screen.modifiers()[3], 1);
+        assert!(screen.set_keymap("us", "").unwrap());
+        assert_eq!(screen.modifiers()[3], 0);
+        assert!(screen.set_keymap("bad\0map", "").is_err());
+        screen.pointer.pos = (1920., 1080.);
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        mem_sys::local_reset();
+        assert!(screen.reselect_scale(&mut |_, _, _| 2.).is_err());
+        assert!(screen.pump(&mut events));
+        for scale in [1.5, 2., 1.] {
+            assert!(screen.reselect_scale(&mut |_, _, _| scale).unwrap());
+            assert_eq!(screen.scale(), scale);
+            assert_eq!(screen.cursor_pixels(), (1920, 1080));
+        }
+        assert!(screen.set_pointer(-1., true).is_ok());
+        assert!(screen.set_pointer(1., false).is_ok());
+        assert!(screen.set_pointer(1.1, false).is_err());
+        assert!(screen.set_pointer(f64::NAN, true).is_err());
+        assert_eq!(mem_sys::local_alloc_count(), 0);
     }
     #[cfg(feature = "test-device")]
     #[test]
