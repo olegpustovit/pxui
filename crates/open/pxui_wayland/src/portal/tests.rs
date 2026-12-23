@@ -595,3 +595,113 @@ fn the_tray_refuses_paths_that_are_not_valid() {
     assert_eq!(tray.take_failure(), None);
     drop(daemon);
 }
+
+/// A disk service with one drive of two parts, the system's own disk and a loop image.
+struct Udisks { conn: Conn, mounted: bool, calls: Vec<(String, String)> }
+
+impl Udisks {
+    /// Answers calls until `stop` says so.
+    fn serve(&mut self, stop: &mut dyn FnMut(&Udisks) -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !stop(self) {
+            assert!(Instant::now() < end, "{:?}", self.calls);
+            let Ok(Some(call)) = self.conn.pop() else { std::thread::sleep(Duration::from_millis(1)); continue };
+            if call.kind() != 1 { continue; }
+            let path = call.path().rsplit('/').next().unwrap().to_owned();
+            let mut reply = call.reply();
+            match (call.member(), path.as_str()) {
+                ("GetManagedObjects", _) => self.objects(&mut reply),
+                ("Mount", "sdb2") => reply = call.refuse("org.freedesktop.UDisks2.Error.Failed", "wrong fs type,\n bad option"),
+                ("Mount", _) => { self.mounted = true; reply.s("/run/media/me/STICK"); }
+                ("Unmount", _) if self.calls.iter().all(|(member, _)| member != "Unmount") => reply = call.refuse("org.freedesktop.UDisks2.Error.DeviceBusy", "target is busy"),
+                ("Unmount", _) => self.mounted = false,
+                _ => {}
+            }
+            self.calls.push((call.member().to_owned(), path));
+            self.conn.send(reply).unwrap();
+            if matches!(call.member(), "Mount" | "Unmount") {
+                self.conn.send(Msg::signal(&format!("{UDISKS_ROOT}/block_devices/sdb1"), "org.freedesktop.DBus.Properties", "PropertiesChanged")).unwrap();
+            }
+        }
+    }
+
+    fn objects(&self, m: &mut Msg) {
+        m.open(b'a', "{oa{sa{sv}}}");
+        for (name, drive, label, usage, system, at) in [("sda1", "ssd", "root", "filesystem", true, "/"), ("sda2", "ssd", "Old", "filesystem", true, ""),
+            ("sdb", "stick", "", "", false, ""), ("sdb1", "stick", "STICK\n1", "filesystem", false, if self.mounted { "/run/media/me/STICK" } else { "" }), ("sdb2", "stick", "", "filesystem", false, "")] {
+            let path = format!("{UDISKS_ROOT}/block_devices/{name}");
+            m.open(b'e', "").put(b'o', path.as_ptr().cast(), path.len()).open(b'a', "{sa{sv}}");
+            m.open(b'e', "").s("org.freedesktop.UDisks2.Block").open(b'a', "{sv}");
+            let drive = format!("{UDISKS_ROOT}/drives/{drive}");
+            option(m, "Drive", "o", &mut |m| { m.put(b'o', drive.as_ptr().cast(), drive.len()); });
+            option(m, "IdLabel", "s", &mut |m| { m.s(label); });
+            option(m, "IdUsage", "s", &mut |m| { m.s(usage); });
+            option(m, "Size", "t", &mut |m| { m.put(b't', (&16_000_000_000_u64 as *const u64).cast(), 0); });
+            option(m, "HintSystem", "b", &mut |m| { m.b(system); });
+            m.close().close();
+            m.open(b'e', "").s("org.freedesktop.UDisks2.Filesystem").open(b'a', "{sv}");
+            option(m, "MountPoints", "aay", &mut |m| {
+                m.open(b'a', "ay");
+                if !at.is_empty() { m.open(b'a', "y"); for byte in at.bytes().chain([0]) { m.y(byte); } m.close(); }
+                m.close();
+            });
+            m.close().close().close().close();
+        }
+        for (name, model, off) in [("ssd", "Internal", false), ("stick", "Ultra Fit", true)] {
+            let path = format!("{UDISKS_ROOT}/drives/{name}");
+            m.open(b'e', "").put(b'o', path.as_ptr().cast(), path.len()).open(b'a', "{sa{sv}}").open(b'e', "").s("org.freedesktop.UDisks2.Drive").open(b'a', "{sv}");
+            option(m, "Model", "s", &mut |m| { m.s(model); });
+            option(m, "CanPowerOff", "b", &mut |m| { m.b(off); });
+            m.close().close().close().close();
+        }
+        m.close();
+    }
+}
+
+const UDISKS_ROOT: &str = "/org/freedesktop/UDisks2";
+
+#[test]
+fn disks_are_listed_opened_and_ejected() {
+    use super::disks::{DiskNews, Disks};
+    let Some((daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland disks: no dbus-daemon to serve on");
+        return;
+    };
+    let disks = Disks::watch(Some(&address), Box::new(|| {})).unwrap();
+    // The service may start later than we do.
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(disks.take(), None);
+    let mut service = Udisks { conn: Conn::open(&address).unwrap(), mounted: false, calls: Vec::new() };
+    let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+    request.s("org.freedesktop.UDisks2").u(4);
+    service.conn.call(request, 2000).unwrap();
+
+    let mut list = Vec::new();
+    service.serve(&mut |_| disks.take().map(|new| list = new).is_some());
+    let shown: Vec<_> = list.iter().map(|disk| (disk.name.as_str(), disk.bytes, disk.at.is_some(), disk.removable)).collect();
+    assert_eq!(shown, [("Old", 16_000_000_000, false, false), ("STICK 1", 16_000_000_000, false, true), ("Ultra Fit", 16_000_000_000, false, true)]);
+    let (stick, broken) = (list[1].clone(), list[2].clone());
+
+    let news = |service: &mut Udisks| { let mut news = None; service.serve(&mut |_| { news = disks.take_news(); news.is_some() }); news.unwrap() };
+    disks.open(&broken.id);
+    assert_eq!(news(&mut service), DiskNews::Failed { disk: broken, ejecting: false, busy: false, reason: "wrong fs type, bad option".into() });
+    disks.open(&stick.id);
+    assert_eq!(news(&mut service), DiskNews::Opened { disk: stick.clone(), at: "/run/media/me/STICK".into() });
+    service.serve(&mut |_| disks.take().map(|new| list = new).is_some());
+    assert_eq!(list[1].at.as_deref(), Some(std::path::Path::new("/run/media/me/STICK")));
+
+    // A program uses it the first time. Then the whole drive is let go, also when another part of it was meant.
+    disks.eject(&list[1].id);
+    let DiskNews::Failed { ejecting: true, busy: true, .. } = news(&mut service) else { panic!() };
+    service.calls.clear();
+    service.calls.push(("Unmount".into(), String::new()));
+    disks.eject(&list[2].id);
+    let DiskNews::Ejected { disk } = news(&mut service) else { panic!() };
+    assert_eq!(disk.name, "Ultra Fit");
+    service.calls.retain(|(member, _)| member != "GetManagedObjects");
+    assert_eq!(service.calls[1..], [("Unmount".to_owned(), "sdb1".to_owned()), ("PowerOff".to_owned(), "stick".to_owned())]);
+    drop(service);
+    drop(daemon);
+    let end = Instant::now() + Duration::from_secs(5);
+    while disks.take_failure().is_none() { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+}

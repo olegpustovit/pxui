@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod portal;
+pub use portal::disks::{Disk, DiskNews, Disks};
 pub use portal::notifications::{Notification, NotificationEnd, Notifications};
 pub use portal::tray::{Tray, TrayItem, TrayMenu, TrayRow};
 pub mod translate;
