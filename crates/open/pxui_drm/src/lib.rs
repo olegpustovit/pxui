@@ -33,6 +33,8 @@ pub struct FrameStats {
     pub refresh_ns: u64,
     pub flags: u32,
     pub clock: u32,
+    /// Flips to a client's own buffer: frames that nobody composited.
+    pub direct: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -909,6 +911,7 @@ impl Window {
         self.frames.direct = client.is_some_and(|c| c.overlay == 0);
         self.frames.pending = true;
         self.frames.stats.requests += 1;
+        self.frames.stats.direct += u64::from(self.frames.direct);
         Ok(fd)
     }
 }

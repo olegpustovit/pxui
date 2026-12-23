@@ -14,6 +14,7 @@ library!(lib {
     fn pxui_paint_image(paint: *mut RawPaint, image: *const Image, x: f32, y: f32, width: f32, height: f32, fit: u32, tint: Rgba) -> i32;
     fn pxui_paint_image_region(paint: *mut RawPaint, image: *const Image, rect: *const Rect, source: *const Rect, radii: *const f32, tint: Rgba) -> i32;
     fn pxui_ui_damage_image(ui: *mut PxuiUi, image: *const Image, rects: *const Rect, count: usize, visible: *mut u8) -> i32;
+    fn pxui_ui_image_alone(ui: *mut PxuiUi, image: *const Image, alone: *mut u8) -> i32;
 });
 
 #[inline]
@@ -131,6 +132,24 @@ impl Ui {
         let mut visible = 0;
         let rc = unsafe { lib::pxui_ui_damage_image(self.0.as_ptr(), image, rects.as_ptr(), rects.len(), &mut visible) };
         if rc == 0 { Ok(visible != 0) } else { Err(Error::from_code(rc)) }
+    }
+
+    /// Whether this opaque image is all the window shows, texel for pixel from corner to corner with nothing over it. A compositor
+    /// can then put a program's buffer on the screen itself and draw no frame. Call between frames.
+    /// Allocates: never.
+    /// Panics: never; refusals are the errors below.
+    /// Errors: `Error::InvalidInput` for an invalid image, `Error::State` inside a frame.
+    ///
+    /// ```
+    /// use pxui::{Image, ImageStyle};
+    /// let image = { let mut record = Image::default(); record.mtl_texture = std::ptr::dangling_mut(); record.width = 8; record.height = 8; record.format = Image::FORMAT_RGBA8; record };
+    /// let mut ui = pxui::doc::frames(1, &mut |ui| { ui.image("art", "Art", &image, &ImageStyle::DEFAULT.w_px(80.0).h_px(80.0)).unwrap(); });
+    /// assert_eq!(ui.image_alone(&image), Ok(false));
+    /// ```
+    pub fn image_alone(&mut self, image: &Image) -> Result<bool, Error> {
+        let mut alone = 0;
+        let rc = unsafe { lib::pxui_ui_image_alone(self.0.as_ptr(), image, &mut alone) };
+        if rc == 0 { Ok(alone != 0) } else { Err(Error::from_code(rc)) }
     }
 }
 

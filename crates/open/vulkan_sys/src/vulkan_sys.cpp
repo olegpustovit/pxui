@@ -48,6 +48,7 @@ constexpr uint32_t MAX_PIPELINE_BINDINGS = 32;
 constexpr uint32_t DURATIONS = 16;
 constexpr VkDeviceSize CHUNK_BYTES = 1u << 20;
 constexpr uint64_t SPARE_TICKS = 16;
+constexpr int KEPT_CHUNKS = 2;  // spare upload chunks that rv_trim leaves, for the next frame
 constexpr uint32_t MAX_WAITS = 32;
 
 struct Device;
@@ -151,6 +152,11 @@ struct Device {
   // Compositor hooks (Linux): enabled extensions, imported dmabuf textures, pending acquire fences.
   bool dmabuf{}, modifiers{}, foreign{}, sync_export{}, sync_import{}, dmabuf_sync{};
   Texture *externals{};
+  // Synchronous reads of imported frames reuse a single mapped transfer buffer.
+  VkBuffer readback{};
+  VmaAllocation readback_memory{};
+  void *readback_bytes{};
+  VkDeviceSize readback_size{};
   uint64_t external_serial{};
   VkSemaphore waits[MAX_WAITS]{};
   uint32_t wait_count{};
@@ -820,6 +826,17 @@ int32_t rv_device_memory(void *handle, uint64_t *held, uint64_t *budget) {
   *held = static_cast<uint64_t>(d->held.load(std::memory_order_relaxed)); return VK_SUCCESS;
 }
 static void destroy_pipeline_now(Device *d, void *payload);
+// Gives spare upload memory back, for a program that has stopped drawing: drain_garbage does so only as frames go by.
+void rv_trim(void *device) {
+  auto *d = static_cast<Device *>(device); drain_garbage(d);
+  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  int kept = 0;
+  for (Chunk **k = &d->free_chunks; *k;) {
+    Chunk *c = *k;
+    if (c->size <= CHUNK_BYTES && kept < KEPT_CHUNKS) { ++kept; k = &c->next; continue; }
+    *k = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c;
+  }
+}
 void rv_device_destroy(void *handle) {
   auto *d = static_cast<Device *>(handle);
   { std::lock_guard<std::mutex> lock(process_mutex); for (Device **at = &exit_devices; *at; at = &(*at)->next_live) if (*at == d) { *at = d->next_live; break; } }
@@ -834,6 +851,7 @@ void rv_device_destroy(void *handle) {
 #ifndef _WIN32
   if (d->fence_fd >= 0) close(d->fence_fd);
 #endif
+  if (d->readback) vmaDestroyBuffer(d->allocator, d->readback, d->readback_memory);
   if (d->upload_queue) queue_free(d->upload_queue);
   while (d->free_chunks) { Chunk *c = d->free_chunks; d->free_chunks = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c; }
   vkDestroyFence(d->device, d->transfer_fence, nullptr); vkDestroyCommandPool(d->device, d->transfer_pool, nullptr);
@@ -1250,9 +1268,23 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
   VkResult r = flush_uploads_wait(d); if (r != VK_SUCCESS) return r;
   VkDeviceSize total = row * t->height; VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = total; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VmaAllocationCreateInfo ai{}; ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; ai.usage = VMA_MEMORY_USAGE_AUTO; ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-  VkBuffer staging{}; VmaAllocation allocation{}; VmaAllocationInfo mapped{}; r = vmaCreateBuffer(d->allocator,&bi,&ai,&staging,&allocation,&mapped); if (r != VK_SUCCESS) return r;
+  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  reap_uploads(d);
+  const bool cache = t->memory_count && total <= (128ULL << 20);
+  VkBuffer staging{}; VmaAllocation allocation{}; void *source{};
+  if (cache && total <= d->readback_size) {
+    staging = d->readback; allocation = d->readback_memory; source = d->readback_bytes;
+  } else {
+    VmaAllocationInfo mapped{};
+    r = vmaCreateBuffer(d->allocator, &bi, &ai, &staging, &allocation, &mapped); if (r != VK_SUCCESS) return r;
+    source = mapped.pMappedData;
+    if (cache) {
+      if (d->readback) vmaDestroyBuffer(d->allocator, d->readback, d->readback_memory);
+      d->readback = staging; d->readback_memory = allocation; d->readback_bytes = source; d->readback_size = total;
+    }
+  }
   uint64_t tick = 0;
-  { std::lock_guard<std::recursive_mutex> lock(d->qlock); Command *u = upload_cmd(d);
+  { Command *u = upload_cmd(d);
     if (u) { VkBufferImageCopy region{}; region.bufferRowLength = static_cast<uint32_t>(row / texel); region.imageSubresource = {t->aspect,0,0,1}; region.imageExtent = {t->width,t->height,1};
       full_barrier(u->cb); vkCmdCopyImageToBuffer(u->cb,t->image,VK_IMAGE_LAYOUT_GENERAL,staging,1,&region); r = submit_locked(d,nullptr,nullptr,0,VK_NULL_HANDLE,VK_NULL_HANDLE,&tick); }
     else r = VK_ERROR_OUT_OF_HOST_MEMORY; }
@@ -1260,8 +1292,9 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
   // Only each row's texels: the staging memory is not zeroed (lavapipe hands back a freed buffer's bytes), so a row's
   // padding past them keeps the caller's bytes, as Metal's getBytes does.
   if (r == VK_SUCCESS) { vmaInvalidateAllocation(d->allocator,allocation,0,total); const uint64_t used = static_cast<uint64_t>(t->width) * texel;
-    for (uint32_t y = 0; y < t->height; ++y) memcpy(static_cast<uint8_t *>(bytes) + y * row, static_cast<const uint8_t *>(mapped.pMappedData) + y * row, used); }
-  vmaDestroyBuffer(d->allocator,staging,allocation); return r;
+    for (uint32_t y = 0; y < t->height; ++y) memcpy(static_cast<uint8_t *>(bytes) + y * row, static_cast<const uint8_t *>(source) + y * row, used); }
+  if (!cache) vmaDestroyBuffer(d->allocator,staging,allocation);
+  return r;
 }
 // Host-to-image rectangle: staged into the pending upload command like staged_write, so it lands before the next submit.
 // `bytes` holds the rows at a->bytes_per_row; a->offset is ignored.

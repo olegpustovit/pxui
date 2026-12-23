@@ -216,6 +216,7 @@ unsafe extern "C" {
     fn rv_texture_adopt_view(device: *mut c_void, view: *mut c_void, descriptor: *const NativeTextureDescriptor, out: *mut *mut c_void) -> i32;
     fn rv_device_memory(device: *mut c_void, held: *mut u64, budget: *mut u64) -> i32;
     fn rv_device_destroy(device: *mut c_void);
+    fn rv_trim(device: *mut c_void);
     fn rv_device_retire(device: *mut c_void, completed: u64) -> i32;
     fn rv_device_release_check(device: *mut c_void) -> i32;
     fn rv_queue_create(device: *mut c_void, out: *mut *mut c_void) -> i32;
@@ -309,6 +310,8 @@ impl Drop for DeviceInner { fn drop(&mut self) { unsafe { rv_device_destroy(self
 #[derive(Clone)]
 pub struct Device { inner: Arc<DeviceInner> }
 impl Device {
+    /// Gives back upload memory that no submitted work uses, all but a little of it.
+    pub fn trim(&self) { unsafe { rv_trim(self.raw()) } }
     pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> {
         let mut raw = std::ptr::null_mut(); Error::status(unsafe { rv_device_create(validation, fatal, rays, &mut raw) })?;
         let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;

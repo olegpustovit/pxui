@@ -210,6 +210,7 @@ Ui|within|Gallery,Rays|done
 Renderer|forget_image|LocalWave|done: pxui_renderer_forget_image
 Renderer|redirect_image|Valent|done: pxui_renderer_redirect_image
 Ui|damage_image|Valent|done: pxui_ui_damage_image
+Ui|image_alone|Valent|done: pxui_ui_image_alone
 Ui|key_down|LocalWave|done
 Ui|key_pressed_with|LocalWave|done
 Ui|now|LocalWave|done: pxui_ui_now

@@ -200,7 +200,9 @@ impl Graphics {
                 }
                 be::end_render(&pass).map_err(|_| Error::Gpu)?;
             } else {
-                let src = if self.composed_last { self.composed.as_ref().ok_or(Error::State)? } else { &self.canvas };
+                // Scanout targets hold whole frames, animated layers included.
+                let src = if self.composed_last && self.canvas.is_some() { self.composed.as_ref().ok_or(Error::State)? } else { self.drawn()? };
+                let dest = self.captures[id.0].as_ref().ok_or(Error::State)?;
                 be::blit_texture(&commands, src, &dest.texture, None).map_err(|_| Error::Gpu)?;
             }
             be::commit(&commands).map_err(|_| Error::Gpu)
@@ -220,5 +222,35 @@ impl Graphics {
             self.surfaces.submitted(self.submission);
         }
         self.fence_for(self.submission)
+    }
+}
+
+/// A private Vulkan reader for a capture peer that needs packed XRGB8888 rows.
+/// Its queue is independent of the desktop's. The peer must wait for the producer's fence before reading.
+pub struct CaptureReader {
+    device: be::Device,
+    texture: be::Texture,
+    pitch: i64,
+}
+impl CaptureReader {
+    /// Import once per stream size. The plane fds stay with the caller.
+    pub fn new(buffer: &Dmabuf) -> Result<Self, Error> {
+        if buffer.fourcc != ogpu_core::dmabuf::XRGB8888 { return Err(Error::InvalidInput); }
+        let device = be::create_device(ogpu_vulkan::backend::create_for_ui()).map_err(|_| Error::Gpu)?;
+        let texture = match be::import_dmabuf(&device, buffer, false) {
+            Ok(texture) => texture,
+            Err(_) => { let _ = be::destroy_device(&device); return Err(Error::Gpu); }
+        };
+        Ok(Self { device, texture, pitch: i64::from(buffer.width) * 4 })
+    }
+    /// Copy into exactly width * height * 4 bytes. Waits for the transfer. Reuses staging up to 128 MiB.
+    pub fn read(&mut self, pixels: &mut [u8]) -> Result<(), Error> {
+        be::read_texture_into(&self.texture, self.pitch, pixels).map_err(|_| Error::Gpu)
+    }
+}
+impl Drop for CaptureReader {
+    fn drop(&mut self) {
+        let _ = be::destroy_texture(&self.texture);
+        let _ = be::destroy_device(&self.device);
     }
 }

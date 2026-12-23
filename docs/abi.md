@@ -171,3 +171,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.39 | Added `PXUI_IMAGE_OPAQUE` and `PXUI_IMAGE_PREMULTIPLIED` to `PxuiImage.format`, `pxui_paint_image_region`, `pxui_ui_damage_image` and `pxui_renderer_redirect_image` for a compositor's windows. |
 | 2.40 | Added `pxui_paint_scale`, the exact device pixels per point. Shapes, text and glyphs snap with it instead of the rounded `PxuiPaintInfo.density`, so they are on whole pixels at a fractional scale; whole scales are unchanged. |
 | 2.41 | Added the ten-bit `PxuiImage.format` codes 11 (RGB10A2) and 12 (BGR10A2). |
+| 2.42 | Added `pxui_ui_image_alone`: whether a host may show one image itself instead of a frame. |
