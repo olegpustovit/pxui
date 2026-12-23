@@ -1194,6 +1194,50 @@ fn window_graphics_opened_late_draw_everything() {
 }
 
 #[cfg(target_os = "linux")]
+fn window_answer_to_input_takes_the_waiting_frames_place_once() {
+    use crate::{Graphics, Window};
+    use pxui::{Fill, FrameIn, Node, Rgba, Ui};
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    mem_sys::set_peer(pxui::library_counter);
+    let mut window = Window::open_with("PXUI answers input", 160, 100, false, false, false).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    let mut events = Vec::with_capacity(input::EVENT_RESERVE);
+    let build = |ui: &mut Ui, size: (i64, i64), x: usize| {
+        ui.frame(&FrameIn::new(size.0 as f32, size.1 as f32), &mut |ui| {
+            let node = ui.node("box", Node::stack().at(x as f32, 0.).w_px(16.).h_px(16.));
+            ui.canvas(&node, |paint, rect| paint.fill(rect, Fill::new(Rgba::rgb(200, 90, 40))));
+        }).unwrap();
+    };
+    for round in 0..8 {
+        let until = window.time() + 2.;
+        while !window.frame_ready() {
+            assert!(window.time() < until, "no frame callback in round {round}");
+            assert!(window.pump(&mut events));
+            window.wait(Some(window.time() + 0.01));
+        }
+        let size = window.extent().logical;
+        build(&mut ui, size, round * 4);
+        assert!(graphics.draw(&mut window, &ui, None).unwrap());
+        assert!(!window.frame_ready(), "the frame waits for its callback");
+        build(&mut ui, size, round * 4 + 1);
+        assert!(!graphics.draw(&mut window, &ui, None).unwrap(), "an ordinary frame waits");
+        mem_sys::local_reset();
+        assert!(graphics.draw_now(&mut window, &ui).unwrap(), "the answer does not");
+        if round > 4 { assert_eq!(mem_sys::local_alloc_count(), 0, "a warm answer allocated"); }
+        assert!(graphics.verify_canvas(&ui, window.scale() as f32).unwrap(), "the answer lacks what the held frame changed");
+        assert!(!graphics.draw_now(&mut window, &ui).unwrap(), "nothing new to show");
+        build(&mut ui, size, round * 4 + 2);
+        assert!(!graphics.draw_now(&mut window, &ui).unwrap(), "a second answer waits for the refresh");
+    }
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "linux")]
 fn window_vulkan_presents_without_warm_allocations() {
     use crate::{Graphics, Window};
     use pxui::{FrameIn, Ui};
@@ -1354,6 +1398,7 @@ pub(crate) fn main() {
         ),
         ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
         ("window_graphics_opened_late_draw_everything", window_graphics_opened_late_draw_everything),
+        ("window_answer_to_input_takes_the_waiting_frames_place_once", window_answer_to_input_takes_the_waiting_frames_place_once),
         ("window_vulkan_presents_without_warm_allocations", window_vulkan_presents_without_warm_allocations),
         ("linux_worker_waker_wakes_idle_window_with_zero_warm_allocations", linux_worker_waker_wakes_idle_window_with_zero_warm_allocations),
     ]);

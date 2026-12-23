@@ -81,6 +81,8 @@ pub struct Graphics {
     no_cull: bool,
     no_layers: bool,
     present_debt: bool,
+    /// a frame has taken the place of one that waited for this refresh
+    overtook: bool,
     presented_revision: Option<u64>,
     canvas_pending: bool,
     hidden: bool,
@@ -197,7 +199,7 @@ impl Graphics {
             full_damage: std::env::var_os("PXUI_FULL_DAMAGE").as_deref() == Some(std::ffi::OsStr::new("1")),
             no_cull: std::env::var_os("PXUI_NO_CULL").as_deref() == Some(std::ffi::OsStr::new("1")),
             no_layers: std::env::var_os("PXUI_NO_LAYERS").as_deref() == Some(std::ffi::OsStr::new("1")),
-            present_debt: false, presented_revision: None, canvas_pending: false, hidden,
+            present_debt: false, overtook: false, presented_revision: None, canvas_pending: false, hidden,
             check: None, extras: Vec::new(),
         };
         ui.set_promotion(!host.no_layers);
@@ -307,11 +309,20 @@ impl Graphics {
     }
 
     pub fn draw(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>) -> Result<bool, Error> {
-        self.draw_inner(window, ui, trace, false)
+        self.draw_inner(window, ui, trace, false, false)
+    }
+    /// The same for a frame that shows what a key or a click just did. While the last frame waits for the next refresh, this one takes
+    /// its place there instead of waiting for the refresh after it. That goes once in each refresh; then it waits like any other.
+    /// Only a window opened without `vsync` replaces frames: with it they queue, and this is `draw`. Frame callbacks set the pace of both.
+    pub fn draw_now(&mut self, window: &mut Window, ui: &Ui) -> Result<bool, Error> {
+        let overtakes = !window.vsync() && !window.frame_ready() && !self.overtook && self.presented_revision != Some(ui.draw_revision());
+        let drawn = self.draw_inner(window, ui, None, false, overtakes)?;
+        self.overtook |= overtakes && drawn;
+        Ok(drawn)
     }
     /// Draws a full frame, offscreen while the window is hidden.
     pub fn draw_forced(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>) -> Result<bool, Error> {
-        self.draw_inner(window, ui, trace, true)
+        self.draw_inner(window, ui, trace, true, false)
     }
 
     /// Keeps what this build changed until a frame shows it. For a build that another follows before the next draw.
@@ -330,7 +341,7 @@ impl Graphics {
         }
     }
 
-    fn draw_inner(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>, force: bool) -> Result<bool, Error> {
+    fn draw_inner(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>, force: bool, overtakes: bool) -> Result<bool, Error> {
         self.acquire_wall = std::time::Duration::ZERO;
         let count = || if trace.is_some() { mem_sys::local_alloc_count() } else { 0 };
         let before = count();
@@ -347,7 +358,9 @@ impl Graphics {
                 return Ok(false);
             }
         }
-        if self.surface.is_some() && !window.frame_ready() && !force {
+        let ready = window.frame_ready();
+        if ready { self.overtook = false; }
+        if self.surface.is_some() && !ready && !force && !overtakes {
             // Its damage is gone by the next build, and only `needs_present` brings the host back once the callback comes.
             self.hold(ui);
             self.present_debt |= self.presented_revision != Some(ui.draw_revision());
