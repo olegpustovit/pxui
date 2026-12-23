@@ -20,6 +20,7 @@ use std::time::Instant;
 
 mod portal;
 pub use portal::notifications::{Notification, NotificationEnd, Notifications};
+pub use portal::tray::{Tray, TrayItem, TrayMenu, TrayRow};
 pub mod translate;
 
 pub use input::seat::{Axis, Input};
