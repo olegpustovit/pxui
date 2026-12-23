@@ -2094,18 +2094,20 @@ pub fn create_for_ui() -> Box<dyn Driver> {
     driver(validation_mode(), false)
 }
 
-type Opening = std::thread::JoinHandle<Result<vk::Device, vk::Error>>;
+type Opening = std::sync::mpsc::Receiver<Result<vk::Device, vk::Error>>;
 static WARM: std::sync::Mutex<Option<Opening>> = std::sync::Mutex::new(None);
 
 /// The device a [`Warmup`] opened, once it is open. None if there is none or it failed: the caller opens its own and reports why.
 fn take_warm() -> Option<vk::Device> {
     let opening = WARM.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-    opening.join().ok()?.ok()
+    opening.recv().ok()?.ok()
 }
 
 /// A device for [`create_for_ui`] being opened on another thread, which loading the driver makes slow. The next UI device on any
-/// thread takes it. Dropping this waits for the thread and closes a device nobody took, so the process never ends inside the driver.
-pub struct Warmup(());
+/// thread takes it. Drop this after that device: the thread lives until then. NVIDIA's driver takes 10 ms to forget a thread, and when one
+/// that used it ends while another is in vkDestroyDevice, both can wait for each other forever (620.85.02). Dropping it closes a device
+/// nobody took, so the process never ends inside the driver.
+pub struct Warmup(Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>);
 
 impl Warmup {
     /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
@@ -2117,14 +2119,22 @@ impl Warmup {
         let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
         if warm.is_some() { return None; }
         let (validation, fatal) = validation_mode();
-        *warm = Some(std::thread::Builder::new().name("vulkan-open".into())
-            .spawn(move || vk::Device::create_with_cache(validation, fatal, false, cache.as_deref())).ok()?);
-        Some(Self(()))
+        let (opened, opening) = std::sync::mpsc::sync_channel(1);
+        let (end, ended) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name("vulkan-open".into()).spawn(move || {
+            let _ = opened.send(vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()));
+            let _ = ended.recv();
+        }).ok()?;
+        *warm = Some(opening);
+        Some(Self(Some((end, thread))))
     }
 }
 
 impl Drop for Warmup {
-    fn drop(&mut self) { drop(take_warm()); }
+    fn drop(&mut self) {
+        drop(take_warm());
+        if let Some((end, thread)) = self.0.take() { drop(end); let _ = thread.join(); }
+    }
 }
 
 /// The same as [`create`] with validation named: (enabled, fatal).
