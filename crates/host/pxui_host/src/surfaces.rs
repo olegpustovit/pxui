@@ -273,6 +273,17 @@ impl Graphics {
         self.show(ui, picture, at, true, damage)
     }
 
+    /// Whether new content in `damage` (texels; none: all of it) of a picture could be seen, without showing any yet: a compositor
+    /// asks for a frame with it, and calls [`Graphics::show_pixels`] once, with the newest content, right before drawing that frame.
+    /// The place counts as damaged from now on.
+    /// Allocates: never.
+    pub fn damage_picture(&mut self, ui: &mut Ui, id: PictureId, damage: &[[i32; 4]]) -> Result<bool, Error> {
+        let picture = self.surfaces.pictures.get(id.0 as usize).filter(|p| p.removed.is_none()).ok_or(Error::InvalidInput)?;
+        let (mut rects, damage) = ([Rect::default(); 16], if damage.len() > 16 { &[][..] } else { damage });
+        for (to, &[x, y, w, h]) in rects.iter_mut().zip(damage) { *to = Rect::new(x as f32, y as f32, w as f32, h as f32); }
+        ui.damage_image(&picture.image, &rects[..damage.len()])
+    }
+
     fn show(&mut self, ui: &mut Ui, id: PictureId, at: usize, copied: bool, damage: &[[i32; 4]]) -> Result<Shown, Error> {
         let picture = self.surfaces.pictures.get_mut(id.0 as usize).filter(|p| p.removed.is_none()).ok_or(Error::InvalidInput)?;
         let current = self.surfaces.buffers[at].as_ref().ok_or(Error::InvalidInput)?.image;
