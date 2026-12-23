@@ -26,6 +26,9 @@
 #include <linux/vt.h>
 #include <sys/sysmacros.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/eventfd.h>
 
 // Count only this shim's heap requests. System libraries own their internal allocations.
 static _Thread_local uint64_t allocations;
@@ -248,8 +251,8 @@ struct client {
     int32_t fd, fence, x, y;
     uint32_t width,height,stride,offset,format,overlay;
 };
-// Cursor pictures: three buffers, so one is always neither on screen nor in the commit before it.
-enum { SHAPES=8, HIDDEN=SHAPES, PICTURE, THEMED, SIDE=256 }; // THEMED: a picture of the theme's, not of a program's
+// Cursor pictures: five buffers, so one is always free of the one asked for, the one in a commit and the two before.
+enum { SHAPES=8, HIDDEN=SHAPES, PICTURE, THEMED, SIDE=256, SLOTS=5 }; // THEMED: a picture of the theme's, not of a program's
 struct picture { struct buffer buffer; uint8_t *map; size_t size; uint32_t pitch; };
 struct cached {
     struct buffer buffer;
@@ -257,6 +260,26 @@ struct cached {
     dev_t dev; ino_t ino;
 };
 struct device { int id,fd; };
+struct raw {
+    uint64_t us;
+    double x,y,dx,dy;
+    uint32_t kind,code,down,sym,utf32,mods[4];
+    int32_t steps[2];
+    uint32_t text;
+    uint32_t board; // input::seat::Keyboard, of a key
+};
+// Input the thread has read and the caller has not taken yet.
+enum { QUEUE=1024 };
+// How long a new picture waits for a frame to take it along.
+enum { HOLD_NS=50000000 };
+// The pointer as the input thread follows it, in logical points, between bounds the caller gave.
+struct track { double x,y,max_x,max_y,scale; bool relative; };
+// What a cursor plane shows: fb 0 nothing.
+struct placed { uint32_t fb; int x,y,hot_x,hot_y; unsigned shape,side; int slot; const uint8_t *map; };
+struct host;
+// Keys spell what was typed, a password at the lock screen too: nothing of them stays behind.
+static void forget(struct raw *r,size_t n) { explicit_bzero(r,n*sizeof(*r)); }
+static void drop_input(struct host *s);
 struct host {
     struct libseat *seat;
     struct udev *udev;
@@ -272,7 +295,8 @@ struct host {
     struct xkb_keymap *map;
     char *keymap_text;
     struct xkb_state *keys;
-    bool enabled,failed,started,pending,dirty,suspended;
+    _Atomic bool enabled,disabling; // libseat may call back on the input thread too, while that opens a device
+    bool failed,started,pending,suspended;
     struct device card;
     struct output output;
     drmModeCrtcPtr saved;
@@ -281,7 +305,7 @@ struct host {
     struct buffer frames[2];
     struct picture cursors[SHAPES];
     unsigned cursor_side,scale120;
-    struct picture pictures[3];
+    struct picture pictures[SLOTS];
     struct picture early[2]; // the whole screen painted by the processor, until a frame of the GPU has replaced it
     unsigned painted; // which of the two is on the screen or on its way
     bool replaced;
@@ -298,10 +322,34 @@ struct host {
     int x,y;
     uint64_t tag,flips,stamp,flip_deadline;
     bool repump, basic, blanked;
+    // Input is read on one thread and the cursor plane committed on another, so a slow frame, a program starting or
+    // a driver opening on the caller's thread holds up neither. `in` guards libinput, the queue and what the plane
+    // is to show; `kms` the card and the plane's buffers against a commit of the cursor's; `seats` libseat. Taken
+    // in the order kms, in, seats.
+    pthread_mutex_t in,kms,seats;
+    pthread_cond_t moved;
+    pthread_t reader,mover;
+    bool threads,quit,want,live,full,lost_input;
+    bool claimed; // the caller wants `kms`: the cursor's thread leaves it
+    int kick,ready; // eventfds: the input thread looks again; the queue has something
+    struct raw queue[QUEUE];
+    unsigned head,count;
+    struct track at;
+    uint32_t width,height; // the mode, for absolute devices
+    struct placed shown; // what the plane was last told
+    uint32_t shown_crtc;
+    int committing; // the slot the cursor's thread has in hand, or -1
+    // A new picture rides with the next frame while one is on its way: NVIDIA commits every plane along with a cursor
+    // that changes its picture, so one committed alone holds the frame behind it back a refresh.
+    bool idle; // the caller sleeps with no frame on its way
+    uint64_t parked; // since when a new picture has waited for a frame, or 0
 #ifdef PXUI_DRM_TEST_DEVICE
     uint64_t pace, vblank; // ns between simulated refreshes, 0 for a flip that completes at the next pump, and the one a flip waits for
     int script; // a FIFO of input lines, or -1
     unsigned board; // the kind of keyboard its keys come from
+    uint64_t flip_due; // the refresh a flip on its way waits for, for the cursor's thread
+    int seen_x,seen_y; // where the simulated plane was last put, and when
+    uint64_t seen_at;
     bool log;
     int refuse;
     uint32_t dumped;
@@ -406,9 +454,22 @@ static void scale_picture(uint32_t *to,int side,int w,int h,const uint8_t *from,
             out[c]=((a[x0*4+c]*(256-fx)+a[x1*4+c]*fx)*(256-fy)+(b[x0*4+c]*(256-fx)+b[x1*4+c]*fx)*fy+32768)>>16;
     }
 }
+static void tell(int fd) { uint64_t one=1; if (write(fd,&one,8)<0) { /* full: it has been told */ } }
+static void hush(int fd) { uint64_t n; if (read(fd,&n,8)<0) { /* nothing there */ } }
+// The plane may not show what was asked for: the cursor's thread looks. Under `in`.
+static void ask(struct host *s) {
+    s->want=true;
+    if (s->threads) pthread_cond_signal(&s->moved);
+}
+// Takes `kms` for the caller. A moving pointer has its thread take it again at once, and a mutex is not fair.
+static void claim(struct host *s) {
+    pthread_mutex_lock(&s->in); s->claimed=true; pthread_mutex_unlock(&s->in);
+    pthread_mutex_lock(&s->kms);
+    pthread_mutex_lock(&s->in); s->claimed=false; if (s->threads) pthread_cond_signal(&s->moved); pthread_mutex_unlock(&s->in);
+}
 static void upload_picture(struct host *s) {
     int slot=0;
-    while (slot==s->scanned[0] || slot==s->scanned[1]) slot++;
+    while (slot==s->slot || slot==s->scanned[0] || slot==s->scanned[1] || slot==s->committing) slot++;
     struct picture *p=&s->pictures[slot];
     bool themed=s->shape==THEMED;
     const uint32_t *from=themed?s->themed:s->image;
@@ -416,13 +477,12 @@ static void upload_picture(struct host *s) {
     for (int y=0;y<s->side;y++) memcpy(p->map+(size_t)y*p->pitch,from+y*row,(size_t)s->side*4);
     s->slot=slot;
     s->slot_themed=themed;
-    s->dirty=true;
 }
-// A commit with the cursor in it succeeded.
-static void cursor_shown(struct host *s) {
-    s->dirty=false;
-    if (s->shape<PICTURE || s->slot==s->scanned[0]) return;
-    s->scanned[1]=s->scanned[0]; s->scanned[0]=s->slot;
+// A commit with the cursor as `p` succeeded.
+static void cursor_shown(struct host *s,const struct placed *p) {
+    s->shown=*p; s->shown_crtc=s->output.crtc;
+    if (p->slot<0 || p->slot==s->scanned[0]) return;
+    s->scanned[1]=s->scanned[0]; s->scanned[0]=p->slot;
 }
 static void release(int fd,struct buffer *f) {
     if (f->fb) drmModeRmFB(fd,f->fb);
@@ -445,73 +505,182 @@ static void drop_early(struct host *s) {
     for (unsigned i=0;i<2;i++) drop_picture(s->card.fd,&s->early[i]);
     s->painted=0; s->replaced=false;
 }
+// What the plane is to show now.
+static struct placed placement(const struct host *s) {
+    struct placed p={.shape=s->shape,.slot=-1};
+    if (s->shape>=PICTURE && s->side) {
+        bool themed=s->shape==THEMED;
+        const struct picture *from=&s->pictures[s->slot];
+        p.hot_x=themed?s->themed_x:s->hot_x; p.hot_y=themed?s->themed_y:s->hot_y;
+        p.fb=from->buffer.fb; p.map=from->map; p.side=s->side; p.slot=s->slot;
+    } else if (s->shape<HIDDEN) {
+        const struct picture *from=&s->cursors[s->shape];
+        p.hot_x=p.hot_y=s->shape?(12*s->scale120+60)/120:0;
+        p.fb=from->buffer.fb; p.map=from->map; p.side=s->cursor_side;
+    } else return p;
+    p.x=s->x-p.hot_x; p.y=s->y-p.hot_y;
+    return p;
+}
+static void cursor_props(const struct output *o,struct batch *b,const struct placed *p) {
+    place(b,&o->cursor,p->fb?o->crtc:0,p->fb,p->x,p->y,p->side,p->side);
+}
+static void cursor(struct host *s,struct batch *b) {
+    struct placed p=placement(s);
+    cursor_props(&s->output,b,&p);
+}
 #ifdef PXUI_DRM_TEST_DEVICE
 // With PXUI_DRM_TEST_LOG, where the simulated cursor plane is put and when. With PXUI_DRM_TEST_CURSOR_DUMP, the
 // picture on it in that file: "side hotspot_x hotspot_y", then its ARGB rows.
-static void simulated_show(struct host *s) {
-    uint32_t fb=0; int hot_x=0,hot_y=0; unsigned side=0; const struct picture *p=NULL;
-    if (s->shape>=PICTURE && s->side) {
-        p=&s->pictures[s->slot]; side=s->side;
-        hot_x=s->shape==THEMED?s->themed_x:s->hot_x; hot_y=s->shape==THEMED?s->themed_y:s->hot_y;
-    } else if (s->shape<HIDDEN) {
-        p=&s->cursors[s->shape]; side=s->cursor_side;
-        hot_x=hot_y=s->shape?(12*s->scale120+60)/120:0;
-    }
-    if (p) fb=p->buffer.fb;
-    if (s->log) fprintf(stderr,"cursor %u %u %d %d %llu\n",s->shape,fb,s->x-hot_x,s->y-hot_y,(unsigned long long)pxui_drm_now());
+static void simulated_show(struct host *s,const struct placed *p) {
+    uint64_t now=pxui_drm_now();
+    pthread_mutex_lock(&s->in);
+    s->seen_x=p->x; s->seen_y=p->y; s->seen_at=now;
+    pthread_mutex_unlock(&s->in);
+    if (s->log) fprintf(stderr,"cursor %u %u %d %d %llu\n",p->shape,p->fb,p->x,p->y,(unsigned long long)now);
     const char *path=getenv("PXUI_DRM_TEST_CURSOR_DUMP");
-    if (!path || !p || fb==s->dumped) return;
+    if (!path || !p->fb || p->fb==s->dumped) return;
     FILE *out=fopen(path,"wb");
     if (!out) return;
-    fprintf(out,"%u %d %d\n",side,hot_x,hot_y);
-    fwrite(p->map,4,(size_t)side*side,out);
+    fprintf(out,"%u %d %d\n",p->side,p->hot_x,p->hot_y);
+    fwrite(p->map,4,(size_t)p->side*p->side,out);
     fclose(out);
-    s->dumped=fb;
+    s->dumped=p->fb;
+}
+// As NVIDIA's blocking commit of a cursor plane: shown at once, and back only after the frame on its way.
+static int simulated_move(struct host *s,const struct placed *p) {
+    simulated_show(s,p);
+    pthread_mutex_lock(&s->in);
+    uint64_t due=s->flip_due,now=pxui_drm_now();
+    pthread_mutex_unlock(&s->in);
+    if (due>now) {
+        struct timespec left={(due-now)/1000000000,(due-now)%1000000000};
+        nanosleep(&left,NULL);
+    }
+    return 0;
 }
 #endif
-static void cursor(struct host *s,struct batch *b) {
+// Puts on the plane what was last asked for. The commit is of the cursor alone: shown at once, and back after any
+// frame on its way, which no frame's commit waits for in turn (NVIDIA queues no flip for a cursor that only moves,
+// so none is refused as busy on its account). A picture already there only moves, by the call other drivers never hold
+// up. A new picture waits for the frame on its way, unless \p now.
+static void show(struct host *s,bool now) {
+    if (now) claim(s); else pthread_mutex_lock(&s->kms);
+    pthread_mutex_lock(&s->in);
+    bool go=s->want && s->live && s->output.cursor.id,waiting=false;
+    s->want=s->want && !s->live; // kept for when frames are shown again
+    struct placed p={0};
+    uint32_t crtc=s->output.crtc;
+    if (go) {
+        p=placement(s);
+        if (!now && !s->idle && (p.fb!=s->shown.fb || crtc!=s->shown_crtc)) {
+            if (!s->parked) s->parked=pxui_drm_now();
+            waiting=pxui_drm_now()-s->parked<HOLD_NS;
+        }
+        if (waiting) {
+            // Until a frame takes the new picture along, the old one follows the pointer.
+            p=s->shown; p.slot=-1;
+            if (p.fb) { p.x=s->x-p.hot_x; p.y=s->y-p.hot_y; }
+        }
+        s->committing=p.slot;
+        go=p.fb!=s->shown.fb || p.x!=s->shown.x || p.y!=s->shown.y || crtc!=s->shown_crtc;
+    }
+    pthread_mutex_unlock(&s->in);
+    int rc=-1;
+    if (go) {
 #ifdef PXUI_DRM_TEST_DEVICE
-    if (!s->seat && s->card.fd<0 && s->output.cursor.id) simulated_show(s);
+        if (!s->seat) rc=simulated_move(s,&p);
+        else
 #endif
-    struct output *o=&s->output;
-    if (s->shape>=PICTURE && s->side) {
-        bool themed=s->shape==THEMED;
-        place(b,&o->cursor,o->crtc,s->pictures[s->slot].buffer.fb,s->x-(themed?s->themed_x:s->hot_x),s->y-(themed?s->themed_y:s->hot_y),s->side,s->side);
-        return;
+        if (p.fb && p.fb==s->shown.fb && crtc==s->shown_crtc) rc=drmModeMoveCursor(s->card.fd,crtc,p.x,p.y);
+        if (rc && s->card.fd>=0) {
+            struct batch b={0};
+            cursor_props(&s->output,&b,&p);
+            rc=submit(s->card.fd,&b,0,0);
+        }
     }
-    if (s->shape>=HIDDEN) {
-        place(b,&o->cursor,0,0,0,0,0,0);
-        return;
+    pthread_mutex_lock(&s->in);
+    if (!rc) cursor_shown(s,&p);
+    if (!waiting) s->parked=0;
+    s->committing=-1;
+    pthread_mutex_unlock(&s->in);
+    pthread_mutex_unlock(&s->kms);
+}
+static void *cursor_thread(void *data) {
+    struct host *s=data;
+    pthread_mutex_lock(&s->in);
+    while (!s->quit) {
+        if (s->parked && pxui_drm_now()-s->parked>=HOLD_NS) s->want=true;
+        if (s->claimed) pthread_cond_wait(&s->moved,&s->in);
+        else if (s->want && s->live) {
+            pthread_mutex_unlock(&s->in);
+            show(s,false);
+            pthread_mutex_lock(&s->in);
+        } else if (s->parked && s->live) {
+            uint64_t due=s->parked+HOLD_NS;
+            struct timespec until={due/1000000000,due%1000000000};
+            pthread_cond_timedwait(&s->moved,&s->in,&until);
+        } else pthread_cond_wait(&s->moved,&s->in);
     }
-    int hot=s->shape?(12*s->scale120+60)/120:0;
-    place(b,&o->cursor,o->crtc,s->cursors[s->shape].buffer.fb,s->x-hot,s->y-hot,s->cursor_side,s->cursor_side);
+    pthread_mutex_unlock(&s->in);
+    return NULL;
+}
+// Whether the caller sleeps with no frame on its way: then a picture waiting for one waits no longer.
+static void idle(struct host *s,bool on) {
+    pthread_mutex_lock(&s->in);
+    s->idle=on;
+    if (on && s->parked) ask(s);
+    pthread_mutex_unlock(&s->in);
+}
+// Motion the caller has not taken: the input thread knows better than the caller where the pointer is.
+static bool moving(const struct host *s) {
+    for (unsigned i=0;i<s->count;i++) {
+        uint32_t kind=s->queue[(s->head+i)%QUEUE].kind;
+        if (kind==2 || kind==3) return true;
+    }
+    return false;
+}
+// The plane's place for the tracked pointer.
+static void aim(struct host *s) {
+    if (!(s->at.scale>0)) return;
+    int x=(int)(s->at.x*s->at.scale+.5),y=(int)(s->at.y*s->at.scale+.5);
+    if (x==s->x && y==s->y) return;
+    s->x=x; s->y=y;
+    ask(s);
 }
 int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
     if (shape>THEMED || !s->output.cursor.id) return -1;
-    s->x=x; s->y=y; s->shape=shape; s->dirty=true;
+    pthread_mutex_lock(&s->in);
+    if (!moving(s)) { s->x=x; s->y=y; }
+    s->shape=shape;
     if (shape>=PICTURE && s->side && s->slot_themed!=(shape==THEMED)) upload_picture(s);
-    if (!s->started || s->pending || s->blanked) return 0;
-    struct batch b={0};
-    cursor(s,&b);
-#ifdef PXUI_DRM_TEST_DEVICE
-    if (s->seat && submit(s->card.fd,&b,0,0)) return -1;
-#else
-    if (submit(s->card.fd,&b,0,0)) return -1;
-#endif
-    cursor_shown(s);
+    ask(s);
+    pthread_mutex_unlock(&s->in);
     return 0;
+}
+// Where the caller's pointer is, in points, and the bounds it keeps it in: what the input thread follows it with.
+void pxui_drm_track(struct host *s,double x,double y,double max_x,double max_y,double scale,int relative) {
+    pthread_mutex_lock(&s->in);
+    s->at.max_x=max_x; s->at.max_y=max_y; s->at.scale=scale; s->at.relative=relative!=0;
+    if (!moving(s)) { s->at.x=x; s->at.y=y; aim(s); }
+    pthread_mutex_unlock(&s->in);
 }
 int pxui_drm_rescale(struct host *s,unsigned scale120) {
     if (!s->output.cursor.id) return 0;
     if (s->pending || s->blanked) return -1;
-    if (s->started && s->shape<HIDDEN) {
-        unsigned old=s->shape;
-        int rc=pxui_drm_cursor(s,HIDDEN,s->x,s->y);
-        s->shape=old;
-        if (rc) return -1;
-    }
-    pxui_drm_scale(s,scale120);
-    return 0;
+    pthread_mutex_lock(&s->in);
+    unsigned old=s->shape;
+    // Our own shapes are rewritten in their buffers: off the plane first.
+    bool hide=s->started && old<HIDDEN;
+    if (hide) { s->shape=HIDDEN; ask(s); }
+    pthread_mutex_unlock(&s->in);
+    if (hide) show(s,true);
+    pthread_mutex_lock(&s->in);
+    bool gone=!hide || !s->shown.fb;
+    if (gone) pxui_drm_scale(s,scale120);
+    s->shape=old;
+    ask(s);
+    pthread_mutex_unlock(&s->in);
+    return gone?0:-1;
 }
 int pxui_drm_cursor_side(const struct host *s) { return s->output.cursor.id?s->side:0; }
 // The picture shape THEMED shows, w x h rows of the plane's own pixels. On screen at once if the theme's shape is.
@@ -519,16 +688,21 @@ int pxui_drm_themed(struct host *s,const uint32_t *from,int w,int h,int hot_x,in
     if (!s->side || w>s->side || h>s->side) return -1;
     memset(s->themed,0,(size_t)SIDE*SIDE*4);
     for (int y=0;y<h;y++) memcpy(s->themed+(size_t)y*SIDE,from+(size_t)y*w,(size_t)w*4);
+    pthread_mutex_lock(&s->in);
     s->themed_x=hot_x; s->themed_y=hot_y;
-    if (s->shape==THEMED) upload_picture(s); else s->slot_themed=false;
+    if (s->shape==THEMED) { upload_picture(s); ask(s); } else s->slot_themed=false;
+    pthread_mutex_unlock(&s->in);
     return 0;
 }
 // The picture shape PICTURE shows, w x h device pixels scaled from sw x sh. The next cursor call puts it on screen.
 int pxui_drm_picture(struct host *s,const uint8_t *from,size_t stride,int sw,int sh,int w,int h,int hot_x,int hot_y) {
     if (!s->side || w>s->side || h>s->side) return -1;
     scale_picture(s->image,s->side,w,h,from,stride,sw,sh);
+    pthread_mutex_lock(&s->in);
     s->hot_x=hot_x; s->hot_y=hot_y;
     upload_picture(s);
+    ask(s);
+    pthread_mutex_unlock(&s->in);
     return 0;
 }
 
@@ -603,7 +777,22 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     place(&b,p,o->crtc,fb,0,0,o->timing.hdisplay,o->timing.vdisplay);
     if (!s->basic && fence>=0) add(&b,p->id,p->prop[IN],fence);
     if (!s->basic) add(&b,p->id,p->prop[DAMAGE],blob);
-    if (!s->started || s->dirty) cursor(s,&b);
+    // A frame carries the cursor when it sets the mode or has a new picture to take along. Its moves are its own thread's.
+    struct placed pointer={.slot=-1};
+    bool with=false;
+    if (o->cursor.id) {
+        pthread_mutex_lock(&s->in);
+        with=!s->started || (s->live && placement(s).fb!=s->shown.fb);
+        pthread_mutex_unlock(&s->in);
+    }
+    if (with) {
+        claim(s); // no commit of the cursor's beside it
+        pthread_mutex_lock(&s->in);
+        pointer=placement(s);
+        s->committing=pointer.slot;
+        pthread_mutex_unlock(&s->in);
+        cursor_props(o,&b,&pointer);
+    }
     if (overlay) {
         place(&b,&o->overlay,o->crtc,imported,client->x,client->y,client->width,client->height);
         if (client->fence>=0) add(&b,o->overlay.id,o->overlay.prop[IN],client->fence);
@@ -612,17 +801,52 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     if (client) rc=send_batch(fd,&b,DRM_MODE_ATOMIC_TEST_ONLY|(flags&DRM_MODE_ATOMIC_ALLOW_MODESET),0);
     if (!s->basic && o->out) b.values[out_index]=(uintptr_t)out;
     if (!rc) rc=send_batch(fd,&b,flags,++s->tag);
+    // Drivers on the kernel's own helpers (not NVIDIA's) refuse a flip while a new picture of the cursor's, committed alone, waits for its
+    // refresh. Its thread has `kms` until that is over.
+    if (rc && errno==EBUSY && s->started && o->cursor.id) {
+        if (!with) claim(s);
+        for (int i=0;rc && errno==EBUSY && i<20;i++) { if (i) usleep(1000); rc=send_batch(fd,&b,flags,s->tag); }
+        int error=errno;
+        if (!with) pthread_mutex_unlock(&s->kms);
+        errno=error;
+    }
     // NVIDIA may accept the primary TEST_ONLY yet reject optional sync properties at modeset.
     // Retry once with the preflight layout. Wait on the renderer first and retain flip events.
     if (rc && !client && !s->started && !s->basic && (errno==EINVAL || errno==EOPNOTSUPP)) {
         if (*out>=0) { close(*out); *out=-1; }
         s->basic=true; s->vrr=false;
+        if (with) pthread_mutex_unlock(&s->kms);
         return commit(s,fb,fence,NULL,0,out,NULL,send_batch);
     }
     if (!rc) s->flip_deadline=pxui_drm_now()+2000000000ULL;
     if (blob) drmModeDestroyPropertyBlob(fd,blob);
-    if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; cursor_shown(s); }
+    if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; }
+    if (with) {
+        pthread_mutex_lock(&s->in);
+        if (!rc) { cursor_shown(s,&pointer); s->parked=0; }
+        s->committing=-1;
+        pthread_mutex_unlock(&s->in);
+        pthread_mutex_unlock(&s->kms);
+#ifdef PXUI_DRM_TEST_DEVICE
+        if (!rc && !s->seat && s->card.fd<0) simulated_show(s,&pointer);
+#endif
+    }
+    if (!rc && !s->live && !s->blanked) {
+        pthread_mutex_lock(&s->in);
+        s->live=true;
+        ask(s);
+        pthread_mutex_unlock(&s->in);
+    }
     return rc;
+}
+static bool start_threads(struct host *s);
+static void init_locks(struct host *s) {
+    pthread_mutex_init(&s->in,NULL); pthread_mutex_init(&s->kms,NULL); pthread_mutex_init(&s->seats,NULL);
+    pthread_condattr_t clock;
+    pthread_condattr_init(&clock);
+    pthread_condattr_setclock(&clock,CLOCK_MONOTONIC);
+    pthread_cond_init(&s->moved,&clock);
+    pthread_condattr_destroy(&clock);
 }
 #ifdef PXUI_DRM_TEST_DEVICE
 // No seat or card. Export real render-node buffers and acknowledge each commit on the next pump, or
@@ -658,6 +882,7 @@ void pxui_drm_close(struct host *s);
 struct host *pxui_drm_test_device(void) {
     struct host *s=calloc(1,sizeof(*s));
     if (s) {
+        init_locks(s);
         s->card.fd=-1;
         s->enabled=true;
         s->generation=1;
@@ -672,12 +897,21 @@ struct host *pxui_drm_test_device(void) {
         s->output=(struct output){.conn=1,.route=2,.crtc=3,.mode=4,.active=5,.primary.id=7,
             .timing={.hdisplay=3840,.vdisplay=2160}};
         for (int i=0;i<=H;i++) s->output.primary.prop[i]=i+1;
-        if (getenv("PXUI_DRM_TEST_CURSOR") && !simulated_cursor(s,atoi(getenv("PXUI_DRM_TEST_CURSOR")))) {
+        s->committing=-1;
+        s->width=3840; s->height=2160;
+        if ((getenv("PXUI_DRM_TEST_CURSOR") && !simulated_cursor(s,atoi(getenv("PXUI_DRM_TEST_CURSOR")))) || !start_threads(s)) {
             pxui_drm_close(s);
             return NULL;
         }
     }
     return s;
+}
+// The flip just accepted completes at the next refresh.
+static void simulated_wait(struct host *s) {
+    s->vblank=(pxui_drm_now()/s->pace+1)*s->pace;
+    pthread_mutex_lock(&s->in);
+    s->flip_due=s->vblank;
+    pthread_mutex_unlock(&s->in);
 }
 static int simulated_flip(int fd,struct batch *b,unsigned flags,uint64_t tag) {
     return fd==-1 && tag && b->used>=10 && (flags&DRM_MODE_PAGE_FLIP_EVENT) ? 0 : -1;
@@ -685,8 +919,26 @@ static int simulated_flip(int fd,struct batch *b,unsigned flags,uint64_t tag) {
 #endif
 // A pause can arrive while rendering or race the ioctl. Leave the transition visible to
 // the next pump, even if an enable followed the disable in the very same dispatch.
+static void deactivate(struct host *s);
+// libseat's events, and then what a pause asks: off the card and the input devices before it is acknowledged.
+static int seat_dispatch(struct host *s,int ms) {
+    pthread_mutex_lock(&s->seats);
+    int rc=libseat_dispatch(s->seat,ms);
+    bool off=s->disabling,on=s->enabled;
+    s->disabling=false;
+    pthread_mutex_unlock(&s->seats);
+    if (off) {
+        s->enabled=false; // an enable right behind it is for what is opened next, not for the card still here
+        deactivate(s);
+        pthread_mutex_lock(&s->seats);
+        if (libseat_disable_seat(s->seat)) s->failed=true;
+        if (on) s->enabled=true;
+        pthread_mutex_unlock(&s->seats);
+    }
+    return rc;
+}
 static int check_seat(struct host *s) {
-    if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
+    if (seat_dispatch(s,0)<0 || s->failed) return -1;
     if (s->enabled && s->card.fd>=0) return 0;
     s->repump=true;
     return 1;
@@ -705,10 +957,18 @@ int pxui_drm_power(struct host *s,int on) {
     {
         int status=check_seat(s);
         if (status) return status;
-        if (submit(s->card.fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) return check_seat(s)>0 ? 1 : -1;
+    }
+    claim(s); // no commit of the cursor's beside it
+    if (s->seat && submit(s->card.fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) {
+        pthread_mutex_unlock(&s->kms);
+        return check_seat(s)>0 ? 1 : -1;
     }
     s->blanked=!on;
-    if (on && s->dirty) pxui_drm_cursor(s,s->shape,s->x,s->y);
+    pthread_mutex_lock(&s->in);
+    s->live=s->started && on;
+    if (on) ask(s);
+    pthread_mutex_unlock(&s->in);
+    pthread_mutex_unlock(&s->kms);
     return 0;
 }
 // Memory for a picture of the whole screen that needs no graphics driver, until the first frame of the GPU.
@@ -751,7 +1011,7 @@ int pxui_drm_present_early(struct host *s) {
         if (s->suspended) return 1;
         if (s->refuse==2) return -1;
         send=simulated_flip;
-        if (s->pace) s->vblank=(pxui_drm_now()/s->pace+1)*s->pace;
+        if (s->pace) simulated_wait(s);
         if (s->log) fprintf(stderr,"flip early %llu\n",(unsigned long long)pxui_drm_now());
     } else
 #endif
@@ -786,7 +1046,7 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
             if (s->refuse==1 || client->overlay || !eligible(&s->output,client) || (client->fence>=0 && !readable(client->fence,1000))) return -1;
             s->front=3; s->started=s->pending=true;
         } else if (next_frame(s,index,fence,damage,count,out,NULL,simulated_flip)) return -1;
-        if (s->pace) s->vblank=(pxui_drm_now()/s->pace+1)*s->pace;
+        if (s->pace) simulated_wait(s);
         if (s->log) fprintf(stderr,"flip %s %llu\n",client?"client":"drawn",(unsigned long long)pxui_drm_now());
         return 0;
     }
@@ -852,9 +1112,13 @@ static void restore(struct host *s) {
         drmModeSetCrtc(fd,o->crtc,s->saved->buffer_id,s->saved->x,s->saved->y,&o->conn,1,&s->saved->mode);
     if (mode) drmModeDestroyPropertyBlob(fd,mode);
 }
-static void disconnect(struct host *s) {
+// With `kms` held.
+static void drop_output(struct host *s) {
     int fd=s->card.fd;
     if (fd<0) return;
+    pthread_mutex_lock(&s->in);
+    s->live=false; s->shown=(struct placed){0}; s->width=s->height=0;
+    pthread_mutex_unlock(&s->in);
     if (s->enabled) restore(s);
     s->pending=s->started=s->blanked=false;
     if (s->saved) drmModeFreeCrtc(s->saved);
@@ -869,8 +1133,15 @@ static void disconnect(struct host *s) {
     if (s->gbm) gbm_device_destroy(s->gbm);
     if (s->mode) drmModeDestroyPropertyBlob(fd,s->mode);
     s->mode=0; s->basic=false; s->vrr=false; s->gbm=NULL; s->output=(struct output){0};
+    pthread_mutex_lock(&s->seats);
     libseat_close_device(s->seat,s->card.id);
+    pthread_mutex_unlock(&s->seats);
     close(fd); s->card.fd=-1;
+}
+static void disconnect(struct host *s) {
+    claim(s);
+    drop_output(s);
+    pthread_mutex_unlock(&s->kms);
 }
 static bool setup(struct host *s) {
     int fd=s->card.fd;
@@ -892,17 +1163,24 @@ static bool setup(struct host *s) {
         pxui_drm_scale(s,120);
         bool ok=(s->image || (s->image=calloc(SIDE*SIDE,4))) && (s->themed || (s->themed=calloc(SIDE*SIDE,4)));
         for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=make_picture(fd,&s->pictures[i],side,side,DRM_FORMAT_ARGB8888);
-        s->scanned[0]=s->scanned[1]=-1;
+        s->scanned[0]=s->scanned[1]=s->committing=-1;
         // Another card may want another size: the client's next picture fills it.
         if (ok && side!=s->last_side) memset(s->image,0,SIDE*SIDE*4);
-        if (ok) { s->side=s->last_side=side; upload_picture(s); }
+        if (ok) {
+            pthread_mutex_lock(&s->in);
+            s->side=s->last_side=side;
+            upload_picture(s);
+            pthread_mutex_unlock(&s->in);
+        }
     }
     struct batch b={0};
     layout(&b,o,s->mode,o->crtc);
     place(&b,&o->primary,o->crtc,s->frames[0].fb,0,0,o->timing.hdisplay,o->timing.vdisplay);
     unsigned flags=DRM_MODE_ATOMIC_ALLOW_MODESET|DRM_MODE_ATOMIC_TEST_ONLY;
     if (submit(fd,&b,flags,0)) return false;
+    pthread_mutex_lock(&s->in);
     cursor(s,&b);
+    pthread_mutex_unlock(&s->in);
     if (o->cursor.id && submit(fd,&b,flags,0)) o->cursor.id=0;
     s->generation++;
     return true;
@@ -910,24 +1188,36 @@ static bool setup(struct host *s) {
 static bool connect_output(struct host *s) {
     DIR *dir=opendir("/dev/dri");
     if (!dir) return false;
+    claim(s);
     struct dirent *entry;
     while ((entry=readdir(dir))) {
         if (strncmp(entry->d_name,"card",4)) continue;
         char path[300];
         snprintf(path,sizeof(path),"/dev/dri/%s",entry->d_name);
+        pthread_mutex_lock(&s->seats);
         int fd=-1,id=libseat_open_device(s->seat,path,&fd);
+        pthread_mutex_unlock(&s->seats);
         if (id<0) continue;
         s->card=(struct device){id,fd};
         if (setup(s)) break;
-        disconnect(s);
+        drop_output(s);
     }
     closedir(dir);
+    if (s->card.fd>=0) {
+        pthread_mutex_lock(&s->in);
+        s->width=s->output.timing.hdisplay; s->height=s->output.timing.vdisplay;
+        pthread_mutex_unlock(&s->in);
+    }
+    pthread_mutex_unlock(&s->kms);
     return s->card.fd>=0;
 }
 static int input_open(const char *path,int flags,void *data) {
     struct host *s=data;
     for (unsigned i=0;i<COUNT(s->devices);i++) if (s->devices[i].fd<0) {
+        pthread_mutex_lock(&s->seats);
         int fd=-1,id=libseat_open_device(s->seat,path,&fd);
+        pthread_mutex_unlock(&s->seats);
+        if (s->threads) tell(s->ready);
         if (id<0) return -errno;
         s->devices[i]=(struct device){id,fd};
         fcntl(fd,F_SETFL,flags&O_NONBLOCK);
@@ -939,7 +1229,9 @@ static int input_open(const char *path,int flags,void *data) {
 static void input_close(int fd,void *data) {
     struct host *s=data;
     for (unsigned i=0;i<COUNT(s->devices);i++) if (s->devices[i].fd==fd) {
+        pthread_mutex_lock(&s->seats);
         libseat_close_device(s->seat,s->devices[i].id);
+        pthread_mutex_unlock(&s->seats);
         s->devices[i].fd=-1;
         close(fd); return;
     }
@@ -947,21 +1239,26 @@ static void input_close(int fd,void *data) {
 static const struct libinput_interface interface={input_open,input_close};
 static void enable(struct libseat *seat,void *data) { (void)seat; ((struct host *)data)->enabled=true; }
 static void deactivate(struct host *s) {
+    pthread_mutex_lock(&s->in);
     struct libinput *input=s->input;
     s->input=NULL;
     s->held=0;
+    s->live=false;
+    if (s->seat) drop_input(s); // what is not taken yet went to the screen we are leaving
     for (unsigned i=0;i<COUNT(s->pointers);i++) if (s->pointers[i]) {
         libinput_device_unref(s->pointers[i]);
         s->pointers[i]=NULL;
     }
     if (input) libinput_unref(input);
+    pthread_mutex_unlock(&s->in);
+    if (s->threads) tell(s->kick);
     disconnect(s);
 }
 static void disable(struct libseat *seat,void *data) {
+    (void)seat;
     struct host *s=data;
     s->enabled=false;
-    deactivate(s);
-    if (libseat_disable_seat(seat)) s->failed=true;
+    s->disabling=true;
 }
 // The session owner can also signal PrepareForSleep. Reopen devices on the first awake pump,
 // including a fresh mode and modifier query after GPU power loss.
@@ -984,10 +1281,20 @@ static bool activate(struct host *s) {
     s->keys=xkb_state_new(s->map);
     // Keys held before the switch are gone. The layout stays.
     if (s->keys) xkb_state_update_mask(s->keys,0,0,0,0,0,group);
-    s->input=libinput_udev_create_context(&interface,s,s->udev);
-    return s->keys && s->input && !libinput_udev_assign_seat(s->input,libseat_seat_name(s->seat));
+    pthread_mutex_lock(&s->in);
+    // An object of libudev's is for one thread: libinput gets its own, the monitor of the cards stays with the caller.
+    struct udev *udev=udev_new();
+    s->input=udev?libinput_udev_create_context(&interface,s,udev):NULL;
+    if (udev) udev_unref(udev);
+    bool ok=s->keys && s->input && !libinput_udev_assign_seat(s->input,libseat_seat_name(s->seat));
+    s->lost_input=false;
+    pthread_mutex_unlock(&s->in);
+    if (s->threads) tell(s->kick);
+    return ok;
 }
+static void stop_threads(struct host *s);
 void pxui_drm_close(struct host *s) {
+    stop_threads(s);
     deactivate(s);
     if (s->seat) libseat_close_seat(s->seat);
     if (s->keys) xkb_state_unref(s->keys);
@@ -1005,6 +1312,7 @@ void pxui_drm_close(struct host *s) {
     if (s->ctx) xkb_context_unref(s->ctx);
     if (s->monitor) udev_monitor_unref(s->monitor);
     if (s->udev) udev_unref(s->udev);
+    drop_input(s);
     free(s);
 }
 // Keep the serialized map until replacement or close. A layout toggle changes the group, not the map.
@@ -1016,7 +1324,9 @@ const char *pxui_drm_take_keymap(struct host *s) {
 struct host *pxui_drm_open(void) {
     struct host *s=calloc(1,sizeof(*s));
     if (!s) return NULL;
+    init_locks(s);
     s->card.fd=-1;
+    s->committing=-1;
     for (unsigned i=0;i<COUNT(s->devices);i++) s->devices[i].fd=-1;
     s->udev=udev_new();
     s->ctx=xkb_context_new(0);
@@ -1027,8 +1337,8 @@ struct host *pxui_drm_open(void) {
     s->map=xkb_keymap_new_from_names(s->ctx,NULL,0);
     s->seat=libseat_open_seat(&listener,s);
     if (!s->map || !s->seat) goto fail;
-    if (!s->enabled && libseat_dispatch(s->seat,1000)<0) goto fail;
-    if (!s->enabled || !activate(s) || !connect_output(s)) goto fail;
+    if (!s->enabled && seat_dispatch(s,1000)<0) goto fail;
+    if (!s->enabled || !start_threads(s) || !activate(s) || !connect_output(s)) goto fail;
     return s;
 fail:
     pxui_drm_close(s); return NULL;
@@ -1040,7 +1350,10 @@ uint64_t pxui_drm_now(void) {
 }
 int pxui_drm_switch(struct host *s,int vt) {
     if (!s->seat || !s->enabled || s->suspended || vt<1 || vt>12) return -1;
-    return libseat_switch_session(s->seat,vt);
+    pthread_mutex_lock(&s->seats);
+    int rc=libseat_switch_session(s->seat,vt);
+    pthread_mutex_unlock(&s->seats);
+    return rc;
 }
 int pxui_drm_vrr(struct host *s,int on) {
     if (s->basic || !s->output.capable || !s->output.vrr || s->pending) return -1;
@@ -1074,7 +1387,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
         return 0;
     }
 #endif
-    if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
+    if (seat_dispatch(s,0)<0 || s->failed) return -1;
     s->repump=false;
     bool changed=hotplug(s);
     if (s->enabled && !s->suspended && !s->input) {
@@ -1086,14 +1399,16 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
         // No connector is a resting state. The monitor wakes us when one reappears.
         connect_output(s);
     }
-    if (s->input && libinput_dispatch(s->input)) return -1;
+    pthread_mutex_lock(&s->in);
+    bool lost=s->lost_input;
+    pthread_mutex_unlock(&s->in);
+    if (lost) return -1;
     if (s->card.fd>=0 && readable(s->card.fd,0)) events(s);
     if (s->replaced && !s->pending) drop_early(s); // their memory goes back with the first frame of the GPU on the screen
     if (s->pending && !flip_wait(s,pxui_drm_now(),-1)) {
         fprintf(stderr,"KMS flip did not complete in two seconds\n");
         return -1;
     }
-    if (s->dirty && s->started && !s->pending) pxui_drm_cursor(s,s->shape,s->x,s->y);
     drmModeModeInfo *m=&s->output.timing;
     uint64_t ns=m->clock? (uint64_t)m->htotal*m->vtotal*1000000/m->clock : 0;
     if (m->flags&DRM_MODE_FLAG_INTERLACE) ns/=2;
@@ -1102,7 +1417,22 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
     *state=(struct snapshot){s->flips,s->stamp,ns,s->generation,m->hdisplay,m->vdisplay,s->card.fd>=0};
     return 0;
 }
+static bool queued(struct host *s) {
+    pthread_mutex_lock(&s->in);
+    bool any=s->count>0 || s->lost_input;
+    pthread_mutex_unlock(&s->in);
+    return any;
+}
 /* 1 if the other end of extra is gone: it would wake every wait from here on. */
+// The caller's sleep. One longer than a paced frame's, with no flip on its way, is time with no frame coming.
+static int rest(struct host *s,struct pollfd *fds,unsigned count,int64_t ns) {
+    struct timespec timeout={ns/1000000000,ns%1000000000};
+    bool long_one=!s->pending && (ns<0 || ns>20000000);
+    if (long_one) idle(s,true);
+    int ready=ppoll(fds,count,ns<0?NULL:&timeout,NULL);
+    if (long_one) idle(s,false);
+    return ready;
+}
 int pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
@@ -1112,32 +1442,23 @@ int pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
             if (left<=0) return 0;
             if (ns<0 || ns>left) ns=left;
         }
-        struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->script,POLLIN,0}};
-        struct timespec limit={ns/1000000000,ns%1000000000};
-        return ppoll(pollers,COUNT(pollers),ns<0?NULL:&limit,NULL)>0 && (pollers[1].revents&(POLLERR|POLLHUP|POLLNVAL));
+        if (queued(s)) return 0;
+        struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->ready,POLLIN,0}};
+        return rest(s,pollers,COUNT(pollers),ns)>0 && (pollers[1].revents&(POLLERR|POLLHUP|POLLNVAL));
     }
 #endif
-    if (s->repump || (s->enabled && !s->suspended && !s->input)) return 0;
+    if (s->repump || s->disabling || (s->enabled && !s->suspended && !s->input)) return 0;
     if (s->pending) ns=flip_wait(s,pxui_drm_now(),ns);
-    if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return 0;
+    if (queued(s)) return 0;
     struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->card.fd,POLLIN,0},
-        {libseat_get_fd(s->seat),POLLIN,0},{s->input?libinput_get_fd(s->input):-1,POLLIN,0}};
-    struct timespec timeout={ns/1000000000,ns%1000000000};
-    return ppoll(fds,COUNT(fds),ns<0?NULL:&timeout,NULL)>0 && (fds[2].revents&(POLLERR|POLLHUP|POLLNVAL));
+        {libseat_get_fd(s->seat),POLLIN,0},{s->ready,POLLIN,0}};
+    return rest(s,fds,COUNT(fds),ns)>0 && (fds[2].revents&(POLLERR|POLLHUP|POLLNVAL));
 }
-struct raw {
-    uint64_t us;
-    double x,y,dx,dy;
-    uint32_t kind,code,down,sym,utf32,mods[4];
-    int32_t steps[2];
-    uint32_t text;
-    uint32_t board; // input::seat::Keyboard, of a key
-};
 /* Which kind of keyboard a key comes from. A remapper such as Toshy types on a virtual keyboard of its own. */
 static uint32_t board(struct libinput_device *dev) {
     const char *name=libinput_device_get_name(dev);
     unsigned vendor=libinput_device_get_id_vendor(dev);
-    if (!strncmp(name,"XWayKeyz (virtual)",18)) return 2;
+    if (!strncmp(name,"XWayKeyz (virtual)",18) || !strcmp(name,"Keyszer (virtual) Keyboard")) return 2;
     return vendor==0x05ac || vendor==0x004c || !strncmp(name,"Apple",5);
 }
 static void modifiers(struct host *s,uint32_t *mods) {
@@ -1242,11 +1563,13 @@ static bool configure_pointer(struct host *s,struct libinput_device *dev) {
 }
 int pxui_drm_pointer(struct host *s,double speed,int natural) {
     if (!(speed>=-1. && speed<=1.)) return -1;
+    pthread_mutex_lock(&s->in);
     s->speed=speed;
     s->natural=natural!=0;
     s->configured=true;
     bool ok=true;
     for (unsigned i=0;i<COUNT(s->pointers);i++) if (s->pointers[i]) ok&=configure_pointer(s,s->pointers[i]);
+    pthread_mutex_unlock(&s->in);
     return ok?0:-1;
 }
 static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
@@ -1277,7 +1600,6 @@ static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
         r->down=libinput_event_keyboard_get_key_state(k)==LIBINPUT_KEY_STATE_PRESSED;
         if (libinput_event_keyboard_get_seat_key_count(k)!=r->down) return false;
         r->board=board(libinput_event_get_device(e));
-        keyboard(s,r);
         return true;
     }
     if (type<LIBINPUT_EVENT_POINTER_MOTION || type>LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS) return false;
@@ -1288,8 +1610,8 @@ static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
         r->kind=2; r->x=libinput_event_pointer_get_dx(p); r->y=libinput_event_pointer_get_dy(p);
         r->dx=libinput_event_pointer_get_dx_unaccelerated(p); r->dy=libinput_event_pointer_get_dy_unaccelerated(p); break;
     case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
-        r->kind=3; r->x=libinput_event_pointer_get_absolute_x_transformed(p,s->output.timing.hdisplay);
-        r->y=libinput_event_pointer_get_absolute_y_transformed(p,s->output.timing.vdisplay); break;
+        r->kind=3; r->x=libinput_event_pointer_get_absolute_x_transformed(p,s->width);
+        r->y=libinput_event_pointer_get_absolute_y_transformed(p,s->height); break;
     case LIBINPUT_EVENT_POINTER_BUTTON:
         r->kind=4; r->code=libinput_event_pointer_get_button(p);
         r->down=libinput_event_pointer_get_button_state(p)==LIBINPUT_BUTTON_STATE_PRESSED;
@@ -1310,32 +1632,130 @@ static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
     }
     return true;
 }
-int pxui_drm_next(struct host *s,struct raw *r) {
+// The same arithmetic as the caller's for where motion takes the pointer, so the plane can go there now.
+static void follow(struct host *s,const struct raw *r) {
+    const struct track *t=&s->at;
+    if ((r->kind!=2 && r->kind!=3) || t->relative || !(t->scale>0)) return;
+    double x=r->kind==2?t->x+r->x:r->x/t->scale, y=r->kind==2?t->y+r->y:r->y/t->scale;
+    s->at.x=x<0?0:x>t->max_x?t->max_x:x;
+    s->at.y=y<0?0:y>t->max_y?t->max_y:y;
+    aim(s);
+}
+static void drop_input(struct host *s) {
+    forget(s->queue,QUEUE);
+    s->head=s->count=0;
+}
+static void receive(struct host *s,const struct raw *r) {
+    follow(s,r);
+    struct raw *last=s->count?&s->queue[(s->head+s->count-1)%QUEUE]:NULL;
+    // The caller is far behind: motion after motion adds up, so keys and buttons keep their room.
+    if (s->count>=QUEUE/2 && r->kind==2 && last->kind==2) {
+        last->us=r->us; last->x+=r->x; last->y+=r->y; last->dx+=r->dx; last->dy+=r->dy;
+        return;
+    }
+    s->queue[(s->head+s->count)%QUEUE]=*r;
+    if (!s->count++ && s->threads) tell(s->ready);
+}
 #ifdef PXUI_DRM_TEST_DEVICE
-    // One write of a whole line is atomic on a pipe.
-    if (!s->seat && s->script>=0) {
+// PXUI_DRM_TEST_INPUT's lines so far. One write of a whole line is atomic on a pipe.
+static void take_script(struct host *s) {
+    while (s->count<QUEUE) {
         char line[64], kind; double a,b; size_t n=0;
         while (n<sizeof(line)-1 && read(s->script,line+n,1)==1 && line[n]!='\n') n++;
         line[n]=0;
-        if (!n || sscanf(line,"%c %lf %lf",&kind,&a,&b)!=3) return 0;
-        if (kind=='r') { s->refuse=(int)a; return pxui_drm_next(s,r); }
-        if (kind=='d') { s->board=(unsigned)a; return pxui_drm_next(s,r); }
-        *r=(struct raw){.us=pxui_drm_now()/1000};
-        if (kind=='m') { r->kind=3; r->x=a; r->y=b; return 1; }
-        if (kind=='w') { r->kind=5; r->steps[0]=(int)a; r->steps[1]=(int)b; r->x=a/8; r->y=b/8; return 1; }
-        if (kind=='s') { r->kind=6; r->x=a; r->y=b; return 1; }
-        r->kind=kind=='k'?1:4; r->code=a; r->down=b!=0;
-        if (r->kind==1) { r->board=s->board; keyboard(s,r); }
+        if (!n || sscanf(line,"%c %lf %lf",&kind,&a,&b)!=3) return;
+        struct raw r={.us=pxui_drm_now()/1000};
+        if (kind=='d') { s->board=(unsigned)a; continue; }
+        if (kind=='r') r.code=a; // kind 0: for the caller
+        else if (kind=='m') { r.kind=3; r.x=a; r.y=b; }
+        else if (kind=='w') { r.kind=5; r.steps[0]=(int)a; r.steps[1]=(int)b; r.x=a/8; r.y=b/8; }
+        else if (kind=='s') { r.kind=6; r.x=a; r.y=b; }
+        else { r.kind=kind=='k'?1:4; r.code=a; r.down=b!=0; r.board=r.kind==1?s->board:0; }
+        receive(s,&r);
+    }
+}
+#endif
+static void *input_thread(void *data) {
+    struct host *s=data;
+    pthread_mutex_lock(&s->in);
+    while (!s->quit) {
+        int fd=-1;
+#ifdef PXUI_DRM_TEST_DEVICE
+        if (!s->seat) { take_script(s); fd=s->script; }
+#endif
+        if (s->input) {
+            if (libinput_dispatch(s->input) && !s->lost_input) { s->lost_input=true; tell(s->ready); }
+            struct libinput_event *e;
+            struct raw r;
+            while (s->count<QUEUE && (e=libinput_get_event(s->input))) {
+                if (translate(s,e,&r)) receive(s,&r);
+                libinput_event_destroy(e);
+            }
+            forget(&r,1);
+            if (!s->lost_input) fd=libinput_get_fd(s->input);
+        }
+        // A full queue waits for the caller to take from it, which says so.
+        s->full=s->count==QUEUE;
+        if (s->full) fd=-1;
+        pthread_mutex_unlock(&s->in);
+        struct pollfd fds[]={{s->kick,POLLIN,0},{fd,POLLIN,0}};
+        if (poll(fds,2,-1)>0 && fds[0].revents) hush(s->kick);
+        pthread_mutex_lock(&s->in);
+    }
+    pthread_mutex_unlock(&s->in);
+    return NULL;
+}
+// With signals blocked, so they reach the caller's threads as before, except a crash's own.
+static bool start_threads(struct host *s) {
+    s->kick=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+    s->ready=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+    if (s->kick<0 || s->ready<0) return false;
+    sigset_t all,old;
+    sigfillset(&all);
+    int crashes[]={SIGSEGV,SIGBUS,SIGILL,SIGFPE,SIGTRAP,SIGSYS};
+    for (unsigned i=0;i<COUNT(crashes);i++) sigdelset(&all,crashes[i]);
+    pthread_sigmask(SIG_SETMASK,&all,&old);
+    s->threads=true;
+    bool ok=!pthread_create(&s->reader,NULL,input_thread,s);
+    if (ok && pthread_create(&s->mover,NULL,cursor_thread,s)) {
+        pthread_mutex_lock(&s->in); s->quit=true; pthread_mutex_unlock(&s->in);
+        tell(s->kick);
+        pthread_join(s->reader,NULL);
+        ok=false;
+    }
+    pthread_sigmask(SIG_SETMASK,&old,NULL);
+    if (!ok) { s->threads=false; close(s->kick); close(s->ready); return false; }
+    pthread_setname_np(s->reader,"pxui-input");
+    pthread_setname_np(s->mover,"pxui-cursor");
+    return true;
+}
+static void stop_threads(struct host *s) {
+    if (!s->threads) return;
+    pthread_mutex_lock(&s->in);
+    s->quit=true;
+    pthread_cond_broadcast(&s->moved);
+    pthread_mutex_unlock(&s->in);
+    tell(s->kick);
+    pthread_join(s->reader,NULL);
+    pthread_join(s->mover,NULL);
+    s->threads=false;
+    close(s->kick); close(s->ready);
+}
+int pxui_drm_next(struct host *s,struct raw *r) {
+    for (;;) {
+        pthread_mutex_lock(&s->in);
+        bool got=s->count>0;
+        if (got) { *r=s->queue[s->head]; forget(&s->queue[s->head],1); s->head=(s->head+1)%QUEUE; s->count--; }
+        if (!s->count && s->threads) hush(s->ready);
+        if (s->full && s->threads) { s->full=false; tell(s->kick); }
+        pthread_mutex_unlock(&s->in);
+        if (!got) return 0;
+#ifdef PXUI_DRM_TEST_DEVICE
+        if (!r->kind) { s->refuse=r->code; continue; }
+#endif
+        if (r->kind==1) keyboard(s,r);
         return 1;
     }
-#endif
-    struct libinput_event *e;
-    while (s->input && (e=libinput_get_event(s->input))) {
-        bool got=translate(s,e,r);
-        libinput_event_destroy(e);
-        if (got) return 1;
-    }
-    return 0;
 }
 // Emulate the atomic ioctl after GBM import. A rejected TEST_ONLY must never submit a real flip.
 static int fake_submit(int fd,struct batch *b,unsigned flags,uint64_t tag) {
@@ -1369,6 +1789,13 @@ static int refuse_all(int fd,struct batch *b,unsigned flags,uint64_t tag) {
     errno=EINVAL;
     return -1;
 }
+// A flip refused twice as busy, as beside a commit of the cursor's.
+static int busy_twice(int fd,struct batch *b,unsigned flags,uint64_t tag) {
+    static int times;
+    (void)fd; (void)b; (void)flags; (void)tag;
+    if (times++<2) { errno=EBUSY; return -1; }
+    return 0;
+}
 int pxui_drm_fake_client(int fd) {
     struct stat st;
     if (fstat(fd,&st)) return 0;
@@ -1388,6 +1815,10 @@ int pxui_drm_fake_client(int fd) {
     if (next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || !s.replaced || !s.pending || !s.started) return 0;
     s.pending=false;
     if (!next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || s.pending) return 0;
+    o->cursor.id=9;
+    if (next_frame(&s,0,-1,NULL,0,&out,NULL,busy_twice) || !s.pending || pthread_mutex_trylock(&s.kms)) return 0;
+    pthread_mutex_unlock(&s.kms);
+    o->cursor.id=0; s.pending=false;
     // A refused first picture: the GPU still gets its fences and VRR, and its first frame gives the memory back.
     s.early[0].buffer.fb=0; s.early[1].buffer.fb=5; s.vrr=true;
     s.started=s.pending=s.basic=s.replaced=false;
@@ -1414,11 +1845,11 @@ int pxui_drm_fake_client(int fd) {
 }
 // Pictures on plain memory: exact at 1:1, blended when scaled, never written while on screen or just before.
 int pxui_drm_test_picture(void) {
-    static uint32_t image[64*64],maps[3][64*64];
-    struct host s={.side=64,.image=image,.shape=PICTURE,.scanned={-1,-1},.started=true,.x=100,.y=50};
+    static uint32_t image[64*64],maps[SLOTS][64*64];
+    static struct host s={.side=64,.image=image,.shape=PICTURE,.scanned={-1,-1},.committing=-1,.started=true,.x=100,.y=50};
     s.output.crtc=3; s.output.cursor.id=9;
     for (int i=0;i<=H;i++) s.output.cursor.prop[i]=i+1;
-    for (unsigned i=0;i<3;i++) s.pictures[i]=(struct picture){.buffer.fb=20+i,.map=(uint8_t *)maps[i],.pitch=256};
+    for (unsigned i=0;i<SLOTS;i++) s.pictures[i]=(struct picture){.buffer.fb=20+i,.map=(uint8_t *)maps[i],.pitch=256};
     static uint32_t shapes[SHAPES][64*64];
     s.cursor_side=64; s.shape=3; s.started=false;
     for (unsigned i=0;i<SHAPES;i++) s.cursors[i]=(struct picture){.buffer.fb=10+i,.map=(uint8_t *)shapes[i],.pitch=256};
@@ -1432,21 +1863,129 @@ int pxui_drm_test_picture(void) {
     s.shape=PICTURE; s.started=true;
     uint32_t two[4]={0xff000000,0xffffffff,0xff000000,0xffffffff};
     for (int i=0;i<8;i++) {
-        if (pxui_drm_picture(&s,(uint8_t *)two,8,2,2,2,2,1,2) || !s.dirty) return 0;
+        s.want=false;
+        if (pxui_drm_picture(&s,(uint8_t *)two,8,2,2,2,2,1,2) || !s.want) return 0;
         if (s.slot==s.scanned[0] || s.slot==s.scanned[1]) return 0;
         uint32_t *map=maps[s.slot];
         if (map[0]!=two[0] || map[1]!=two[1] || map[2] || map[65]!=two[3] || map[128]) return 0;
         struct batch b={0};
         cursor(&s,&b);
         if (b.values[FB]!=20u+s.slot || (int)b.values[X]!=99 || (int)b.values[Y]!=48 || b.values[W]!=64) return 0;
-        cursor_shown(&s);
-        if (s.dirty || s.scanned[0]!=s.slot) return 0;
+        struct placed p=placement(&s);
+        cursor_shown(&s,&p);
+        if (s.scanned[0]!=s.slot) return 0;
     }
     if (pxui_drm_picture(&s,(uint8_t *)two,8,2,2,4,4,0,0)) return 0;
     uint32_t *map=maps[s.slot];
     if (map[0]!=0xff000000 || map[1]!=0xff404040 || map[2]!=0xffbfbfbf || map[3]!=0xffffffff || map[4]) return 0;
     return pxui_drm_picture(&s,(uint8_t *)two,8,2,2,65,4,0,0)==-1;
 }
+#ifdef PXUI_DRM_TEST_DEVICE
+// Waits up to a second for the plane to be at x, y. When it was put there, else 0.
+static uint64_t test_reaches(struct host *s,int x,int y) {
+    for (int i=0;i<10000;i++) {
+        pthread_mutex_lock(&s->in);
+        uint64_t at=s->seen_at;
+        bool there=at && s->seen_x==x && s->seen_y==y;
+        pthread_mutex_unlock(&s->in);
+        if (there) return at;
+        usleep(100);
+    }
+    return 0;
+}
+// Waits up to a second for the plane to have that shape. How long it took, else a second.
+static uint64_t test_shows(struct host *s,unsigned shape) {
+    uint64_t from=pxui_drm_now();
+    for (int i=0;i<10000;i++) {
+        pthread_mutex_lock(&s->in);
+        bool there=s->shown.fb && s->shown.shape==shape;
+        pthread_mutex_unlock(&s->in);
+        if (there) return pxui_drm_now()-from;
+        usleep(100);
+    }
+    return 1000000000;
+}
+// A caller that takes nothing: the plane still goes where the input says, within the caller's bounds, and past a
+// frame on its way. The caller then finds every event.
+int pxui_drm_test_movement(void) {
+    int pipes[2],step=0;
+    struct host *s=calloc(1,sizeof(*s));
+    if (!s || pipe2(pipes,O_NONBLOCK|O_CLOEXEC)) return 0;
+    init_locks(s);
+    s->card.fd=-1; s->committing=-1; s->script=pipes[0]; s->output.crtc=3; s->output.cursor.id=8; s->started=s->live=true;
+    if (!simulated_cursor(s,64) || !start_threads(s)) return 0;
+    pxui_drm_track(s,10,10,99,99,2,0);
+    pxui_drm_cursor(s,0,20,20);
+    struct raw r;
+    step=2; if (!test_reaches(s,20,20)) goto out;
+    step=3; if (write(pipes[1],"m 100 60 0\n",11)!=11 || !test_reaches(s,100,60)) goto out;
+    step=4; if (!pxui_drm_next(s,&r) || r.kind!=3 || r.x!=100 || pxui_drm_next(s,&r)) goto out;
+    // Within the bounds the caller gave.
+    step=5; if (write(pipes[1],"m 4000 -5 0\n",12)!=12 || !test_reaches(s,198,0)) goto out;
+    // While a flip is on its way the first move is shown at once, the next one after it, as on NVIDIA.
+    uint64_t due=pxui_drm_now()+300000000;
+    pthread_mutex_lock(&s->in); s->flip_due=due; pthread_mutex_unlock(&s->in);
+    step=6; if (write(pipes[1],"m 30 30 0\n",10)!=10) goto out;
+    uint64_t first=test_reaches(s,30,30);
+    step=7; if (write(pipes[1],"m 40 40 0\n",10)!=10) goto out;
+    uint64_t second=test_reaches(s,40,40);
+    step=8; if (!first || first>=due) goto out;
+    step=9; if (second<due) goto out;
+    // A new picture waits for the frame on its way, the old one following the pointer meanwhile.
+    pxui_drm_cursor(s,1,40,40);
+    step=12; if (write(pipes[1],"m 50 50 0\n",10)!=10 || !test_reaches(s,50,50) || test_shows(s,0)>=1000000) goto out;
+    // The frame takes it along.
+    int out_fence=-1;
+    step=13; if (commit(s,1,-1,NULL,0,&out_fence,NULL,simulated_flip) || test_shows(s,1)>=1000000) goto out;
+    s->pending=false;
+    // With no frame coming it goes as soon as the caller sleeps, and in the end without it.
+    pxui_drm_cursor(s,2,50,50);
+    idle(s,true);
+    step=14; if (test_shows(s,2)>=HOLD_NS*4/5) goto out;
+    idle(s,false);
+    pxui_drm_cursor(s,3,50,50);
+    uint64_t took=test_shows(s,3);
+    step=15; if (took<HOLD_NS*4/5 || took>=1000000000) goto out;
+    // Relative motion, as for a game that holds the pointer, leaves it where it is.
+    while (pxui_drm_next(s,&r)) {}
+    pxui_drm_track(s,20,20,99,99,2,1);
+    step=10; if (write(pipes[1],"m 60 60 0\n",10)!=10) goto out;
+    for (int i=0;i<1000 && !queued(s);i++) usleep(100);
+    usleep(20000);
+    step=queued(s) && s->shown.x==28 && s->shown.y==28?1:11; // 40, 40 less shape 3's hot spot
+out:
+    close(pipes[1]);
+    pxui_drm_close(s);
+    return step;
+}
+#endif
+#ifdef PXUI_DRM_TEST_DEVICE
+// Whether nothing of any key is left in the queue's storage.
+static bool blank(const struct host *s) {
+    const unsigned char *p=(const unsigned char *)s->queue;
+    for (size_t i=0;i<sizeof(s->queue);i++) if (p[i]) return false;
+    return true;
+}
+// What is typed does not stay in the queue, once taken or once dropped.
+int pxui_drm_test_wipe(void) {
+    struct host *s=pxui_drm_test_device();
+    if (!s || !(s->keys=xkb_state_new(s->map))) return 0;
+    struct raw typed={.kind=1,.code=30,.down=1},got;
+    pthread_mutex_lock(&s->in);
+    receive(s,&typed); typed.down=0; receive(s,&typed);
+    pthread_mutex_unlock(&s->in);
+    int ok=pxui_drm_next(s,&got) && got.code==30 && pxui_drm_next(s,&got) && !got.down && !pxui_drm_next(s,&got);
+    pthread_mutex_lock(&s->in);
+    ok=ok && blank(s);
+    receive(s,&typed);
+    ok=ok && !blank(s);
+    drop_input(s);
+    ok=ok && blank(s) && !s->count;
+    pthread_mutex_unlock(&s->in);
+    pxui_drm_close(s);
+    return ok;
+}
+#endif
 // Exercise the real event decoder and atomic property layout without opening a device.
 int pxui_drm_fake(int fd) {
     struct host s={.card.fd=fd,.tag=9,.pending=true};

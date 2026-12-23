@@ -16,17 +16,15 @@ layout(location = 8) flat out vec4 v_p2;
 layout(location = 9) flat out vec4 v_misc;
 layout(location = 10) flat out uvec2 v_kf;
 layout(location = 11) out vec2 v_tp;
-layout(location = 12) flat out vec4 v_uvr;
 
-// Light text (Apple raster, flags bit 4 on a MASK): CoreText thickens light-on-dark stems. extra.x/y are the
-// glyph's ppem and device scale (halves); the quad grows one pixel for the grown ink and v_misc.w is the
-// extra coverage per neighbouring texel: round(4 * linear Rec.709 luminance) levels of 0.0025 * ppem,
-// within 0.33 px less the base dilation (0.006 * ppem, baked into the mask).
+// Light text (flags bit 4 on a MASK): the mask holds the stem weight CoreText gives dark ink, and light ink
+// gets more in proportion to its linear Rec.709 luminance, without CoreText's four steps, so that text does not
+// jump while its colour fades. extra.x is what white bends the coverage by, extra.y the most (halves;
+// Instance::light_extra). The fragment stage adds v_misc.w * c * (1 - c) to a coverage of c.
 const uint LIGHT = 16u;
-float light_extra(vec3 srgb, float ppem) {
+float light_extra(vec3 srgb, vec2 extra) {
   vec3 lin = mix(pow((srgb + 0.055) / 1.055, vec3(2.4)), srgb / 12.92, lessThanEqual(srgb, vec3(0.04045)));
-  float level = floor(4.0 * dot(lin, vec3(0.2126, 0.7152, 0.0722)) + 0.5);
-  return min(0.0025 * ppem * level, max(0.33 - 0.006 * ppem, 0.0));
+  return min(extra.x * dot(lin, vec3(0.2126, 0.7152, 0.0722)), extra.y);
 }
 const uint INSTANCE_CLIP = 256u, VIEW_CLIP = 512u, OPAQUE_INTERIOR = 1024u;
 const uint RECT = 0u, MASK = 1u, IMAGE = 2u, SHADOW = 3u, LINE = 4u, ARC = 5u, CURVE = 6u, GRID = 7u, BORDER = 8u, TRIANGLE = 9u;
@@ -78,7 +76,6 @@ void main() {
   } else {
     vec4 box = r;
     if (kind == ARC) box = vec4(r.xy - (r.z + h), r.xy + (r.z + h));
-    if (kind == MASK && (flags & LIGHT) != 0u) box = r + vec4(-1.0, -1.0, 1.0, 1.0) / max(p0.y, 1.0);
     if (kind == CURVE || kind == TRIANGLE) box = vec4(min(min(r.xy, r.zw), p0.xy) - h, max(max(r.xy, r.zw), p0.xy) + h);
     if (kind == RECT || kind == SHADOW || kind == GRID || kind == BORDER) box = r + vec4(-pad, -pad, pad, pad);
     if (kind == SHADOW && (flags & INNER) == 0u) box = r + p0.xyxy + vec4(-1.0, -1.0, 1.0, 1.0) * (p0.w + 3.0 * p0.z + pad);
@@ -90,8 +87,7 @@ void main() {
     if (kind == GRID) r = box;
   }
   vec2 uv0 = unpackUnorm2x16(I.b.x), uv1 = unpackUnorm2x16(I.b.y);
-  // a light quad is one pixel larger than its glyph: extend the uv the same way (the fragment zeroes what is outside)
-  vec2 uv = (kind == MASK && (flags & LIGHT) != 0u) ? mix(uv0, uv1, (p - r.xy) / max(r.zw - r.xy, vec2(1e-6))) : mix(uv0, uv1, c);
+  vec2 uv = mix(uv0, uv1, c);
   vec2 t = p - piv;
   t = piv + va.w * vec2(vm.x * t.x + vm.y * t.y, vm.z * t.x + vm.w * t.y);
   gl_Position = vec4(t.x / g[0].x * 2.0 - 1.0, 1.0 - t.y / g[0].y * 2.0, 0.0, 1.0);
@@ -110,8 +106,7 @@ void main() {
   v_color2 = unpackUnorm4x8(I.a.w);
   v_p0 = p0;
   v_p2 = p2;
-  v_uvr = vec4(uv0, uv1);
-  v_misc = vec4(width, unpackHalf2x16(I.c.y).y, va.z, (kind == MASK && (flags & LIGHT) != 0u) ? light_extra(unpackUnorm4x8(I.a.z).rgb, p0.x) : 0.0);
+  v_misc = vec4(width, unpackHalf2x16(I.c.y).y, va.z, (kind == MASK && (flags & LIGHT) != 0u) ? light_extra(v_color.rgb, p0.xy) : 0.0);
   // Pack clip presence before adding the view offset to the instance's whole-i16-range sentinel.
   bool legacy = g[0].w == 0.0;
   uint clips = (legacy || I.a.x != 0x80008000u || I.a.y != 0x7fff7fffu || (I.c.y & 0x7fff0000u) != 0u ? INSTANCE_CLIP : 0u)

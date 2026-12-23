@@ -4046,7 +4046,7 @@ pxui_types::draw::Instance::grid fn (rect: [f32; 4], origin: [f32; 2], spacing: 
 pxui_types::draw::Instance::image fn (rect: [f32; 4], uv: [f32; 4], tint: [u8; 4]) -> Self @HEAD
 pxui_types::draw::Instance::kind field u8 @HEAD
 pxui_types::draw::Instance::light fn (self, extra: [u32; 2]) -> Self @HEAD
-pxui_types::draw::Instance::light_extra fn (ppem: f32, scale: f32) -> [u32; 2] @HEAD
+pxui_types::draw::Instance::light_extra fn (ppem: f32, weight: f32) -> [u32; 2] @HEAD
 pxui_types::draw::Instance::line fn (a: [f32; 2], b: [f32; 2], width: f32, color: [u8; 4]) -> Self @HEAD
 pxui_types::draw::Instance::linear fn (self, from: [f32; 2], to: [f32; 2], color: [u8; 4]) -> Self @HEAD
 pxui_types::draw::Instance::mask fn (rect: [f32; 4], uv: [f32; 4], color: [u8; 4]) -> Self @HEAD

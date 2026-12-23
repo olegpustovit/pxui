@@ -487,6 +487,9 @@ struct ViewRec {
     reflow: bool,
     /// `run` in layer `layer` holds its output, painted at frame and time `kept_paint`
     valid: bool,
+    /// `built_rect` with what its output covers outside it: a moat, a shadow. Without the views inside it that have an entry of their own:
+    /// those lie elsewhere once moved, and are damaged by their own change.
+    drawn: Option<Rect>,
     layer: i64,
     run: (u32, u32),
     kept_paint: (i64, f64),
@@ -582,6 +585,7 @@ impl ViewRec {
             verify: false,
             reflow: false,
             valid: false,
+            drawn: None,
             layer: 0,
             run: (0, 0),
             kept_paint: (-1, 0.0),
@@ -2975,6 +2979,15 @@ impl Ui {
 
     pub fn text_mut(&mut self) -> &mut Text {
         self.text.as_mut().expect("Ui: text is out while painting")
+    }
+
+    /// How much of CoreText's stem weight text gets: 1, always. Only the tests that measure it draw the bare outline (0), so no
+    /// export leads here (docs/text-weight.md). A change draws everything again.
+    pub fn set_text_weight(&mut self, weight: f32) {
+        if self.text_mut().weight() == weight { return; }
+        self.text_mut().set_weight(weight);
+        self.epoch += 1;
+        self.full_damage = true;
     }
 
     /// How many keys the retained cache holds (live slots).
@@ -7696,7 +7709,6 @@ impl Paint {
             let (x, y) = ((glyph.rect[0] + glyph.rect[2]) / 2.0, (glyph.rect[1] + glyph.rect[3]) / 2.0);
             if before[marks.clone()].iter().any(|mark| (mark.rect[0]..mark.rect[2]).contains(&x) && (mark.rect[1]..mark.rect[3]).contains(&y)) {
                 glyph.color[..3].copy_from_slice(&ink[..3]);
-                glyph.flags &= !crate::draw::flags::mask::LIGHT;
             }
         }
     }
@@ -8554,6 +8566,12 @@ impl Ui {
             }
         }
         let node_end = (start + fresh.len()) as u32;
+        // a patch may paint further than its view did
+        for new in fresh.iter().filter(|i| i.view != 0) {
+            let Some(b) = bounds(new) else { continue };
+            let v = self.index_owner[new.view as usize] as usize;
+            self.views[v].drawn = Some(union(self.views[v].drawn, b));
+        }
         if !fresh.is_empty() || target.instances.len() != old_len {
             let at = target.runs.partition_point(|run| run.to <= start as u32);
             if target.instances.len() == old_len
@@ -9603,7 +9621,6 @@ pub fn cull_bounds(i: &Instance) -> [f32; 4] {
         _ => i.rect,
     };
     let pad = match i.kind {
-        kind::MASK if i.flags & flags::mask::LIGHT != 0 => 1.0 / half((i.extra[0] >> 16) as u16).max(1.0),
         // These shaders can write to the edge of the padded vertex quad.
         kind::GRID | kind::SHADOW => 1.0,
         // It may move to the next device pixel.
@@ -10606,7 +10623,8 @@ impl Ui {
         let tracked = r.index != 0 && r.slot != NONE;
         let old_entry = r.entry();
         let old_cover = (tracked && self.shown(v) && !self.full_damage
-            && (self.promotion.current.is_empty() || !self.promoted_view(r.index))).then(|| r.cover(r.screen));
+            && (self.promotion.current.is_empty() || !self.promoted_view(r.index)))
+            .then(|| (r.cover(r.screen), r.drawn.map(|d| r.window_cover(d))));
         let pxf = self.views[parent as usize].xf;
         let p = &self.views[pxf as usize];
         let (pshift, palpha, pouter) = (p.shift, p.alpha, p.outer);
@@ -10652,10 +10670,15 @@ impl Ui {
         let b = r.built_rect;
         r.screen = Rect::new(b.x + r.shift.0, b.y + r.shift.1, b.w, b.h).intersect(r.outer);
         if tracked && r.entry() != old_entry {
-            if let Some(old_cover) = old_cover {
+            if let Some((old_cover, old_drawn)) = old_cover {
                 let cover = if r.flat { r.screen } else { r.cover(r.screen) };
+                let drawn = r.drawn.map(|d| r.window_cover(d));
                 self.add_damage(old_cover);
                 self.add_damage(cover);
+                // what it paints outside its box moves and fades with it
+                for over in old_drawn.into_iter().chain(drawn) {
+                    self.add_damage(over);
+                }
             }
             self.invalidate_a11y_view(v);
         }
@@ -11573,9 +11596,21 @@ impl Ui {
                     // a break back to the atlas (`None`) is replayed too
                     breaks.push((b.at_instance - start, texture(b)));
                 }
+                let (index, b) = (self.views[v].index, self.views[v].built_rect);
+                let run = start as usize..if index == 0 { start } else { stop } as usize;
+                let (mut drawn, mut seen) = (None, [b.x, b.y, b.x + b.w, b.y + b.h]);
+                for (i, &[x0, y0, x1, y1]) in d.instances[run.clone()].iter().zip(&d.bounds[run]) {
+                    // nearly all of it lies in the box, which a change of its entry damages anyway
+                    if (x0 >= seen[0]) & (y0 >= seen[1]) & (x1 <= seen[2]) & (y1 <= seen[3]) { continue; }
+                    if i.view != index { continue; }
+                    if let Some(over) = bounds(i) {
+                        let all = union(drawn.or(Some(b)), over);
+                        (drawn, seen) = (Some(all), [all.x, all.y, all.x + all.w, all.y + all.h]);
+                    }
+                }
                 let r = &mut self.views[v];
                 // the layer moves with the run: until now `verify_runs` reads the kept run where it was
-                (r.layer, r.run, r.valid, r.tex0, r.breaks) = (key, (start, stop), true, tex0, breaks);
+                (r.layer, r.run, r.valid, r.tex0, r.breaks, r.drawn) = (key, (start, stop), true, tex0, breaks, drawn);
                 let mut piece = first;
                 for shape in &mut self.palette_shapes[v][..r.palette_shape_count as usize] {
                     while piece + 1 < end && pieces[piece].b <= shape.at { piece += 1; }

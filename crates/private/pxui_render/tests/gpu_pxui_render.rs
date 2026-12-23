@@ -197,6 +197,7 @@ fn main() {
         ("gpu_backdrop_reuse_requires_damage_contract", partial_equals_full::backdrop_reuse),
         ("gpu_scene_golden_and_spot_checks", gpu_scene_golden_and_spot_checks),
         ("gpu_processor_paints_the_same_picture", gpu_processor_paints_the_same_picture),
+        ("gpu_light_text_does_not_jump_while_its_colour_fades", gpu_light_text_does_not_jump_while_its_colour_fades),
         #[cfg(target_os = "macos")]
         ("gpu_shared_atlas_initialization_bounds_scratch", gpu_shared_atlas_initialization_bounds_scratch),
         ("gpu_second_atlas_pages_sample_in_one_draw", gpu_second_atlas_pages_sample_in_one_draw),
@@ -1275,6 +1276,8 @@ fn gpu_processor_paints_the_same_picture() {
     shapes.extend([
         Instance::rect([5.3, 40.2, 60.7, 58.9], [10, 120, 200, 140]).radii([7.5; 4]).border(1.0, [255, 255, 255, 90]).view(3),
         Instance { flags: flags::rect::AREA, ..Instance::rect([4.0, 95.2, 124.0, 95.5], RED) },
+        Instance::mask([100.0, 70.0, 116.0, 86.0], [16.0 / 64.0, 16.0 / 64.0, 24.0 / 64.0, 24.0 / 64.0], [255; 4]).light(Instance::light_extra(24.0, 1.0)),
+        Instance::mask([82.0, 52.0, 98.0, 68.0], [16.0 / 64.0, 16.0 / 64.0, 24.0 / 64.0, 24.0 / 64.0], [170, 200, 190, 220]).light(Instance::light_extra(30.0, 1.0)),
         Instance::rect([0.0, 0.0, 128.0, 96.0], [20, 20, 20, 60]),
         borders([70.0, 74.0, 90.0, 92.0], [5.0, 0.0, 5.0, 0.0], [1.0, 2.0, 3.0, 0.5], [RED, GREEN, BLUE, INK]).0[0],
         Instance::grid([30.0, 50.0, 62.0, 70.0], [31.0, 51.0], 6.0, 1.5, INK),
@@ -1342,6 +1345,56 @@ fn gpu_processor_paints_the_same_picture() {
         drop(painter);
     }
     ok(be::destroy_texture(&source));
+    finish(device, queue);
+}
+
+/// The weight light ink adds follows its colour without a threshold: no step of 1/255 in a fade changes a coverage visibly, and every
+/// grey is the same from the graphics card as from the processor, whose sum the first half looks at.
+fn gpu_light_text_does_not_jump_while_its_colour_fades() {
+    use pxui_render::cpu;
+    for ppem in [12.0, 14.0 * 1.65, 28.0, 64.0] {
+        let extra = Instance::light_extra(ppem, 1.0)[0];
+        for (from, to) in [([0u8; 3], [255u8; 3]), ([24, 26, 33], [244, 241, 234]), ([20, 60, 200], [255, 220, 90]), ([0, 0, 0], [0, 255, 0])] {
+            let ink = |t: u32| [0, 1, 2].map(|n| (from[n] as f32 + (f32::from(to[n]) - f32::from(from[n])) * t as f32 / 255.0).round() as u8);
+            let mut last = cpu::light_extra(ink(0), extra);
+            for t in 1..=255 {
+                let now = cpu::light_extra(ink(t), extra);
+                // A coverage changes by a quarter of this at most: less than one of its 255 levels for every step up to 28 pixels an em.
+                assert!((now - last).abs() <= 0.02 * (ppem / 28.0).max(1.0), "{ppem} px, {:?}: {last} to {now}", ink(t));
+                last = now;
+            }
+            assert!(last > 0.0 || ppem > 53.0, "{ppem} px: light ink gets no more");
+        }
+    }
+    let Some(device) = open() else { return };
+    let queue = ok(be::create_queue(&device));
+    // Every coverage: only partly covered pixels get more.
+    let (glyph, checker) = ((0..64u8).map(|n| n * 4).collect::<Vec<u8>>(), atlas_bytes().1);
+    let mut mask = vec![0u8; 64 * 64];
+    for y in 0..8 { mask[(16 + y) * 64 + 16..][..8].copy_from_slice(&glyph[y * 8..][..8]); }
+    let size = [256u32, 64];
+    let target = texture(&device, size[0], size[1], &[TextureUsage::RenderAttachment, TextureUsage::TextureCopySrc]);
+    let mut painter = painter(&device);
+    upload_atlases(&mut painter, &glyph, &checker);
+    for ground in [0u8, 255] {
+        let mut shapes = vec![Instance::rect([0.0, 0.0, 256.0, 64.0], [ground, ground, ground, 255])];
+        shapes.extend((0..=255u8).map(|grey| {
+            let (x, y) = (f32::from(grey % 32) * 8.0, f32::from(grey / 32) * 8.0);
+            Instance::mask([x, y, x + 8.0, y + 8.0], [0.25, 0.25, 0.375, 0.375], [grey, grey, grey, 255]).light(Instance::light_extra(20.0, 1.0))
+        }));
+        painter.begin_frame();
+        pass(&queue, &target, &mut |encoder| ok(painter.draw(encoder, size, 1.0, &shapes, &[])));
+        let mut pixels = vec![0u8; 256 * 64 * 4];
+        let atlas = |bytes, width, height| cpu::Texels { bytes, width, height, blue: false };
+        let layer = cpu::Layer { instances: &shapes, ..Default::default() };
+        let scene = cpu::Scene { layers: &[layer], views: &[View::IDENTITY], blurs: &[], ground: [BG[0], BG[1], BG[2]], scale: 1.0,
+            atlases: [atlas(&mask, 64, 64), atlas(&[], 0, 0), atlas(&[], 0, 0), atlas(&[], 0, 0)] };
+        cpu::paint(&scene, size, 256 * 4, &mut pixels, &cpu::threads);
+        let found = picture_difference(&pixels, &ok(be::read_texture(&target, 256 * 4)));
+        assert_eq!(found.1, 0, "greys on {ground}: {found:?}");
+    }
+    ok(be::destroy_texture(&target));
+    drop(painter);
     finish(device, queue);
 }
 

@@ -63,7 +63,7 @@ use std::collections::HashMap;
 use pxui_types::geom::hash;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
-use swash::scale::{ScaleContext, image::{Content, Image}};
+use swash::scale::image::Content;
 mod system;
 mod prepared;
 mod queue;
@@ -162,6 +162,8 @@ pub struct Glyph {
     pub atlas: AtlasKind,
     /// An inline foreground override; None inherits the caller's colour.
     pub color: Option<[u8;4]>,
+    /// The first `extra` word of [`Instance::light_extra`]; 0 for a colour glyph.
+    pub light: u32,
 }
 
 /// The shared draw attributes of one text layout's glyphs.
@@ -192,10 +194,15 @@ impl GlyphPaint {
             }
             (draw::kind::IMAGE, [255, 255, 255, color[3]])
         };
-        let page = if matches!(glyph.atlas, AtlasKind::Mask2 | AtlasKind::Color2) { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
         out.push(Instance { rect, color, aux: glyph.atlas_uv, clip: self.clip, view: self.view,
-            kind, flags: page, ..Instance::DEFAULT });
+            kind, flags: glyph_flags(glyph.atlas, glyph.light), extra: [glyph.light, 0], ..Instance::DEFAULT });
     }
+}
+
+#[inline(always)]
+fn glyph_flags(atlas: AtlasKind, light: u32) -> u8 {
+    let page = if matches!(atlas, AtlasKind::Mask2 | AtlasKind::Color2) { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
+    if light != 0 { page | draw::flags::mask::LIGHT } else { page }
 }
 
 #[inline(always)]
@@ -460,6 +467,7 @@ struct Slot {
     h: u32,
     left: i32,
     top: i32,
+    light: u32,
 }
 
 impl Atlas {
@@ -618,8 +626,7 @@ const GLYPH_UPLOAD_RESERVE: usize = 128;
 /// of their own so `glyphs` borrows them beside a layout entry.
 struct Glyphs {
     fs: FontSystem,
-    scaler: ScaleContext,
-    bitmap: Image,
+    raster: raster::Raster,
     atlases: [Atlas; 4],
     slots: HashMap<CacheKey, Slot, Fast>,
     canvas: Vec<Option<canvas::CanvasSlot>>,
@@ -628,6 +635,8 @@ struct Glyphs {
     /// shelves retired while kept output may show them, and glyphs that found no room
     retirements: u64,
     misses: u64,
+    /// `Text::set_weight`
+    weight: f32,
     /// `Text::frame`, for the shelves' use marks
     frame: u32,
     /// shelves emitted from since `Text::set_marks`, and the ones kept output shows (`Text::pin`)
@@ -642,11 +651,11 @@ impl Glyphs {
         if let Some(s) = self.slots.get(&key) {
             return Some(*s);
         }
-        let empty = Slot { kind: AtlasKind::Mask, shelf: 0, generation: 0, x: 0, y: 0, w: 0, h: 0, left: 0, top: 0 };
-        if !raster::render(&mut self.fs, &mut self.scaler, &mut self.bitmap, key) {
+        let empty = Slot { kind: AtlasKind::Mask, shelf: 0, generation: 0, x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, light: 0 };
+        if !raster::render(&mut self.fs, &mut self.raster, key, self.weight) {
             return Some(empty);
         }
-        let img = &self.bitmap;
+        let img = &self.raster.image;
         let (w, h) = (img.placement.width, img.placement.height);
         let (left, top) = (img.placement.left, img.placement.top);
         let (kind, bpp) = match img.content {
@@ -655,8 +664,11 @@ impl Glyphs {
             Content::SubpixelMask => return Some(empty),
         };
         if img.data.len() != (w * h * bpp) as usize { return Some(empty); }
-        // Keep the unhinted outline coverage for both light and dark ink.
-        let mut s = Slot { kind, w, h, left, top, ..empty };
+        // The mask holds the weight of dark ink; the painters add what light ink has more.
+        let light = if kind == AtlasKind::Mask && !key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
+            Instance::light_extra(f32::from_bits(key.font_size_bits), self.weight)[0]
+        } else { 0 };
+        let mut s = Slot { kind, w, h, left, top, light, ..empty };
         let stride = (w * bpp) as usize;
         if w > 0 && h > 0 {
             let second=if kind==AtlasKind::Mask { AtlasKind::Mask2 } else { AtlasKind::Color2 };
@@ -735,6 +747,7 @@ impl Glyphs {
             atlas_uv,
             atlas: slot.kind,
             color,
+            light: slot.light,
         })
     }
 
@@ -939,8 +952,7 @@ impl Text {
             // not new_with_fonts: that calls load_system_fonts
             g: Glyphs {
                 fs: FontSystem::new_with_locale_and_db(locale.into(), fontdb::Database::new()),
-                scaler: ScaleContext::new(),
-                bitmap: Image::new(),
+                raster: raster::Raster::default(),
                 atlases: [Atlas::new(mask, 1), Atlas::new(color, 4),Atlas::new(mask,1),Atlas::new(color,4)],
                 slots: HashMap::default(),
                 canvas: Vec::new(),
@@ -948,6 +960,7 @@ impl Text {
                 evictions: 0,
                 retirements: 0,
                 misses: 0,
+                weight: 1.0,
                 frame: 1,
                 marks: [0; 8],
                 pinned: [0; 8],
@@ -1677,8 +1690,7 @@ impl Text {
                     let y = (y - s.top) as f32;
                     if y + s.h as f32 <= visible_y[0] || y >= visible_y[1] { continue; }
                     let rect = [x, y, x + s.w as f32, y + s.h as f32].map(|p| p * *inverse);
-                    let page = if s.kind == AtlasKind::Mask2 { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
-                    out.push(Instance { rect, aux: c.atlas_uv, flags: page, ..template });
+                    out.push(Instance { rect, aux: c.atlas_uv, flags: glyph_flags(s.kind, s.light), extra: [s.light, 0], ..template });
                 }
                 return;
             }
@@ -1701,7 +1713,7 @@ impl Text {
                             g.atlases[idx(s.kind)].shelves[s.shelf as usize].used = g.frame;
                             last_shelf = Some(shelf);
                         }
-                        let glyph=Glyph { rect: Rect { x: (x + s.left) as f32, y: (y - s.top) as f32, w: s.w as f32, h: s.h as f32 }, uv: c.uv, atlas_uv: c.atlas_uv, atlas: s.kind, color:c.color };
+                        let glyph=Glyph { rect: Rect { x: (x + s.left) as f32, y: (y - s.top) as f32, w: s.w as f32, h: s.h as f32 }, uv: c.uv, atlas_uv: c.atlas_uv, atlas: s.kind, color:c.color, light: s.light };
                         if c.clip == UNCLIPPED {
                             emit_glyph(glyph, scale, visible_y, &mut draw, f);
                         } else {
@@ -1784,11 +1796,10 @@ impl Text {
                         if y + slot.h as f32 <= visible_y[0] || y >= visible_y[1] { continue; }
                         let rect = [x, y, x + slot.w as f32, y + slot.h as f32].map(|p| p * *inverse);
                         if slot.kind.is_mask() {
-                            let flags = if slot.kind == AtlasKind::Mask2 { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
-                            out.push(Instance { rect, aux: atlas_uv, flags, clip: paint.clip, view: paint.view,
+                            out.push(Instance { rect, aux: atlas_uv, flags: glyph_flags(slot.kind, slot.light), extra: [slot.light, 0], clip: paint.clip, view: paint.view,
                                 color: paint.color, kind: draw::kind::MASK, ..Instance::DEFAULT });
                         } else {
-                            let glyph = Glyph { rect: Rect { x, y, w: slot.w as f32, h: slot.h as f32 }, uv: g.uv(slot), atlas_uv, atlas: slot.kind, color: None };
+                            let glyph = Glyph { rect: Rect { x, y, w: slot.w as f32, h: slot.h as f32 }, uv: g.uv(slot), atlas_uv, atlas: slot.kind, color: None, light: slot.light };
                             emit_glyph(glyph, scale, visible_y, &mut draw, f);
                         }
                     }
@@ -1814,6 +1825,17 @@ impl Text {
         e.cached_origin = (origin.0.to_bits(), origin.1.to_bits());
         e.cached_translates_x = translates_x;
     }
+
+    /// How much of CoreText's stem weight glyphs get: 1 all of it, which text always has, 0 the bare outline for the tests
+    /// that measure it. Whoever keeps drawn glyphs draws them again after a change.
+    pub fn set_weight(&mut self, weight: f32) {
+        if self.g.weight == weight { return; }
+        self.g.weight = weight;
+        self.g.slots.clear();
+        self.g.evictions += 1;
+    }
+
+    pub fn weight(&self) -> f32 { self.g.weight }
 
     /// Walks through cosmic-text's runs so far (a warm frame of unchanged text adds none).
     pub fn glyph_walks(&self) -> u64 {

@@ -60,10 +60,11 @@ struct Prim<'a> {
     texels: Texels<'a>,
 }
 
-fn light_extra(rgb: V4, ppem: f32) -> f32 {
+/// How much the ink's luminance bends its coverage: in proportion, so text does not jump while its colour fades.
+pub fn light_extra(ink: [u8; 3], extra: u32) -> f32 {
+    let ([white, most], rgb) = (halves(extra), ink.map(|v| f32::from(v) / 255.0));
     let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-    let level = (4.0 * (0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])) + 0.5).floor();
-    (0.0025 * ppem * level).min((0.33 - 0.006 * ppem).max(0.0))
+    (white * (0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]))).min(most)
 }
 
 impl<'a> Prim<'a> {
@@ -114,7 +115,6 @@ impl<'a> Prim<'a> {
             kind::SHADOW if flags & flags::shadow::INNER == 0 =>
                 grow([r[0] + p0[0], r[1] + p0[1], r[2] + p0[0], r[3] + p0[1]], p0[3] + 3.0 * p0[2] + pad),
             kind::RECT | kind::SHADOW | kind::GRID | kind::BORDER => grow(r, pad),
-            kind::MASK if light => grow(r, 1.0 / p0[1].max(1.0)),
             _ => r,
         };
         if k == kind::GRID { r = quad; }
@@ -151,7 +151,7 @@ impl<'a> Prim<'a> {
             bounds, kind: k, flags, ramp: i.aux[1], at, dx, dy, px, straight: m[1] == 0.0 && m[2] == 0.0, scale, quad, rect: r, radii,
             clip: clipped.then_some(clip), clip_radius: half(i.clip_radius), view_clip: view_clipped.then_some(view_clip),
             color, color2: unorm(i.color2), p0, p2, left: unorm(i.aux[1].to_le_bytes()), width, opacity: view.opacity,
-            light: if light { light_extra(color, p0[0]) } else { 0.0 }, uv: [uv0[0], uv0[1], uv1[0], uv1[1]],
+            light: if light { light_extra([i.color[0], i.color[1], i.color[2]], i.extra[0]) } else { 0.0 }, uv: [uv0[0], uv0[1], uv1[0], uv1[1]],
             texels: match k {
                 kind::MASK => atlases[if flags & 2 != 0 { 2 } else { 0 }],
                 kind::IMAGE if flags & 2 != 0 => atlases[3],
@@ -323,13 +323,8 @@ impl<'a> Prim<'a> {
     }
 
     fn mask(&self, uv: V2) -> f32 {
-        let at = |uv: V2| self.texels.mask([(uv[0] * self.texels.width as f32).floor() as i32, (uv[1] * self.texels.height as f32).floor() as i32]);
-        if self.flags & flags::mask::LIGHT == 0 { return at(uv); }
-        let own = |uv: V2| if uv[0] >= self.uv[0] && uv[1] >= self.uv[1] && uv[0] < self.uv[2] && uv[1] < self.uv[3] { at(uv) } else { 0.0 };
-        let (tx, ty) = (1.0 / self.texels.width as f32, 1.0 / self.texels.height as f32);
-        let across = own([uv[0] - tx, uv[1]]).max(own([uv[0] + tx, uv[1]]));
-        let down = own([uv[0], uv[1] - ty]).max(own([uv[0], uv[1] + ty]));
-        (own(uv) + self.light * (across + ((self.p0[0] - 16.0) * 0.25).clamp(0.0, 1.0) * down)).min(1.0)
+        let c = self.texels.mask([(uv[0] * self.texels.width as f32).floor() as i32, (uv[1] * self.texels.height as f32).floor() as i32]);
+        c + self.light * c * (1.0 - c)
     }
 
     /// Row y of this over a target row that starts at pixel 0.

@@ -24,7 +24,7 @@ pub(crate) fn button_code(button: MouseButton) -> u32 { button.code() }
 export!(bare pub unsafe fn pxui_abi_version() -> u32 { crate::ABI_VERSION });
 
 // Process counters: 0 = calls into the library (this one included); 1.. = the library's own allocator counters, numbered as
-// `mem_sys::COUNT_*` (allocations, bytes, live bytes, this thread's allocations and peak, reset of this thread's, 7 = 1 when it counts).
+// `mem_sys::COUNT_*` (allocations, bytes, live bytes, this thread's allocations and peak, reset of this thread's, 7 = 1 when it counts, 8 = which copy).
 // They count only in a test/performance libpxui (`pxui_dylib/counting`); a production library leaves the process allocator alone
 // and reads 0. The app registers this export with `mem_sys::set_peer`, so its budgets and ledgers count the whole process.
 // Anything else reads 0, and so does 0 since 1.66: calls are counted per `Ui` (`pxui_ui_calls`), never across the process.

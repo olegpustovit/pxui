@@ -2,28 +2,71 @@
 use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem};
 use swash::{
     Tag,
-    scale::{Render, ScaleContext, Source, StrikeWith, image::Image},
-    zeno::{Angle, Format, Transform, Vector},
+    scale::{Render, ScaleContext, Source, StrikeWith, image::{Content, Image}, outline::Outline},
+    zeno::{Angle, Format, Mask, Origin, Point, Scratch, Transform, Vector, Verb},
 };
 
 /// Degrees a synthetic italic leans.
 const ITALIC: f32 = 14.0;
 
-pub(super) fn render(
-    fonts: &mut FontSystem,
-    context: &mut ScaleContext,
-    image: &mut Image,
-    key: CacheKey,
-) -> bool {
+/// Pixels each side of a stem grows by, as CoreText's font smoothing grows it (docs/text-weight.md).
+fn growth(ppem: f32) -> f32 {
+    (0.0062 * ppem).min(0.33)
+}
+
+/// What a raster needs again and again; `image` is the last one.
+#[derive(Default)]
+pub(super) struct Raster {
+    context: ScaleContext,
+    outline: Outline,
+    scratch: Scratch,
+    pub image: Image,
+}
+
+/// Grows every stem by `by` pixels a side: upright edges to both sides, level ones upwards, so the baseline keeps its pixel edge.
+fn grow(outline: &mut Outline, by: f32) {
+    let area = |points: &[Point]| {
+        let (mut sum, mut from) = (0.0, points.last().copied().unwrap_or_default());
+        for to in points { (sum, from) = (sum + (to.y - from.y) * (to.x + from.x), *to); }
+        sum
+    };
+    let (points, mut start, mut end, mut sum) = (outline.points(), 0, 0, 0.0);
+    for verb in outline.verbs() {
+        if *verb == Verb::MoveTo {
+            sum += area(&points[start..end]);
+            start = end;
+        }
+        end += match verb { Verb::MoveTo | Verb::LineTo => 1, Verb::QuadTo => 2, Verb::CurveTo => 3, Verb::Close => 0 };
+    }
+    sum += area(&points[start..end]);
+    // Swash finds which side is out by reading all contours as one, which the dot of an i can turn round.
+    // It then moves every edge the wrong way: a growth of the other sign is the right one, about another origin.
+    let by = if (sum > 0.0) == (area(points) > 0.0) { by } else { -by };
+    outline.embolden(by, by);
+    let (x, y) = (-by, by.abs() - by);
+    for point in outline.points_mut() { (point.x, point.y) = (settle(point.x + x), settle(point.y + y)); }
+}
+
+/// Moving an edge out and back leaves a float's last bits, and an edge that just misses its pixel adds an empty row or column to the
+/// mask. Pixels start at quarters of a pixel here, one for each phase. Ink thinner than 1/255 of a pixel is under one step of coverage and
+/// shows nothing, so none is lost.
+fn settle(at: f32) -> f32 {
+    let edge = (at * 4.0).round() * 0.25;
+    if (at - edge).abs() < 1.0 / 255.0 { edge } else { at }
+}
+
+pub(super) fn render(fonts: &mut FontSystem, raster: &mut Raster, key: CacheKey, weight: f32) -> bool {
+    let Raster { context, outline, scratch, image } = raster;
     let Some(font) = fonts.get_font(key.font_id, key.font_weight) else {
         return false;
     };
     let font = font.as_swash();
     let (mut x, mut y) = (key.x_bin.as_float(), key.y_bin.as_float());
-    if key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
-        (x, y) = (x.round(), y.round());
-    }
     let size = f32::from_bits(key.font_size_bits);
+    let mut by = weight * growth(size);
+    if key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
+        (x, y, by) = (x.round(), y.round(), 0.0);
+    }
     let slant = if key.flags.contains(CacheKeyFlags::FAKE_ITALIC) { ITALIC.to_radians().tan() } else { 0.0 };
     if crate::colr::render(font, key.glyph_id, size, f32::from(key.font_weight.0), (x, y), slant, image) {
         return true;
@@ -43,13 +86,24 @@ pub(super) fn render(
         .then(|| Transform::skew(Angle::from_degrees(ITALIC), Angle::from_degrees(0.0)));
     // Color outlines composite into the buffer. Clear its length while retaining the storage.
     image.clear();
-    Render::new(&[
-        Source::ColorOutline(0),
-        Source::ColorBitmap(StrikeWith::BestFit),
-        Source::Outline,
-    ])
-    .format(Format::Alpha)
-    .offset(Vector::new(x, y))
-    .transform(italic)
-    .render_into(&mut scaler.build(), key.glyph_id, image)
+    let mut scaler = scaler.build();
+    if Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit)])
+        .format(Format::Alpha)
+        .offset(Vector::new(x, y))
+        .transform(italic)
+        .render_into(&mut scaler, key.glyph_id, image)
+    {
+        return true;
+    }
+    if !scaler.scale_outline_into(key.glyph_id, outline) { return false; }
+    if by > 0.0 { grow(outline, by); }
+    if let Some(italic) = &italic { outline.transform(italic); }
+    image.placement = Mask::with_scratch(outline.path(), scratch)
+        .origin(Origin::BottomLeft)
+        .offset(Vector::new(x, y))
+        .render_offset(Vector::new(x, y))
+        .inspect(|format, w, h| image.data.resize(format.buffer_size(w, h), 0))
+        .render_into(&mut image.data, None);
+    image.content = Content::Mask;
+    true
 }

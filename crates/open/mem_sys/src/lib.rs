@@ -41,13 +41,16 @@ pub const COUNT_LOCAL_PEAK: u32 = 5;
 pub const COUNT_LOCAL_RESET: u32 = 6;
 /// 1 when that copy counts ([`COUNTING`]); a copy older than this number answers 0, which reads as not counting.
 pub const COUNT_COUNTING: u32 = 7;
+/// Which copy answers: the address of its own state.
+pub const COUNT_COPY: u32 = 8;
 static PEER: OnceLock<fn(u32) -> u64> = OnceLock::new();
-/// Registers the other copy's counter export (`pxui::library_counter`) once; later calls are ignored.
+/// Registers the other copy's counter export (`pxui::library_counter`) once; later calls are ignored, and so is this copy's own export,
+/// which a statically linked library gives: it would count everything twice.
 /// Panics: when this copy counts and the peer does not (a counting app against a production `libpxui` would silently miss the
 /// library's allocations: build it with `pxui_dylib/counting`).
 pub fn set_peer(counter: fn(u32) -> u64) {
     assert!(!COUNTING || counter(COUNT_COUNTING) == 1, "mem_sys: this build counts allocations but the peer library does not; build libpxui with the `counting` feature");
-    let _ = PEER.set(counter);
+    if counter(COUNT_COPY) != own(COUNT_COPY) { let _ = PEER.set(counter); }
 }
 fn peer(which: u32) -> u64 { PEER.get().map_or(0, |counter| counter(which)) }
 
@@ -61,6 +64,7 @@ pub fn own(which: u32) -> u64 {
         COUNT_LOCAL_PEAK => LOCAL.with(|local| local.get().1).max(0) as u64,
         COUNT_LOCAL_RESET => { local_reset_own(); 0 }
         COUNT_COUNTING => u64::from(COUNTING),
+        COUNT_COPY => std::ptr::from_ref(&PEER) as u64,
         _ => 0,
     }
 }

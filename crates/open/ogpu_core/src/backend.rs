@@ -349,6 +349,8 @@ pub trait DriverRenderEncoder {
     /// Keep an owned pass's setup after ending it, then restart that same immutable target.
     fn retain_for_reuse(&mut self) -> bool { false }
     fn restart(&mut self) -> Result<bool, Error> { Ok(false) }
+    /// The color's load and clear of the next `restart`. False when this driver's pass keeps its own: it is opened anew then.
+    fn reload(&mut self, _load: Load, _clear: (f64, f64, f64, f64)) -> bool { false }
     fn invalidate_state(&self) -> Result<(), Error> { Ok(()) }
     fn native_pass(&self) -> Result<NativePass, Error> {
         Err(error::make("Backend.native_pass", ErrorKind::Unsupported, "native pass export is unavailable"))
@@ -2738,10 +2740,29 @@ impl Drop for PreparedRenderTarget {
 impl PreparedRenderTarget {
     /// Same attachments and load/store/clear: `render_prepared` can restart the owned pass.
     pub fn compatible(&self, target: &RenderTarget) -> bool {
+        self.same_attachments(target) && self.target.colors.iter().zip(&target.colors).all(|(a, b)| a.load == b.load && a.clear == b.clear)
+    }
+    /// Takes the color's load and clear from `target`, so passes that differ in nothing else share this one. False when they differ in
+    /// more; prepare another then.
+    /// Allocates: never; the next `render_prepared` does when the driver cannot change its pass.
+    pub fn reload(&mut self, target: &RenderTarget) -> Result<bool, Error> {
+        if self.compatible(target) { return Ok(true); }
+        if !self.same_attachments(target) || self.encoder.as_ref().is_some_and(|encoder| encoder.0.open.get()) { return Ok(false); }
+        for ((held, lowered), next) in self.target.colors.iter_mut().zip(&mut self.lowered.0.target_colors).zip(&target.colors) {
+            let (r, g, b, a) = next.clear;
+            self.lowered.0.clear_color = crate::render_pass::admit_clear_color([r, g, b, a])?;
+            self.lowered.0.actions = crate::render_pass::admit_actions(crate::render_pass::Actions { color_load: next.load, ..*self.lowered.0.actions })?;
+            (held.load, held.clear, lowered.color_load, lowered.color_clear) = (next.load, next.clear, next.load, next.clear);
+            let kept = self.encoder.as_ref().is_some_and(|encoder| encoder.0.raw.borrow_mut().as_mut().is_some_and(|raw| raw.reload(next.load, next.clear)));
+            if !kept { self.encoder = None; }
+        }
+        Ok(true)
+    }
+    fn same_attachments(&self, target: &RenderTarget) -> bool {
         fn same_tex(a: &Texture, b: &Texture) -> bool { Rc::ptr_eq(&a.resource.0, &b.resource.0) }
         if self.target.colors.len() != target.colors.len() { return false; }
         for (a, b) in self.target.colors.iter().zip(target.colors.iter()) {
-            if !same_tex(&a.texture, &b.texture) || a.load != b.load || a.store != b.store || a.clear != b.clear {
+            if !same_tex(&a.texture, &b.texture) || a.store != b.store {
                 return false;
             }
             match (&a.resolve, &b.resolve) {

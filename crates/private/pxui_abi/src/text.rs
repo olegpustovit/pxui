@@ -415,6 +415,7 @@ unsafe fn rasterize(
             let (atlas_w, atlas_h) = text.atlas_size(glyph.atlas);
             let (_, atlas) = text.atlas_rows(glyph.atlas);
             let (u, v) = ((glyph.uv.x * atlas_w as f32).round() as i64, (glyph.uv.y * atlas_h as f32).round() as i64);
+            let light = pxui_render::cpu::light_extra(ink, glyph.light);
             let (gw, gh, gx, gy) = (glyph.rect.w as i64, glyph.rect.h as i64, glyph.rect.x as i64, glyph.rect.y as i64);
             for row in 0..gh {
                 let y = gy + row;
@@ -424,7 +425,10 @@ unsafe fn rasterize(
                     if x < 0 || x >= w as i64 { continue; }
                     let at = (v + row) * atlas_w as i64 + u + col;
                     let src = match glyph.atlas {
-                        AtlasKind::Mask|AtlasKind::Mask2 => [ink[0], ink[1], ink[2], ((atlas[at as usize] as u32 * alpha + 127) / 255) as u8],
+                        AtlasKind::Mask|AtlasKind::Mask2 => {
+                            let c = f32::from(atlas[at as usize]) / 255.0;
+                            [ink[0], ink[1], ink[2], ((c + light * c * (1.0 - c)) * alpha as f32).round() as u8]
+                        }
                         AtlasKind::Color|AtlasKind::Color2 => {
                             let i = at as usize * 4;
                             [atlas[i], atlas[i + 1], atlas[i + 2], ((atlas[i + 3] as u32 * alpha + 127) / 255) as u8]

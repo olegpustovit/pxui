@@ -490,24 +490,30 @@ fn gpu_grayscale_glyph_coverage() {
     use pxui_core::{geom::Rgba, text::{PRAGMASEVKA, Style, Text}};
 
     let mut ui = Ui::create(Platform::Apple, None, Text::new(&[PRAGMASEVKA]));
-    // Coverage of the Pragmasevka Regular H in Chrome's antialiased specimen at 2x.
-    for (tick, size, chrome_sum) in [(0, 12.0, 19_720_u32), (2, 14.0, 26_854)] {
-        let style = Style { size, ..Style::default() };
-        let mut render = |ink, background, tick| {
-            ui.frame(&frame_at(tick, 32, 2), &mut |ui| {
-                let canvas = ui.node("specimen".into(), Node::DEFAULT.w(Size::Px(32.0)).h(Size::Px(32.0)));
-                ui.draw(&canvas, move |paint, _| {
-                    paint.text_styled((4.0, 4.0), &style, 0.0, Some(ink), "H");
+    // Coverage of the Pragmasevka Regular H at 2x: the bare outline (Chrome's specimen), and CoreText's black and white ink on macOS 27.
+    let mut tick = 0;
+    for (size, bare, black, white) in [(12.0, 19_720_u32, 22_773_u32, 26_267_u32), (14.0, 26_854, 30_935, 34_473)] {
+        for weight in [1.0, 0.0] {
+            ui.set_text_weight(weight);
+            let style = Style { size, ..Style::default() };
+            let mut render = |ink, background| {
+                ui.frame(&frame_at(tick, 32, 2), &mut |ui| {
+                    let canvas = ui.node("specimen".into(), Node::DEFAULT.w(Size::Px(32.0)).h(Size::Px(32.0)));
+                    ui.draw(&canvas, move |paint, _| {
+                        paint.text_styled((4.0, 4.0), &style, 0.0, Some(ink), "H");
+                    });
                 });
-            });
-            gpu::render(&mut ui, (WIDTH as u32, 32), 2, [background, background, background, 255]).0
-        };
-        let white_on_black = render(Rgba::WHITE, 0, tick);
-        let black_on_white = render(Rgba::BLACK, 255, tick + 1);
-        let sum: u32 = white_on_black.chunks_exact(4).map(|p| u32::from(p[1])).sum();
-        assert!(sum.abs_diff(chrome_sum) <= chrome_sum / 100, "Pragmasevka {size}pt at 2x: {sum} vs Chrome {chrome_sum}");
-        for (white, black) in white_on_black.chunks_exact(4).zip(black_on_white.chunks_exact(4)) {
-            assert!(white[1].abs_diff(255 - black[1]) <= 1, "coverage at {size}pt depends on ink polarity");
+                tick += 1;
+                gpu::render(&mut ui, (WIDTH as u32, 32), 2, [background, background, background, 255]).0
+            };
+            let white_on_black = render(Rgba::WHITE, 0);
+            let black_on_white = render(Rgba::BLACK, 255);
+            let light: u32 = white_on_black.chunks_exact(4).map(|p| u32::from(p[1])).sum();
+            let dark: u32 = black_on_white.chunks_exact(4).map(|p| 255 - u32::from(p[1])).sum();
+            // A single light letter is up to 5 % off; a line is within 3 % (docs/text-weight.md).
+            let (black, white, within) = if weight == 0.0 { (bare, bare, 100) } else { (black, white, 18) };
+            assert!(dark.abs_diff(black) <= black / within, "black Pragmasevka {size}pt at weight {weight}: {dark}, not {black}");
+            assert!(light.abs_diff(white) <= white / within, "white Pragmasevka {size}pt at weight {weight}: {light}, not {white}");
         }
     }
     ui.destroy();

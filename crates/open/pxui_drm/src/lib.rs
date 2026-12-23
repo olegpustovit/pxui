@@ -147,6 +147,7 @@ unsafe extern "C" {
     fn pxui_drm_next(host: *mut c_void, event: *mut Raw) -> i32;
     fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64) -> i32;
     fn pxui_drm_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
+    fn pxui_drm_track(host: *mut c_void, x: f64, y: f64, max_x: f64, max_y: f64, scale: f64, relative: i32);
     fn pxui_drm_themed(host: *mut c_void, pixels: *const u32, width: i32, height: i32, hot_x: i32, hot_y: i32) -> i32;
     fn pxui_drm_cursor_side(host: *mut c_void) -> i32;
     fn pxui_drm_picture(host: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, w: i32, h: i32, hot_x: i32, hot_y: i32) -> i32;
@@ -181,7 +182,7 @@ impl Seat {
     fn dispatch(
         &mut self,
         r: Raw,
-        size: (i64, i64),
+        limit: (f64, f64),
         events: &mut Vec<Event>,
         raw: &mut dyn FnMut(usize, Input, Option<char>),
     ) {
@@ -190,7 +191,7 @@ impl Seat {
             self.keyboard = keyboard;
             raw(events.len(), Input::Keyboard(keyboard), None);
         }
-        let event = self.event(r, size, events);
+        let event = self.event(r, limit, events);
         raw(
             events.len(),
             event,
@@ -202,7 +203,7 @@ impl Seat {
             raw(events.len(), Input::Modifiers(r.mods), None);
         }
     }
-    fn event(&mut self, r: Raw, size: (i64, i64), events: &mut Vec<Event>) -> Input {
+    fn event(&mut self, r: Raw, limit: (f64, f64), events: &mut Vec<Event>) -> Input {
         let time = (r.us / 1000) as u32;
         let pressed = r.down != 0;
         match r.kind {
@@ -232,8 +233,8 @@ impl Seat {
                     self.motion.1 += unaccelerated.1;
                 } else {
                     self.pos = (
-                        (x + delta.0).clamp(0., (size.0 - 1).max(0) as f64),
-                        (y + delta.1).clamp(0., (size.1 - 1).max(0) as f64),
+                        (x + delta.0).clamp(0., limit.0),
+                        (y + delta.1).clamp(0., limit.1),
                     );
                     events.push(Event::PointerMoved(self.pos));
                 }
@@ -540,8 +541,11 @@ impl Window {
             if unsafe { pxui_drm_next(self.host, &mut r) } == 0 {
                 break;
             }
-            self.pointer.dispatch(self.logical_input(r), self.size(), events, raw);
+            self.pointer.dispatch(self.logical_input(r), self.limit(), events, raw);
         }
+        // It may be a letter of a password. SAFETY: an exclusive reference to a plain value.
+        unsafe { std::ptr::write_volatile(&mut r, Raw::default()) };
+        self.track();
         let first = self.frames.stats.presented > 0 && self.theme.as_mut().is_some_and(|theme| std::mem::take(&mut theme.waits));
         if first || pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
@@ -660,6 +664,7 @@ impl Window {
         self.live()?;
         self.pointer.relative = enabled;
         self.pointer.motion = (0., 0.);
+        self.track();
         Ok(())
     }
     pub fn take_motion(&mut self) -> (f64, f64) {
@@ -853,11 +858,25 @@ impl Window {
         if unsafe { pxui_drm_rescale(self.host, next) } != 0 { return Err("could not resize cursor plane"); }
         self.scale120 = next;
         let ratio = f64::from(old) / f64::from(next);
-        let (w, h) = self.size();
-        self.pointer.pos.0 = (self.pointer.pos.0 * ratio).min((w - 1).max(0) as f64);
-        self.pointer.pos.1 = (self.pointer.pos.1 * ratio).min((h - 1).max(0) as f64);
+        let (w, h) = self.limit();
+        self.pointer.pos.0 = (self.pointer.pos.0 * ratio).min(w);
+        self.pointer.pos.1 = (self.pointer.pos.1 * ratio).min(h);
+        self.track();
         let _ = self.set_cursor(self.cursor);
         Ok(old != next)
+    }
+    /// The furthest the pointer goes: the last pixel of the screen, in points.
+    fn limit(&self) -> (f64, f64) {
+        let s = self.frames.state;
+        let last = |pixels: u32| f64::from(pixels.saturating_sub(1)) / self.scale();
+        (last(s.width), last(s.height))
+    }
+    /// The input thread moves the cursor plane itself: tell it where the pointer is and how far it goes.
+    fn track(&self) {
+        let Ok(host) = self.live() else { return };
+        let (x, y) = self.pointer.pos;
+        let (max_x, max_y) = self.limit();
+        unsafe { pxui_drm_track(host, x, y, max_x, max_y, self.scale(), i32::from(self.pointer.relative)) }
     }
     fn logical_input(&self, mut r: Raw) -> Raw {
         // libinput accelerated deltas are in logical units. Absolute devices report mode
@@ -1235,11 +1254,11 @@ mod tests {
             mem_sys::local_reset();
             assert_eq!(screen.extent(), Extent { logical: size, drawable: (3840, 2160) });
             let raw = screen.logical_input(Raw { kind: 3, x: 1920., y: 1080., ..Default::default() });
-            screen.pointer.event(raw, screen.size(), &mut events);
+            screen.pointer.event(raw, screen.limit(), &mut events);
             assert_eq!(screen.pointer.pos, (size.0 as f64 / 2., size.1 as f64 / 2.));
             assert_eq!(screen.cursor_pixels(), (1920, 1080));
             let raw = screen.logical_input(Raw { kind: 2, x: 20., y: 20., dx: 9., dy: 8., ..Default::default() });
-            let event = screen.pointer.event(raw, screen.size(), &mut events);
+            let event = screen.pointer.event(raw, screen.limit(), &mut events);
             assert!(matches!(event, Input::Motion { unaccelerated: (9., 8.), .. }));
             assert_eq!(screen.cursor_pixels().0, 1920 + (20. * screen.scale()) as i32);
             screen.set_suspended(true).unwrap();
@@ -1367,7 +1386,7 @@ mod tests {
                     mods: [1, 0, 0, 0],
                     ..Raw::default()
                 },
-                (1, 1),
+                (0., 0.),
                 &mut events,
                 &mut |end, event, _| {
                     packets[n] = Some((end, event));
@@ -1406,7 +1425,7 @@ mod tests {
         let mut events = Vec::with_capacity(4);
         let mut kinds = Vec::new();
         for (board, code) in [(0, 30), (1, 31), (1, 32), (2, 33), (0, 34)] {
-            seat.dispatch(Raw { kind: 1, code, down: 1, board, ..Raw::default() }, (1, 1), &mut events, &mut |end, event, _| match event {
+            seat.dispatch(Raw { kind: 1, code, down: 1, board, ..Raw::default() }, (0., 0.), &mut events, &mut |end, event, _| match event {
                 Input::Keyboard(kind) => kinds.push((end, kind)),
                 Input::Key { key, .. } => assert_eq!(key, code),
                 _ => {}
@@ -1427,6 +1446,24 @@ mod tests {
             fn pxui_drm_test_picture() -> i32;
         }
         assert_eq!(unsafe { pxui_drm_test_picture() }, 1);
+    }
+    /// Keys spell passwords: the input queue keeps nothing of one taken or dropped.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn typed_keys_do_not_stay_queued() {
+        unsafe extern "C" {
+            fn pxui_drm_test_wipe() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_wipe() }, 1);
+    }
+    /// The plane follows the input while the caller takes none of it.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn cursor_moves_on_its_own_thread() {
+        unsafe extern "C" {
+            fn pxui_drm_test_movement() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_movement() }, 1);
     }
     #[test]
     fn mode_and_plane_selection() {
@@ -1485,7 +1522,7 @@ mod tests {
                     steps: [0, 120],
                     ..Default::default()
                 };
-                let event = ptr.event(r, (640, 480), &mut events);
+                let event = ptr.event(r, (639., 479.), &mut events);
                 if kind == 2 {
                     assert!(matches!(
                         event,

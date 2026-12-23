@@ -807,6 +807,38 @@ pub(crate) fn gpu_scanout_draws_what_a_canvas_would() {
     }
 }
 
+/// After its first frames a host has what it needs: whole and partial frames, a new ground colour and a GPU that is still busy with
+/// both frames in flight find it there, whenever they come first.
+pub(crate) fn gpu_first_partial_frames_and_a_busy_gpu_allocate_nothing() {
+    for (size, layers) in [((320, 200), 1), ((2560, 1440), 300)] {
+        let mut ui = ui();
+        let mut graphics = Graphics::headless(&mut ui, size, 1.0).unwrap();
+        let mut grounds = ["tokens.panel = #405060", "tokens.panel = #604020"].map(|text| pxui::ThemeHandle::parse(text).unwrap()).into_iter();
+        let mut busy = false;
+        for frame in 0..40 {
+            if matches!(frame, 20 | 30) { ui.set_theme(&grounds.next().unwrap()).unwrap(); }
+            ui.frame(&FrameIn::new(size.0 as f32, size.1 as f32), &mut |ui| {
+                let node = ui.node("ground", Node::stack().at(0., 0.).w_px(size.0 as f32).h_px(size.1 as f32));
+                ui.canvas(&node, move |paint, rect| for _ in 0..layers { paint.fill(rect, Fill::new(Rgba::rgba(90, 40, 128, 3))); });
+                let node = ui.node("spot", Node::stack().at(8., 8.).w_px(16.).h_px(16.));
+                ui.canvas(&node, move |paint, rect| paint.fill(rect, Fill::new(Rgba::rgb(frame * 6, 40, 128))));
+            }).unwrap();
+            // The slow frames are whole ones, but for one in five.
+            if frame < 13 || (layers > 1 && frame % 5 != 0) { graphics.damage_all(); }
+            let scope = mem_sys::warm_scope();
+            mem_sys::local_reset();
+            assert!(graphics.render(&ui).unwrap());
+            let count = mem_sys::local_alloc_count();
+            drop(scope);
+            let reports = mem_sys::take_reports();
+            busy |= graphics.busy();
+            assert!(frame < 3 || count == 0, "frame {frame} at {size:?} allocated {count}:\n{}", reports.join("\n\n"));
+        }
+        assert!(layers == 1 || busy, "the GPU was never busy with all frames in flight");
+        assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+    }
+}
+
 pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() { for scanout in [false, true] { twenty_windows(scanout); } }
 
 fn twenty_windows(scanout: bool) {
