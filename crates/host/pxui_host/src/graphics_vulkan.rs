@@ -23,6 +23,10 @@ struct Flight { epoch: i64, serial: u64, fence: Option<OwnedFd> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetId(u32);
 
+#[path = "capture.rs"]
+mod capture;
+pub use capture::{CaptureLayer, CaptureId};
+
 struct Target {
     texture: be::Texture,
     /// what the canvas changed since this buffer was last written, in pixels
@@ -46,6 +50,9 @@ pub struct Graphics {
     images: crate::images::ImageCache,
     pub(crate) surfaces: Surfaces,
     targets: Vec<Option<Target>>,
+    captures: Vec<Option<capture::Destination>>,
+    layered: Option<capture::Composite>,
+    composed_last: bool,
     flights: [Option<Flight>; IN_FLIGHT],
     /// pixels per point of a windowless canvas
     scale: f32,
@@ -179,6 +186,7 @@ impl Graphics {
         )?;
         let host = Self {
             images: crate::images::ImageCache::default(), surfaces: Surfaces::default(), targets: Vec::new(),
+            captures: Vec::new(), layered: None, composed_last: false,
             flights: [const { None }; IN_FLIGHT], scale, drawn_px: DamageList::default(), renderer: Some(renderer), device, queue, surface,
             frame: None, commands: None, passes: Passes::default(),
             canvas, format, last: None, composed: None, extent, submission: 0, completed: 0, acquire_wall: std::time::Duration::ZERO,
@@ -514,6 +522,7 @@ impl Graphics {
         self.images.submitted(self.submission);
         self.surfaces.submitted(self.submission);
         self.held = None;
+        self.composed_last = has_layers;
         self.canvas_pending = has_layers || ui.damage_list().count != 0;
         Ok(())
     }
@@ -756,6 +765,8 @@ impl Drop for Graphics {
         self.frame = None;
         let _ = self.images.destroy();
         self.surfaces.destroy();
+        self.captures.clear();
+        self.layered = None;
         for target in self.targets.drain(..).flatten() { let _ = be::destroy_texture(&target.texture); }
         if let Some(target) = self.composed.take() { let _ = be::destroy_texture(&target); }
         if let Some(target) = self.check.take() { let _ = be::destroy_texture(&target); }
