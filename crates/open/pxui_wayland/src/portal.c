@@ -19,6 +19,9 @@ static int64_t now_ms(void) {
   return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/* The time `ms` from now, never early: now_ms drops the fraction of its millisecond. */
+static int64_t after_ms(int ms) { return now_ms() + ms + 1; }
+
 /* Write all that is queued, by `end`; 0 when the bus did not take it. dbus_connection_flush, and every libdbus call that
  * waits, first waits without any limit for this, and for good on a bus that accepts and then says nothing. */
 static int drain(DBusConnection *c, int64_t end) {
@@ -85,7 +88,7 @@ static int hello(DBusConnection *c, int64_t end, char *name, size_t namelen, DBu
 
 DBusConnection *pd_open(const char *address, int timeout_ms, char *name, size_t namelen, char *err, size_t errlen) {
   if (!dbus_threads_init_default()) return NULL;
-  int64_t end = now_ms() + timeout_ms;
+  int64_t end = after_ms(timeout_ms);
   DBusError e;
   dbus_error_init(&e);
   DBusConnection *c = dbus_connection_open_private(address, &e);
@@ -143,7 +146,7 @@ int pd_wait_either(int bus, int wake, int timeout_ms) {
 int pd_add_match(DBusConnection *c, const char *rule, char *err, size_t errlen) {
   DBusError e;
   dbus_error_init(&e);
-  if (!drain(c, now_ms() + PD_WRITE_MS)) { strncpy(err, "the bus does not answer", errlen); return 0; }
+  if (!drain(c, after_ms(PD_WRITE_MS))) { strncpy(err, "the bus does not answer", errlen); return 0; }
   dbus_bus_add_match(c, rule, &e);
   if (dbus_error_is_set(&e)) { copy_error(&e, err, errlen); return 0; }
   return 1;
@@ -223,14 +226,14 @@ uint32_t pd_send(DBusConnection *c, pd_msg *x) {
 }
 
 /* Write what is queued; 0 when the bus stopped reading. */
-int pd_flush(DBusConnection *c) { return drain(c, now_ms() + PD_WRITE_MS); }
+int pd_flush(DBusConnection *c) { return drain(c, after_ms(PD_WRITE_MS)); }
 /* Messages read off the socket and not popped yet: poll would not wake for them. */
 int pd_buffered(DBusConnection *c) { return dbus_connection_get_dispatch_status(c) == DBUS_DISPATCH_DATA_REMAINS; }
 
 /* Send `call` (freed) and wait for its reply, positioned at the first argument. */
 pd_msg *pd_call_block(DBusConnection *c, pd_msg *call, int timeout_ms, char *err, size_t errlen) {
   if (call->failed) { pd_free(call); strncpy(err, "malformed call", errlen); return NULL; }
-  if (!drain(c, now_ms() + timeout_ms)) { pd_free(call); strncpy(err, "the bus does not answer", errlen); return NULL; }
+  if (!drain(c, after_ms(timeout_ms))) { pd_free(call); strncpy(err, "the bus does not answer", errlen); return NULL; }
   DBusError e;
   dbus_error_init(&e);
   DBusMessage *r = dbus_connection_send_with_reply_and_block(c, call->m, timeout_ms, &e);
