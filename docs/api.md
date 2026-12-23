@@ -1543,6 +1543,7 @@ pxui::UiText::measure_spans fn (&mut self, value: &str, style: Label, max_width:
 pxui::UiText::quads fn (&mut self, value: &str, style: Label, max_width: Option<f32>, origin: Point, scale: f32, out: &mut Vec<TextGlyph>) -> Result<usize, Error> @U1b.3
 -pxui::UiText::rasterize_rgba fn (&mut self, value: &str, style: &Label, max_width: f32, scale: f32, color: [u8; 4], out: &mut Vec<u8>) -> Result<(u32, u32), Error> @U1b.3
 pxui::UiText::rasterize_rgba fn (&mut self, value: &str, style: Label, max_width: Option<f32>, scale: f32, color: [u8; 4], out: &mut Vec<u8>) -> Result<(u32, u32), Error> @U1b.3
+pxui::UiText::set_weight fn (&mut self, weight: f32) -> Result<(), Error> @HEAD
 -pxui::UiText::width fn (&mut self, value: &str, style: &Label, max_width: f32) -> Result<f32, Error> @U1b.3
 pxui::UiText::width fn (&mut self, value: &str, style: Label, max_width: Option<f32>) -> Result<f32, Error> @U1b.3
 pxui::ValidFn type <'a>= dyn Fn(&str) -> bool + 'a @HEAD
@@ -4046,7 +4047,7 @@ pxui_types::draw::Instance::grid fn (rect: [f32; 4], origin: [f32; 2], spacing: 
 pxui_types::draw::Instance::image fn (rect: [f32; 4], uv: [f32; 4], tint: [u8; 4]) -> Self @HEAD
 pxui_types::draw::Instance::kind field u8 @HEAD
 pxui_types::draw::Instance::light fn (self, extra: [u32; 2]) -> Self @HEAD
-pxui_types::draw::Instance::light_extra fn (ppem: f32, scale: f32) -> [u32; 2] @HEAD
+pxui_types::draw::Instance::light_extra fn (ppem: f32, weight: f32) -> [u32; 2] @HEAD
 pxui_types::draw::Instance::line fn (a: [f32; 2], b: [f32; 2], width: f32, color: [u8; 4]) -> Self @HEAD
 pxui_types::draw::Instance::linear fn (self, from: [f32; 2], to: [f32; 2], color: [u8; 4]) -> Self @HEAD
 pxui_types::draw::Instance::mask fn (rect: [f32; 4], uv: [f32; 4], color: [u8; 4]) -> Self @HEAD
