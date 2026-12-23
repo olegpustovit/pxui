@@ -1513,6 +1513,10 @@ impl DriverRenderEncoder for Render {
         })
     }
     fn retain_for_reuse(&mut self) -> bool { !self.borrowed }
+    fn reload(&mut self, load: Load, (r, g, b, a): (f64, f64, f64, f64)) -> bool {
+        for color in &mut self.attachments { (color.load, color.clear) = (load_index(load), [r, g, b, a]); }
+        !self.borrowed
+    }
     fn restart(&mut self) -> Result<bool, Error> {
         if self.borrowed { return Ok(false); }
         let mut depth=self.depth.clone();

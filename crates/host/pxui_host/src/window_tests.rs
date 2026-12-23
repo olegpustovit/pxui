@@ -1485,6 +1485,7 @@ pub(crate) fn main() {
         ("gpu_fractional_scales_draw_whole_pixels", crate::headless_tests::gpu_fractional_scales_draw_whole_pixels),
         ("gpu_p010_video_shows_in_rgb", crate::headless_tests::gpu_p010_video_shows_in_rgb),
         ("gpu_ten_bit_dmabufs_show", crate::headless_tests::gpu_ten_bit_dmabufs_show),
+        ("gpu_first_partial_frames_and_a_busy_gpu_allocate_nothing", crate::headless_tests::gpu_first_partial_frames_and_a_busy_gpu_allocate_nothing),
         ("gpu_twenty_windows_draw_without_warm_allocations", crate::headless_tests::gpu_twenty_windows_draw_without_warm_allocations),
         (
             "window_hidden_screenshot_draws_new_pixels_and_show_presents",

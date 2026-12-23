@@ -125,14 +125,12 @@ pub struct Graphics {
     extras: Vec<be::Texture>,
 }
 
+/// One pass for each texture: whole and partial frames differ only in its load and clear.
 #[derive(Default)]
 struct Passes {
     target: RenderTarget,
     canvas: Option<be::PreparedRenderTarget>,
-    canvas_load: Option<be::PreparedRenderTarget>,
-    backdrop: Option<be::PreparedRenderTarget>,
     composite: Option<be::PreparedRenderTarget>,
-    composite_load: Option<be::PreparedRenderTarget>,
 }
 
 fn configuration(window: &mut Window) -> Configuration {
@@ -279,6 +277,10 @@ impl Graphics {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn image_texture(&self, id: usize) -> Option<&be::Texture> { self.images.texture(id) }
+
+    /// Whether the GPU has every frame there is a place for.
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool { self.flights.iter().all(Option::is_some) }
 
     pub fn configure_images(&mut self, density: f32, max_pixels: u32) -> Result<(), pxui::Error> {
         self.images.configure(density, max_pixels)
@@ -646,7 +648,7 @@ impl Graphics {
                 let count = paint.rects().len();
                 for (to, r) in rects.iter_mut().zip(paint.rects()) { *to = [r.x, r.y, r.w, r.h].map(|v| v as u32); }
                 let color = color_attachment(canvas, Load::Load, clear);
-                let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas_load, color)?;
+                let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas, color)?;
                 let pass = Self::pass(commands, &encoder, size, scale)?;
                 for &rect in &rects[..count] {
                     be::clear_rect(&encoder, scissor(rect), [clear.0 as f32, clear.1 as f32, clear.2 as f32, 1.0]).map_err(|_| Error::Host("could not clear damage"))?;
@@ -668,7 +670,7 @@ impl Graphics {
                 let pass = Self::pass(commands, &encoder, size, scale)?;
                 draw_canvas(renderer, commands, canvas, encoder, pass, &mut || {
                     let color = color_attachment(canvas, Load::Load, (0.0, 0.0, 0.0, 1.0));
-                    open_pass(&self.device, commands, &mut passes.target, &mut passes.backdrop, color)
+                    open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas, color)
                 })?;
             }
         }
@@ -676,9 +678,9 @@ impl Graphics {
         if has_layers {
             if self.composed.is_none() { self.composed = Some(offscreen(&self.device, (size[0] as i64, size[1] as i64), self.format)?); }
             let target = self.composed.as_ref().ok_or(Error::Host("composed target missing"))?;
-            let (cached, load) = if animation_only { (&mut passes.composite_load, Load::Load) } else { (&mut passes.composite, Load::DontCare) };
+            let load = if animation_only { Load::Load } else { Load::DontCare };
             let color = color_attachment(target, load, (0.0, 0.0, 0.0, 1.0));
-            let encoder = open_pass(&self.device, commands, &mut passes.target, cached, color)?;
+            let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.composite, color)?;
             let pass = Self::pass(commands, &encoder, size, scale)?;
             let canvas = be::native_texture(canvas).map_err(|_| Error::Host("could not read canvas texture"))?;
             let image = Image::rgba8(canvas.width, canvas.height, canvas.vk_image_view, canvas.mtl_texture);
@@ -878,8 +880,10 @@ pub(crate) fn open_pass(
 ) -> Result<RenderEncoder, Error> {
     target.colors.clear();
     target.colors.push(color);
-    if let Some(pass) = cached.as_mut().filter(|pass| pass.compatible(target)) {
-        return be::render_prepared(commands, pass).map_err(|_| Error::Host("could not reopen render pass"));
+    if let Some(pass) = cached {
+        if pass.reload(target).map_err(|_| Error::Host("could not change render pass"))? {
+            return be::render_prepared(commands, pass).map_err(|_| Error::Host("could not reopen render pass"));
+        }
     }
     let pass = be::prepare_render_target(device, target.clone()).map_err(|_| Error::Host("could not prepare render target"))?;
     be::render_prepared(commands, cached.insert(pass)).map_err(|_| Error::Host("could not open render pass"))
