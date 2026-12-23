@@ -138,6 +138,39 @@ pub(crate) fn gpu_covered_windows_cost_no_frame() {
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
 }
 
+/// A window that is all the screen shows can go to the screen itself, and only then.
+pub(crate) fn gpu_a_window_alone_is_known() {
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (128, 128), 2.0).unwrap();
+    let full = picture(&mut graphics, &mut ui, 128, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let clear = picture(&mut graphics, &mut ui, 128, dmabuf::ARGB8888, [0, 0, 128, 128]);
+    let small = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 255, 0, 0]);
+    let [full, clear, small] = [full, clear, small].map(|id| graphics.picture(id).unwrap());
+    let screen = Rect::new(0., 0., 64., 64.);
+    assert!(!ui.image_alone(&full).unwrap(), "nothing drawn yet");
+    let cases: [(&[(Image, Rect)], bool); 7] = [
+        (&[(full, screen)], true),
+        (&[(small, screen), (full, screen)], true),
+        (&[(full, screen), (small, Rect::new(200., 0., 32., 32.))], true),
+        (&[(full, screen), (small, Rect::new(8., 8., 4., 4.))], false),
+        (&[(full, Rect::new(0., 1., 64., 64.))], false),
+        (&[(clear, screen)], false),
+        (&[(small, screen)], false),
+    ];
+    mem_sys::local_reset();
+    for (at, (windows, alone)) in cases.iter().enumerate() {
+        ui.frame(&FrameIn::new(64., 64.).scale(2.), &mut |ui| for (key, &(image, rect)) in windows.iter().enumerate() {
+            let node = ui.node(key as u64, Node::stack().at(rect.x, rect.y).w_px(rect.w).h_px(rect.h));
+            ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., image.width as f32, image.height as f32), [0.; 4], WHITE).unwrap());
+        }).unwrap();
+        let image = if at == 5 { clear } else if at == 6 { small } else { full };
+        let before = mem_sys::local_alloc_count();
+        assert_eq!(ui.image_alone(&image), Ok(*alone), "case {at}");
+        assert_eq!(mem_sys::local_alloc_count(), before);
+        if at < 5 { assert_eq!(ui.image_alone(&small), Ok(false), "case {at}"); }
+    }
+}
+
 /// Two windows side by side and the title bar over them hide a third together; a gap of a pixel shows it again.
 pub(crate) fn gpu_windows_hide_others_together() {
     let mut ui = ui();
@@ -382,11 +415,46 @@ pub(crate) fn gpu_scanout_buffers_take_turns() {
     assert!(graphics.render_to(&desk_ui, screens[0]).is_err());
 }
 
-pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() {
+/// Drawn straight into the scanout buffers, with no canvas, every buffer is the picture a canvas would hold.
+pub(crate) fn gpu_scanout_draws_what_a_canvas_would() {
+    let (mut uis, mut hosts) = ([ui(), ui()], Vec::new());
+    hosts.push(Graphics::headless(&mut uis[0], (64, 64), 1.0).unwrap());
+    hosts.push(Graphics::scanout(&mut uis[1], (64, 64), 1.0).unwrap());
+    let buffers: Vec<gbm::Buffer> = (0..2).filter_map(|_| buffer(&hosts[1], (64, 64), dmabuf::XRGB8888)).collect();
+    if buffers.len() < 2 { return; }
+    assert!(hosts[1].render(&uis[1]).is_err(), "nowhere to draw");
+    let screens: Vec<TargetId> = buffers.iter().map(|b| target(&mut hosts[1], b)).collect();
+    let windows: Vec<PictureId> = hosts.iter_mut().zip(&mut uis).map(|(host, ui)| picture(host, ui, 32, dmabuf::ARGB8888, [0, 0, 128, 128])).collect();
+    for step in 0..12usize {
+        for ((host, ui), window) in hosts.iter_mut().zip(&mut uis).zip(&windows) {
+            let color = [step as u8 * 20, 0, 90, 255];
+            host.show_pixels(ui, *window, &pixels(32, dmabuf::ARGB8888, &solid(32, color)), &[[step as i32, step as i32, 6, 6]]).unwrap();
+            if step % 4 == 0 {
+                let image = host.picture(*window).unwrap();
+                ui.frame(&FrameIn::new(64., 64.), &mut |ui| {
+                    let node = ui.node("window", Node::stack().at(16., 16.).w_px(32.).h_px(32.));
+                    ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., 32., 32.), [0.; 4], WHITE).unwrap());
+                }).unwrap();
+            }
+        }
+        assert!(hosts[0].render(&uis[0]).unwrap());
+        let drawn = hosts[1].render_to(&uis[1], screens[step % 2]).unwrap().unwrap();
+        assert!(step % 4 == 0 || !drawn.damage.is_full(), "a small change stays small, step {step}");
+        let (canvas, straight) = (hosts[0].read_canvas().unwrap(), hosts[1].read_canvas().unwrap());
+        let off = canvas.2.iter().zip(&straight.2).position(|(a, b)| a.abs_diff(*b) > 1);
+        assert_eq!(off, None, "step {step}");
+        assert!(hosts[1].verify_canvas(&uis[1], 1.0).unwrap(), "step {step}");
+    }
+}
+
+pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() { for scanout in [false, true] { twenty_windows(scanout); } }
+
+fn twenty_windows(scanout: bool) {
     let mut ui = ui();
     const SIZE: (u32, u32) = (640, 360);
-    let mut graphics = Graphics::headless(&mut ui, SIZE, 1.0).unwrap();
+    let mut graphics = if scanout { Graphics::scanout(&mut ui, SIZE, 1.0) } else { Graphics::headless(&mut ui, SIZE, 1.0) }.unwrap();
     let screens: Vec<gbm::Buffer> = (0..2).filter_map(|_| buffer(&graphics, SIZE, dmabuf::XRGB8888)).collect();
+    if scanout && screens.is_empty() { return; }
     let screens: Vec<TargetId> = screens.iter().map(|b| target(&mut graphics, b)).collect();
     let ids: Vec<PictureId> = (0..20).map(|i| picture(&mut graphics, &mut ui, 100, dmabuf::ARGB8888, [i * 10, 0, 128, 128])).collect();
     let windows: Vec<(Image, Rect)> = ids.iter().enumerate()
@@ -403,6 +471,12 @@ pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() {
     mem_sys::local_reset();
     for round in 0..60 { frame(round, &mut graphics, &mut ui); }
     assert_eq!(mem_sys::local_alloc_count(), 0, "warm frames allocated");
+    assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+    // Spare memory given back while idle costs the next frames nothing they can see.
+    mem_sys::local_reset();
+    graphics.trim().unwrap();
+    for round in 0..4 { frame(round, &mut graphics, &mut ui); }
+    assert_eq!(mem_sys::local_alloc_count(), 0, "frames after a trim allocated");
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
 }
 
@@ -492,4 +566,54 @@ fn video_shows_in_rgb(fourcc: u32, codes: [u32; 2], memory: [u32; 2]) {
     graphics.remove_picture(&mut ui, window).unwrap();
     graphics.forget_buffer(buffer);
     assert!(graphics.render(&ui).unwrap());
+}
+
+/// The chosen window is hidden by blue. Copying that window must still show red and its green child.
+pub(crate) fn gpu_private_capture() { for scanout in [false, true] { private_capture(scanout); } }
+
+fn private_capture(scanout: bool) {
+    let mut scene = ui();
+    let mut host = if scanout { Graphics::scanout(&mut scene, (64, 64), 1.0) } else { Graphics::headless(&mut scene, (64, 64), 1.0) }.unwrap();
+    let screens: Vec<gbm::Buffer> = (0..2).filter_map(|_| buffer(&host, (64, 64), dmabuf::XRGB8888)).collect();
+    if screens.len() < 2 { return; }
+    let screens: Vec<TargetId> = screens.iter().map(|b| target(&mut host, b)).collect();
+    let Some(output) = buffer(&host, (64,64), dmabuf::XRGB8888) else {return};
+    let window = buffer(&host, (32,32), dmabuf::XRGB8888).unwrap();
+    let mut add = |b: &gbm::Buffer| host.add_capture(&Dmabuf { width:b.width,height:b.height,fourcc:b.fourcc,modifier:b.modifier,
+        planes:&[Plane{fd:b.fd.as_fd(),offset:b.offset,stride:b.stride}] }).unwrap();
+    let (screen, chosen) = (add(&output),add(&window));
+    let [red,green,blue] = [[0,0,255,0],[0,255,0,0],[255,0,0,0]].map(|color|picture(&mut host,&mut scene,16,dmabuf::XRGB8888,color));
+    desk(&mut scene,(64.,64.),&[(host.picture(blue).unwrap(), Rect::new(0.,0.,64.,64.))]);
+    if scanout {
+        // The picture is of the target drawn last, whichever that is.
+        host.render_to(&scene, screens[0]).unwrap();
+        desk(&mut scene,(64.,64.),&[(host.picture(red).unwrap(), Rect::new(0.,0.,64.,64.))]);
+        host.render_to(&scene, screens[1]).unwrap();
+        desk(&mut scene,(64.,64.),&[(host.picture(blue).unwrap(), Rect::new(0.,0.,64.,64.))]);
+        host.render_to(&scene, screens[0]).unwrap();
+    } else { host.render(&scene).unwrap(); }
+    let layers = [(red,[0.,0.,32.,32.]),(green,[-8.,0.,16.,12.])].map(|(picture,dest)|crate::CaptureLayer{picture,dest,source:[0.,0.,16.,16.]});
+    for _ in 0..20 { host.capture_to(screen,None).unwrap(); host.capture_to(chosen,Some(&layers)).unwrap(); }
+    let start = std::time::Instant::now();
+    mem_sys::local_reset();
+    for _ in 0..100 { host.capture_to(screen,None).unwrap(); host.capture_to(chosen,Some(&layers)).unwrap(); }
+    assert_eq!(mem_sys::local_alloc_count(),0);
+    println!("200 GPU captures {} ns/capture, zero warm allocations",start.elapsed().as_nanos()/200);
+    let mut check = |target, buffer: &gbm::Buffer, layers| {
+        let fence = host.capture_to(target,layers).unwrap();
+        let mut view=ui();
+        let mut reader=Graphics::headless(&mut view,(buffer.width,buffer.height),1.).unwrap();
+        let image=import(&mut reader,buffer);
+        if let Some(fd)=fence{reader.wait_fence(fd).unwrap();}
+        let picture=reader.add_picture(&view).unwrap();
+        reader.show_buffer(&mut view,picture,image,&[]).unwrap();
+        let side=buffer.width as f32;
+        desk(&mut view,(side,side),&[(reader.picture(picture).unwrap(),Rect::new(0.,0.,side,side))]);
+        reader.render(&view).unwrap();
+        [pixel(&mut reader,4,4),pixel(&mut reader,4,24)]
+    };
+    assert_eq!(check(screen,&output,None),[[0,0,255,255];2]);
+    assert_eq!(check(chosen,&window,Some(&layers)),[[0,255,0,255],[255,0,0,255]]);
+    host.remove_capture(screen);
+    host.remove_capture(chosen);
 }

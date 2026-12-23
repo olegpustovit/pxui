@@ -1997,6 +1997,7 @@ impl DriverDevice for VulkanDevice {
     fn external(&self) -> ogpu_core::dmabuf::External {
         self.dev.device("Ogpu_vulkan.external").map_or_else(|_| Default::default(), |device| device.external())
     }
+    fn trim(&self) { if let Ok(device) = self.dev.device("Ogpu_vulkan.trim") { device.trim(); } }
     #[cfg(target_os = "linux")]
     fn dmabuf_formats(&self) -> Vec<ogpu_core::dmabuf::Format> {
         self.dev.device("Ogpu_vulkan.dmabuf_formats").ok().and_then(|device| device.dmabuf_formats().ok()).unwrap_or_default()

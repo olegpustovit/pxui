@@ -11,6 +11,7 @@ use crate::surfaces::Surfaces;
 use ogpu_core::dmabuf::Dmabuf;
 
 const TARGET_RGBA8: u32 = 1;
+const TARGET_BGRA8: u32 = 2;
 
 /// Frames the GPU may still be busy with when the next one is recorded; the renderer keeps one more copy of what it writes.
 const IN_FLIGHT: usize = 2;
@@ -22,11 +23,17 @@ struct Flight { epoch: i64, serial: u64, fence: Option<OwnedFd> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetId(u32);
 
+#[path = "capture.rs"]
+mod capture;
+pub use capture::{CaptureLayer, CaptureId};
+
 struct Target {
     texture: be::Texture,
     /// what the canvas changed since this buffer was last written, in pixels
     stale: DamageList,
     used: u64,
+    /// the passes that draw straight into it, when there is no canvas
+    passes: Passes,
 }
 
 /// A frame drawn into a target.
@@ -43,6 +50,9 @@ pub struct Graphics {
     images: crate::images::ImageCache,
     pub(crate) surfaces: Surfaces,
     targets: Vec<Option<Target>>,
+    captures: Vec<Option<capture::Destination>>,
+    layered: Option<capture::Composite>,
+    composed_last: bool,
     flights: [Option<Flight>; IN_FLIGHT],
     /// pixels per point of a windowless canvas
     scale: f32,
@@ -55,7 +65,12 @@ pub struct Graphics {
     frame: Option<be::Frame>,
     commands: Option<be::Commands>,
     passes: Passes,
-    canvas: be::Texture,
+    /// The picture of the last frame. None when frames are drawn straight into the targets: [`Graphics::scanout`].
+    canvas: Option<be::Texture>,
+    /// the canvas's, or the targets'
+    format: TextureFormat,
+    /// the target drawn last
+    last: Option<usize>,
     composed: Option<be::Texture>,
     extent: Extent,
     submission: u64,
@@ -97,10 +112,10 @@ fn configuration(window: &mut Window) -> Configuration {
     }
 }
 
-fn offscreen(device: &be::Device, (w, h): (i64, i64)) -> Result<be::Texture, Error> {
+fn offscreen(device: &be::Device, (w, h): (i64, i64), format: TextureFormat) -> Result<be::Texture, Error> {
     be::create_texture(device, TextureDescriptor {
         label: Some("pxui_host.canvas".into()), width: w, height: h, depth: 1, mip_levels: 1, sample_count: 1,
-        format: TextureFormat::Rgba8Unorm,
+        format,
         usage: vec![TextureUsage::RenderAttachment, TextureUsage::TextureBinding, TextureUsage::TextureCopySrc],
     }).map_err(|_| Error::Gpu)
 }
@@ -112,20 +127,31 @@ impl Graphics {
         pxui_wayland::configure_native_process().map_err(|_| Error::Host("could not configure the Wayland process"))?;
         let extent = window.extent();
         let configuration = window.visible().unwrap_or(true).then(|| configuration(window));
-        Self::create(ui, extent, window.scale() as f32, configuration)
+        Self::create(ui, extent, window.scale() as f32, configuration, true)
     }
 
     /// Graphics without a window: a canvas of `size` pixels, `scale` of them to a point, that [`Graphics::render`] draws and
     /// [`Graphics::render_to`] also copies into dmabufs.
     pub fn headless(ui: &mut Ui, size: (u32, u32), scale: f32) -> Result<Self, Error> {
-        let mut host = Self::create(ui, windowless(size, scale)?, scale, None)?;
+        Self::windowless_host(ui, size, scale, true)
+    }
+
+    /// Graphics for a screen's scanout buffers alone: [`Graphics::render_to`] draws straight into them, so no canvas is held and
+    /// nothing is copied. Targets are XRGB8888 or ARGB8888. [`Graphics::render`] has nowhere to draw and fails;
+    /// [`Graphics::read_canvas`] reads the target drawn last.
+    pub fn scanout(ui: &mut Ui, size: (u32, u32), scale: f32) -> Result<Self, Error> {
+        Self::windowless_host(ui, size, scale, false)
+    }
+
+    fn windowless_host(ui: &mut Ui, size: (u32, u32), scale: f32, canvas: bool) -> Result<Self, Error> {
+        let mut host = Self::create(ui, windowless(size, scale)?, scale, None, canvas)?;
         host.hidden = false;
         host.no_layers = true;
         ui.set_promotion(false);
         Ok(host)
     }
 
-    fn create(ui: &mut Ui, extent: Extent, scale: f32, configuration: Option<Configuration>) -> Result<Self, Error> {
+    fn create(ui: &mut Ui, extent: Extent, scale: f32, configuration: Option<Configuration>, canvas: bool) -> Result<Self, Error> {
         ogpu_core::impl_::select(ogpu_core::impl_::Impl {
             backend: ogpu_vulkan::impl_::BACKEND,
             create_driver: ogpu_vulkan::backend::create_for_ui,
@@ -142,7 +168,8 @@ impl Graphics {
             None => None,
             Some(configuration) => Some(be::create_surface(&device, configuration).map_err(|_| Error::Host("could not create surface"))?),
         };
-        let canvas = offscreen(&device, extent.drawable)?;
+        let format = if canvas { TextureFormat::Rgba8Unorm } else { TextureFormat::Bgra8Unorm };
+        let canvas = if canvas { Some(offscreen(&device, extent.drawable, format)?) } else { None };
         let native = be::native_leased(&device).map_err(|_| Error::Host("could not lease graphics device"))?;
         let renderer = Renderer::new_with_target_record(
             ui,
@@ -155,13 +182,14 @@ impl Graphics {
                 metal_layer: native.metal_layer, hwnd: native.hwnd, owner_token: native.owner_token,
                 release_owner: native.release_owner,
             },
-            PxuiTargetDesc { format: TARGET_RGBA8, ..PxuiTargetDesc::default() },
+            PxuiTargetDesc { format: if canvas.is_some() { TARGET_RGBA8 } else { TARGET_BGRA8 }, ..PxuiTargetDesc::default() },
         )?;
         let host = Self {
             images: crate::images::ImageCache::default(), surfaces: Surfaces::default(), targets: Vec::new(),
+            captures: Vec::new(), layered: None, composed_last: false,
             flights: [const { None }; IN_FLIGHT], scale, drawn_px: DamageList::default(), renderer: Some(renderer), device, queue, surface,
             frame: None, commands: None, passes: Passes::default(),
-            canvas, composed: None, extent, submission: 0, completed: 0, acquire_wall: std::time::Duration::ZERO,
+            canvas, format, last: None, composed: None, extent, submission: 0, completed: 0, acquire_wall: std::time::Duration::ZERO,
             held: None,
             full_damage: std::env::var_os("PXUI_FULL_DAMAGE").as_deref() == Some(std::ffi::OsStr::new("1")),
             no_cull: std::env::var_os("PXUI_NO_CULL").as_deref() == Some(std::ffi::OsStr::new("1")),
@@ -186,7 +214,7 @@ impl Graphics {
     /// let _ = sample;
     /// ```
     pub fn renderer_memory(&self) -> crate::RendererMemory {
-        let retained_canvas_bytes = std::iter::once(&self.canvas).chain(self.composed.as_ref()).map(|texture| {
+        let retained_canvas_bytes = self.canvas.iter().chain(self.composed.as_ref()).map(|texture| {
             let desc = be::texture_descriptor(texture);
             (desc.width as u64).saturating_mul(desc.height as u64).saturating_mul(4)
         }).sum();
@@ -254,8 +282,10 @@ impl Graphics {
         self.extent = extent;
         self.passes = Passes::default();
         if let Some(target) = self.composed.take() { let _ = be::destroy_texture(&target); }
-        let _ = be::destroy_texture(&self.canvas);
-        self.canvas = offscreen(&self.device, self.extent.drawable)?;
+        if let Some(canvas) = self.canvas.take() {
+            let _ = be::destroy_texture(&canvas);
+            self.canvas = Some(offscreen(&self.device, self.extent.drawable, self.format)?);
+        }
         self.held = Some(DamageList::full(Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32)));
         Ok(())
     }
@@ -357,7 +387,8 @@ impl Graphics {
     pub fn add_target(&mut self, dmabuf: &Dmabuf) -> Result<TargetId, Error> {
         if (i64::from(dmabuf.width), i64::from(dmabuf.height)) != self.extent.drawable { return Err(Error::InvalidInput); }
         let texture = be::import_dmabuf(&self.device, dmabuf, true).map_err(|_| Error::Gpu)?;
-        let target = Some(Target { texture, stale: DamageList::full(self.canvas_px()), used: 0 });
+        if self.canvas.is_none() && be::texture_descriptor(&texture).format != self.format { let _ = be::destroy_texture(&texture); return Err(Error::InvalidInput); }
+        let target = Some(Target { texture, stale: DamageList::full(self.canvas_px()), used: 0, passes: Passes::default() });
         let at = match self.targets.iter().position(Option::is_none) {
             Some(at) => { self.targets[at] = target; at }
             None => { self.targets.push(target); self.targets.len() - 1 }
@@ -367,7 +398,9 @@ impl Graphics {
 
     /// Drops a target once the GPU has finished writing it. The dmabuf's memory lives on with the caller's fds.
     pub fn remove_target(&mut self, id: TargetId) -> Result<(), Error> {
-        let target = self.targets.get_mut(id.0 as usize).and_then(Option::take).ok_or(Error::InvalidInput)?;
+        let mut target = self.targets.get_mut(id.0 as usize).and_then(Option::take).ok_or(Error::InvalidInput)?;
+        if self.last == Some(id.0 as usize) { self.last = None; }
+        target.passes = Passes::default();
         be::destroy_texture(&target.texture).map_err(|_| Error::Gpu)
     }
 
@@ -385,6 +418,13 @@ impl Graphics {
     /// Draws the whole canvas again with the next frame, whatever changed.
     pub fn damage_all(&mut self) { self.held = Some(DamageList::full(Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32))); }
 
+    /// Gives back memory only frames in a row need. For a program that has drawn nothing for a while.
+    pub fn trim(&mut self) -> Result<(), Error> {
+        self.reap()?;
+        be::trim(&self.device);
+        Ok(())
+    }
+
     /// Whether a frame would draw anything.
     pub fn wants_render(&mut self, ui: &Ui) -> bool {
         self.hold(ui);
@@ -393,7 +433,7 @@ impl Graphics {
 
     /// Submits a frame; `false` when the canvas is up to date.
     fn windowless(&mut self, ui: &Ui, target: Option<usize>) -> Result<bool, Error> {
-        if self.surface.is_some() { return Err(Error::State); }
+        if self.surface.is_some() || (self.canvas.is_none() && target.is_none()) { return Err(Error::State); }
         if self.presented_revision.is_none() { self.held = Some(DamageList::full(Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32))); }
         if !self.wants_render(ui) { self.reap()?; return Ok(false); }
         self.submit(ui, target, None, false, &mut || {})?;
@@ -401,11 +441,17 @@ impl Graphics {
         Ok(true)
     }
 
-    /// The canvas as RGBA8 rows, once the GPU has drawn it.
+    /// The canvas, or the target drawn last.
+    fn drawn(&self) -> Result<&be::Texture, Error> {
+        self.canvas.as_ref().or_else(|| self.targets[self.last?].as_ref().map(|t| &t.texture)).ok_or(Error::State)
+    }
+
+    /// The last frame as RGBA8 rows, once the GPU has drawn it.
     pub fn read_canvas(&mut self) -> Result<(u32, u32, Vec<u8>), Error> {
         self.finish()?;
         let (width, height) = self.extent.drawable;
-        let pixels = be::read_texture(&self.canvas, width * 4).map_err(|_| Error::Host("could not read canvas"))?;
+        let mut pixels = be::read_texture(self.drawn()?, width * 4).map_err(|_| Error::Host("could not read canvas"))?;
+        if self.format == TextureFormat::Bgra8Unorm { for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); pixel[3] = 255; } }
         Ok((width as u32, height as u32, pixels))
     }
 
@@ -476,12 +522,25 @@ impl Graphics {
         self.images.submitted(self.submission);
         self.surfaces.submitted(self.submission);
         self.held = None;
+        self.composed_last = has_layers;
         self.canvas_pending = has_layers || ui.damage_list().count != 0;
         Ok(())
     }
 
     fn record_frame(
         &mut self, ui: &Ui, commands: &be::Commands, target: Option<usize>, present: Option<(&mut Window, &be::Frame)>, has_layers: bool, prepared: &mut dyn FnMut(),
+    ) -> Result<be::Receipt, Error> {
+        // The target is held apart, so a frame can draw into it while the others are marked stale.
+        let Some(at) = target else { return self.record_into(ui, commands, None, present, has_layers, prepared); };
+        let mut held = self.targets[at].take();
+        let result = self.record_into(ui, commands, held.as_mut(), present, has_layers, prepared);
+        self.targets[at] = held;
+        if result.is_ok() { self.last = Some(at); }
+        result
+    }
+
+    fn record_into(
+        &mut self, ui: &Ui, commands: &be::Commands, mut target: Option<&mut Target>, present: Option<(&mut Window, &be::Frame)>, has_layers: bool, prepared: &mut dyn FnMut(),
     ) -> Result<be::Receipt, Error> {
         let size = [self.extent.drawable.0 as u32, self.extent.drawable.1 as u32];
         let whole = self.canvas_px();
@@ -502,15 +561,25 @@ impl Graphics {
         if let Some(held) = self.held.as_ref().filter(|held| !held.is_full()) {
             for &r in held.rects() { changed.add(pixels(r, scale, size), whole); }
         } else { changed = DamageList::full(whole); }
-        let passes = &mut self.passes;
+        // Without a canvas the target is drawn itself, and with this frame's changes what it missed while others were shown.
+        let direct = self.canvas.is_none();
+        let (canvas, passes, paint) = match (&self.canvas, target.as_deref_mut()) {
+            (Some(canvas), _) => (canvas, &mut self.passes, changed),
+            (None, Some(target)) => {
+                let mut paint = target.stale;
+                for &r in changed.rects() { paint.add(r, whole); }
+                (&target.texture, &mut target.passes, paint)
+            }
+            (None, None) => return Err(Error::State),
+        };
         let clear = (ground.r as f64 / 255.0, ground.g as f64 / 255.0, ground.b as f64 / 255.0, 1.0);
         if !animation_only {
-            let mut partial = !changed.is_full();
+            let mut partial = !paint.is_full();
             if partial {
                 let mut rects = [[0u32; 4]; 8];
-                let count = changed.rects().len();
-                for (to, r) in rects.iter_mut().zip(changed.rects()) { *to = [r.x, r.y, r.w, r.h].map(|v| v as u32); }
-                let color = color_attachment(&self.canvas, Load::Load, clear);
+                let count = paint.rects().len();
+                for (to, r) in rects.iter_mut().zip(paint.rects()) { *to = [r.x, r.y, r.w, r.h].map(|v| v as u32); }
+                let color = color_attachment(canvas, Load::Load, clear);
                 let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas_load, color)?;
                 let pass = Self::pass(commands, &encoder, size, scale)?;
                 for &rect in &rects[..count] {
@@ -524,34 +593,34 @@ impl Graphics {
                 } else { renderer.draw_damage_rects(&pass, &rects[..count], &mut split) };
                 be::end_render(&encoder).map_err(|_| Error::Host("could not end render pass"))?;
                 // ponytail: any blur the damage meets redraws the whole canvas; a cached backdrop would redraw only its own area.
-                if blurred { partial = false; } else { drawn?; }
+                if blurred { (partial, changed) = (false, DamageList::full(whole)); } else { drawn?; }
             }
             if !partial {
-                changed = DamageList::full(whole);
-                let color = color_attachment(&self.canvas, Load::Clear, clear);
+                if !direct { changed = DamageList::full(whole); }
+                let color = color_attachment(canvas, Load::Clear, clear);
                 let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas, color)?;
                 let pass = Self::pass(commands, &encoder, size, scale)?;
-                draw_canvas(renderer, commands, &self.canvas, encoder, pass, &mut || {
-                    let color = color_attachment(&self.canvas, Load::Load, (0.0, 0.0, 0.0, 1.0));
+                draw_canvas(renderer, commands, canvas, encoder, pass, &mut || {
+                    let color = color_attachment(canvas, Load::Load, (0.0, 0.0, 0.0, 1.0));
                     open_pass(&self.device, commands, &mut passes.target, &mut passes.backdrop, color)
                 })?;
             }
         }
         self.drawn_px = changed;
-        let present_from = if has_layers {
-            if self.composed.is_none() { self.composed = Some(offscreen(&self.device, (size[0] as i64, size[1] as i64))?); }
+        if has_layers {
+            if self.composed.is_none() { self.composed = Some(offscreen(&self.device, (size[0] as i64, size[1] as i64), self.format)?); }
             let target = self.composed.as_ref().ok_or(Error::Host("composed target missing"))?;
             let (cached, load) = if animation_only { (&mut passes.composite_load, Load::Load) } else { (&mut passes.composite, Load::DontCare) };
             let color = color_attachment(target, load, (0.0, 0.0, 0.0, 1.0));
             let encoder = open_pass(&self.device, commands, &mut passes.target, cached, color)?;
             let pass = Self::pass(commands, &encoder, size, scale)?;
-            let canvas = be::native_texture(&self.canvas).map_err(|_| Error::Host("could not read canvas texture"))?;
+            let canvas = be::native_texture(canvas).map_err(|_| Error::Host("could not read canvas texture"))?;
             let image = Image::rgba8(canvas.width, canvas.height, canvas.vk_image_view, canvas.mtl_texture);
             renderer.composite(&pass, Some(&image), damage)?;
             be::end_render(&encoder).map_err(|_| Error::Host("could not end composite pass"))?;
-            target
-        } else { &self.canvas };
+        }
 
+        let copy_from = if has_layers { self.composed.as_ref() } else { self.canvas.as_ref() };
         for target in self.targets.iter_mut().flatten() {
             for &r in changed.rects() { target.stale.add(r, whole); }
         }
@@ -567,13 +636,15 @@ impl Graphics {
                         Some(&rects[..changed.rects().len()])
                     }
                 };
-                be::commit_present_damage(commands, present_from, frame, rects).map_err(|_| Error::Host("could not present"))
+                be::commit_present_damage(commands, copy_from.ok_or(Error::State)?, frame, rects).map_err(|_| Error::Host("could not present"))
             }
-            (None, Some(at)) => {
-                let target = self.targets[at].as_mut().ok_or(Error::InvalidInput)?;
-                let mut rects = [scissor([0; 4]); 8];
-                for (to, r) in rects.iter_mut().zip(target.stale.rects()) { *to = scissor([r.x, r.y, r.w, r.h].map(|v| v as u32)); }
-                be::blit_texture(commands, &self.canvas, &target.texture, Some(&rects[..target.stale.rects().len()])).map_err(|_| Error::Host("could not copy to the target"))?;
+            (None, Some(target)) => {
+                for &r in changed.rects() { target.stale.add(r, whole); }
+                if let Some(canvas) = copy_from {
+                    let mut rects = [scissor([0; 4]); 8];
+                    for (to, r) in rects.iter_mut().zip(target.stale.rects()) { *to = scissor([r.x, r.y, r.w, r.h].map(|v| v as u32)); }
+                    be::blit_texture(commands, canvas, &target.texture, Some(&rects[..target.stale.rects().len()])).map_err(|_| Error::Host("could not copy to the target"))?;
+                }
                 let receipt = be::commit(commands).map_err(|_| Error::Host("could not submit"))?;
                 (target.stale, target.used) = (DamageList::default(), self.submission);
                 Ok(receipt)
@@ -599,14 +670,14 @@ impl Graphics {
         if size[0] == 0 || size[1] == 0 { return Ok(true); }
         self.finish()?;
         let stride = size[0] as i64 * 4;
-        let canvas_pixels = be::read_texture(&self.canvas, stride)
+        let canvas_pixels = be::read_texture(self.drawn()?, stride)
             .map_err(|_| Error::Host("could not read canvas"))?;
         let resize = self.check.as_ref().map_or(true, |t| {
             be::native_texture(t).map(|n| n.width != size[0] || n.height != size[1]).unwrap_or(true)
         });
         if resize {
             if let Some(old) = self.check.take() { let _ = be::destroy_texture(&old); }
-            self.check = Some(offscreen(&self.device, (size[0] as i64, size[1] as i64))?);
+            self.check = Some(offscreen(&self.device, (size[0] as i64, size[1] as i64), self.format)?);
         }
         let check = self.check.as_ref().ok_or(Error::Host("canvas check target missing"))?;
         let renderer = self.renderer.as_mut().expect("Live graphics renderer");
@@ -636,7 +707,9 @@ impl Graphics {
             .map_err(|_| Error::Host("could not finish canvas check"))?;
         self.completed = self.submission;
         let check_pixels = be::read_texture(check, stride).map_err(|_| Error::Host("could not read canvas check"))?;
-        Ok(canvas_pixels == check_pixels)
+        // The padding byte of an XRGB target means nothing.
+        let bytes = if self.format == TextureFormat::Bgra8Unorm { 3 } else { 4 };
+        Ok(canvas_pixels.chunks_exact(4).zip(check_pixels.chunks_exact(4)).all(|(a, b)| a[..bytes] == b[..bytes]))
     }
 
     /// RGBA8 pixels uploaded for gallery fixtures and kept alive with the graphics device.
@@ -692,11 +765,13 @@ impl Drop for Graphics {
         self.frame = None;
         let _ = self.images.destroy();
         self.surfaces.destroy();
+        self.captures.clear();
+        self.layered = None;
         for target in self.targets.drain(..).flatten() { let _ = be::destroy_texture(&target.texture); }
         if let Some(target) = self.composed.take() { let _ = be::destroy_texture(&target); }
         if let Some(target) = self.check.take() { let _ = be::destroy_texture(&target); }
         for extra in self.extras.drain(..) { let _ = be::destroy_texture(&extra); }
-        let _ = be::destroy_texture(&self.canvas);
+        if let Some(canvas) = self.canvas.take() { let _ = be::destroy_texture(&canvas); }
         if let Some(surface) = self.surface.take() { let _ = be::destroy_surface(&surface); }
         let _ = be::destroy_queue(&self.queue);
         let _ = be::destroy_device(&self.device);

@@ -501,6 +501,8 @@ pub trait DriverDevice {
     fn create_queue(&self) -> Result<Box<dyn DriverQueue>, Error>;
     fn create_surface(&self, configuration: &surface::AdmittedConfiguration) -> Result<Box<dyn DriverSurface>, Error>;
     fn destroy_device(&self) -> Result<(), Error>;
+    /// See [`trim`]. A backend that keeps no spare memory has nothing to do.
+    fn trim(&self) {}
     #[cfg(unix)]
     fn external(&self) -> crate::dmabuf::External { crate::dmabuf::External::default() }
     #[cfg(unix)]
@@ -1132,6 +1134,9 @@ pub fn create_memoryless_texture(device: &Device, depth: bool, descriptor: Textu
 pub fn external(device: &Device) -> crate::dmabuf::External {
     if device.0.dead.get() { crate::dmabuf::External::default() } else { device.0.raw().external() }
 }
+/// Gives back the memory kept for the uploads of the next frames. Call it once drawing has stopped for a while: spare memory
+/// otherwise goes only as frames go by.
+pub fn trim(device: &Device) { if !device.0.dead.get() { device.0.raw().trim(); } }
 /// The DRM formats and modifiers a compositor can advertise; only formats with a `TextureFormat`.
 #[cfg(unix)]
 pub fn dmabuf_formats(device: &Device) -> Vec<crate::dmabuf::Format> {

@@ -142,6 +142,27 @@ impl Ui {
         seen
     }
 
+    /// Whether one of the images `matches` picks is all the window shows: opaque, its texels the window's own pixels from corner to
+    /// corner, and nothing over it. A host may then show the image itself instead of a frame.
+    pub fn image_alone(&self, matches: &dyn Fn(&Image) -> bool) -> bool {
+        let scale = self.pixel_scale;
+        if !self.blur_out.is_empty() || !self.promotion.current.is_empty() { return false; }
+        for layer in self.draw[..self.draw_len].iter().rev() {
+            for (at, i) in layer.instances.iter().enumerate().rev() {
+                if self.shown_rect(i).is_none() { continue; }
+                if !opaque_image(i) || i.color != [255; 4] || i.flags & flags::image::GLYPH_PAGE_2 != 0 { return false; }
+                let Some(image) = layer.breaks.iter().rev().find(|b| b.at_instance as usize <= at).and_then(|b| layer.images.get(b.image as usize)).filter(|image| matches(image)) else { return false; };
+                let (width, height) = (image.width as i32, image.height as i32);
+                let shown = [self.view_w, self.view_h].map(|v| v * scale);
+                return (shown[0] - width as f32).abs() < 1.0 && (shown[1] - height as f32).abs() < 1.0
+                    && [i.aux[0], i.aux[1]] == [0, 0xffff_ffff]
+                    && edges(i, self.table_view(i.view).offset, scale).map(|v| v.round() as i32) == [0, 0, width, height]
+                    && Uncovered::new([0, 0, width, height]).hide(opaque_cover(i, &self.table_view(i.view), scale));
+            }
+        }
+        false
+    }
+
     fn table_view(&self, index: u16) -> View {
         self.view_out.iter().find(|(at, _)| *at == index).map_or(View::IDENTITY, |(_, v)| View {
             offset: v.offset, opacity: v.opacity, clip: v.clip, scale: v.scale, transform: v.transform, pivot: v.pivot,

@@ -48,6 +48,7 @@ constexpr uint32_t MAX_PIPELINE_BINDINGS = 32;
 constexpr uint32_t DURATIONS = 16;
 constexpr VkDeviceSize CHUNK_BYTES = 1u << 20;
 constexpr uint64_t SPARE_TICKS = 16;
+constexpr int KEPT_CHUNKS = 2;  // spare upload chunks that rv_trim leaves, for the next frame
 constexpr uint32_t MAX_WAITS = 32;
 
 struct Device;
@@ -820,6 +821,17 @@ int32_t rv_device_memory(void *handle, uint64_t *held, uint64_t *budget) {
   *held = static_cast<uint64_t>(d->held.load(std::memory_order_relaxed)); return VK_SUCCESS;
 }
 static void destroy_pipeline_now(Device *d, void *payload);
+// Gives spare upload memory back, for a program that has stopped drawing: drain_garbage does so only as frames go by.
+void rv_trim(void *device) {
+  auto *d = static_cast<Device *>(device); drain_garbage(d);
+  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  int kept = 0;
+  for (Chunk **k = &d->free_chunks; *k;) {
+    Chunk *c = *k;
+    if (c->size <= CHUNK_BYTES && kept < KEPT_CHUNKS) { ++kept; k = &c->next; continue; }
+    *k = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c;
+  }
+}
 void rv_device_destroy(void *handle) {
   auto *d = static_cast<Device *>(handle);
   { std::lock_guard<std::mutex> lock(process_mutex); for (Device **at = &exit_devices; *at; at = &(*at)->next_live) if (*at == d) { *at = d->next_live; break; } }

@@ -54,6 +54,7 @@ fn error(operation: &'static str, error: sys::Error) -> Error {
 
 pub struct Device(sys::Device);
 impl Device {
+    pub fn trim(&self) { self.0.trim(); }
     pub fn create(validation: bool, fatal_validation: bool, rays: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation, rays).map_err(|failure| error("device_create", failure)).map(Self) }
     /// A device over the app's handles: it records into the app's command buffers and never submits.
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> { sys::Device::adopt(native).map_err(|failure| error("device_adopt", failure)).map(Self) }
