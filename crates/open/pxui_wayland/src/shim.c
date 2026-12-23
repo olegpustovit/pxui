@@ -343,8 +343,6 @@ static const struct wp_presentation_feedback_listener feedback_listener = {
 static void presentation_clock(void *data, struct wp_presentation *p, uint32_t clock) { (void)p; ((rw *)data)->presentation_clock = clock; }
 static const struct wp_presentation_listener presentation_listener = {.clock_id = presentation_clock};
 
-/* Asks for a frame callback (and presentation feedback) with the surface's next commit: the Vulkan present the host
- * makes right after. No-op while one is in flight. */
 static void early_free(rw *w) {
   for (int i = 0; i < 2; ++i) {
     if (w->early[i].buffer) wl_buffer_destroy(w->early[i].buffer);
@@ -397,6 +395,8 @@ void rw_early_over(rw *w) {
   w->early_over = 1;
   if (w->early_memory && !w->early[0].busy && !w->early[1].busy) early_free(w);
 }
+/* Asks for a frame callback (and presentation feedback) with the surface's next commit: the Vulkan present the host
+ * makes right after. No-op while one is in flight. */
 void rw_request_frame(rw *w) {
   if (w->frame_callback) return;
   w->frame_callback = wl_surface_frame(w->surface);

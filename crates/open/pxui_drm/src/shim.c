@@ -652,6 +652,13 @@ uint8_t *pxui_drm_early(struct host *s,uint32_t *pitch) {
     *pitch=p->pitch;
     return p->map;
 }
+static int painted_frame(struct host *s,unsigned next,int *out,atomic_submit send) {
+    bool basic=s->basic,vrr=s->vrr;
+    int rc=commit(s,s->early[next].buffer.fb,-1,NULL,0,out,NULL,send);
+    if (!rc) s->painted=next;
+    else { s->basic=basic; s->vrr=vrr; } // it says nothing about the frames of the GPU
+    return rc;
+}
 // As pxui_drm_present. A refusal leaves the screen to the first frame of the GPU.
 int pxui_drm_present_early(struct host *s) {
     int out=-1;
@@ -671,11 +678,9 @@ int pxui_drm_present_early(struct host *s) {
         int status=check_seat(s);
         if (status) return status;
     }
-    int rc=commit(s,s->early[next].buffer.fb,-1,NULL,0,&out,NULL,send);
+    int rc=painted_frame(s,next,&out,send);
     if (out>=0) close(out);
-    if (rc) return -1;
-    s->painted=next;
-    return 0;
+    return rc?-1:0;
 }
 static int next_frame(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client,atomic_submit send) {
     bool early=s->early[s->painted].buffer.fb && !s->replaced;
@@ -687,7 +692,7 @@ static int next_frame(struct host *s,unsigned index,int fence,const void *damage
         rc=commit(s,s->frames[index].fb,fence,NULL,0,out,NULL,send);
         s->started=true;
     }
-    if (!rc) s->replaced=early;
+    if (!rc) s->replaced=s->early[0].buffer.fb || s->early[1].buffer.fb; // also one that was never shown
     return rc;
 }
 int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
@@ -1285,8 +1290,13 @@ int pxui_drm_fake_client(int fd) {
     if (next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || !s.replaced || !s.pending || !s.started) return 0;
     s.pending=false;
     if (!next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || s.pending) return 0;
-    s.early[0].buffer.fb=0; s.replaced=false;
-    s.started=s.pending=s.basic=false;
+    // A refused first picture: the GPU still gets its fences and VRR, and its first frame gives the memory back.
+    s.early[0].buffer.fb=0; s.early[1].buffer.fb=5; s.vrr=true;
+    s.started=s.pending=s.basic=s.replaced=false;
+    if (!painted_frame(&s,1,&out,refuse_all) || s.basic || !s.vrr || s.painted || s.started) return 0;
+    if (next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || !s.replaced) return 0;
+    s.early[1].buffer.fb=0; s.vrr=false;
+    s.started=s.pending=s.basic=s.replaced=false;
     s.imports[0].buffer.fb=41;
     if (commit(&s,9,-1,NULL,0,&out,&c,fake_submit) || s.front!=41 || s.overlay) return 0;
     s.started=s.pending=false;
