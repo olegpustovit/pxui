@@ -443,9 +443,10 @@ impl Ui {
     }
 
     pub(crate)     fn load_text_edit_into(&mut self, key: i64, text: &str, mut buffer: String) -> TextEdit {
-        // Headroom so a typed character does not realloc the recycled edit_work buffer.
-        if buffer.capacity() < text.len() + 64 {
-            buffer.reserve(text.len() + 64 - buffer.len());
+        // Headroom so a typed character does not realloc the recycled edit_work buffer; 1 KiB holds most messages.
+        let room = (text.len() + 64).max(1024);
+        if buffer.capacity() < room {
+            buffer.reserve(room - buffer.len());
         }
         if self.edit_owner == key && self.edit_secure { self.reset_edit(key, text, text.len()); }
         if self.edit_owner != key || self.edit_value != text {
