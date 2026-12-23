@@ -258,6 +258,13 @@ impl Graphics {
         self.draw_inner(MetalSurface::from_window(window), ui, trace, false, false)
     }
 
+    /// The same for a frame that shows what a key or a click just did. No frame waits for a callback here, so this is `draw`; on
+    /// Linux it may take the place of one that does.
+    #[cfg(feature = "sdl")]
+    pub fn draw_now(&mut self, window: &mut Window, ui: &Ui) -> Result<bool, Error> {
+        self.draw(window, ui, None)
+    }
+
     /// Presents even when the UI is clean, for workloads that measure a fixed number of GPU frames.
     #[cfg(feature = "sdl")]
     pub fn draw_forced(
