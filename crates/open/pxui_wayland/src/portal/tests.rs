@@ -105,7 +105,7 @@ fn a_bus_that_says_nothing_has_a_time_limit_and_holds_up_no_other() {
         println!("RAYS_TEST_SKIP: pxui_wayland bus limits: no dbus-daemon");
         return;
     };
-    let waiting = std::thread::spawn(move || Conn::open_within(&silent, 8000).is_err());
+    let waiting = std::thread::spawn(move || Conn::open_within(&silent, 2000).is_err());
     std::thread::sleep(Duration::from_millis(100));
     let conn = Conn::open(&address).unwrap();
     assert!(conn.unique_name().starts_with(':') && conn.add_match(OWNER_RULE).is_ok());

@@ -310,8 +310,9 @@ impl Graphics {
         self.draw_inner(window, ui, trace, true)
     }
 
-    /// Keeps what this build changed until a frame shows it.
-    fn hold(&mut self, ui: &Ui) {
+    /// Keeps what this build changed until a frame shows it. For a build that another follows before the next draw.
+    /// Allocates: never.
+    pub fn hold(&mut self, ui: &Ui) {
         let viewport = Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32);
         let reported = ui.damage_list();
         let count_rects = usize::from(reported.count);
