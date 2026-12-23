@@ -181,7 +181,7 @@ impl Glyphs {
 fn canvas_slots_refresh_after_shelf_reuse() {
     let mut text = Text::new_sized(&[PRAGMASEVKA], (64, 32), (16, 16));
     let style = Style {
-        size: 32.,
+        size: 28.,
         ..Style::default()
     };
     let paint = GlyphPaint {

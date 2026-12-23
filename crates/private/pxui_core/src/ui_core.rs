@@ -2977,6 +2977,15 @@ impl Ui {
         self.text.as_mut().expect("Ui: text is out while painting")
     }
 
+    /// How much of CoreText's stem weight text gets: 1, always. Only the tests that measure it draw the bare outline (0), so no
+    /// export leads here (docs/text-weight.md). A change draws everything again.
+    pub fn set_text_weight(&mut self, weight: f32) {
+        if self.text_mut().weight() == weight { return; }
+        self.text_mut().set_weight(weight);
+        self.epoch += 1;
+        self.full_damage = true;
+    }
+
     /// How many keys the retained cache holds (live slots).
     pub fn retained_slots(&self) -> usize {
         self.slots.iter().filter(|s| s.key != 0).count()
@@ -7696,7 +7705,6 @@ impl Paint {
             let (x, y) = ((glyph.rect[0] + glyph.rect[2]) / 2.0, (glyph.rect[1] + glyph.rect[3]) / 2.0);
             if before[marks.clone()].iter().any(|mark| (mark.rect[0]..mark.rect[2]).contains(&x) && (mark.rect[1]..mark.rect[3]).contains(&y)) {
                 glyph.color[..3].copy_from_slice(&ink[..3]);
-                glyph.flags &= !crate::draw::flags::mask::LIGHT;
             }
         }
     }
@@ -9603,7 +9611,6 @@ pub fn cull_bounds(i: &Instance) -> [f32; 4] {
         _ => i.rect,
     };
     let pad = match i.kind {
-        kind::MASK if i.flags & flags::mask::LIGHT != 0 => 1.0 / half((i.extra[0] >> 16) as u16).max(1.0),
         // These shaders can write to the edge of the padded vertex quad.
         kind::GRID | kind::SHADOW => 1.0,
         // It may move to the next device pixel.

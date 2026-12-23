@@ -793,7 +793,7 @@ fn integral_origins_draw_the_same_quads_as_a_walk() {
                 let mut instance = Instance::mask([r.x, r.y, r.x + r.w, r.y + r.h].map(|p| p / scale),
                     [u.x, u.y, u.x + u.w, u.y + u.h], draw.color);
                 (instance.clip, instance.view) = (draw.clip, draw.view);
-                expected.push(instance);
+                expected.push(instance.light(Instance::light_extra(13.0 * scale, 1.0)));
             });
             assert!(!actual.is_empty());
             assert_eq!(actual, expected);
@@ -903,4 +903,37 @@ fn a_tab_is_four_spaces_wide() {
     let mut t = Text::new(&[&pragma()]);
     let style = Style::default();
     assert_eq!(t.layout(1, "\tx", &style, 0.0).w, t.layout(2, "    x", &style, 0.0).w);
+}
+
+/// The dot of an i, the hole of an o and joined contours must not turn the growth round: such a letter would get thinner.
+#[test]
+fn every_glyph_gets_heavier_and_keeps_its_baseline() {
+    let inter: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+    let arabic: &[u8] = include_bytes!("../../../../assets/fonts/NotoSansArabic.ttf");
+    let latin: String = (' '..='~').chain('À'..='ž').chain('А'..='я').collect();
+    let script: String = ('ا'..='ي').collect();
+    for (name, font, letters) in [("Pragmasevka", &pragma()[..], &latin), ("Inter", inter, &latin), ("Arabic", arabic, &script)] {
+        let mut text = Text::new(&[font]);
+        for size in [14.0, 23.1, 40.0] {
+            for (i, letter) in letters.chars().enumerate() {
+                let key = i as u64 + 1;
+                text.layout(key, letter.encode_utf8(&mut [0; 4]), &Style { size, ..Style::default() }, 0.0);
+                let [bare, heavy] = [0.0, 1.0].map(|weight| {
+                    text.set_weight(weight);
+                    let mut quad = None;
+                    text.glyphs(key, (8.0, 40.0), 1.0, &mut |g| quad = Some(g));
+                    let Some(g) = quad.filter(|g| g.atlas.is_mask()) else { return (0, 0.0) };
+                    let (w, _) = text.atlas_size(g.atlas);
+                    let (x, y) = ((g.uv.x * w as f32).round() as usize, (g.uv.y * text.atlas_size(g.atlas).1 as f32).round() as usize);
+                    let (_, px) = text.atlas_rows(g.atlas);
+                    let ink = (0..g.rect.h as usize).map(|row| px[(y + row) * w as usize + x..][..g.rect.w as usize].iter().map(|v| u32::from(*v)).sum::<u32>()).sum();
+                    (ink, g.rect.y + g.rect.h)
+                });
+                if bare.0 == 0 { continue; }
+                assert!(heavy.0 > bare.0 + bare.0 / 50, "{name} {letter:?} at {size}: {} is not heavier than {}", heavy.0, bare.0);
+                assert!(heavy.1 <= bare.1 + 1.0, "{name} {letter:?} at {size}: its foot moves from {} to {}", bare.1, heavy.1);
+            }
+            text.end_frame();
+        }
+    }
 }

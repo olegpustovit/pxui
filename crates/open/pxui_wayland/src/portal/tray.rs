@@ -160,7 +160,7 @@ impl Item {
     }
 }
 
-enum Ask { Properties, Process, Shown(i32), Rows(i32) }
+enum Ask { Owner, Properties, Process, Shown(i32), Rows(i32) }
 
 struct Service {
     conn: Conn,
@@ -234,8 +234,14 @@ impl Service {
             (WATCHER | "", "RegisterStatusNotifierItem") => {
                 let bus = call.sender().to_owned();
                 let Some(service) = call.read_str() else { return call.refuse(INVALID, "expected s") };
-                // Some programs name their object and some their connection.
-                let path = if service.starts_with('/') { service } else { "/StatusNotifierItem" }.to_owned();
+                // Some programs name their object and some the connection it is on, which may be another than this one: Qt and KDE do that.
+                if !service.starts_with('/') {
+                    let mut owner = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "GetNameOwner");
+                    owner.s(service);
+                    self.ask(0, owner, Ask::Owner);
+                    return call.reply();
+                }
+                let path = service.to_owned();
                 if !valid_path(&path) { return call.refuse(INVALID, "not an object path"); }
                 match self.admit(bus, path) {
                     Ok(()) => call.reply(),
@@ -353,8 +359,13 @@ impl Service {
 
     fn answered(&mut self, id: u32, ask: Ask, m: &mut Msg) {
         let error = m.kind() == ERROR;
+        if let Ask::Owner = ask {
+            if !error && let Some(bus) = m.read_str() { let _ = self.admit(bus.to_owned(), "/StatusNotifierItem".to_owned()); }
+            return;
+        }
         let Some(item) = self.items.iter_mut().find(|item| item.shown.id == id) else { return };
         match ask {
+            Ask::Owner => {}
             Ask::Properties => {
                 let read = if error { Properties::default() } else { properties(m) };
                 (item.shown.passive, item.shown.opens) = (read.passive, read.opens);
@@ -373,7 +384,9 @@ impl Service {
                 }
             }
             Ask::Process => {
-                let process = m.read_u32().filter(|_| !error).and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok());
+                // It left before we could hear of that.
+                if error { let bus = item.bus.clone(); return self.remove(&bus); }
+                let process = m.read_u32().and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok());
                 let name = clean(process.as_deref().unwrap_or(""), NAME, false);
                 item.shown.name = if name.is_empty() { "Program".to_owned() } else { name };
                 item.known = true;
