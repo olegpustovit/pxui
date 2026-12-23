@@ -777,8 +777,14 @@ void pxui_drm_suspend(struct host *s,int suspend) {
 }
 static const struct libseat_seat_listener listener={enable,disable};
 static bool activate(struct host *s) {
-    if (s->keys) xkb_state_unref(s->keys);
+    uint32_t group=0;
+    if (s->keys) {
+        group=xkb_state_serialize_layout(s->keys,XKB_STATE_LAYOUT_LOCKED);
+        xkb_state_unref(s->keys);
+    }
     s->keys=xkb_state_new(s->map);
+    // Keys held before the switch are gone. The layout stays.
+    if (s->keys) xkb_state_update_mask(s->keys,0,0,0,0,0,group);
     s->input=libinput_udev_create_context(&interface,s,s->udev);
     return s->keys && s->input && !libinput_udev_assign_seat(s->input,libseat_seat_name(s->seat));
 }
@@ -911,6 +917,12 @@ struct raw {
     int32_t steps[2];
     uint32_t text;
 };
+static void modifiers(struct host *s,uint32_t *mods) {
+    mods[0]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_DEPRESSED);
+    mods[1]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LATCHED);
+    mods[2]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LOCKED);
+    mods[3]=xkb_state_serialize_layout(s->keys,XKB_STATE_LAYOUT_EFFECTIVE);
+}
 // xkbcommon resolves XKB_DEFAULT_RULES, MODEL, LAYOUT, VARIANT and OPTIONS when names are NULL.
 // Keep the level-zero shortcut key separate from the character produced with Shift/Caps/group.
 static void keyboard(struct host *s,struct raw *r) {
@@ -922,10 +934,15 @@ static void keyboard(struct host *s,struct raw *r) {
         XKB_STATE_MATCH_ANY|XKB_STATE_MATCH_NON_EXCLUSIVE,XKB_MOD_NAME_CTRL,XKB_MOD_NAME_ALT,XKB_MOD_NAME_LOGO,NULL)==0)
         r->text=xkb_state_key_get_utf32(s->keys,key);
     xkb_state_update_key(s->keys,key,r->down?XKB_KEY_DOWN:XKB_KEY_UP);
-    r->mods[0]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_DEPRESSED);
-    r->mods[1]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LATCHED);
-    r->mods[2]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LOCKED);
-    r->mods[3]=xkb_state_serialize_layout(s->keys,XKB_STATE_LAYOUT_EFFECTIVE);
+    modifiers(s,r->mods);
+}
+void pxui_drm_set_layout(struct host *s,uint32_t group,uint32_t *mods) {
+    if (!s->keys || group>=xkb_keymap_num_layouts(s->map)) return;
+    // Keep the held keys' part. A held group key adds to the locked group.
+    uint32_t base=xkb_state_serialize_layout(s->keys,XKB_STATE_LAYOUT_DEPRESSED);
+    modifiers(s,mods);
+    xkb_state_update_mask(s->keys,mods[0],mods[1],mods[2],base,0,group);
+    modifiers(s,mods);
 }
 int pxui_drm_test_layout(void) {
     struct host s={0};
@@ -936,13 +953,20 @@ int pxui_drm_test_layout(void) {
     if (s.map) s.keys=xkb_state_new(s.map);
     struct raw keys[]={{.code=30,.down=1},{.code=30},{.code=56,.down=1},{.code=42,.down=1},
         {.code=42},{.code=56},{.code=30,.down=1},{.code=30},{.code=42,.down=1},{.code=30,.down=1}};
+    // Chosen from outside, then moved on by its keys from there.
+    struct raw chosen[]={{.code=30,.down=1},{.code=30},{.code=56,.down=1},{.code=42,.down=1},{.code=42},{.code=56},{.code=30,.down=1}};
+    uint32_t first[4],bad[4]={9,9,9,9};
     if (s.keys) {
         for (unsigned i=0;i<COUNT(keys);i++) keyboard(&s,&keys[i]);
+        xkb_state_update_key(s.keys,50,XKB_KEY_UP);
+        pxui_drm_set_layout(&s,0,first);
+        pxui_drm_set_layout(&s,2,bad);
+        for (unsigned i=0;i<COUNT(chosen);i++) keyboard(&s,&chosen[i]);
         xkb_state_unref(s.keys);
     }
     if (s.map) xkb_keymap_unref(s.map);
     xkb_context_unref(s.ctx);
-    return keys[0].text=='a' && !keys[1].text && keys[6].mods[3]==1 && keys[6].text==0x444 && keys[9].text==0x424;
+    return !first[3] && bad[3]==9 && chosen[0].text=='a' && chosen[6].text==0x444 && keys[0].text=='a' && !keys[1].text && keys[6].mods[3]==1 && keys[6].text==0x444 && keys[9].text==0x424;
 }
 static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
     enum libinput_event_type type=libinput_event_get_type(e);

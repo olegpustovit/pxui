@@ -475,7 +475,8 @@ impl Window {
                 events.push(Event::PixelSizeChanged(self.extent().drawable));
             }
             self.pointer.touching = false;
-            self.pointer.modifiers = [0; 4];
+            // Keys held elsewhere are gone. The layout stays.
+            self.pointer.modifiers = [0, 0, 0, self.pointer.modifiers[3]];
         }
         let mut r = Raw::default();
         let pos = self.pointer.pos;
@@ -503,6 +504,19 @@ impl Window {
             None
         } else {
             Some(unsafe { std::ffi::CStr::from_ptr(map) }.to_bytes())
+        }
+    }
+    /// The seat's modifiers and layout group as of the last pump.
+    pub fn modifiers(&self) -> input::seat::Modifiers {
+        self.pointer.modifiers
+    }
+    /// Switches the keyboard to a layout of the keymap.
+    pub fn set_layout(&mut self, group: u32) {
+        unsafe extern "C" {
+            fn pxui_drm_set_layout(host: *mut c_void, group: u32, mods: *mut u32);
+        }
+        if let Ok(host) = self.live() {
+            unsafe { pxui_drm_set_layout(host, group, self.pointer.modifiers.as_mut_ptr()) };
         }
     }
     /// Ask the seat manager to change VT. Keep pumping until it reports the session disabled.
