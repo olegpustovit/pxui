@@ -63,7 +63,7 @@ pub use pxui_sdl::{DialogFilter, DialogKind, Waker, Window};
 pub use pxui_sdl::Chrome;
 
 #[cfg(target_os = "linux")]
-pub use pxui_wayland::{CursorShape, DialogFilter, DialogKind, Notification, NotificationEnd, Notifications, Tray, TrayItem, TrayMenu, TrayRow, Waker, Window};
+pub use pxui_wayland::{CursorShape, DialogFilter, DialogKind, Disk, DiskNews, Disks, Notification, NotificationEnd, Notifications, Tray, TrayItem, TrayMenu, TrayRow, Waker, Window};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod graphics;

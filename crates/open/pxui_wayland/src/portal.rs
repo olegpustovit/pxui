@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+pub(crate) mod disks;
 pub(crate) mod notifications;
 pub(crate) mod settings;
 pub(crate) mod tray;
