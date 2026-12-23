@@ -219,8 +219,12 @@ impl Service {
                 Some(why) => self.news(fail(known.disk, true, why), wake),
                 None => self.close(known, open, wake),
             },
-            // It is closed, which is what matters for the files on it.
-            Ask::LetGo(known) => self.news(DiskNews::Ejected { disk: known.disk }, wake),
+            // A drive in use has files open on a part the list may not show. Any other refusal leaves it closed, which is what
+            // matters for the files on it.
+            Ask::LetGo(known) => self.news(match failed {
+                Some(why @ (true, _)) => fail(known.disk, true, why),
+                _ => DiskNews::Ejected { disk: known.disk },
+            }, wake),
         }
     }
 }
