@@ -54,7 +54,7 @@ fn error(operation: &'static str, error: sys::Error) -> Error {
 
 pub struct Device(sys::Device);
 impl Device {
-    pub fn create(validation: bool, fatal_validation: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation).map_err(|failure| error("device_create", failure)).map(Self) }
+    pub fn create(validation: bool, fatal_validation: bool, rays: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation, rays).map_err(|failure| error("device_create", failure)).map(Self) }
     /// A device over the app's handles: it records into the app's command buffers and never submits.
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> { sys::Device::adopt(native).map_err(|failure| error("device_adopt", failure)).map(Self) }
     pub fn native_handles(&self) -> Result<NativeHandles, Error> { self.0.native_handles().map_err(|failure| error("device_native", failure)) }
@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn gpu_compacted_size_widths_preserve_adjacent_bytes() {
         use ogpu_core::validation::{admit_compacted_size_write, CompactedSizeType};
-        let device = Device::create(true, true).expect("fatal-validation Vulkan device");
+        let device = Device::create(true, true, true).expect("fatal-validation Vulkan device");
         let facts = device.facts().expect("device facts");
         if facts.cpu_device {
             eprintln!("RAYS_TEST_SKIP: OGPU compacted size (Vulkan): BLAS compaction crashes CPU Vulkan (lavapipe)");
@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn gpu_texture_constructor_consumes_core_admission() {
         use ogpu_core::{types::{StorageMode, TextureFormat, TextureKind, TextureUsage}, validation::{admit_texture, TextureProfile}};
-        let device = Device::create(true, true).expect("fatal-validation Vulkan device");
+        let device = Device::create(true, true, true).expect("fatal-validation Vulkan device");
         let caps = device.facts().unwrap().capabilities();
         let mut profile = TextureProfile::descriptor_2d(TextureFormat::Rgba8Unorm, 1, 1,
             StorageMode::Private, vec![TextureUsage::RenderAttachment], None);
