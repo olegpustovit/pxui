@@ -312,7 +312,7 @@ impl Ui {
         }
         if t.phase == TouchPhase::Cancelled
             || t.time < gesture.time
-            || self.hit_index(gesture.owner).is_none()
+            || self.shown_hit(gesture.owner).is_none()
             || self.modal_target(gesture.owner) != gesture.owner
         {
             self.touches.blocked = self.touches.fingers.iter().any(Option::is_some);

@@ -130,6 +130,8 @@ pub use pxui_types::ui::Segment;
 #[cfg(test)]
 mod input_order;
 #[cfg(test)]
+mod focus_order;
+#[cfg(test)]
 mod typing;
 #[cfg(test)]
 mod settled;

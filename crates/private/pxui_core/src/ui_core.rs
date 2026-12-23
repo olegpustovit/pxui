@@ -988,7 +988,8 @@ impl Slot {
     }
 }
 
-/// A hit rectangle in the coordinates of view `view`'s instances: its entry moves and clips it.
+/// A hit rectangle in the coordinates of view `view`'s instances: its entry moves and clips it. One without an area is a focusable box
+/// that is scrolled out of view: the pointer cannot hit it, Tab scrolls to it.
 #[derive(Clone, Copy)]
 struct HitRec {
     file_target: bool,
@@ -1693,6 +1694,10 @@ pub struct Ui {
     list_heights: HashMap<i64, RowHeights>,
     list_rows: Vec<(i64, usize, usize)>,
     descendant_reveals: Vec<(usize, usize)>,
+    /// The box that Tab moved the focus to, while its scroll boxes may still have to show it, and the builds left for that.
+    focus_reveal: (i64, u32),
+    /// While painting: where a box can be, or be scrolled to, and be seen.
+    reach: Rect,
     /// sizes a build read before layout (slot, width, height; NaN: not read): layout disagreeing
     /// settles the frame
     expected: std::cell::Cell<Vec<ExpectedSize>>,
@@ -2022,6 +2027,8 @@ impl Ui {
             list_heights: HashMap::new(),
             list_rows: Vec::new(),
             descendant_reveals: Vec::with_capacity(4),
+            focus_reveal: (0, 0),
+            reach: UNBOUNDED,
             expected: std::cell::Cell::new(Vec::new()),
             curve_memo: std::cell::Cell::new([([0; 6], 1.0); 2]), // zero-duration curve at time zero
             a11y_copied: false,
@@ -3263,6 +3270,11 @@ impl Ui {
         (0..self.hit_count).rev().find(|i| self.hits[*i].key == key)
     }
 
+    /// `hit_index` of a box that shows.
+    fn shown_hit(&self, key: i64) -> Option<usize> {
+        self.hit_index(key).filter(|index| self.hits[*index].w > 0.0)
+    }
+
     /// Calls `f` for `key` and each ancestor in the hit list, innermost first.
     fn hit_ancestors(&self, key: i64, f: &mut dyn FnMut(i64)) {
         let mut key = key;
@@ -3421,6 +3433,7 @@ impl Ui {
             let index = ((start + direction * distance + n) % n) as usize;
             if self.eligible(index) {
                 self.focus = self.hits[index].key;
+                self.focus_reveal = (self.focus, 8);
                 self.keyboard_focus = true;
                 self.composition.clear();
                 self.edit_group = None;
@@ -3870,7 +3883,7 @@ impl Ui {
                         let mut holder = 0;
                         if default_focus != 0 && matches!(event, Event::KeyPressed(_)) {
                             self.hit_ancestors(default_focus, &mut |key| if holder == 0 && self.flags_of_key(key).any(Flags::FOCUSABLE) { holder = key; });
-                            if !self.hit_index(holder).is_some_and(|index| self.eligible(index)) { holder = 0; }
+                            if !self.shown_hit(holder).is_some_and(|index| self.eligible(index)) { holder = 0; }
                         }
                         // it takes the focus while no node holds it; while a widget other than a text editor holds it, the press
                         // falls through to it too, which acts only on a press the focused widget left untaken
@@ -4043,7 +4056,7 @@ impl Ui {
     fn refresh_custom_text_input(&mut self) {
         let Some(request) = self.custom_text_input else { return; };
         if !self.live(&request.node) || !self.focused(&request.node)
-            || !self.hit_index(self.focus).is_some_and(|index| self.eligible(index))
+            || !self.shown_hit(self.focus).is_some_and(|index| self.eligible(index))
         {
             self.custom_text_input = None;
             return;
@@ -7842,6 +7855,35 @@ impl Ui {
         self.push_hit(rec);
     }
 
+    /// A focusable box out of view is a Tab stop where scrolling can show it; returns the hit parent of its children.
+    fn record_stop(&mut self, index: usize, parent: i64) -> i64 {
+        let rect = self.screen(index);
+        let seen = rect.intersect(self.reach);
+        if !self.nd(index).flags.any(Flags::FOCUSABLE) || seen.w <= 0.0 || seen.h <= 0.0 { return parent; }
+        self.record_hit(index, parent, Rect::new(rect.x, rect.y, 0.0, 0.0));
+        self.boxes[index].key
+    }
+
+    /// Enters the clip of box `index`: a scroll box shows all of its content on the axes it scrolls. Returns the reach outside it.
+    fn enter_reach(&mut self, paint: &Paint, index: usize) -> Rect {
+        let outer = self.reach;
+        let (flags, slot, screen) = (self.nd(index).flags, self.boxes[index].slot, self.screen(index));
+        let mut inner = outer.intersect(screen);
+        if inner.w > 0.0 && inner.h > 0.0 {
+            let offset = |axis: usize, settled: f32| settled + self.glides[axis][slot].visual as f32;
+            if flags.any(Flags::SCROLL_X) {
+                let (w, offset) = (paint.l_content_w[index].max(screen.w), offset(1, paint.scroll_x[slot]));
+                inner.x = if self.dir == Direction::Rtl { screen.x + screen.w + offset - w } else { screen.x - offset };
+                inner.w = w;
+            }
+            if flags.any(Flags::SCROLL) {
+                (inner.y, inner.h) = (screen.y - offset(0, paint.scroll_y[slot]), paint.l_content[index].max(screen.h));
+            }
+        }
+        self.reach = inner;
+        outer
+    }
+
     fn push_hit(&mut self, rec: HitRec) {
         let position = self.hit_count;
         if position >= self.hits.len() {
@@ -8112,7 +8154,8 @@ impl Ui {
             } else {
                 clip_rect
             };
-            let parent_hit = if has_hit { self.boxes[index].key } else { parent_hit };
+            let parent_hit = if has_hit { self.boxes[index].key } else if interactive { self.record_stop(index, parent_hit) } else { parent_hit };
+            let reach = if flags.any(Flags::CLIP) { self.enter_reach(paint, index) } else { self.reach };
             // a `ROUND_CLIP` node's corner radius rounds its children's clip; a square clip inside a
             // rounded one drops the rounding
             // one radius (the largest corner's) for the clip: the instance's `clip_radius` is its one
@@ -8147,6 +8190,7 @@ impl Ui {
                     child = self.boxes[child].next;
                 }
             }
+            self.reach = reach;
             paint.clip_radius = outer_radius;
             if shown {
                 self.run_painters(self.boxes[index].over.0, slot, screen_rect, clip_rect, paint);
@@ -8171,7 +8215,7 @@ impl Ui {
             }
         } else {
             // Culled: keep retained rectangles current for `rect` queries.
-            self.retain_rects(index, clip_rect);
+            self.retain_rects(paint, index, clip_rect, parent_hit);
             if self.boxes[index].ahead {
                 self.defer_culled(paint, index);
             }
@@ -8195,11 +8239,12 @@ impl Ui {
         }
     }
 
-    fn retain_rects(&mut self, index: usize, clip: Rect) {
+    fn retain_rects(&mut self, paint: &Paint, index: usize, clip: Rect, parent_hit: i64) {
         let rect = self.screen(index);
         let slot = self.boxes[index].slot;
         let s = &mut self.slots[slot];
         (s.rx, s.ry, s.rw, s.rh, s.clip) = (rect.x, rect.y, rect.w, rect.h, clip);
+        let parent = self.record_stop(index, parent_hit);
         let n = self.nd(index);
         let child_clip = if n.flags.any(Flags::CLIP) {
             let p = n.padding;
@@ -8218,15 +8263,37 @@ impl Ui {
                     self.frame_requested = true;
                     self.settle = true;
                 }
+                self.keep_stops(v, parent);
             } else {
                 r.built_rect = rect;
                 r.delta = (0.0, 0.0);
             }
         }
+        let (hit_start, outer) = (self.hit_count, self.reach);
+        if self.nd(index).flags.any(Flags::CLIP) { self.enter_reach(paint, index); }
         let mut child = self.boxes[index].first;
         while child != NONE {
-            self.retain_rects(child, child_clip);
+            self.retain_rects(paint, child, child_clip, parent);
             child = self.boxes[child].next;
+        }
+        self.reach = outer;
+        if v != NO_VIEW && !self.boxes[index].kept {
+            let r = &mut self.views[v as usize];
+            r.hit_parent = parent;
+            r.hits.clear();
+            r.hits.extend_from_slice(&self.hits[hit_start..self.hit_count]);
+        }
+    }
+
+    /// The Tab stops of a kept view that is out of view.
+    fn keep_stops(&mut self, v: u32, parent_hit: i64) {
+        let hit_parent = self.views[v as usize].hit_parent;
+        for k in 0..self.views[v as usize].hits.len() {
+            let mut h = self.views[v as usize].hits[k];
+            if !h.flags.any(Flags::FOCUSABLE) { continue; }
+            if h.parent == hit_parent { h.parent = parent_hit; }
+            (h.w, h.h) = (0.0, 0.0);
+            self.push_hit(h);
         }
     }
 
@@ -8248,6 +8315,7 @@ impl Ui {
         paint.provisional = provisional;
         self.painted = self.frame_number;
         self.views[0].visited = self.painted;
+        self.reach = clip;
         self.visit(&mut paint, 0, clip, 0);
         self.out.ime = paint.ime;
         self.edit_scroll_x = paint.edit_scroll_x;
@@ -8914,6 +8982,7 @@ impl Ui {
         self.phase(2);
         self.arrange(frame.input.t);
         self.finish_descendant_reveals();
+        self.reveal_focus();
         self.phase(3);
         self.layout_time = self.phases[2] + self.phases[3];
         let measured = self.update_measured_rows();
