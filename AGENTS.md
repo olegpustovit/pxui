@@ -153,6 +153,8 @@ An app's own AGENTS.md (or CLAUDE.md) carries this rule and the pointer, so its 
 > Compose PXUI widgets; a canvas only for custom drawing; when PXUI lacks something, add it to PXUI.
 > Before writing UI, read `pxui/crates/public/pxui/src/guide/SKILL.md` in full (the widget index, input, styling).
 
+After moving an app to a newer PXUI, read "Updating an app to this PXUI" in README.md; whoever changes what an app sees adds to it.
+
 A missing widget, a wrong default or an undocumented trap found while building the app is a change to this repository
 (the widget or doc comment, its test, its guide row), not a workaround in the app.
 

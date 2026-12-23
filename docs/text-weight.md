@@ -19,8 +19,8 @@ Measured on macOS 27 with CoreText itself: Source Sans 3 at 12 to 64 points in t
   `Instance::light_extra` packs both numbers; ui.vert, ui.metal and cpu.rs do the same sum.
 
 Over 168 lines the mean difference from CoreText's coverage falls from 0.151 to 0.042 for dark ink (as small as
-between two unsmoothed rasters) and from 0.236 to 0.076 for light ink. A line has CoreText's ink within 1 % when dark
-and 3 % when light, a single light letter within 5 %; the edges of light ink are a little softer than CoreText's.
+between two unsmoothed rasters) and from 0.236 to 0.076 for light ink. A line has CoreText's ink within 2 % when dark
+and 5 % when light; the edges of light ink are a little softer than CoreText's.
 
 Advances, line breaks, carets and selections come from the shaped outlines and do not change. Colour glyphs and
 glyphs with `PIXEL_FONT` get no growth.
