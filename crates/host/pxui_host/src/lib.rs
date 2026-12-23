@@ -80,6 +80,31 @@ pub use graphics::{MetalSurface, MetalWarmup};
 mod graphics_vulkan;
 #[cfg(target_os = "linux")]
 pub use graphics_vulkan::{CaptureId, CaptureLayer, CaptureReader, Drawn, Graphics, TargetId, VulkanWarmup};
+/// Where [`VulkanWarmup`] keeps the compiled shaders for the next start; [`kept_shaders`] makes one.
+#[cfg(target_os = "linux")]
+pub use ogpu_vulkan::backend::Cache as KeptShaders;
+
+/// Keeps PXUI's compiled shaders in `file`, whose folder must exist. Every program with the same version of PXUI's shaders can read
+/// it, so `other` may name the file of another program: it is only read, and only when `file` has nothing for this GPU and driver.
+#[cfg(target_os = "linux")]
+pub fn kept_shaders(file: std::ffi::CString, other: Option<std::ffi::CString>) -> KeptShaders {
+    const ALL: [&[u8]; 10] = [
+        include_bytes!("../../../private/pxui_render/shaders/ui.vert.spv"), include_bytes!("../../../private/pxui_render/shaders/ui.frag.spv"),
+        include_bytes!("../../../private/pxui_render/shaders/blur.vert.spv"), include_bytes!("../../../private/pxui_render/shaders/blur.frag.spv"),
+        include_bytes!("../../../private/pxui_render/shaders/solid.vert.spv"), include_bytes!("../../../private/pxui_render/shaders/solid.frag.spv"),
+        include_bytes!("../shaders/nv12.vert.spv"), include_bytes!("../shaders/nv12.frag.spv"),
+        include_bytes!("../shaders/share.vert.spv"), include_bytes!("../shaders/share.frag.spv"),
+    ];
+    let mut shaders = 0xcbf2_9ce4_8422_2325u64;
+    for word in ALL.iter().flat_map(|code| code.chunks(8)) {
+        let mut bytes = [0; 8];
+        bytes[..word.len()].copy_from_slice(word);
+        // The high half goes back into the low one, which the next product alone would never change.
+        shaders = (shaders ^ u64::from_le_bytes(bytes)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        shaders ^= shaders >> 32;
+    }
+    KeptShaders { file, other, shaders: shaders.max(1) }
+}
 #[cfg(target_os = "linux")]
 mod surfaces;
 #[cfg(target_os = "linux")]

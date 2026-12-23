@@ -1,128 +1,14 @@
-//! A link dragged out of a window, against a compositor that this test plays itself on the wire: no real one can be told to click.
+//! A link dragged out of a window, against a compositor that this test plays itself.
 #![cfg(target_os = "linux")]
+#[path = "common/stand_in.rs"]
+mod stand_in;
 use input::{Event, MouseButton};
 use pxui_wayland::Window;
-use std::collections::HashMap;
+use stand_in::{Compositor, PRESSED, Seen, open, pump, string, words};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-#[repr(C)]
-struct Bytes { at: *const u8, len: usize }
-#[repr(C)]
-struct Message { name: *const u8, name_len: u32, bytes: *const Bytes, count: usize, control: *const Descriptor, control_len: usize, flags: i32 }
-#[repr(C, align(8))]
-struct Descriptor { len: usize, level: i32, kind: i32, fd: i32 }
-unsafe extern "C" { fn sendmsg(socket: i32, message: *const Message, flags: i32) -> isize; }
-
-const GLOBALS: [(&str, u32); 4] = [("wl_compositor", 4), ("xdg_wm_base", 1), ("wl_seat", 5), ("wl_data_device_manager", 3)];
-const PRESSED: u32 = 1;
-const LEFT: u32 = 0x110;
-
-#[derive(Default)]
-struct Seen { of: HashMap<u32, &'static str>, ids: HashMap<&'static str, u32>, source: u32, offers: Vec<String>, drags: Vec<u32>, destroyed: Vec<u32>, accepted: Vec<bool>, configured: bool }
-
-#[derive(Clone)]
-struct Compositor { socket: Arc<UnixStream>, seen: Arc<Mutex<Seen>> }
-
-fn string(text: &str) -> Vec<u8> {
-    let mut out = (text.len() as u32 + 1).to_ne_bytes().to_vec();
-    out.extend(text.as_bytes());
-    out.resize(out.len() + 4 - text.len() % 4, 0);
-    out
-}
-fn words(values: &[u32]) -> Vec<u8> { values.iter().flat_map(|v| v.to_ne_bytes()).collect() }
-fn word(bytes: &[u8], at: usize) -> u32 { u32::from_ne_bytes(bytes[at * 4..][..4].try_into().unwrap()) }
-fn text(bytes: &[u8]) -> String { String::from_utf8(bytes[4..][..word(bytes, 0) as usize - 1].to_vec()).unwrap() }
-
-impl Compositor {
-    fn send(&self, object: u32, event: u32, body: &[u8]) {
-        let mut message = words(&[object, (body.len() as u32 + 8) << 16 | event]);
-        message.extend(body);
-        (&*self.socket).write_all(&message).unwrap();
-    }
-    fn id(&self, interface: &str) -> u32 { self.seen.lock().unwrap().ids[interface] }
-    fn button(&self, serial: u32, state: u32) {
-        let pointer = self.id("wl_pointer");
-        self.send(pointer, 3, &words(&[serial, 0, LEFT, state]));
-        self.send(pointer, 5, &[]);
-    }
-    /// The target of the drag asks for its data as `mime`.
-    fn ask(&self, mime: &str, pipe: std::io::PipeWriter) {
-        let mut body = words(&[self.seen.lock().unwrap().source, 0]);
-        body.extend(string(mime));
-        let size = body.len() as u32;
-        body[4..8].copy_from_slice(&(size << 16 | 1).to_ne_bytes());
-        let descriptor = Descriptor { len: 20, level: 1, kind: 1, fd: pipe.as_raw_fd() };
-        let message = Message { name: std::ptr::null(), name_len: 0, bytes: &Bytes { at: body.as_ptr(), len: body.len() }, count: 1, control: &descriptor, control_len: 24, flags: 0 };
-        assert_eq!(unsafe { sendmsg(self.socket.as_raw_fd(), &message, 0) }, body.len() as isize);
-    }
-    fn source_event(&self, event: u32) { let source = self.seen.lock().unwrap().source; self.send(source, event, &[]); }
-
-    fn serve(self) {
-        let mut header = [0; 8];
-        while (&*self.socket).read_exact(&mut header).is_ok() {
-            let (object, request) = (word(&header, 0), word(&header, 1));
-            let mut body = vec![0; (request >> 16) as usize - 8];
-            (&*self.socket).read_exact(&mut body).unwrap();
-            self.request(object, request & 0xffff, &body);
-        }
-    }
-    fn request(&self, object: u32, request: u32, body: &[u8]) {
-        let mut seen = self.seen.lock().unwrap();
-        let interface = if object == 1 { "wl_display" } else { seen.of.get(&object).copied().unwrap_or("") };
-        let made = match (interface, request) {
-            ("wl_display", 0) => { drop(seen); return self.send(word(body, 0), 0, &words(&[0])); }
-            ("wl_display", 1) => {
-                for (name, (interface, version)) in GLOBALS.iter().enumerate() {
-                    self.send(word(body, 0), 0, &[words(&[name as u32]), string(interface), words(&[*version])].concat());
-                }
-                "wl_registry"
-            }
-            ("wl_registry", 0) => {
-                let (name, id) = (GLOBALS[word(body, 0) as usize].0, word(body, body.len() / 4 - 1));
-                seen.of.insert(id, name);
-                seen.ids.insert(name, id);
-                if name == "wl_seat" { self.send(id, 0, &words(&[1])); }
-                return;
-            }
-            ("wl_compositor", 0) => "wl_surface",
-            ("wl_surface", 6) => {
-                if let (false, Some(&surface), Some(&toplevel)) = (seen.configured, seen.ids.get("xdg_surface"), seen.ids.get("xdg_toplevel")) {
-                    seen.configured = true;
-                    self.send(toplevel, 0, &words(&[0, 0, 0]));
-                    self.send(surface, 0, &words(&[1]));
-                }
-                return;
-            }
-            ("xdg_wm_base", 2) => "xdg_surface",
-            ("xdg_surface", 1) => "xdg_toplevel",
-            ("wl_seat", 0) => "wl_pointer",
-            ("wl_data_device_manager", 0) => { seen.source = word(body, 0); seen.offers.clear(); "wl_data_source" }
-            ("wl_data_device_manager", 1) => "wl_data_device",
-            ("wl_data_source", 0) => { seen.offers.push(text(body)); return; }
-            ("wl_data_source", 1) => { seen.destroyed.push(object); return; }
-            ("wl_data_device", 0) => { assert_eq!((word(body, 0), word(body, 1)), (seen.source, seen.ids["wl_surface"])); seen.drags.push(word(body, 3)); return; }
-            ("wl_data_offer", 0) => { seen.accepted.push(word(body, 1) != 0); return; }
-            _ => return,
-        };
-        seen.of.insert(word(body, 0), made);
-        seen.ids.entry(made).or_insert(word(body, 0));
-    }
-}
-
-/// What the window tells of within a moment, enough for messages both ways.
-fn pump(window: &mut Window) -> Vec<Event> {
-    let mut events = Vec::new();
-    for _ in 0..5 {
-        assert!(window.pump(&mut events));
-        std::thread::sleep(Duration::from_millis(4));
-    }
-    events
-}
 fn press(window: &mut Window, compositor: &Compositor, serial: u32) {
     compositor.button(serial, PRESSED);
     assert!(pump(window).iter().any(|e| matches!(e, Event::PointerPressed(MouseButton::LeftButton, _))));
@@ -132,20 +18,7 @@ const CANCELLED: Event = Event::PointerCancelled(MouseButton::LeftButton);
 
 #[test]
 fn a_link_is_dragged_out_of_a_window() {
-    let path = std::env::temp_dir().join(format!("pxui-uri-drag-{}", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).unwrap();
-    // SAFETY: this program's only test, before it starts a thread.
-    unsafe { std::env::set_var("WAYLAND_DISPLAY", &path) };
-    let (hand, taken) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let compositor = Compositor { socket: Arc::new(listener.accept().unwrap().0), seen: Default::default() };
-        hand.send(compositor.clone()).unwrap();
-        compositor.serve();
-    });
-    let mut window = Window::open("drag", 100, 80).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    let compositor = taken.recv().unwrap();
+    let (mut window, compositor, server) = open("drag");
     let (surface, device) = (compositor.id("wl_surface"), compositor.id("wl_data_device"));
     compositor.send(compositor.id("wl_pointer"), 0, &words(&[1, surface, 10 << 8, 20 << 8]));
     pump(&mut window);
@@ -159,15 +32,18 @@ fn a_link_is_dragged_out_of_a_window() {
     let seen = |look: &dyn Fn(&Seen) -> bool| look(&compositor.seen.lock().unwrap());
     assert!(seen(&|s| s.drags == [7] && s.offers.iter().any(|m| m == "text/uri-list") && s.offers.iter().any(|m| m == "text/plain")));
 
-    // Over the window itself, a link is no file.
-    let offer = 0xff00_0000;
-    compositor.seen.lock().unwrap().of.insert(offer, "wl_data_offer");
-    compositor.send(device, 0, &words(&[offer]));
-    compositor.send(offer, 0, &string("text/uri-list"));
-    compositor.send(device, 1, &words(&[8, surface, 0, 0, offer]));
-    compositor.send(device, 2, &[]);
-    assert_eq!(pump(&mut window), []);
-    assert!(seen(&|s| s.accepted == [false]));
+    // Over the window itself, a link is no file. Its offer stays until the drag leaves or drops: wlroots ends a drag whose offer is destroyed.
+    for (offer, end) in [(0xff00_0000, 2), (0xff00_0001, 4)] {
+        compositor.seen.lock().unwrap().of.insert(offer, "wl_data_offer");
+        compositor.send(device, 0, &words(&[offer]));
+        compositor.send(offer, 0, &string("text/uri-list"));
+        compositor.send(device, 1, &words(&[8, surface, 0, 0, offer]));
+        assert_eq!(pump(&mut window), []);
+        assert!(seen(&|s| s.accepted.len() == s.let_go + 1));
+        compositor.send(device, end, &[]);
+        assert_eq!(pump(&mut window), []);
+        assert!(seen(&|s| s.accepted.len() == s.let_go && !s.accepted.contains(&true)));
+    }
 
     // The target reads late, from a pipe that is still full, and the next press comes before it is done.
     compositor.source_event(3);

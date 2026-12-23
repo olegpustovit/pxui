@@ -1017,28 +1017,28 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
     *state=(struct snapshot){s->flips,s->stamp,ns,s->generation,m->hdisplay,m->vdisplay,s->card.fd>=0};
     return 0;
 }
-void pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
+/* 1 if the other end of extra is gone: it would wake every wait from here on. */
+int pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
         if (s->pending) {
-            if (!s->pace) return;
+            if (!s->pace) return 0;
             int64_t left=(int64_t)(s->vblank-pxui_drm_now());
-            if (left<=0) return;
+            if (left<=0) return 0;
             if (ns<0 || ns>left) ns=left;
         }
         struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->script,POLLIN,0}};
         struct timespec limit={ns/1000000000,ns%1000000000};
-        ppoll(pollers,COUNT(pollers),ns<0?NULL:&limit,NULL);
-        return;
+        return ppoll(pollers,COUNT(pollers),ns<0?NULL:&limit,NULL)>0 && (pollers[1].revents&(POLLERR|POLLHUP|POLLNVAL));
     }
 #endif
-    if (s->repump || (s->enabled && !s->suspended && !s->input)) return;
+    if (s->repump || (s->enabled && !s->suspended && !s->input)) return 0;
     if (s->pending) ns=flip_wait(s,pxui_drm_now(),ns);
-    if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return;
+    if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return 0;
     struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->card.fd,POLLIN,0},
         {libseat_get_fd(s->seat),POLLIN,0},{s->input?libinput_get_fd(s->input):-1,POLLIN,0}};
     struct timespec timeout={ns/1000000000,ns%1000000000};
-    ppoll(fds,COUNT(fds),ns<0?NULL:&timeout,NULL);
+    return ppoll(fds,COUNT(fds),ns<0?NULL:&timeout,NULL)>0 && (fds[2].revents&(POLLERR|POLLHUP|POLLNVAL));
 }
 struct raw {
     uint64_t us;

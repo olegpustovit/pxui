@@ -404,6 +404,12 @@ bool pxui_sdl3_test_push_finger(int phase, double x, double y) {
   return push(&event);
 }
 
+bool pxui_sdl3_test_text_input_active(Uint32 window)
+{
+  SDL_Window *named = SDL_GetWindowFromID(window);
+  return named && SDL_TextInputActive(named);
+}
+
 /* One event that names `window`: 0 key A down, 1 pointer motion, 2 focus gained, 3 focus lost,
    4 close requested, 5 text input, 6 quit (names no window). */
 bool pxui_sdl3_test_push_window_event(Uint32 window, int kind)

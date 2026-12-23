@@ -148,6 +148,7 @@ typedef struct rw {
   size_t keymap_length;
   int keymap_changed;
   int32_t repeat_rate, repeat_delay;
+  int keyboard_entered;
 
   int text_wanted, text_entered, text_enabled, text_secure;
   int32_t text_rect[4];
@@ -173,6 +174,8 @@ typedef struct rw {
   int paste_fd;
   int paste_media; /* 0 text, otherwise one-based media_mimes index */
   struct wl_data_offer *drag; /* the offer of a drag over the window carrying files */
+  /* The offer of a drag over the window that it turned down, kept until the drag leaves: wlroots ends a drag whose offer is destroyed. */
+  struct wl_data_offer *declined;
   struct wl_data_source *uri_drag; /* the link dragged out of the window */
   char *uri_drag_text;
   size_t uri_drag_len;
@@ -634,11 +637,14 @@ static void keyboard_enter(void *data, struct wl_keyboard *k, uint32_t serial, s
   rw *w = data;
   (void)k; (void)s; (void)keys;
   w->serial = serial;
+  w->keyboard_entered = 1;
   push_kind(w, RW_FOCUS, 1, 0, 0, 0, 0);
 }
 static void keyboard_leave(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s) {
+  rw *w = data;
   (void)k; (void)serial; (void)s;
-  push_kind(data, RW_FOCUS, 0, 0, 0, 0, 0);
+  w->keyboard_entered = 0;
+  push_kind(w, RW_FOCUS, 0, 0, 0, 0, 0);
 }
 /* The keysym that names a key for shortcuts: its unshifted one. A layout of another script, Russian for one, borrows the
    letter from a Latin layout beside it, so that shortcuts stay on their keys. */
@@ -651,11 +657,6 @@ static xkb_keysym_t shortcut_symbol(struct xkb_keymap *map, xkb_keycode_t code, 
     if (xkb_keymap_key_get_syms_by_level(map, code, other, 0, &syms) > 0 && xkb_keysym_to_utf32(syms[0]) - 0x21u < 0x5e) return syms[0];
   return sym;
 }
-/* Another press waits before this one: it may be a shortcut that focuses a text field. */
-static int behind_press(const rw *w) {
-  for (int i = w->queue_head; i < w->queue_len; ++i) if (w->queue[i].kind == RW_KEY && w->queue[i].a) return 1;
-  return 0;
-}
 static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
   rw *w = data;
   (void)k;
@@ -667,12 +668,12 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
   xkb_keysym_t sym = shortcut_symbol(w->keymap, code, xkb_state_key_get_layout(w->xkb_state, code));
   char text[64] = "";
   if (down) xkb_state_key_get_utf8(w->xkb_state, code, text, sizeof text);
-  int mods = 0;
+  int mods = xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 2;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 4;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 8;
   push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = xkb_keymap_key_repeats(w->keymap, code),
-                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && *text && (w->text_wanted || behind_press(w)) ? copy(text) : NULL});
+                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && *text ? copy(text) : NULL});
 }
 static void keyboard_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
   rw *w = data;
@@ -730,6 +731,8 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     w->keyboard = wl_seat_get_keyboard(seat);
     wl_keyboard_add_listener(w->keyboard, &keyboard_listener, w);
   } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && w->keyboard) {
+    /* An unplugged keyboard sends no leave and no release: a key held on it must not repeat. */
+    if (w->keyboard_entered) keyboard_leave(w, w->keyboard, 0, NULL);
     wl_keyboard_destroy(w->keyboard);
     w->keyboard = NULL;
   }
@@ -865,6 +868,10 @@ static void drag_position(rw *w, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
   w->drop_y = wl_fixed_to_double(y);
   if (!w->drop_media) push_kind(w, RW_DRAG, 0, 0, time, w->drop_x, w->drop_y);
 }
+static void declined_done(rw *w) {
+  if (w->declined) offer_free(w->declined);
+  w->declined = NULL;
+}
 static void drag_done(rw *w) {
   if (!w->drag) return;
   if (w->dropping && wl_data_offer_get_version(w->drag) >= 3) wl_data_offer_finish(w->drag);
@@ -875,7 +882,8 @@ static void drag_done(rw *w) {
 static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer) {
   rw *w = data;
   (void)d; (void)s;
-  if (w->dropping) { if (offer) offer_free(offer); return; } /* the last drop is still being read */
+  declined_done(w);
+  if (w->dropping) { w->declined = offer; return; } /* the last drop is still being read */
   if (w->drag && !w->drop_media) push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0);
   drag_done(w);
   if (!offer) return;
@@ -884,7 +892,7 @@ static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, 
   while (i <= last && !(offer_bits(offer) & (URI_LIST << i))) ++i;
   /* A link of the window's own is no file to drop into it. */
   if (!i && w->uri_drag && !w->uri_drag_dropped && strncmp(w->uri_drag_text, "file:", 5)) i = last + 1;
-  if (i > last) { wl_data_offer_accept(offer, serial, NULL); offer_free(offer); return; }
+  if (i > last) { wl_data_offer_accept(offer, serial, NULL); w->declined = offer; return; }
   w->drag = offer;
   w->drop_media = i;
   wl_data_offer_accept(offer, serial, media_mimes[i]);
@@ -895,6 +903,7 @@ static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, 
 static void device_leave(void *data, struct wl_data_device *d) {
   rw *w = data;
   (void)d;
+  declined_done(w);
   if (!w->drag || w->dropping) return;
   drag_done(w);
   push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0);
@@ -908,6 +917,7 @@ static void device_drop(void *data, struct wl_data_device *d) {
   rw *w = data;
   (void)d;
   int fds[2];
+  declined_done(w); /* over with the drop as well */
   if (!w->drag || w->dropping) return;
   if (transfer_pipe(fds) != 0) {
     push_kind(w, RW_DROP, w->drop_media + 1, -1, 0, w->drop_x, w->drop_y);
@@ -1292,6 +1302,7 @@ void rw_close(rw *w) {
   if (w->drop_fd >= 0) close(w->drop_fd);
   free(w->drop_buf);
   if (w->drag) offer_free(w->drag);
+  declined_done(w);
   if (w->uri_drag) end_uri_drag(w, w->uri_drag, -1);
   free(w->paste_buf);
   if (w->source) wl_data_source_destroy(w->source);
@@ -1397,6 +1408,7 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   if (w->paste_fd >= 0) fds[count++] = (struct pollfd){.fd = w->paste_fd, .events = POLLIN};
   if (w->drop_fd >= 0) fds[count++] = (struct pollfd){.fd = w->drop_fd, .events = POLLIN};
   /* readable until the host serves it: waking is all poll has to do */
+  int wake = count;
   if (w->wake_fd >= 0) fds[count++] = (struct pollfd){.fd = w->wake_fd, .events = POLLIN};
   if (w->watch_fd >= 0) fds[count++] = (struct pollfd){.fd = w->watch_fd, .events = POLLIN};
   if (worker_fd >= 0) fds[count++] = (struct pollfd){.fd = worker_fd, .events = POLLIN};
@@ -1405,6 +1417,8 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   /* Events queued by an earlier dispatch must not wait for the socket. */
   if (w->queue_len > w->queue_head) timeout_ms = 0;
   int ready = poll(fds, (nfds_t)count, timeout_ms);
+  /* One whose other end is gone would wake every wait from here on. This wait ends, so the host still finds out. */
+  if (ready > 0 && w->wake_fd >= 0 && (fds[wake].revents & (POLLERR | POLLHUP | POLLNVAL))) w->wake_fd = -1;
   if (ready > 0 && (fds[0].revents & POLLIN)) {
     if (wl_display_read_events(d) < 0) return -1;
   } else {

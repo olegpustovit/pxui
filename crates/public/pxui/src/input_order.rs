@@ -187,6 +187,24 @@ fn keys_of_one_frame_go_to_the_field_focused_at_each() {
     same(&[ClickStart(AREA), Type("1"), Click(AREA), Key(KeyCode::Enter), Type("2"), ClickStart(AREA), Type("3")]);
 }
 
+/// The field that had the focus as the window lost the keyboard takes the first letter typed after it comes back, in the same frame too.
+#[test]
+fn a_field_takes_the_first_letter_after_the_window_was_away() {
+    for together in [true, false] {
+        let (mut ui, mut app) = (Ui::new(&crate::UiDesc::DEFAULT).unwrap(), App::new());
+        app.frame(&mut ui, &[]);
+        let click = app.events(&ui, &[Click(A)]);
+        app.frame(&mut ui, &click);
+        app.frame(&mut ui, &[Event::new(Event::FOCUS_LOST)]);
+        app.frame(&mut ui, &[]);
+        assert!(!ui.text_input_focused());
+        let mut events = vec![Event::new(Event::FOCUS_GAINED)];
+        events.extend(app.events(&ui, &[Type("r"), Type("c")]));
+        for events in events.chunks(if together { events.len() } else { 1 }) { app.frame(&mut ui, events); }
+        assert_eq!(app.texts[A], "onerc");
+    }
+}
+
 /// A field the app's code focused is an editor for the next frame's keys, and one a click focused for this frame's shortcuts.
 #[test]
 fn a_field_focused_by_code_or_a_click_takes_the_keys_from_shortcuts() {

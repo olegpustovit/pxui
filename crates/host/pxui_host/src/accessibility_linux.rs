@@ -25,14 +25,16 @@ impl Accessibility {
         }
     }
 
-    pub fn frame(&mut self, ui: &mut pxui::Ui, surface: u64) {
+    /// Call on every turn of the loop, also when nothing is drawn: the bus wakes the window, and a screen reader waits for the answer.
+    /// True if it asked for something that the next frame has to do.
+    pub fn frame(&mut self, ui: &mut pxui::Ui, surface: u64) -> bool {
         if self.told != Some(self.enabled) {
             ui.set_a11y(self.enabled);
             self.told = Some(self.enabled);
         }
         let Some(bridge) = self.bridge.as_mut().filter(|_| self.enabled) else {
             self.revision = None;
-            return;
+            return false;
         };
         let tree = ui.output().a11y;
         if self.revision != Some(tree.revision) {
@@ -54,11 +56,12 @@ impl Accessibility {
             ui.set_a11y(false);
             (self.enabled, self.told) = (false, Some(false));
             self.revision = None;
-            return;
+            return false;
         }
         if count > 0 {
             ui.inject_a11y(&actions[..count]);
         }
+        count > 0
     }
 
     pub fn notifications(&self) -> u64 { 0 }

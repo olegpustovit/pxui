@@ -69,6 +69,12 @@ pub fn push_window_event(window: u32, kind: i32) -> bool {
     unsafe { super::ffi::pxui_sdl3_test_push_window_event(window, kind) }
 }
 
+/// SDL gives the keys of SDL window `window` their text.
+pub fn text_input_active(window: u32) -> bool {
+    // SAFETY: an id that names no window reads as inactive.
+    unsafe { super::ffi::pxui_sdl3_test_text_input_active(window) }
+}
+
 pub fn push_numeric_trace() -> bool {
     // SAFETY: the helper queues fixed pointer, keyboard, resize, wheel and pinch events.
     unsafe { super::ffi::pxui_sdl3_test_push_numeric_trace() }

@@ -103,7 +103,7 @@ unsafe extern "C" {
     fn pxui_drm_close(host: *mut c_void);
     fn pxui_drm_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
     fn pxui_drm_next(host: *mut c_void, event: *mut Raw) -> i32;
-    fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64);
+    fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64) -> i32;
     fn pxui_drm_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
     fn pxui_drm_picture(host: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, w: i32, h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn pxui_drm_export(
@@ -653,7 +653,7 @@ impl Window {
     pub fn wait(&mut self, deadline: Option<f64>) {
         let Ok(host) = self.live() else { return };
         let ns = deadline.map_or(-1, |d| ((d - self.time()).max(0.) * 1e9) as i64);
-        unsafe { pxui_drm_wait(host, self.receiver.as_raw_fd(), self.extra, self.watch, ns) };
+        if unsafe { pxui_drm_wait(host, self.receiver.as_raw_fd(), self.extra, self.watch, ns) } != 0 { self.extra = -1; }
         while self.receiver.recv(&mut [0]).is_ok() {}
     }
     /// Enable variable refresh on the next flip if connector and driver accept it.
@@ -1009,6 +1009,17 @@ mod tests {
             assert_eq!(screen.frame_stats().refresh_ns, period, "{rate:?}");
             assert!(rate.is_none() || shown.iter().all(|at| at % period == 0), "{rate:?}: {shown:?}");
         }
+    }
+    /// A descriptor whose other end is gone ends one wait, and then the screen sleeps again.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_dead_wake_descriptor_does_not_keep_the_screen_awake() {
+        let mut screen = Window::test_device().unwrap();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        screen.set_wake_fd(ours.as_raw_fd());
+        drop(theirs);
+        let slept = |screen: &mut Window| { let start = screen.time(); screen.wait(Some(start + 0.05)); screen.time() - start >= 0.05 };
+        assert_eq!([slept(&mut screen), slept(&mut screen)], [false, true]);
     }
     /// Painted pictures alternate between two buffers, the first frame replaces them, and then there are none.
     #[cfg(feature = "test-device")]

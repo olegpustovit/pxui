@@ -282,7 +282,7 @@ pub(crate) fn gpu_device_opened_ahead_for_two_threads() {
     let (send, opened) = std::sync::mpsc::channel();
     warmup.when_ready(Box::new(move || send.send(()).unwrap()));
     opened.recv().unwrap();
-    let Some(second) = warmup.take_second() else { eprintln!("skip: one queue"); return };
+    let second = warmup.take_second().unwrap();
     assert!(warmup.take_second().is_none());
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
@@ -380,7 +380,7 @@ pub(crate) fn gpu_images_of_closed_graphics_show_nothing_with_two_devices() {
     let (send, opened) = std::sync::mpsc::channel();
     warmup.when_ready(Box::new(move || send.send(()).unwrap()));
     opened.recv().unwrap();
-    let Some(second) = warmup.take_second() else { eprintln!("skip: one queue"); return };
+    let second = warmup.take_second().unwrap();
     images_of_closed_graphics_show_nothing();
     let buffer = second.buffer(4, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
     buffer.read(0, &mut [0; 4]).unwrap();
@@ -391,9 +391,13 @@ pub(crate) fn gpu_images_of_closed_graphics_show_nothing_with_two_devices() {
 
 /// Draws once on a device that keeps its pipelines in `file`; the file's bytes afterwards.
 #[cfg(target_os = "linux")]
-fn draw_with_pipelines(file: &std::path::Path) -> Vec<u8> {
-    let name = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
-    let _warmup = crate::VulkanWarmup::start_with_cache(Some(name)).unwrap();
+fn draw_with_pipelines(file: &std::path::Path) -> Vec<u8> { draw_with_pipelines_of(file, None, false, |_| ()) }
+#[cfg(target_os = "linux")]
+fn draw_with_pipelines_of(file: &std::path::Path, other: Option<&std::path::Path>, more: bool, change: fn(&mut crate::KeptShaders)) -> Vec<u8> {
+    let name = |path: &std::path::Path| std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let mut kept = crate::kept_shaders(name(file), other.map(name));
+    change(&mut kept);
+    let _warmup = crate::VulkanWarmup::start_with_cache(Some(kept)).unwrap();
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
     let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
@@ -401,6 +405,12 @@ fn draw_with_pipelines(file: &std::path::Path) -> Vec<u8> {
     desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
     assert!(graphics.render(&ui).unwrap());
     assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
+    if more {
+        let Some(copy) = buffer(&graphics, (32, 32), dmabuf::XRGB8888) else { return Vec::new() };
+        let plane = Plane { fd: copy.fd.as_fd(), offset: copy.offset, stride: copy.stride };
+        let copy = graphics.add_capture(&Dmabuf { width: copy.width, height: copy.height, fourcc: copy.fourcc, modifier: copy.modifier, planes: &[plane] }).unwrap();
+        graphics.capture_to(copy, Some(&[crate::CaptureLayer { picture: window, dest: [0., 0., 32., 32.], source: [0., 0., 64., 64.] }])).unwrap();
+    }
     graphics.trim().unwrap();
     std::fs::read(file).unwrap()
 }
@@ -429,6 +439,34 @@ pub(crate) fn gpu_damaged_pipeline_file_is_replaced() {
         assert_eq!(draw_with_pipelines(&file).len(), first.len());
     }
     std::fs::remove_file(&file).unwrap();
+}
+
+/// The first start of a program takes over what another one with the same shaders has compiled, and leaves that file alone.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_pipelines_of_another_program_are_copied() {
+    let folder = std::env::temp_dir().join(format!("pxui-pipelines-other-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let [desktop, own, foreign] = ["desktop", "own", "foreign"].map(|name| folder.join(name));
+    let plain = draw_with_pipelines(&own).len();
+    // With a pipeline that this program does not use, so the length tells whose pipelines a file has.
+    let theirs = draw_with_pipelines_of(&desktop, None, true, |_| ());
+    if theirs.is_empty() { return std::fs::remove_dir_all(&folder).unwrap(); }
+    assert!(theirs.len() > plain);
+    let written = |path: &std::path::Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let before = written(&desktop);
+    assert_eq!(draw_with_pipelines_of(&own, Some(&desktop), false, |_| ()).len(), plain, "its own file comes first");
+    std::fs::remove_file(&own).unwrap();
+    assert_eq!(draw_with_pipelines_of(&own, Some(&desktop), false, |_| ()).len(), theirs.len());
+    assert!(std::fs::read(&desktop).unwrap() == theirs && written(&desktop) == before, "only read");
+    // Other shaders, only one build's shaders, a damaged file, or none: the program compiles its own.
+    let mut damaged = theirs.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(&foreign, &damaged).unwrap();
+    for (other, change) in [(&desktop, (|kept| kept.shaders ^= 1) as fn(&mut crate::KeptShaders)), (&desktop, |kept| kept.shaders = 0), (&foreign, |_| ()), (&folder, |_| ())] {
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(draw_with_pipelines_of(&own, Some(other), false, change).len(), plain);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 pub(crate) fn gpu_covered_windows_cost_no_frame() {
