@@ -207,7 +207,7 @@ struct NativeGeometry { kind:i32,buffer:*mut c_void,offset:u64,stride:u64,count:
 struct NativeAccelSizes { structure:u64,build_scratch:u64,update_scratch:u64 }
 
 unsafe extern "C" {
-    fn rv_device_create(validation: bool, fatal: bool, rays: bool, cache: *const std::ffi::c_char, out: *mut *mut c_void, second: *mut *mut c_void) -> i32;
+    fn rv_device_create(validation: bool, fatal: bool, rays: bool, cache: *const std::ffi::c_char, other: *const std::ffi::c_char, shaders: u64, out: *mut *mut c_void, second: *mut *mut c_void) -> i32;
     fn rv_device_adopt(native: *const NativeHandles, out: *mut *mut c_void) -> i32;
     fn rv_validation_messages() -> i32;
     fn rv_device_facts(device: *mut c_void, out: *mut NativeFacts) -> i32;
@@ -342,17 +342,27 @@ impl Pair {
     }
 }
 
+/// Where a device keeps its compiled pipelines for the next process, on Linux.
+pub struct Cache {
+    /// Read when the device opens, and written when it is trimmed or dropped with pipelines the file lacks. Its folder must exist.
+    pub file: std::ffi::CString,
+    /// The file of another program, read when the first has nothing and never written. It counts only with the same shaders.
+    pub other: Option<std::ffi::CString>,
+    /// Which shaders the program has: any number that changes with them. With 0 the file counts only for the same build of the program.
+    pub shaders: u64,
+}
+
 #[derive(Clone)]
 pub struct Device { inner: Arc<DeviceInner> }
 impl Device {
     /// Gives back upload memory that no submitted work uses, all but a little of it.
     pub fn trim(&self) { unsafe { rv_trim(self.raw()) } }
     pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> { Self::create_with_cache(validation, fatal, rays, None) }
-    /// `cache`: a file that keeps compiled pipelines between processes, on Linux. It is read here, and written when the device is
-    /// trimmed or dropped with pipelines the file lacks. One that is missing, damaged or another driver's counts as empty.
-    pub fn create_with_cache(validation: bool, fatal: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<Self, Error> {
+    /// With compiled pipelines kept in a file. One that is missing, damaged, another GPU's or another driver's counts as empty.
+    pub fn create_with_cache(validation: bool, fatal: bool, rays: bool, cache: Option<&Cache>) -> Result<Self, Error> {
         let mut raw = std::ptr::null_mut();
-        Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw, std::ptr::null_mut()) })?;
+        let (file, other, shaders) = Self::kept(cache);
+        Error::status(unsafe { rv_device_create(validation, fatal, rays, file, other, shaders, &mut raw, std::ptr::null_mut()) })?;
         Self::created(raw, None)
     }
     /// The same, and a second device for another thread, which takes far less time and memory than opening the driver twice. The
@@ -360,11 +370,16 @@ impl Device {
     /// and objects of one do not work with the other. What makes the GPU give up on one (`VK_ERROR_DEVICE_LOST`) ends both. The
     /// driver's device closes with the last of them. If that is the first, join the thread that used the second before: a debug build
     /// panics if it still runs. None if memory ran out for the second.
-    pub fn create_two(validation: bool, fatal: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<(Self, Option<Self>), Error> {
+    pub fn create_two(validation: bool, fatal: bool, rays: bool, cache: Option<&Cache>) -> Result<(Self, Option<Self>), Error> {
         let (mut raw, mut second) = (std::ptr::null_mut(), std::ptr::null_mut());
-        Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw, &mut second) })?;
+        let (file, other, shaders) = Self::kept(cache);
+        Error::status(unsafe { rv_device_create(validation, fatal, rays, file, other, shaders, &mut raw, &mut second) })?;
         let pair = (!second.is_null()).then(Pair::default);
         Ok((Self::created(raw, pair.clone().map(|pair| (pair, false)))?, Self::created(second, pair.map(|pair| (pair, true))).ok()))
+    }
+    fn kept(cache: Option<&Cache>) -> (*const std::ffi::c_char, *const std::ffi::c_char, u64) {
+        let none = std::ptr::null();
+        cache.map_or((none, none, 0), |c| (c.file.as_ptr(), c.other.as_ref().map_or(none, |o| o.as_ptr()), c.shaders))
     }
     fn created(raw: *mut c_void, pair: Option<(Pair, bool)>) -> Result<Self, Error> {
         let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;

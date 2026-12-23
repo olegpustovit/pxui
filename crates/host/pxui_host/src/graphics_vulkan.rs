@@ -31,9 +31,9 @@ pub struct VulkanWarmup(ogpu_vulkan::backend::Warmup);
 
 impl VulkanWarmup {
     pub fn start() -> Option<Self> { Self::start_with_cache(None) }
-    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, false) }
-    pub fn start_for_two(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, true) }
-    fn open(cache: Option<std::ffi::CString>, two: bool) -> Option<Self> { ogpu_vulkan::backend::Warmup::start_prepared(cache, two, compile).map(Self) }
+    pub fn start_with_cache(cache: Option<ogpu_vulkan::backend::Cache>) -> Option<Self> { Self::open(cache, false) }
+    pub fn start_for_two(cache: Option<ogpu_vulkan::backend::Cache>) -> Option<Self> { Self::open(cache, true) }
+    fn open(cache: Option<ogpu_vulkan::backend::Cache>, two: bool) -> Option<Self> { ogpu_vulkan::backend::Warmup::start_prepared(cache, two, compile).map(Self) }
     pub fn ready(&self) -> bool { self.0.ready() }
     pub fn opened(&self) -> bool { self.0.opened() }
     pub fn take_second(&self) -> Option<ogpu_vulkan::vulkan::Device> { self.0.take_second() }

@@ -39,6 +39,7 @@ use std::{
     rc::Rc,
 };
 use crate::vulkan as vk;
+pub use vk::Cache;
 
 thread_local! {
     static LIVE: Cell<i64> = const { Cell::new(0) };
@@ -2160,21 +2161,20 @@ impl Warmup {
     /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
     pub fn start() -> Option<Self> { Self::start_with_cache(None) }
 
-    /// The same with a file that keeps the compiled pipelines for the next process, on Linux; its folder must exist.
-    /// `Graphics::trim` writes it when it lacks some.
-    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, false, None) }
+    /// The same with a file that keeps the compiled pipelines for the next process. `Graphics::trim` writes it when it lacks some.
+    pub fn start_with_cache(cache: Option<Cache>) -> Option<Self> { Self::open(cache, false, None) }
 
     /// The same with a second device for another thread, which [`Warmup::take_second`] gives. Opening it here costs next to nothing;
     /// NVIDIA's driver would take 100 ms for one of its own, and hold up the UI's thread meanwhile.
-    pub fn start_for_two(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, true, None) }
+    pub fn start_for_two(cache: Option<Cache>) -> Option<Self> { Self::open(cache, true, None) }
 
     /// The same as [`Warmup::start_with_cache`], or with `two` as [`Warmup::start_for_two`], and calls `prepare` on the opening thread
     /// with the UI's device before the UI has it. What compiles pipelines there leaves them in the device's cache, so the UI's thread
     /// need not wait for the compiler. The device is only lent: `prepare` must have destroyed all it made when it returns. The second
     /// device does not wait for it: [`Warmup::when_opened`].
-    pub fn start_prepared(cache: Option<std::ffi::CString>, two: bool, prepare: fn(NativeDevice)) -> Option<Self> { Self::open(cache, two, Some(prepare)) }
+    pub fn start_prepared(cache: Option<Cache>, two: bool, prepare: fn(NativeDevice)) -> Option<Self> { Self::open(cache, two, Some(prepare)) }
 
-    fn open(cache: Option<std::ffi::CString>, two: bool, prepare: Option<fn(NativeDevice)>) -> Option<Self> {
+    fn open(cache: Option<Cache>, two: bool, prepare: Option<fn(NativeDevice)>) -> Option<Self> {
         let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
         if warm.is_some() { return None; }
         let (validation, fatal) = validation_mode();
@@ -2185,9 +2185,9 @@ impl Warmup {
         let thread = std::thread::Builder::new().name("vulkan-open".into()).spawn(move || {
             let over = Over(tell);
             let (first, second) = if two {
-                match vk::Device::create_two(validation, fatal, false, cache.as_deref()) { Ok((first, second)) => (Ok(first), second), Err(error) => (Err(error), None) }
+                match vk::Device::create_two(validation, fatal, false, cache.as_ref()) { Ok((first, second)) => (Ok(first), second), Err(error) => (Err(error), None) }
             } else {
-                (vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()), None)
+                (vk::Device::create_with_cache(validation, fatal, false, cache.as_ref()), None)
             };
             { let mut state = over.0.state(); state.pair = second.as_ref().and_then(vk::Device::pair); state.second = second; }
             over.0.come(|state| &mut state.opened);

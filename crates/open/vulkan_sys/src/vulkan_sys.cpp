@@ -161,6 +161,7 @@ struct Device {
   VkPipelineCache pipeline_cache{};
   // Where the pipeline cache is kept between processes, and how large it was when last read or written.
   char *cache_file{};
+  uint64_t shaders{}; // which shaders the file is for; 0 when only the program tells
   size_t cache_bytes{};
   Pipeline *tlas_translator{};
   VkPhysicalDeviceAccelerationStructurePropertiesKHR accel_properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
@@ -347,21 +348,21 @@ VkResult create_allocator(Device *d) {
 #ifdef __linux__
 // Compiling the UI's pipelines takes NVIDIA's driver 90 ms, reading them back 2. The driver checks that data is its own, but not
 // that it is whole, so the file says what it holds.
-struct CacheHeader { uint32_t magic, vendor, device, driver; uint8_t uuid[VK_UUID_SIZE], gpu[VK_UUID_SIZE]; uint64_t program[3], bytes, sum; };
+struct CacheHeader { uint32_t magic, vendor, device, driver; uint8_t uuid[VK_UUID_SIZE], gpu[VK_UUID_SIZE]; uint64_t shaders, program[3], bytes, sum; };
 constexpr size_t CACHE_LIMIT = size_t{64} << 20;
 CacheHeader cache_header(Device *d, const uint8_t *data, size_t bytes) {
-  CacheHeader h{0x31435850, d->properties.vendorID, d->properties.deviceID, d->properties.driverVersion, {}, {}, {}, bytes, 0xcbf29ce484222325};
+  CacheHeader h{0x32435850, d->properties.vendorID, d->properties.deviceID, d->properties.driverVersion, {}, {}, d->shaders, {}, bytes, 0xcbf29ce484222325};
   memcpy(h.uuid, d->properties.pipelineCacheUUID, VK_UUID_SIZE);
   VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES}; VkPhysicalDeviceProperties2 all{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id, {}};
   vkGetPhysicalDeviceProperties2(d->physical, &all); memcpy(h.gpu, id.deviceUUID, VK_UUID_SIZE);
   // Another build of the program may have other shaders: starting over keeps the old ones from piling up.
-  struct stat s{}; if (!stat("/proc/self/exe", &s)) { h.program[0] = uint64_t(s.st_size); h.program[1] = uint64_t(s.st_mtim.tv_sec); h.program[2] = uint64_t(s.st_mtim.tv_nsec); }
+  struct stat s{}; if (!d->shaders && !stat("/proc/self/exe", &s)) { h.program[0] = uint64_t(s.st_size); h.program[1] = uint64_t(s.st_mtim.tv_sec); h.program[2] = uint64_t(s.st_mtim.tv_nsec); }
   for (size_t i = 0; i < bytes; ++i) h.sum = (h.sum ^ data[i]) * 0x100000001b3;
   return h;
 }
-std::vector<uint8_t> cache_read(Device *d) {
+std::vector<uint8_t> cache_read(Device *d, const char *file) {
   std::vector<uint8_t> data;
-  int fd = d->cache_file ? open(d->cache_file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
+  int fd = file ? open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
   if (fd < 0) return data;
   CacheHeader h{}; struct stat s{};
   if (!fstat(fd, &s) && S_ISREG(s.st_mode) && s.st_uid == geteuid() && read(fd, &h, sizeof h) == ssize_t(sizeof h) &&
@@ -466,13 +467,17 @@ Drivers needed_drivers(const Machine &m) {
 }
 #endif
 // What each user of a VkDevice has for itself, once its handles and queues are set.
-VkResult open_device(Device *d, const char *cache) {
+VkResult open_device(Device *d, const char *cache, const char *other = nullptr, uint64_t shaders = 0) {
   VkResult r = create_allocator(d); if (r != VK_SUCCESS) return r;
   VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
 #ifdef __linux__
   if (cache) d->cache_file = strdup(cache);
-  std::vector<uint8_t> kept = cache_read(d);
-  ci.initialDataSize = d->cache_bytes = kept.size(); ci.pInitialData = kept.data();
+  d->shaders = shaders;
+  std::vector<uint8_t> kept = cache_read(d, d->cache_file);
+  d->cache_bytes = kept.size();
+  // The other program's file is only read. Its pipelines count as missing in this one's, so that they are written there.
+  if (kept.empty() && shaders) kept = cache_read(d, other);
+  ci.initialDataSize = kept.size(); ci.pInitialData = kept.data();
   if (vkCreatePipelineCache(d->device, &ci, nullptr, &d->pipeline_cache) != VK_SUCCESS) { ci.initialDataSize = d->cache_bytes = 0; ci.pInitialData = nullptr; }
   if (!d->pipeline_cache)
 #endif
@@ -505,7 +510,7 @@ Device *second_device(Device *first) {
 // `cache`: a file that keeps compiled pipelines for the next process, or null.
 // `second`: where to put a second `Device` for another thread, or null to make one. It shares the VkDevice, which
 // then has a single queue: each more takes NVIDIA's driver 45 ms, and another process that opens the driver waits meanwhile.
-int create_device(bool validation, bool fatal, bool rays, const char *cache, Device **out, Device **second) {
+int create_device(bool validation, bool fatal, bool rays, const char *cache, const char *other, uint64_t shaders, Device **out, Device **second) {
   std::lock_guard<std::mutex> global(process_mutex);
   validation_fatal = fatal;
   VkResult r = volkInitialize();
@@ -685,7 +690,7 @@ int create_device(bool validation, bool fatal, bool rays, const char *cache, Dev
   // Enabled above or creation failed; the budget extension only when present.
   d->features = RV_DYNAMIC_RENDERING | RV_SYNCHRONIZATION2 | RV_TIMELINE_SEMAPHORE | RV_PUSH_DESCRIPTOR | RV_BUFFER_DEVICE_ADDRESS |
       RV_NULL_DESCRIPTOR | (d->budget ? RV_MEMORY_BUDGET : 0);
-  r = open_device(d, cache); if (r != VK_SUCCESS) { vkDestroyDevice(d->device, nullptr); delete d; return r; }
+  r = open_device(d, cache, other, shaders); if (r != VK_SUCCESS) { vkDestroyDevice(d->device, nullptr); delete d; return r; }
   if (second) if (auto *users = new (std::nothrow) std::atomic<int>(1)) { d->users = users; *second = second_device(d); }
   if (validation) { static bool registered = false; if (!registered) { atexit(leave_device); registered = true; } d->next_live = exit_devices; exit_devices = d;
     if (second && *second) { (*second)->next_live = exit_devices; exit_devices = *second; } }
@@ -992,7 +997,7 @@ VkResult staged_write(Buffer *b, VkDeviceSize offset, const void *src, VkDeviceS
 
 extern "C" {
 struct rv_facts { uint64_t max_buffer, max_texture_1d, max_texture_2d, max_texture_3d, max_texture_cube, max_array_layers, device_local_bytes; uint32_t sample_counts, color_sample_counts, depth_sample_counts, max_invocations, api_version, ray_tracing, cpu_device, standard_sample_positions; };
-int32_t rv_device_create(bool validation, bool fatal, bool rays, const char *cache, void **out, void **second) { return create_device(validation, fatal, rays, cache, reinterpret_cast<Device **>(out), reinterpret_cast<Device **>(second)); }
+int32_t rv_device_create(bool validation, bool fatal, bool rays, const char *cache, const char *other, uint64_t shaders, void **out, void **second) { return create_device(validation, fatal, rays, cache, other, shaders, reinterpret_cast<Device **>(out), reinterpret_cast<Device **>(second)); }
 #ifdef __linux__
 // For tests: the driver files needed_drivers opens on the machine below the folder root, one a line in out. env has lines of
 // NAME=value. A file with "wrong" in its path does not open.
