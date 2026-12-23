@@ -1386,6 +1386,8 @@ pub(crate) fn main() {
         ("gpu_pipelines_are_kept_in_a_file", crate::headless_tests::gpu_pipelines_are_kept_in_a_file),
         #[cfg(target_os = "linux")]
         ("gpu_damaged_pipeline_file_is_replaced", crate::headless_tests::gpu_damaged_pipeline_file_is_replaced),
+        #[cfg(target_os = "linux")]
+        ("gpu_pipelines_of_another_program_are_copied", crate::headless_tests::gpu_pipelines_of_another_program_are_copied),
         ("gpu_windows_hide_others_together", crate::headless_tests::gpu_windows_hide_others_together),
         ("gpu_fractional_scales_copy_every_pixel", crate::headless_tests::gpu_fractional_scales_copy_every_pixel),
         ("gpu_client_dmabufs_show_and_release_by_fence", crate::headless_tests::gpu_client_dmabufs_show_and_release_by_fence),

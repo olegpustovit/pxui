@@ -165,21 +165,17 @@ fn gpu_a_device_without_ray_tracing_is_valid() {
     work_alone(&device, 3, 3);
 }
 
-/// Two threads use one driver device at once, each through its own queue, and whichever goes first leaves the other working.
+/// Two threads use one driver device and queue at once, and whichever goes first leaves the other working.
 #[test]
 fn gpu_two_threads_share_a_driver_device() {
     use crate::vulkan as vk;
     for first_goes_first in [true, false] {
         let (first, second) = vk::Device::create_two(true, true, true, None).unwrap();
         let native = first.native_handles().unwrap();
-        let Some(second) = second else {
-            eprintln!("skip: this GPU has one queue of the kind the UI needs");
-            work_alone(&first, 5, 3);
-            return;
-        };
+        let second = second.unwrap();
         let other = second.native_handles().unwrap();
         assert_eq!(native.device, other.device);
-        assert_ne!(native.queue, other.queue);
+        assert_eq!(native.queue, other.queue, "each queue takes NVIDIA's driver 45 ms");
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
             work_alone(&second, 1000, 200);
@@ -207,10 +203,10 @@ fn gpu_two_threads_share_a_driver_device() {
     work_alone(&one, 7, 3);
 }
 
-/// One thread draws into a dma-buf on its queue, and the other reads each picture on its own as soon as the fence of the first says.
+/// One thread draws into a dma-buf, and the other reads each picture as soon as the fence of the first says.
 #[cfg(target_os = "linux")]
 #[test]
-fn gpu_pictures_go_from_one_queue_to_the_other() {
+fn gpu_pictures_go_from_one_thread_to_the_other() {
     use crate::vulkan as vk;
     use ogpu_core::{caps::Caps, dmabuf::{self, Dmabuf, Plane}, validation::{admit_texture, StorageMode, TextureProfile}};
     use std::os::fd::AsFd;
@@ -223,7 +219,7 @@ fn gpu_pictures_go_from_one_queue_to_the_other() {
         device.import_dmabuf(&admit_texture(caps, profile).unwrap(), &shape, render).unwrap()
     }
     let (first, second) = vk::Device::create_two(true, true, false, None).unwrap();
-    let Some(second) = second else { eprintln!("skip: one queue"); return };
+    let second = second.unwrap();
     let hooks = first.external();
     if !(hooks.dmabuf && hooks.sync_file_export && hooks.sync_file_import) { eprintln!("skip: no dma-buf or fences"); return }
     let layouts: Vec<u64> = first.dmabuf_formats().unwrap().iter().filter(|f| f.fourcc == dmabuf::ABGR8888).flat_map(|f| &f.modifiers)
@@ -267,7 +263,7 @@ fn gpu_pictures_go_from_one_queue_to_the_other() {
 fn gpu_closing_waits_for_the_other_thread_to_end() {
     use crate::vulkan as vk;
     let (first, second) = vk::Device::create_two(true, true, false, None).unwrap();
-    let Some(second) = second else { eprintln!("skip: one queue"); return };
+    let second = second.unwrap();
     let pair = first.pair().unwrap();
     let (send, closed) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {

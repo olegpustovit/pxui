@@ -12,7 +12,7 @@ use vulkan_sys as sys;
 
 pub use sys::{
     GeometryKind,
-    AccelerationSizes, Acquire, Binding, BlitDescriptor, BufferKind, DeviceFacts, DeviceMemory, NativeHandles,
+    AccelerationSizes, Acquire, Binding, BlitDescriptor, BufferKind, Cache, DeviceFacts, DeviceMemory, NativeHandles,
     Pair, PipelineDescriptor, Rect, SamplerDescriptor, Size, TextureDescriptor,
 };
 
@@ -56,12 +56,11 @@ pub struct Device(sys::Device);
 impl Device {
     pub fn trim(&self) { self.0.trim(); }
     pub fn create(validation: bool, fatal_validation: bool, rays: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation, rays).map_err(|failure| error("device_create", failure)).map(Self) }
-    pub fn create_with_cache(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<Self, Error> {
+    pub fn create_with_cache(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&sys::Cache>) -> Result<Self, Error> {
         sys::Device::create_with_cache(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(Self)
     }
-    /// The same, and a second device over the same driver device for another thread, with a queue of its own. None if the GPU has no
-    /// queue left for it. See [`sys::Device::create_two`].
-    pub fn create_two(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<(Self, Option<Self>), Error> {
+    /// The same, and a second device over the same driver device and queue for another thread. See [`sys::Device::create_two`].
+    pub fn create_two(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&sys::Cache>) -> Result<(Self, Option<Self>), Error> {
         sys::Device::create_two(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(|(first, second)| (Self(first), second.map(Self)))
     }
     /// What tells when both devices of [`Device::create_two`] have closed; None for a device that is alone.
