@@ -100,7 +100,7 @@ mod collections;
 pub mod bodies;
 pub use collections::TreeNode;
 mod image;
-pub use image::ImageStyle;
+pub use image::{paint_threads, ImageStyle};
 mod text_inputs;
 mod prose;
 pub use prose::{ProseArea, ProseAreaResponse, ProseCommand, ProseMark, ProsePreview};

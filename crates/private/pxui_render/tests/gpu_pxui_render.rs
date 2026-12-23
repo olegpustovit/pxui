@@ -1280,7 +1280,7 @@ fn gpu_processor_paints_the_same_picture() {
         Instance::grid([30.0, 50.0, 62.0, 70.0], [31.0, 51.0], 6.0, 1.5, INK),
     ]);
     use flags::image::{OPAQUE, PIXELS, PREMULTIPLIED, SMOOTH};
-    let atlas = |bytes, width, height| cpu::Texels { bytes, width, height };
+    let atlas = |bytes, width, height| cpu::Texels { bytes, width, height, blue: false };
     for scale in [1.0f32, 1.25, 1.65, 2.0] {
         let size = [(W as f32 * scale) as u32, (H as f32 * scale) as u32];
         let picture = |flags, rect| Instance { flags, ..Instance::image(rect, [0.0, 0.0, 1.0, 1.0], [255; 4]) };
@@ -1297,7 +1297,7 @@ fn gpu_processor_paints_the_same_picture() {
             let mut pixels = vec![0u8; (size[0] * size[1] * 4) as usize];
             let scene = cpu::Scene { layers: &[layer], views: &views, blurs, ground: [BG[0], BG[1], BG[2]], scale,
                 atlases: [atlas(&mask, 64, 64), atlas(&color, 256, 32), atlas(&[], 0, 0), atlas(&[], 0, 0)] };
-            cpu::paint(&scene, size, size[0] as usize * 4, &mut pixels);
+            cpu::paint(&scene, size, size[0] as usize * 4, &mut pixels, &cpu::threads);
             pixels
         };
 

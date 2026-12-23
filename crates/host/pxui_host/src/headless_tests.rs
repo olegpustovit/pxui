@@ -87,6 +87,42 @@ pub(crate) fn gpu_shared_memory_shows_opaque_and_premultiplied_pixels() {
     assert_ne!(next, opaque, "the Ui still paints the old slot");
 }
 
+/// Before the GPU is ready the processor shows programs' windows from ordinary memory as the GPU does later.
+pub(crate) fn gpu_processor_shows_the_same_windows() {
+    let mut ui = ui();
+    let (size, scale) = ((160, 120), 1.25);
+    let mut graphics = Graphics::headless(&mut ui, size, scale).unwrap();
+    let texels = |alpha: bool| -> Vec<u8> { (0..64 * 48u32).flat_map(|i| {
+        let a = if alpha { i % 64 * 4 } else { 0 };
+        let most = if alpha { a } else { 255 };
+        [(i % 7 * 36).min(most) as u8, (i / 64 * 5).min(most) as u8, (i % 64 * 3).min(most) as u8, a as u8]
+    }).collect() };
+    let (front, back) = (texels(true), texels(false));
+    let own: Vec<Image> = [(&back, dmabuf::XRGB8888), (&front, dmabuf::ABGR8888)].map(|(bytes, fourcc)| {
+        let id = graphics.add_picture(&ui).unwrap();
+        graphics.show_pixels(&mut ui, id, &Pixels { width: 64, height: 48, fourcc, stride: 256, bytes }, &[]).unwrap();
+        graphics.picture(id).unwrap()
+    }).to_vec();
+    // One texel a pixel, enlarged between pixels, and reduced.
+    let places = [Rect::new(4., 4., 64. / scale, 48. / scale), Rect::new(30.3, 20.2, 90., 70.), Rect::new(70., 2., 40., 30.)];
+    let windows = [(own[0], places[0]), (own[1], places[1]), (own[1], places[0]), (own[0], places[2])];
+    desk(&mut ui, (128., 96.), &windows);
+    assert!(graphics.render(&ui).unwrap());
+    let (_, _, painted) = graphics.read_canvas().unwrap();
+    let mut pixels = vec![0u8; 160 * 120 * 4];
+    ui.draw_pixels_images(&mut pixels, 640, size, scale, &own, &[&back, &front]).unwrap();
+    let (mut most, mut off) = (0, 0);
+    for (a, b) in painted.chunks_exact(4).zip(pixels.chunks_exact(4)) {
+        let step = (0..3).map(|n| a[n].abs_diff(b[2 - n])).max().unwrap();
+        (most, off) = (most.max(step), off + usize::from(step > 2));
+    }
+    // The reduced one has smaller levels on the GPU, which windows' pictures do not.
+    assert!(most <= 2, "{off} pixels differ by up to {most}");
+    assert!(ui.draw_pixels_images(&mut pixels, 640, size, scale, &own, &[&back, &front[4..]]).is_err());
+    ui.draw_pixels(&mut pixels, 640, size, scale).unwrap();
+    assert_eq!(pixels[(60 * 160 + 80) * 4..][..4], [0x60, 0x40, 0x20, 255], "without its texels a picture is left out");
+}
+
 /// A window being resized keeps its texture for many sizes, and what an earlier size left in it never shows.
 pub(crate) fn gpu_resized_pictures_reuse_their_texture() {
     let mut ui = ui();
@@ -187,6 +223,63 @@ pub(crate) fn gpu_device_opened_ahead_for_two_threads() {
         assert_eq!(read, [7; 4096]);
     }).join().unwrap();
     assert!(pair.closed());
+}
+
+/// New graphics draw a Ui that still shows the images of closed ones: those show nothing, and what is below them is there.
+fn images_of_closed_graphics_show_nothing() {
+    let (left, right, all) = (Rect::new(0., 0., 32., 64.), Rect::new(32., 0., 32., 64.), Rect::new(0., 0., 64., 64.));
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    desk(&mut ui, (64., 64.), &[]);
+    graphics.render(&ui).unwrap();
+    let empty = pixel(&mut graphics, 16, 32);
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let old = [(graphics.picture(window).unwrap(), left), (graphics.image_rgba8(64, 64, &solid(64, [0, 255, 0, 255])).unwrap(), right)];
+    desk(&mut ui, (64., 64.), &old);
+    graphics.render(&ui).unwrap();
+    assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[255, 0, 0, 255], [0, 255, 0, 255]]);
+    drop(graphics);
+
+    // The frame the closed graphics drew last.
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    graphics.render(&ui).unwrap();
+    assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [empty; 2]);
+    // New frames with the old images over and under new ones, which get the places the old ones had.
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [255, 0, 0, 0]);
+    let (blue, white) = (graphics.picture(window).unwrap(), graphics.image_rgba8(64, 64, &solid(64, [255; 4])).unwrap());
+    for _ in 0..3 {
+        desk(&mut ui, (64., 64.), &[(blue, all), old[0], old[1]]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[0, 0, 255, 255]; 2]);
+        // An opaque one over everything hides nothing either.
+        desk(&mut ui, (64., 64.), &[(white, all), (old[0].0, all)]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[255; 4]; 2]);
+        desk(&mut ui, (64., 64.), &[(blue, all), (old[0].0, all)]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[0, 0, 255, 255]; 2]);
+        desk(&mut ui, (64., 64.), &[old[0], (white, right), (old[1].0, left)]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [empty, [255; 4]]);
+    }
+}
+
+pub(crate) fn gpu_images_of_closed_graphics_show_nothing() { images_of_closed_graphics_show_nothing(); }
+
+/// The same when the second device of a pair keeps the driver's device open.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_images_of_closed_graphics_show_nothing_with_two_devices() {
+    let warmup = crate::VulkanWarmup::start_for_two(None).unwrap();
+    let (send, opened) = std::sync::mpsc::channel();
+    warmup.when_ready(Box::new(move || send.send(()).unwrap()));
+    opened.recv().unwrap();
+    let Some(second) = warmup.take_second() else { eprintln!("skip: one queue"); return };
+    images_of_closed_graphics_show_nothing();
+    let buffer = second.buffer(4, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
+    buffer.read(0, &mut [0; 4]).unwrap();
+    drop(buffer);
+    drop(second);
+    drop(warmup);
 }
 
 /// Draws once on a device that keeps its pipelines in `file`; the file's bytes afterwards.

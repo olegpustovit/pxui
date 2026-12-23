@@ -60,6 +60,22 @@ unsafe extern "C" {
         minimum_height: f64,
     ) -> i32;
     fn pxui_sdl3_chrome_read(layer: *mut c_void, state: *mut Snapshot) -> i32;
+    fn pxui_sdl3_start_uri_drag(layer: *mut c_void, uri: *const u8, len: usize) -> i32;
+    fn pxui_sdl3_take_uri_drag_result(layer: *mut c_void) -> i32;
+}
+
+pub fn start_uri_drag(layer: &Token, uri: &str) -> bool {
+    layer.borrow_raw(layer.owner_id(), layer.generation()).is_some_and(|raw| {
+        // SAFETY: AppKit validates the main thread and copies the URI during this call.
+        unsafe { pxui_sdl3_start_uri_drag(raw.as_ptr(), uri.as_ptr(), uri.len()) != 0 }
+    })
+}
+
+pub fn take_uri_drag_result(layer: &Token) -> Option<bool> {
+    let raw = layer.borrow_raw(layer.owner_id(), layer.generation())?;
+    // SAFETY: the token borrows a live view, and AppKit validates the main thread.
+    let result = unsafe { pxui_sdl3_take_uri_drag_result(raw.as_ptr()) };
+    (result != 0).then_some(result > 0)
 }
 
 #[cfg(feature = "test-util")]

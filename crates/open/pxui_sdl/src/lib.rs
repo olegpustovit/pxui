@@ -201,6 +201,9 @@ pub struct Window {
     polled: Vec<sdl3::Event>,
     modifiers: input::Modifiers,
     drops: drops::Drops,
+    /// a drag of a link out of the window took the pointer since the last pump
+    #[cfg(target_os = "macos")]
+    dragged_out: bool,
     dialog_selections: Vec<(i64, Vec<FileSelection>)>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     system_preferences: Option<Option<Preferences>>,
@@ -420,6 +423,8 @@ impl Window {
                 polled: Vec::with_capacity(256),
                 modifiers: input::Modifiers::default(),
                 drops: drops::Drops::default(),
+                #[cfg(target_os = "macos")]
+                dragged_out: false,
                 dialog_selections: Vec::with_capacity(8),
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 system_preferences: None,
@@ -444,6 +449,8 @@ impl Window {
     pub fn pump(&mut self, events: &mut Vec<input::Event>) -> bool {
         self.waker.state.pending.swap(false, Ordering::AcqRel);
         self.dialog_selections.clear();
+        #[cfg(target_os = "macos")]
+        if std::mem::take(&mut self.dragged_out) { events.push(input::Event::PointerCancelled(input::MouseButton::LeftButton)); }
         let mut open = true;
         #[cfg(target_os = "macos")]
         let poll = if self.events_polled { Ok(()) } else { router::poll() };
@@ -606,6 +613,27 @@ impl Window {
     pub fn token(&mut self) -> Result<Token, Error> {
         self.live()?;
         self.view.layer().map_err(fail)
+    }
+
+    /// Drags a link out of the window: `uri` goes to other programs as a URI list and as text, for them to copy. Call while the left
+    /// button is held and the pointer has moved far enough. The drag takes the pointer, so the press ends with a
+    /// `PointerCancelled` in the next `pump` and never as a click.
+    ///
+    /// False when no drag began: no button is held, a drag is under way, or `uri` is empty, over 8 KiB or has a line break.
+    /// Allocates: a copy of `uri`.
+    #[cfg(target_os = "macos")]
+    pub fn start_uri_drag(&mut self, uri: &str) -> bool {
+        let started = self.token().is_ok_and(|layer| sdl3::chrome::start_uri_drag(&layer, uri));
+        self.dragged_out |= started;
+        started
+    }
+
+    /// Whether the last link dragged out was taken, once: true when a program took it, false when it was dropped where nothing takes
+    /// it, was called off, or the system refused the drag. None until then. Ask after each `pump`.
+    /// Allocates: never.
+    #[cfg(target_os = "macos")]
+    pub fn take_uri_drag_result(&mut self) -> Option<bool> {
+        sdl3::chrome::take_uri_drag_result(&self.token().ok()?)
     }
 
     /// Drawable pixels per logical point as the display reports it.

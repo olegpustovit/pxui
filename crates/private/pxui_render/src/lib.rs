@@ -988,7 +988,7 @@ impl Painter {
         } else {
             false
         };
-        self.occluders.collect(parts, breaks, splits, &self.views, scale);
+        self.occluders.collect(parts, breaks, splits, excluded, &self.views, scale);
         let whole = [[0, 0, size_px[0], size_px[1]]];
         // What each clip's area hides below its topmost cover; unknown when a clip comes without its rectangle.
         let areas: &[[u32; 4]] = match (cull, damage) { (Some((scissors, _)), _) => scissors, (None, None) => &whole, _ => &[] };

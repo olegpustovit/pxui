@@ -286,7 +286,7 @@ impl Seat {
                 let delta = (raw.x, raw.y);
                 return Some(Input::Motion { time_us: u64::from(time) * 1000, position: pointer, delta, unaccelerated: delta });
             }
-            crate::BUTTON => return Some(Input::Button { time, button: raw.a as u32, pressed: raw.b != 0 }),
+            crate::BUTTON => return Some(Input::Button { time, button: raw.a as u32, pressed: raw.b > 0 }),
             crate::AXIS => { self.scroll[vertical] += raw.x; self.time = time; }
             crate::AXIS_DISCRETE => self.steps[vertical] += raw.b,
             crate::AXIS_SOURCE => {

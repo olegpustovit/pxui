@@ -2309,29 +2309,39 @@ mod layout_cache_tests {
     fn fresh_layouts_reuse_evicted_storage_without_warm_allocations() {
         let labels: Vec<String> = (0..4096).map(|i| format!("Track {i:04} - {}", i * 7919 % 10_000)).collect();
         let style = Style::default();
-        let mut text = Text::new(&[PRAGMASEVKA]);
-        let frame = |text: &mut Text, i: usize| {
-            text.layout(i as u64 + 1, &labels[i], &style, 0.0);
-            text.glyphs(i as u64 + 1, (0.0, 0.0), 1.0, &mut |_| {});
-            text.end_frame();
-        };
-        for i in 0..1024 {
-            frame(&mut text, i);
+        // Every frame's allocations are counted. A second run then takes backtraces, which cost far more than the frames, only where
+        // the count was unusual and in a few of the others.
+        let mut counts = vec![0u64; labels.len()];
+        let mut usual = 0;
+        for traced in [false, true] {
+            let mut text = Text::new(&[PRAGMASEVKA]);
+            for (i, label) in labels.iter().enumerate() {
+                if i == 1024 { assert!(!text.spare.is_empty() || text.entries.len() < 64); }
+                let scope = (traced && i >= 1024 && (counts[i] != usual || i % 128 == 0)).then(mem_sys::warm_scope);
+                mem_sys::local_reset();
+                text.layout(i as u64 + 1, label, &style, 0.0);
+                text.glyphs(i as u64 + 1, (0.0, 0.0), 1.0, &mut |_| {});
+                text.end_frame();
+                let count = mem_sys::local_alloc_count();
+                if scope.is_none() {
+                    if !traced { counts[i] = count; }
+                    continue;
+                }
+                drop(scope);
+                assert_eq!(count, counts[i], "frame {i} allocates differently the second time");
+                // shaping a string the engine has never seen allocates inside cosmic-text (the named fling
+                // exception); everything the engine itself allocates for a fresh layout must be reused storage
+                let reports = mem_sys::take_reports();
+                assert_eq!(reports.len() as u64, count, "the shaping exception disappeared, or some reports are missing");
+                if let Some(ours) = reports.iter().find(|report| !is_shaping_allocation(report)) { panic!("frame {i} allocates outside the shaping library:\n{ours}"); }
+            }
+            let mut sorted = counts[1024..].to_vec();
+            sorted.sort_unstable();
+            usual = sorted[sorted.len() / 2];
+            assert!(usual != 0, "the shaping exception disappeared: tighten this test");
+            assert!(text.spare.len() <= SPARE_LAYOUTS && text.spare.capacity() <= 2 * SPARE_LAYOUTS);
+            assert!(text.entries.len() < 2 * KEEP_FRAMES as usize + 8);
         }
-        assert!(!text.spare.is_empty() || text.entries.len() < 64);
-        let scope = mem_sys::warm_scope();
-        for i in 1024..4096 {
-            frame(&mut text, i);
-        }
-        drop(scope);
-        // shaping a string the engine has never seen allocates inside cosmic-text (the named fling
-        // exception); everything the engine itself allocates for a fresh layout must be reused storage
-        let reports = mem_sys::take_reports();
-        let ours: Vec<_> = reports.iter().filter(|r| !is_shaping_allocation(r)).collect();
-        assert!(!reports.is_empty(), "the shaping exception disappeared: tighten this test");
-        assert!(ours.is_empty(), "{} of {} warm allocations are not the shaping library's, first:\n{}", ours.len(), reports.len(), ours[0]);
-        assert!(text.spare.len() <= SPARE_LAYOUTS && text.spare.capacity() <= 2 * SPARE_LAYOUTS);
-        assert!(text.entries.len() < 2 * KEEP_FRAMES as usize + 8);
     }
 
     /// A stable slot reuses the Entry/Buffer for changed text: the engine allocates nothing of its own;

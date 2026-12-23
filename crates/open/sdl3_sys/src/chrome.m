@@ -2,6 +2,8 @@
 #include "metal_link.h"
 #import <objc/runtime.h>
 #include <math.h>
+#include <stdbool.h>
+#include <string.h>
 #include "chrome.h"
 
 // SDL's Cocoa responder does not apply its password text input property.
@@ -47,6 +49,79 @@ static NSView *windowView(void *raw) {
     if (!NSThread.isMainThread || !raw) return nil;
     id delegate = pxui_metal_surface_delegate(raw);
     return [delegate isKindOfClass:NSView.class] ? delegate : nil;
+}
+
+extern bool pxui_sdl3_wake(void);
+
+// Keeps itself until AppKit ends the session, which a window closed meanwhile does not do.
+@interface PXUIURIDragSource : NSObject <NSDraggingSource>
+@property(nonatomic) int result;
+@property(nonatomic, weak) NSWindow *window;
+@property(nonatomic, strong) PXUIURIDragSource *running;
+@end
+
+@implementation PXUIURIDragSource
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session; (void)context;
+    return NSDragOperationCopy;
+}
+- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point operation:(NSDragOperation)operation {
+    (void)session;
+    PXUIURIDragSource *source = self;
+    source.running = nil;
+    source.result = operation == NSDragOperationNone ? -1 : 1;
+    // The session took the button's release. SDL ignores the next press of a button it holds for pressed.
+    NSWindow *window = source.window;
+    NSEvent *up = window ? [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:[window convertPointFromScreen:point]
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+        context:nil eventNumber:0 clickCount:1 pressure:0] : nil;
+    if (up) [NSApp postEvent:up atStart:NO];
+    pxui_sdl3_wake();
+}
+@end
+
+static char uriDragKey;
+
+int pxui_sdl3_start_uri_drag(void *raw, const char *bytes, size_t length) {
+    @autoreleasepool {
+        NSView *view = windowView(raw);
+        NSWindow *window = view.window;
+        if (!window || !(NSEvent.pressedMouseButtons & 1) || length == 0 || length > 8192
+            || memchr(bytes, '\r', length) || memchr(bytes, '\n', length)
+            || ((PXUIURIDragSource *)objc_getAssociatedObject(view, &uriDragKey)).running) return 0;
+        NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+        NSURL *url = text ? [NSURL URLWithString:text] : nil;
+        if (!url.scheme.length) return 0;
+        NSEvent *event = NSApp.currentEvent;
+        if (event.type != NSEventTypeLeftMouseDragged || event.window != window) {
+            event = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                location:window.mouseLocationOutsideOfEventStream modifierFlags:NSEvent.modifierFlags
+                timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                context:nil eventNumber:0 clickCount:1 pressure:1];
+        }
+        if (!event) return 0;
+        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:url];
+        NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+        [item setDraggingFrame:NSMakeRect(point.x - 12, point.y - 12, 24, 24)
+                      contents:[NSImage imageNamed:NSImageNameNetwork]];
+        PXUIURIDragSource *source = [PXUIURIDragSource new];
+        source.window = window;
+        source.running = source;
+        objc_setAssociatedObject(view, &uriDragKey, source, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if ([view beginDraggingSessionWithItems:@[item] event:event source:source]) return 1;
+        source.running = nil;
+        objc_setAssociatedObject(view, &uriDragKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return 0;
+    }
+}
+
+int pxui_sdl3_take_uri_drag_result(void *raw) {
+    NSView *view = windowView(raw);
+    if (!view) return 0;
+    PXUIURIDragSource *source = objc_getAssociatedObject(view, &uriDragKey);
+    int result = source.result;
+    if (result) objc_setAssociatedObject(view, &uriDragKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return result;
 }
 
 static BOOL coversContent(NSView *view, NSWindow *window) {
