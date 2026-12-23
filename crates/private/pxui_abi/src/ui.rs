@@ -1164,9 +1164,11 @@ mod tests {
     fn file_drop_code_two_is_refused_to_older_consumers() {
         use super::*;
         use pxui_types::Event as Wire;
-        let event = Wire { text: crate::state::pair("2fff"), ..Wire::pointer(Wire::FILES_DROPPED, 2, 2., 4.) };
+        let mut event = Wire::pointer(Wire::FILES_DROPPED, 2, 2., 4.);
+        event.text = crate::state::pair("2fff");
         let events = [event];
-        let frame = FrameIn { events: Strided::of(&events), ..FrameIn::new(100., 100.) };
+        let mut frame = FrameIn::new(100., 100.);
+        frame.events = Strided::of(&events);
         for minor in [13, 44, 45] {
             let desc = PxuiUiDesc { abi_built: 2 << 16 | minor, ..PxuiUiDesc::default() };
             let ui = unsafe { pxui_ui_create(&desc, core::ptr::null(), 0, core::ptr::null_mut()) };
