@@ -525,7 +525,7 @@ impl Ui {
     #[inline]
     #[track_caller]
     pub fn request_cursor(&mut self, shape: Cursor) {
-        let code = match shape { Cursor::HorizontalResize => 1, Cursor::VerticalResize => 2, Cursor::Text => 3 };
+        let code = match shape { Cursor::HorizontalResize => 1, Cursor::VerticalResize => 2, Cursor::Text => 3, Cursor::Pointer => 4 };
         check(self, unsafe { lib::pxui_ui_request_cursor(self.0.as_ptr(), code) })
     }
     /// Requests another frame after the given number of seconds.

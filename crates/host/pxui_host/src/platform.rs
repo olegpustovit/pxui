@@ -472,6 +472,7 @@ impl Platform {
                     1 => CursorShape::HorizontalResize,
                     2 => CursorShape::VerticalResize,
                     3 => CursorShape::Text,
+                    4 => CursorShape::Native(4),
                     _ => CursorShape::Default,
                 }
             });
@@ -489,6 +490,7 @@ impl Platform {
                     1 => CursorShape::HorizontalResize,
                     2 => CursorShape::VerticalResize,
                     3 => CursorShape::Text,
+                    4 => CursorShape::Pointer,
                     _ => CursorShape::Default,
                 }
             };

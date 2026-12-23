@@ -176,7 +176,7 @@ SDL_Cursor *pxui_sdl3_create_cursor(int shape)
 {
   static const SDL_SystemCursor shapes[] = {
     SDL_SYSTEM_CURSOR_DEFAULT, SDL_SYSTEM_CURSOR_TEXT,
-    SDL_SYSTEM_CURSOR_EW_RESIZE, SDL_SYSTEM_CURSOR_NS_RESIZE
+    SDL_SYSTEM_CURSOR_EW_RESIZE, SDL_SYSTEM_CURSOR_NS_RESIZE, SDL_SYSTEM_CURSOR_POINTER
   };
   if (shape < 0 || (size_t)shape >= sizeof(shapes) / sizeof(shapes[0])) {
     SDL_SetError("invalid system cursor shape");

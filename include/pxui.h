@@ -1170,7 +1170,7 @@ int32_t pxui_ui_request_paste(PxuiUi *ui); /* during build, request a paste even
 int32_t pxui_ui_request_media_paste(PxuiUi *ui); /* prefer files or an image; output reserved[0] is 1 */
 /* Native text input for a focused custom node. area is in node-local logical points. */
 int32_t pxui_ui_request_text_input(PxuiUi *ui, const PxuiBox *box, const PxuiRect *area, float caret);
-int32_t pxui_ui_request_cursor(PxuiUi *ui, uint32_t shape); /* 1 horizontal resize, 2 vertical resize, 3 text */
+int32_t pxui_ui_request_cursor(PxuiUi *ui, uint32_t shape); /* 1 horizontal resize, 2 vertical resize, 3 text, 4 pointing hand */
 int32_t pxui_ui_repaint_after(PxuiUi *ui, double seconds);
 int32_t pxui_ui_verify_views(PxuiUi *ui, uint8_t on);
 int32_t pxui_ui_bytes(PxuiUi *ui, int64_t *out, size_t len); /* atlas, glyph lists, text undo; len must be 3 */

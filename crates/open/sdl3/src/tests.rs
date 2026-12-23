@@ -139,7 +139,7 @@ fn dummy_video_window_lifecycle_and_typed_errors() {
     }
     for shape in [
         crate::CursorShape::Default, crate::CursorShape::Text,
-        crate::CursorShape::EwResize, crate::CursorShape::NsResize,
+        crate::CursorShape::EwResize, crate::CursorShape::NsResize, crate::CursorShape::Pointer,
     ] {
         match crate::Cursor::create(shape) {
             Err(error) => assert!(error.kind == ErrorKind::Unsupported && !error.message.is_empty()),
