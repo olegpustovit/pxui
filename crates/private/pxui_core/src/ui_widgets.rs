@@ -1433,27 +1433,28 @@ fn search_field_body(this: &mut Ui, label: &str, icon: &str, value: &str, placeh
         let s = ui.signal(&field);
         let focused = ui.focused(&field);
         let mut edit = None;
-        if focused {
-            ui.text_input_options = traits;
+        if focused { ui.text_input_options = traits; }
+        if ui.editing(&field) {
             // the frame's edit buffer, handed back after painting is queued: a focused query copies into no new string
             let buffer = core::mem::take(&mut ui.edit_work);
             let mut e = ui.load_text_edit_into(field.box_key, value, buffer);
             let r = ui.rect(&field);
             let shift = ui.press_shift(&field);
-            ui.point_text_caret(size, &mut e, &s, shift, r.x + 2.0, r.x + r.w - 2.0);
             // the frame's key events, read in place (as a text field's): a keystroke copies no list
-            ui.with_key_events(&field, &mut |ui, keys| {
-                for (event, modifiers) in keys {
-                    if *event == Event::KeyPressed(Key::Escape) {
-                        let end = e.text.len();
-                        ui.edit_replacement(&mut e, 0, end, "", None);
-                    } else {
-                        ui.edit_text_event(false, &mut e, &|_| true, modifiers, event);
-                        // Done ends editing, as a text field's does
-                        if traits.return_key() == pxui_types::ReturnKey::Done && *event == Event::KeyPressed(Key::Enter)
-                            && !ui.command_modifiers(modifiers) && ui.composition().is_empty() {
-                            ui.unfocus();
-                        }
+            ui.edit_in_order(&field, &mut |ui, key| {
+                let Some((event, modifiers)) = key else {
+                    ui.point_text_caret(size, &mut e, &s, shift, r.x + 2.0, r.x + r.w - 2.0);
+                    return;
+                };
+                if *event == Event::KeyPressed(Key::Escape) {
+                    let end = e.text.len();
+                    ui.edit_replacement(&mut e, 0, end, "", None);
+                } else {
+                    ui.edit_text_event(false, &mut e, &|_| true, modifiers, event);
+                    // Done ends editing, as a text field's does
+                    if traits.return_key() == pxui_types::ReturnKey::Done && *event == Event::KeyPressed(Key::Enter)
+                        && !ui.command_modifiers(modifiers) && ui.composition().is_empty() {
+                        ui.unfocus();
                     }
                 }
             });

@@ -181,12 +181,19 @@ const HIT_FLAGS: Flags = Flags::CLICKABLE
     .or(Flags::GESTURES);
 // Selectable text takes primary drags and context presses on an existing selection.
 const SELECT_TEXT: Flags = Flags(1 << 22);
+/// A value field that shows its value: Tab opens its editor, and with `EDITS_ON_CLICK` a click does.
+pub(crate) const EDITS: Flags = Flags(1 << 40);
+pub(crate) const EDITS_ON_CLICK: Flags = Flags(EDITS.0 | 1 << 41);
 
 pub use crate::theme::{Bodies, BodyId, Curve, Font, Look, Part, Ring, Shadow, State, States, Theme, Tokens};
 pub use crate::a11y::{A11yAction, A11yTree, Role};
 use crate::a11y::{actions as a11y_actions, state as a11y_state, Action as A11yKind, NO_PARENT};
 pub use crate::layout::{place_anchored, Align, Along, Anchor, Cell, Direction, Grid, Justify, Placement, Side, Track};
 
+
+/// A press on an editor: how many of the frame's keys came before it, where, which click of a double or triple one, and Shift.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EditPress { pub(crate) keys: usize, pub(crate) point: (f32, f32), pub(crate) clicks: i64, pub(crate) shift: bool }
 
 #[derive(Clone, Copy)]
 struct CustomTextInput {
@@ -1040,6 +1047,9 @@ fn grid_space(w: f32, h: f32, padding: Edges, sideways: bool) -> (f32, f32) {
 /// What a press, a drag, a scroll or a key did to a box this frame.
 #[derive(Clone)]
 pub struct Accumulator {
+    /// This frame's presses, for an editor; of more than fit, the last.
+    pub(crate) presses: [EditPress; 3],
+    pub(crate) press_count: usize,
     pub pressed: bool,
     pub subtree_press: Option<i64>,
     pub released: bool,
@@ -1082,6 +1092,8 @@ pub struct Accumulator {
     /// `Travel` bits: what the trackpad gesture did this frame
     pub travel_bits: u8,
     pub keys: Vec<(Event, Vec<Key>)>,
+    /// Tab or a click opened its editor (`EDITS`)
+    pub(crate) edit_opened: bool,
     pub press_keys: Vec<Key>,
 }
 
@@ -1523,6 +1535,10 @@ pub struct Ui {
     pub(crate) edit_mask: String,
     pub(crate) text_input_options: pxui_types::TextTraits,
     custom_text_input: Option<CustomTextInput>,
+    /// the press `edit_in_order` is at, when a later one follows it
+    pub(crate) earlier_press: Option<EditPress>,
+    /// the caret and anchor of the focused secure field while another field took this frame's keys: (node, caret, anchor)
+    pub(crate) secure_selection: (i64, usize, usize),
     pub edit_value: String,
     pub(crate) edit_work: String,
     edit_paint_text: String,
@@ -1884,6 +1900,8 @@ impl Ui {
             edit_mask: String::new(),
             text_input_options: pxui_types::TextTraits::default(),
             custom_text_input: None,
+            earlier_press: None,
+            secure_selection: (0, 0, 0),
             edit_value: String::new(),
             edit_work: String::new(),
             edit_paint_text: String::new(),
@@ -3197,6 +3215,8 @@ impl Ui {
             self.signals.insert(
                 key,
                 Accumulator {
+                    presses: [EditPress::default(); 3],
+                    press_count: 0,
                     pressed: false,
                     subtree_press: None,
                     released: false,
@@ -3217,6 +3237,7 @@ impl Ui {
                     travel_steps: (0.0, 0.0),
                     travel_bits: 0,
                     keys,
+                    edit_opened: false,
                     scroll_wheel: 0.0,
                     scroll_wheel_x: 0.0,
                     scroll_drag: 0.0,
@@ -3522,6 +3543,7 @@ impl Ui {
                 if let Event::KeyPressed(Key::Tab) = event {
                     if !command && !self.flags_of_key(self.focus).any(Flags::KEEP_TAB) {
                         self.traverse_focus(modifiers.contains(&Key::Shift));
+                        if self.flags_of_key(self.focus).any(EDITS) { self.open_editor(self.focus); }
                     }
                 }
                 let (owner, delta): (i64, (f64, f64)) = match event {
@@ -3643,6 +3665,8 @@ impl Ui {
                             let pointer = self.pointer;
                             let value = self.accumulator(target);
                             value.pressed = true;
+                            value.press_count = (value.press_count + 1).min(value.presses.len());
+                            value.presses[value.press_count - 1] = EditPress { keys: value.keys.len(), point: pointer, clicks: 1, shift: modifiers.contains(&Key::Shift) };
                             value.press_point = pointer;
                             value.press_keys.clone_from(&modifiers);
                             value.button = Some(*button);
@@ -3670,6 +3694,7 @@ impl Ui {
                                     s.press_y = y;
                                     let value = self.accumulator(target);
                                     value.clicks = count;
+                                    value.presses[value.press_count - 1].clicks = count;
                                     value.double_clicked = count == 2;
                                     self.press_read_row(target, pointer, count, modifiers.contains(&Key::Shift));
                                 }
@@ -3700,6 +3725,12 @@ impl Ui {
                                 }
                                 self.active_keys = active_keys;
                                 self.active = None;
+                                let still = (pointer.0 - active_press.0).abs() < 4.0 && (pointer.1 - active_press.1).abs() < 4.0;
+                                if clicked && still && self.flags_of_key(active).0 & EDITS_ON_CLICK.0 == EDITS_ON_CLICK.0 {
+                                    self.focus = active;
+                                    self.keyboard_focus = false;
+                                    self.open_editor(active);
+                                }
                             }
                         }
                     }
@@ -3838,7 +3869,8 @@ impl Ui {
                         // shortcut: "left untaken" holds when the focused widget builds before the default target (a sidebar before
                         // its content); a target built first sees the press first. Upgrade if a window builds its default target first.
                         if self.focus == 0 { self.focus = holder; }
-                        let fall = if holder != self.focus && !self.text_input_focused() { holder } else { 0 };
+                        // A text editor there gets none: it acts on every key it is sent.
+                        let fall = if holder != self.focus && !self.text_input_focused() && !self.edits_text(holder) { holder } else { 0 };
                         for target in [self.focus, fall] {
                             if target == 0 { continue; }
                             // Empty release buffers must not displace warmed press capacity.
@@ -3927,15 +3959,65 @@ impl Ui {
         self.out.cursor = Some(shape);
     }
 
-    /// A text editor or a custom text input view holds keyboard focus.
+    /// Keys go to `key`'s editor from now on, before the build opens it.
+    fn open_editor(&mut self, key: i64) {
+        self.edit_focus = key;
+        self.edit_group = None;
+        self.accumulator(key).edit_opened = true;
+    }
+
+    /// Whether `key`'s node was last built as a text editor, focused or not.
+    fn edits_text(&self, key: i64) -> bool { self.a11y_states(key) & a11y_state::EDITABLE != 0 }
+
+    fn a11y_states(&self, key: i64) -> u32 { self.table.find(key).and_then(|slot| self.slots.get(slot)).map_or(0, |slot| slot.node.a11y) }
+
+    /// Whether `b` edits this frame: it has the focus, or had it when some of its keys came.
+    pub(crate) fn editing(&self, b: &UiBox) -> bool {
+        self.focused(b) || self.key_events_ref(b).iter().any(|(event, _)| !matches!(event, Event::KeyReleased(_)))
+    }
+
+    /// Whether Tab or a click opened `b`'s editor in this frame's events.
+    pub(crate) fn edit_opened(&self, b: &UiBox) -> bool { self.signals.get(&b.box_key).is_some_and(|signal| signal.edit_opened) }
+
+    /// The presses on `b` this frame (up to three) and how many there were.
+    pub(crate) fn edit_presses(&self, b: &UiBox) -> ([EditPress; 3], usize) { self.signals.get(&b.box_key).map_or_else(Default::default, |signal| (signal.presses, signal.press_count)) }
+
+    /// Runs `f` with each key `b` was sent this frame and, between them, with none where the pointer was pressed (before the keys if
+    /// it was not; `earlier_press` says which press, for any but the last): a frame with several events edits as if each had come in its own. When `f` gives up the focus, the keys up to the
+    /// next press are nobody's, and a focus that has moved on stays where it is.
+    pub(crate) fn edit_in_order(&mut self, b: &UiBox, f: &mut dyn FnMut(&mut Ui, Option<(&Event, &[Key])>)) {
+        let (presses, count) = self.edit_presses(b);
+        let (last, earlier) = presses[..count].split_last().map_or((0, &[][..]), |(last, earlier)| (last.keys, earlier));
+        self.with_key_events(b, &mut |ui, keys| {
+            let mut left = false;
+            for at in 0..=keys.len() {
+                for press in earlier.iter().filter(|press| press.keys == at) {
+                    left = false;
+                    ui.earlier_press = Some(*press);
+                    f(ui, None);
+                    ui.earlier_press = None;
+                }
+                if at == last { left = false; f(ui, None); }
+                let Some((event, modifiers)) = keys.get(at).filter(|_| !left) else { continue };
+                let (focus, by_tab) = (ui.focus, ui.keyboard_focus);
+                f(ui, Some((event, modifiers)));
+                if ui.focus != focus {
+                    left = true;
+                    if at < last || focus != b.box_key { (ui.focus, ui.keyboard_focus) = (focus, by_tab); }
+                }
+            }
+        });
+    }
+
+    /// A text editor or a custom text input view holds keyboard focus: also one that took it in this frame's events, before its build.
     pub fn text_input_focused(&self) -> bool {
-        self.focus != 0 && (self.focus == self.edit_focus
+        self.focus != 0 && (self.focus == self.edit_focus || self.edits_text(self.focus)
             || self.custom_text_input.as_ref().is_some_and(|request| self.focused(&request.node)))
     }
 
     /// Whether the editor holding keyboard focus is secure.
     pub fn secure_text_input(&self) -> bool {
-        self.edit_secure && self.focus != 0 && self.focus == self.edit_focus
+        self.focus != 0 && (self.edit_secure && self.focus == self.edit_focus || self.a11y_states(self.focus) & a11y_state::SECURE != 0)
     }
 
     pub(crate) fn clear_composition(&mut self) {

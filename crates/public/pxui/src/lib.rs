@@ -128,6 +128,8 @@ pub use author::{Badge, CellState, Column, GridList, HeadResponse, ListState, Ov
 pub use kit::{MenuBar, MenuBarMenu, Split};
 pub use pxui_types::ui::Segment;
 #[cfg(test)]
+mod input_order;
+#[cfg(test)]
 mod settled;
 #[cfg(test)]
 mod surface;
