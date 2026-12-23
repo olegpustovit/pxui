@@ -1900,14 +1900,27 @@ int32_t rv_dmabuf_modifiers(void *device, int32_t format, rv_dmabuf_modifier *ou
   }
   return VK_SUCCESS;
 }
-// A dma-buf supports SEEK_END with offset zero to report its actual size.
+// The kernel's dma-buf core answers SEEK_END with the real size, whichever driver made the buffer. An open fd that
+// cannot tell its size is left to the import itself.
 bool rv_dmabuf_size_at_least(int fd, uint64_t required) {
   off_t size;
   do size = lseek(fd, 0, SEEK_END); while (size < 0 && errno == EINTR);
-  if (size < 0) return false;
-  off_t reset;
-  do reset = lseek(fd, 0, SEEK_SET); while (reset < 0 && errno == EINTR);
-  return reset >= 0 && static_cast<uint64_t>(size) >= required;
+  if (size < 0) return errno != EBADF;
+  lseek(fd, 0, SEEK_SET);
+  return static_cast<uint64_t>(size) >= required;
+}
+// The bytes a linear image's texels reach. A driver's own size may add padding rows (Mesa rounds the height up to 4)
+// that the program which made the buffer never allocated.
+uint64_t rv_linear_extent(uint32_t width, uint32_t height, uint64_t offset, uint64_t stride, int32_t format) {
+  uint64_t texel = 4;
+  switch (rv_color_format(format)) {
+    case VK_FORMAT_R8_UNORM: texel = 1; break;
+    case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R8G8_UNORM: texel = 2; break;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: texel = 8; break;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: texel = 16; break;
+    default: break;
+  }
+  return offset + stride * (height - 1) + width * texel;
 }
 // wlroots vulkan_import_dmabuf. Ownership of the fds stays with the caller: each memory imports a duplicate.
 int32_t rv_dmabuf_import(void *device, const rv_dmabuf *a, bool render, void **out) {
@@ -1931,15 +1944,18 @@ int32_t rv_dmabuf_import(void *device, const rv_dmabuf *a, bool render, void **o
   t->device = d; t->format = format; t->aspect = VK_IMAGE_ASPECT_COLOR_BIT; t->width = a->width; t->height = a->height; t->depth = t->mips = t->samples = 1;
   VkResult r = vkCreateImage(d->device, &ii, nullptr, &t->image); if (r != VK_SUCCESS) { delete t; return r; }
   auto fail = [&](VkResult code) { vkDestroyImage(d->device, t->image, nullptr); for (uint32_t i = 0; i < t->memory_count; ++i) vkFreeMemory(d->device, t->memories[i], nullptr); delete t; return code; };
-  if (!d->modifiers) { VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0}; VkSubresourceLayout l{}; vkGetImageSubresourceLayout(d->device, t->image, &sub, &l);
-    if (l.offset || l.rowPitch != a->planes[0].stride) return fail(VK_ERROR_FORMAT_NOT_SUPPORTED); }
+  // NVIDIA rounds an explicit linear stride up to its own alignment without an error: its rows would not be the buffer's.
+  bool linear = a->modifier == 0;
+  if (!d->modifiers || linear) { VkImageSubresource sub{static_cast<VkImageAspectFlags>(d->modifiers ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 0}; VkSubresourceLayout l{}; vkGetImageSubresourceLayout(d->device, t->image, &sub, &l);
+    if ((!d->modifiers && l.offset) || l.rowPitch != a->planes[0].stride) return fail(VK_ERROR_FORMAT_NOT_SUPPORTED); }
   static const VkImageAspectFlagBits planes[] = {VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT, VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT, VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT};
   uint32_t count = disjoint ? a->plane_count : 1; VkBindImageMemoryInfo binds[4]{}; VkBindImagePlaneMemoryInfo plane_binds[4]{};
   for (uint32_t i = 0; i < count; ++i) {
     VkImagePlaneMemoryRequirementsInfo pr{VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO}; pr.planeAspect = planes[i];
     VkImageMemoryRequirementsInfo2 ri{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2}; ri.image = t->image; ri.pNext = disjoint ? &pr : nullptr;
     VkMemoryRequirements2 req{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2}; vkGetImageMemoryRequirements2(d->device, &ri, &req);
-    if (!rv_dmabuf_size_at_least(a->planes[i].fd, req.memoryRequirements.size)) return fail(VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    uint64_t needed = linear ? rv_linear_extent(a->width, a->height, a->planes[0].offset, a->planes[0].stride, a->format) : req.memoryRequirements.size;
+    if (!rv_dmabuf_size_at_least(a->planes[i].fd, needed)) return fail(VK_ERROR_INVALID_EXTERNAL_HANDLE);
     VkMemoryFdPropertiesKHR fp{VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR}; r = vkGetMemoryFdPropertiesKHR(d->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, a->planes[i].fd, &fp);
     if (r != VK_SUCCESS) return fail(r);
     uint32_t bits = req.memoryRequirements.memoryTypeBits & fp.memoryTypeBits; if (!bits) return fail(VK_ERROR_FORMAT_NOT_SUPPORTED);
