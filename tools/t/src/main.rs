@@ -287,13 +287,10 @@ fn ensure_libpxui(args: &Args) -> Result<(), i32> {
     // The test build of the library counts its allocations (`counting`), so warm-allocation tests see both sides of the ABI.
     build.args(["build", "-q", "-p", "pxui_dylib", "--features", "pxui_dylib/counting", "--target-dir"]).arg(args.target_dir.clone().unwrap_or_else(default_target_dir));
     if in_rays { build.args(["--manifest-path", "pxui/Cargo.toml"]); }
-    let mut profile = "debug".to_owned();
     let mut flags = args.cargo.iter();
     while let Some(flag) = flags.next() {
-        if flag == "--release" { build.arg("--release"); profile = "release".into(); }
-        else if flag == "--profile" {
-            if let Some(name) = flags.next() { build.arg("--profile").arg(name); profile = if name == "dev" { "debug".into() } else { name.to_string_lossy().into_owned() }; }
-        }
+        if flag == "--release" { build.arg("--release"); }
+        else if flag == "--profile" { if let Some(name) = flags.next() { build.arg("--profile").arg(name); } }
     }
     match build.status() {
         Ok(status) if status.success() => {}
@@ -303,14 +300,24 @@ fn ensure_libpxui(args: &Args) -> Result<(), i32> {
     #[cfg(unix)]
     {
         let (library, soname) = if cfg!(target_os = "macos") { ("libpxui.dylib", "libpxui.2.dylib") } else { ("libpxui.so", "libpxui.so.2") };
-        let link = args.target_dir.clone().unwrap_or_else(default_target_dir).join(profile).join(soname);
+        let link = profile_dir(args).join(soname);
         if fs::symlink_metadata(&link).is_err() {
             if let Err(error) = std::os::unix::fs::symlink(library, &link) { eprintln!("rays-t: cannot link {}: {error}", link.display()); return Err(1); }
         }
     }
-    #[cfg(not(unix))]
-    let _ = profile;
     Ok(())
+}
+
+/// Where cargo puts what `args` build: `target/debug`, `target/release`, or the named profile's folder.
+#[cfg(unix)]
+fn profile_dir(args: &Args) -> PathBuf {
+    let mut profile = "debug".to_owned();
+    let mut flags = args.cargo.iter();
+    while let Some(flag) = flags.next() {
+        if flag == "--release" { profile = "release".into(); }
+        else if flag == "--profile" { if let Some(name) = flags.next() { profile = if name == "dev" { "debug".into() } else { name.to_string_lossy().into_owned() }; } }
+    }
+    args.target_dir.clone().unwrap_or_else(default_target_dir).join(profile)
 }
 
 fn run_timeout(case: Duration) -> Duration {
@@ -634,6 +641,14 @@ fn run_doctests(args: &Args, timeout: Option<Duration>) -> i32 {
             let mut command = Command::new("cargo");
             command.args(["test", "--doc"]).args(&args.cargo);
             if let Some(mode) = mode { command.args(["--features", mode]); }
+            // rustdoc links them in a temporary folder, where no RUNPATH leads to `libpxui`, and cargo does not name its folder.
+            #[cfg(target_os = "linux")]
+            if let Ok(own) = profile_dir(args).canonicalize() {
+                let others = env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+                // an empty entry would mean the current folder
+                let others = env::split_paths(&others).filter(|path| !path.as_os_str().is_empty());
+                if let Ok(paths) = env::join_paths(std::iter::once(own).chain(others)) { command.env("LD_LIBRARY_PATH", paths); }
+            }
             command.arg("--").args(extra);
             command
         };

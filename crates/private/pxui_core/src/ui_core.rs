@@ -9594,6 +9594,29 @@ fn bounds(i: &Instance) -> Option<Rect> {
     (r.w > 0.0 && r.h > 0.0 && r.x.is_finite() && r.y.is_finite()).then_some(r)
 }
 
+/// Box `b` with what view `index` covers outside it in its run, or nothing when it all lies inside.
+// ponytail: not inlined: in `settle`, and with that in `finish_frame`, it cost the loops around it 600 instructions a frame.
+#[inline(never)]
+fn drawn_outside(d: &Layer, index: u16, b: Rect, start: u32, stop: u32) -> Option<Rect> {
+    if index == 0 { return None; }
+    let (mut drawn, mut seen) = (None, [b.x, b.y, b.x + b.w, b.y + b.h]);
+    // nearly all of it lies in the box, which a change of its entry damages anyway
+    let inside = |[x0, y0, x1, y1]: [f32; 4], seen: [f32; 4]| x0 >= seen[0] && y0 >= seen[1] && x1 <= seen[2] && y1 <= seen[3];
+    let first = d.runs.partition_point(|run| run.to <= start);
+    for run in d.runs[first..].iter().take_while(|run| run.from < stop) {
+        if run.view != index || inside(run.bounds, seen) { continue; }
+        let at = run.from as usize..run.to as usize;
+        for (i, &covered) in d.instances[at.clone()].iter().zip(&d.bounds[at]) {
+            if inside(covered, seen) { continue; }
+            if let Some(over) = bounds(i) {
+                let all = union(drawn.or(Some(b)), over);
+                (drawn, seen) = (Some(all), [all.x, all.y, all.x + all.w, all.y + all.h]);
+            }
+        }
+    }
+    drawn
+}
+
 fn shared_mask_clip(old: &Instance, new: &Instance) -> Option<(u16, [i16; 4])> {
     (old.view == new.view && old.kind == crate::draw::kind::MASK
         && new.kind == old.kind && old.clip == new.clip).then_some((new.view, new.clip))
@@ -11596,22 +11619,7 @@ impl Ui {
                     // a break back to the atlas (`None`) is replayed too
                     breaks.push((b.at_instance - start, texture(b)));
                 }
-                let (index, b) = (self.views[v].index, self.views[v].built_rect);
-                let (mut drawn, mut seen) = (None, [b.x, b.y, b.x + b.w, b.y + b.h]);
-                // nearly all of it lies in the box, which a change of its entry damages anyway
-                let inside = |[x0, y0, x1, y1]: [f32; 4], seen: [f32; 4]| x0 >= seen[0] && y0 >= seen[1] && x1 <= seen[2] && y1 <= seen[3];
-                let first_run = if index == 0 { d.runs.len() } else { d.runs.partition_point(|run| run.to <= start) };
-                for run in d.runs[first_run..].iter().take_while(|run| run.from < stop) {
-                    if run.view != index || inside(run.bounds, seen) { continue; }
-                    let at = run.from as usize..run.to as usize;
-                    for (i, &covered) in d.instances[at.clone()].iter().zip(&d.bounds[at]) {
-                        if inside(covered, seen) { continue; }
-                        if let Some(over) = bounds(i) {
-                            let all = union(drawn.or(Some(b)), over);
-                            (drawn, seen) = (Some(all), [all.x, all.y, all.x + all.w, all.y + all.h]);
-                        }
-                    }
-                }
+                let drawn = drawn_outside(d, self.views[v].index, self.views[v].built_rect, start, stop);
                 let r = &mut self.views[v];
                 // the layer moves with the run: until now `verify_runs` reads the kept run where it was
                 (r.layer, r.run, r.valid, r.tex0, r.breaks, r.drawn) = (key, (start, stop), true, tex0, breaks, drawn);
