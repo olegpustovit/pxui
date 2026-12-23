@@ -1771,8 +1771,6 @@ fn gpu_conformance_render() {
     finish(&device);
 }
 
-/// VK_ERROR_OUT_OF_DEVICE_MEMORY is a typed Capacity error, never a crash. One buffer of twice the
-/// working set cannot fit any heap, so the driver refuses it at once.
 /// A standalone painter's three primitives: offscreen target readback, R8 sub-rectangle write, persistently mapped host buffer.
 #[test]
 fn gpu_painter_primitives() {
@@ -1812,6 +1810,9 @@ fn gpu_painter_primitives() {
     finish(&device);
 }
 
+/// VK_ERROR_OUT_OF_DEVICE_MEMORY is a typed Capacity error, never a crash. No memory may be taken to show it: NVIDIA's driver
+/// serves a buffer the card has no room for from the host's memory, and twice the free budget once ended the desktop session it
+/// ran in. An exbibyte is refused by `create_buffer` before the driver sees it, and no driver has one to give if that ever stops.
 #[test]
 fn gpu_out_of_device_memory_is_capacity() {
     let raw = match crate::vulkan::Device::create(true, true, true) {
@@ -1823,13 +1824,15 @@ fn gpu_out_of_device_memory_is_capacity() {
         Err(failure) => panic!("{failure}"),
         Ok(raw) => raw,
     };
-    let size = 2 * raw.memory().expect("native memory budget").device_local_budget;
-    // This probes physical OOM deliberately beyond Core's logical resource limit.
-    // The safe native allocation API still uses the owning backend's typed error mapper.
-    match raw.buffer(size,crate::vulkan::BufferKind::DeviceLocal) {
+    const SIZE: u64 = 1 << 60;
+    let held = raw.memory().expect("native memory budget").live_bytes;
+    assert!(raw.facts().expect("device facts").device_local_bytes < SIZE);
+    // This is deliberately beyond Core's logical resource limit. The safe native allocation API still uses the owning backend's typed error mapper.
+    match raw.buffer(SIZE,crate::vulkan::BufferKind::DeviceLocal) {
         Err(failure) => assert_eq!(crate::backend::of_vk("Ogpu_vulkan.create_buffer",failure).kind,ErrorKind::Capacity),
-        Ok(resource) => { drop(resource); panic!("a buffer of twice the working set was created"); }
+        Ok(resource) => { drop(resource); panic!("an exbibyte buffer was created"); }
     }
+    assert_eq!(raw.memory().expect("native memory budget").live_bytes, held, "a refused buffer is counted");
     drop(raw);
     assert_eq!(impl_::live_handles(), 0, "out-of-memory test leaked handles");
     assert_eq!(crate::vulkan::Device::validation_messages(), 0, "out-of-memory test: validation messages");
