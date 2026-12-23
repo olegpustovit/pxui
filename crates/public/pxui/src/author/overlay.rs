@@ -449,7 +449,7 @@ mod tests {
         let mut ui = crate::doc::frames(2, &mut draw);
         crate::testing::click(&mut ui, 40.0, 20.0, &mut draw);
         assert_eq!((picked.get(), open.get()), (1, true));
-        crate::testing::frame(&mut ui, &[crate::Event { kind: crate::Event::POINTER_PRESSED, x: 300.0, y: 150.0, ..Default::default() }], &mut draw);
+        crate::testing::frame(&mut ui, &[crate::Event::pointer(crate::Event::POINTER_PRESSED, 0, 300.0, 150.0)], &mut draw);
         assert!(!open.get(), "a press beside both closes them");
     }
 
