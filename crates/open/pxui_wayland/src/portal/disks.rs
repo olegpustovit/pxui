@@ -98,7 +98,7 @@ impl Disks {
 
 /// What the service says about a disk, and the drive it is on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Known { disk: Disk, drive: String, model: String, ejects: bool, powers_off: bool }
+struct Known { disk: Disk, drive: String, model: String, ejects: bool, powers_off: bool, held: bool }
 
 enum Ask {
     List,
@@ -173,6 +173,11 @@ impl Service {
         let member = match (known.disk.removable, known.ejects, known.powers_off) {
             (true, _, true) => "PowerOff",
             (true, true, _) => "Eject",
+            // Nothing asks the service whether such a drive is free.
+            (true, ..) if known.held => {
+                let reason = "Another part of it is in use.".to_owned();
+                return self.news(DiskNews::Failed { disk: known.disk, ejecting: true, busy: true, reason }, wake);
+            }
             _ => return self.news(DiskNews::Ejected { disk: known.disk }, wake),
         };
         let drive = known.drive.clone();
@@ -259,7 +264,7 @@ struct Drive { path: String, model: String, removable: bool, ejects: bool, power
 
 /// The disks in `a{oa{sa{sv}}}`, the answer to `GetManagedObjects`.
 fn list(m: &mut Msg) -> Vec<Known> {
-    let (mut disks, mut drives) = (Vec::new(), Vec::new());
+    let (mut disks, mut drives, mut held) = (Vec::new(), Vec::new(), Vec::new());
     entries(m, &mut |path, m| {
         if !valid_path(path) { return; }
         let (mut known, mut drive) = (Known::default(), Drive { path: path.to_owned(), ..Drive::default() });
@@ -292,7 +297,10 @@ fn list(m: &mut Msg) -> Vec<Known> {
         drives.push(drive);
         // What is mounted elsewhere belongs to the system or to whoever put it there.
         let theirs = |at: &PathBuf| ["/run/media", "/media", "/mnt"].iter().any(|top| at.starts_with(top));
-        if !usable || ignored || !open.iter().all(theirs) || disks.len() >= DISKS { return; }
+        if !usable || ignored || !open.iter().all(theirs) || disks.len() >= DISKS {
+            if !open.is_empty() { held.push(known.drive); }
+            return;
+        }
         known.disk.id = path.to_owned();
         known.disk.name = if label.is_empty() { hint } else { label };
         known.disk.at = open.into_iter().next();
@@ -300,6 +308,7 @@ fn list(m: &mut Msg) -> Vec<Known> {
         disks.push(known);
     });
     for known in &mut disks {
+        known.held = known.drive != "/" && held.contains(&known.drive);
         if let Some(drive) = drives.iter().find(|drive| drive.path == known.drive) {
             known.disk.removable |= drive.removable;
             (known.ejects, known.powers_off) = (drive.ejects, drive.powers_off);
