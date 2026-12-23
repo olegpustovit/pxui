@@ -230,7 +230,7 @@ pub(crate) fn gpu_the_second_device_does_not_wait_for_the_first() {
 /// When preparing panics, nobody waits forever and the UI opens a device of its own.
 #[cfg(target_os = "linux")]
 pub(crate) fn gpu_a_failed_preparation_leaves_the_ui_its_own_device() {
-    fn prepare(_: ogpu_core::backend::NativeDevice) { panic!("on purpose"); }
+    fn prepare(native: ogpu_core::backend::NativeDevice) { assert!(native.device.is_null(), "fails on purpose"); }
     let warmup = ogpu_vulkan::backend::Warmup::start_prepared(None, false, prepare).unwrap();
     let (send, ready) = std::sync::mpsc::channel();
     warmup.when_ready(Box::new(move || send.send(()).unwrap()));
