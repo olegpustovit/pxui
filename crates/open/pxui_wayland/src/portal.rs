@@ -52,6 +52,7 @@ unsafe extern "C" {
     fn pd_new_error(call: *mut RawMsg, name: *const c_char, text: *const c_char) -> *mut RawMsg;
     fn pd_new_signal(path: *const c_char, iface: *const c_char, member: *const c_char) -> *mut RawMsg;
     fn pd_address_to(m: *mut RawMsg, name: *const c_char);
+    fn pd_valid_path(path: *const c_char) -> c_int;
     fn pd_no_reply(m: *mut RawMsg) -> c_int;
     fn pd_limit(c: *mut RawConn, bytes: i64);
     fn pd_wait_either(bus: c_int, wake: c_int) -> c_int;
@@ -126,6 +127,13 @@ impl Conn {
     }
     /// Stop reading the bus while messages of this many bytes wait here.
     fn limit(&self, bytes: i64) { unsafe { pd_limit(self.0.as_ptr(), bytes) } }
+}
+
+/// Whether a path from another program may be called: libdbus ends the process for one that is not valid.
+fn valid_path(path: &str) -> bool {
+    let path = cstr(path);
+    // SAFETY: a NUL-terminated text.
+    unsafe { pd_valid_path(path.as_ptr()) != 0 }
 }
 
 /// Sleeps until the bus has a message or the owner of a service writes to `listen`; false once that has closed it.

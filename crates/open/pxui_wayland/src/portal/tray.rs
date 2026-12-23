@@ -1,7 +1,7 @@
 //! The desktop's side of the tray: programs that register an `org.kde.StatusNotifierItem`, by name and not by picture, and
 //! their `com.canonical.dbusmenu` menus, one level at a time. All bus I/O stays on one thread asleep in poll. It hears only
 //! what may change a name, so a program that animates its icon wakes nobody.
-use super::{Conn, DBUS, ERROR, METHOD_RETURN, Msg, SIGNAL, clean, session_address, sleep};
+use super::{Conn, DBUS, ERROR, METHOD_RETURN, Msg, SIGNAL, clean, session_address, sleep, valid_path};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
@@ -178,7 +178,9 @@ fn run(address: Option<String>, listen: &UnixStream, shared: &Arc<Mutex<Shared>>
     if conn.call(request, 5000)?.read_u32() != Some(1) { return Err("another program already shows it".to_owned()); }
     let mut service = Service { conn, shared: shared.clone(), wake: wake.clone(), items: Vec::new(), last: 0, asked: Vec::new() };
     loop {
-        for wish in std::mem::take(&mut lock(shared).wishes) { service.fulfil(wish); }
+        // Taken before the loop, which would hold the lock that an answer needs.
+        let wishes = std::mem::take(&mut lock(shared).wishes);
+        for wish in wishes { service.fulfil(wish); }
         match service.conn.pop() {
             Ok(Some(message)) => { service.hear(message); continue; }
             Ok(None) => {}
@@ -223,6 +225,7 @@ impl Service {
                 let Some(service) = call.read_str() else { return call.refuse(INVALID, "expected s") };
                 // Some programs name their object and some their connection.
                 let path = if service.starts_with('/') { service } else { "/StatusNotifierItem" }.to_owned();
+                if !valid_path(&path) { return call.refuse(INVALID, "not an object path"); }
                 match self.admit(bus, path) {
                     Ok(()) => call.reply(),
                     Err(why) => call.refuse("org.freedesktop.DBus.Error.LimitsExceeded", why),
@@ -438,7 +441,7 @@ fn properties(m: &mut Msg) -> Properties {
         "Status" => read.passive = m.read_str() == Some("Passive"),
         // Without it, a program has nothing but its menu.
         "ItemIsMenu" => read.opens = m.read_bool() == Some(false),
-        "Menu" => read.menu = m.read_str().filter(|path| path.len() > 1 && *path != "/NO_DBUSMENU").map(str::to_owned),
+        "Menu" => read.menu = m.read_str().filter(|path| path.len() > 1 && *path != "/NO_DBUSMENU" && valid_path(path)).map(str::to_owned),
         // An icon's name, its pictures, a title and a text.
         "ToolTip" => if m.arg() == b'r' && m.enter() {
             m.skip();

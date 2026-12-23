@@ -552,3 +552,46 @@ fn the_tray_names_programs_and_reads_their_menus() {
     while tray.take().is_none_or(|items| !items.is_empty()) { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
     drop(daemon);
 }
+
+/// Paths come from programs: libdbus ends the process when a call is built with one that is not valid. A menu at such a
+/// path is no menu, and opening it still answers.
+#[test]
+fn the_tray_refuses_paths_that_are_not_valid() {
+    use super::tray::Tray;
+    let Some((daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland tray: no dbus-daemon to serve on");
+        return;
+    };
+    let (sender, woken) = std::sync::mpsc::channel();
+    let tray = Tray::serve(Some(&address), Box::new(move || { let _ = sender.send(()); })).unwrap();
+    let program = Conn::open(&address).unwrap();
+    let register = |path: &str| {
+        let mut call = Msg::call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem");
+        call.s(path);
+        program.call(call, 2000)
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    while let Err(error) = register("/bad path") {
+        if !error.contains("was not provided") { assert!(error.contains("object path"), "{error}"); break; }
+        assert!(Instant::now() < end, "{error}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for path in ["/", "/a//b", "/a/", "/a',member='x"] { assert_eq!(register(path).is_ok(), path == "/", "{path}"); }
+
+    // The path of a menu comes as any string too.
+    let call = next_call(&program);
+    assert_eq!((call.path(), call.member()), ("/", "GetAll"));
+    let mut reply = call.reply();
+    reply.open(b'a', "{sv}");
+    option(&mut reply, "Title", "s", &mut |m| { m.s("Bad menu"); });
+    option(&mut reply, "Menu", "s", &mut |m| { m.s("/bad menu"); });
+    reply.close();
+    program.send(reply).unwrap();
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    let item = tray.take().unwrap().remove(0);
+    tray.open(item.id, 0);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(tray.take_menu().unwrap().rows.is_empty());
+    assert_eq!(tray.take_failure(), None);
+    drop(daemon);
+}
