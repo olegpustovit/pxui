@@ -2,6 +2,8 @@ mod modifiers;
 pub use modifiers::Modifiers;
 pub mod frame;
 pub mod seat;
+mod text;
+pub use text::EventText;
 pub mod wire;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,10 +88,10 @@ pub enum Event {
     /// (-x, y) steps, so a scroll offset changes by (x, -y). A trackpad's two-finger gesture arrives as these steps too, next to
     /// its `TrackpadScrolled` events: the two describe one motion, and a frame that has the precise form ignores this copy.
     Scrolled((f64, f64)),
-    TextInput(String),
+    TextInput(EventText),
     /// The clipboard's text, sent by the host with the frame after the UI asked for it.
     Paste(String),
-    TextEditing { text: String, start: i64, length: i64 },
+    TextEditing { text: EventText, start: i64, length: i64 },
     /// A completed host drop; transport failures reject the whole set.
     FilesDropped { position: (f64, f64), paths: Result<Vec<String>, String> },
     /// A completed drop with at least one path outside UTF-8. Bytes exclude the terminating NUL.
@@ -468,7 +470,8 @@ fn event_eq(a: &Event, b: &Event) -> bool {
         (PointerMoved(a), PointerMoved(b)) | (Scrolled(a), Scrolled(b)) | (FileDragMoved(a), FileDragMoved(b)) => pair_eq(*a, *b),
         (PointerPressed(ab, ap), PointerPressed(bb, bp)) | (PointerReleased(ab, ap), PointerReleased(bb, bp)) => ab == bb && pair_eq(*ap, *bp),
         (PointerCancelled(a), PointerCancelled(b)) => a == b,
-        (TextInput(a), TextInput(b)) | (Paste(a), Paste(b)) | (OpenUrl(a), OpenUrl(b)) | (RemoteNotificationError(a), RemoteNotificationError(b)) => a == b,
+        (TextInput(a), TextInput(b)) => a == b,
+        (Paste(a), Paste(b)) | (OpenUrl(a), OpenUrl(b)) | (RemoteNotificationError(a), RemoteNotificationError(b)) => a == b,
         (RemoteNotificationToken(a), RemoteNotificationToken(b)) => a == b,
         (ClipboardMedia(a), ClipboardMedia(b)) => a == b,
         (TextEditing { text: at, start: as_, length: al }, TextEditing { text: bt, start: bs, length: bl }) => at == bt && as_ == bs && al == bl,
@@ -595,7 +598,7 @@ mod tests {
         }
     }
     fn presses(key: Key) -> Frame {
-        input(vec![key], vec![], (10.0, 10.0), vec![Event::KeyPressed(key), Event::TextInput(key_name(key))])
+        input(vec![key], vec![], (10.0, 10.0), vec![Event::KeyPressed(key), Event::TextInput(key_name(key).into())])
     }
     fn sees(frame: &Frame, key: Key) -> bool {
         frame.keys.contains(&key) || frame.events.contains(&Event::KeyPressed(key))
@@ -757,7 +760,7 @@ mod tests {
         frame.size = (0, 0);
         frame.events = vec![
             Event::Resized((0, 0)),
-            Event::TextEditing { text: String::new(), start: 0, length: 0 },
+            Event::TextEditing { text: "".into(), start: 0, length: 0 },
             Event::PixelSizeChanged((-1, -1)),
         ];
         assert_eq!(validate(&frame), Ok(()));
@@ -776,7 +779,7 @@ mod tests {
         invalid = at_time(0.0);
         invalid.events = vec![Event::PointerMoved((f64::NAN, 0.0))];
         assert_eq!(validate(&invalid), Err(facts_error.into()));
-        invalid.events = vec![Event::TextEditing { text: String::new(), start: -1, length: 0 }];
+        invalid.events = vec![Event::TextEditing { text: "".into(), start: -1, length: 0 }];
         assert_eq!(validate(&invalid), Err(facts_error.into()));
         invalid.events = vec![Event::Resized((0, -1))];
         assert_eq!(validate(&invalid), Err(facts_error.into()));

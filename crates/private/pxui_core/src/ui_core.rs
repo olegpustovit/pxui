@@ -1569,9 +1569,9 @@ pub struct Ui {
     pub(crate) text_undo_held: i64,
     /// What the host last charged to its memory ledger for this UI; PXUI never reads it.
     pub charged: Bytes,
-    pub(crate) text_rows_seen: Vec<(Option<usize>, Rc<str>, Rc<Vec<(usize, usize, usize)>>)>,
+    pub(crate) text_rows_seen: Vec<(Option<usize>, Rc<String>, Rc<Vec<(usize, usize, usize)>>)>,
     pub(crate) text_panes: usize,
-    pub(crate) text_colors_seen: Vec<(Tokens, Rc<str>, Option<std::ops::Range<usize>>, Rc<Vec<(i64, i64, Rgba)>>)>,
+    pub(crate) text_colors_seen: Vec<(Tokens, Rc<String>, Option<std::ops::Range<usize>>, Rc<Vec<(i64, i64, Rgba)>>)>,
     pub(crate) edit_redo: std::collections::VecDeque<crate::ui_text::EditDelta>,
     pub(crate) edit_group: Option<(crate::ui_text::EditRun, usize, f64)>,
     pub(crate) edit_serial: u64,
@@ -3471,12 +3471,17 @@ impl Ui {
         self.gesture_key = 0;
     }
 
-    fn route(&mut self, frame: &rframe::Frame, routing: FrameRouting) {
+    /// Keeps the storage of the last frame's signals for this frame's.
+    fn recycle_signals(&mut self) {
         for (_, mut value) in self.signals.drain() {
             for (_, modifiers) in value.keys.drain(..) { self.spare_modifiers.push(modifiers); }
             if value.keys.capacity() > 0 { self.spare_key_lists.push(std::mem::take(&mut value.keys)); }
             if value.press_keys.capacity() > 0 { self.spare_signals.push(value); }
         }
+    }
+
+    fn route(&mut self, frame: &rframe::Frame, routing: FrameRouting) {
+        self.recycle_signals();
         self.out.cursor = None;
         self.frame_events.clone_from(&frame.input.events);
         // stated per build: this frame's build names it again
@@ -3901,7 +3906,8 @@ impl Ui {
                             }
                             match event {
                                 Event::TextEditing { text, start, length } if !self.secure_text_input() => {
-                                    self.composition.clone_from(text);
+                                    self.composition.clear();
+                                    self.composition.push_str(text);
                                     self.composition_selection = (*start, *length);
                                 }
                                 Event::TextInput(_) => self.composition.clear(),
@@ -5213,11 +5219,19 @@ impl Ui {
     }
 
     pub(crate) fn with_key_events(&mut self, b: &UiBox, f: &mut dyn FnMut(&mut Ui, &[(Event, Vec<Key>)])) {
-        let key = if self.live(b) { b.box_key } else { 0 };
-        let Some(signal) = self.signals.get_mut(&key).filter(|_| key != 0) else { f(self, &[]); return; };
-        let keys = std::mem::take(&mut signal.keys);
+        let keys = self.take_key_events(b);
         f(self, &keys);
-        if let Some(signal) = self.signals.get_mut(&key) { signal.keys = keys; }
+        self.keep_key_events(b, keys);
+    }
+
+    /// The key events of `b`, taken out while its editor reads them; `keep_key_events` puts them back.
+    pub(crate) fn take_key_events(&mut self, b: &UiBox) -> Vec<(Event, Vec<Key>)> {
+        if !self.live(b) { return Vec::new(); }
+        self.signals.get_mut(&b.box_key).map_or_else(Vec::new, |signal| std::mem::take(&mut signal.keys))
+    }
+
+    pub(crate) fn keep_key_events(&mut self, b: &UiBox, keys: Vec<(Event, Vec<Key>)>) {
+        if let Some(signal) = self.signals.get_mut(&b.box_key).filter(|_| !keys.is_empty()) { signal.keys = keys; }
     }
 
     /// Held keys at this box's captured press, retained through release.

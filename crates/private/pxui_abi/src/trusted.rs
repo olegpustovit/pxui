@@ -241,7 +241,7 @@ pub unsafe fn text_field(ui: *mut PxuiUi, key: &str, name: &str, value: &str, tr
         }
     } else { unsafe { engine(ui) }.text_field_keyed(key, name, value, traits, focus, secure) };
     if let Some(text) = edited {
-        let Ok(text) = (unsafe { &*ui }).give(text) else { return crate::PXUI_ERR_STATE };
+        let Ok(text) = (unsafe { &*ui }).lend(text) else { return crate::PXUI_ERR_STATE };
         *changed = Some(text);
     }
     unsafe { input_response(ui, None, out) }

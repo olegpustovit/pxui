@@ -111,8 +111,8 @@ fn scale_3(scale: f64) {
         rewrite: None,
     };
     for _ in 0..3 {
-        ui.text_colors(&counting, &Rc::from("(first)"), 0..7);
-        ui.text_colors(&counting, &Rc::from("(second)"), 0..8);
+        ui.text_colors(&counting, &Rc::new("(first)".to_owned()), 0..7);
+        ui.text_colors(&counting, &Rc::new("(second)".to_owned()), 0..8);
     }
     if coloured.get() != 2 {
         fail(&lab("a text a pane shows again was coloured again"));

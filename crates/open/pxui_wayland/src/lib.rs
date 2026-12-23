@@ -503,15 +503,11 @@ impl Window {
                 unsafe { rw_event_free(event.text) };
                 continue;
             }
-            let text = if event.text.is_null() {
-                String::new()
-            } else {
-                let copied = unsafe { CStr::from_ptr(event.text) }.to_string_lossy().into_owned();
-                unsafe { rw_event_free(event.text) };
-                copied
-            };
+            let text = if event.text.is_null() { "".into() } else { unsafe { CStr::from_ptr(event.text) }.to_string_lossy() };
             let native = self.seat.event(&event, self.pointer);
-            open &= self.translate(&event, text, now, events);
+            open &= self.translate(&event, &text, now, events);
+            drop(text);
+            unsafe { rw_event_free(event.text) };
             if let Some(native) = native { seat(events.len(), native); }
         }
         if let Some(portal) = &mut self.portal {
@@ -537,7 +533,7 @@ impl Window {
         open
     }
 
-    fn translate(&mut self, raw: &RawEvent, text: String, now: f64, events: &mut Vec<input::Event>) -> bool {
+    fn translate(&mut self, raw: &RawEvent, text: &str, now: f64, events: &mut Vec<input::Event>) -> bool {
         use input::Event;
         match raw.kind {
             KEY => {
@@ -546,7 +542,7 @@ impl Window {
                 let wanted = self.text_input || events.iter().any(|event| matches!(event, Event::KeyPressed(_)));
                 self.modifiers.key(key, raw.e as u8, raw.a != 0, events);
                 if raw.a != 0 {
-                    let typed = translate::typed(&text, raw.e).filter(|_| wanted).map(str::to_owned);
+                    let typed = translate::typed(text, raw.e).filter(|_| wanted).map(input::EventText::from);
                     if let Some(typed) = &typed {
                         events.push(Event::TextInput(typed.clone()));
                     }
@@ -588,11 +584,11 @@ impl Window {
                 return false;
             }
             PREEDIT => {
-                let (start, length) = translate::preedit(&text, raw.a, raw.b);
-                events.push(Event::TextEditing { text, start, length });
+                let (start, length) = translate::preedit(text, raw.a, raw.b);
+                events.push(Event::TextEditing { text: text.into(), start, length });
             }
-            COMMIT => events.push(Event::TextInput(text)),
-            PASTE => events.push(Event::Paste(text)),
+            COMMIT => events.push(Event::TextInput(text.into())),
+            PASTE => events.push(Event::Paste(text.to_owned())),
             RELATIVE => self.motion = (self.motion.0 + raw.x, self.motion.1 + raw.y),
             DRAG => events.push(Event::FileDragMoved((raw.x, raw.y))),
             DRAG_END => events.push(Event::FileDragEnded),
