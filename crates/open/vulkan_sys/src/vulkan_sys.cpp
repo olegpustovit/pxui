@@ -337,7 +337,7 @@ CacheHeader cache_header(Device *d, const uint8_t *data, size_t bytes) {
 }
 std::vector<uint8_t> cache_read(Device *d) {
   std::vector<uint8_t> data;
-  int fd = d->cache_file ? open(d->cache_file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
+  int fd = d->cache_file ? open(d->cache_file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
   if (fd < 0) return data;
   CacheHeader h{}; struct stat s{};
   if (!fstat(fd, &s) && S_ISREG(s.st_mode) && s.st_uid == geteuid() && read(fd, &h, sizeof h) == ssize_t(sizeof h) &&
@@ -364,47 +364,79 @@ void cache_write(Device *d) {
   bool whole = write(fd, &h, sizeof h) == ssize_t(sizeof h) && write(fd, data.data(), bytes) == ssize_t(bytes);
   if (close(fd) || !whole || rename(part.c_str(), d->cache_file)) unlink(part.c_str());
 }
+// What the choice of drivers reads, so that a test can describe another machine.
+struct Machine { std::string root; const char *(*env)(const char *name); PFN_vkGetInstanceProcAddrLUNARG (*open)(const char *path); };
+struct Drivers { std::vector<VkDirectDriverLoadingInfoLUNARG> list; uint32_t gpus{}; };
+PFN_vkGetInstanceProcAddrLUNARG open_driver(const char *path) {
+  void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL); // one of another architecture does not open
+  return library ? reinterpret_cast<PFN_vkGetInstanceProcAddrLUNARG>(dlsym(library, "vk_icdGetInstanceProcAddr")) : nullptr;
+}
+// Whether a folder the loader also searches, but needed_drivers does not, has drivers: in the user's own or in another XDG one.
+bool drivers_elsewhere(const Machine &m) {
+  auto has = [&](const std::string &folder) {
+    DIR *files = opendir((m.root + folder + "/vulkan/icd.d").c_str()); if (!files) return false;
+    bool any = false; while (dirent *e = readdir(files)) any |= e->d_name[0] != '.';
+    closedir(files); return any;
+  };
+  auto value = [&](const char *name) { const char *v = m.env(name); return std::string(v ? v : ""); };
+  const std::string home = value("HOME");
+  for (auto [name, usual] : {std::pair{"XDG_CONFIG_HOME", "/.config"}, std::pair{"XDG_DATA_HOME", "/.local/share"}}) {
+    std::string folder = value(name); if (folder.empty() && !home.empty()) folder = home + usual;
+    if (!folder.empty() && has(folder)) return true;
+  }
+  std::string all = value("XDG_CONFIG_DIRS"); if (all.empty()) all = "/etc/xdg";
+  all += ":" + value("XDG_DATA_DIRS") + ":";
+  for (size_t from = 0, to; (to = all.find(':', from)) != std::string::npos; from = to + 1) {
+    std::string folder = all.substr(from, to - from); while (!folder.empty() && folder.back() == '/') folder.pop_back();
+    if (!folder.empty() && folder != "/usr/share" && folder != "/usr/local/share" && has(folder)) return true;
+  }
+  return false;
+}
 // The entry points of the Vulkan drivers this machine's GPUs need; none when that is not certain. The loader otherwise opens every
 // installed driver, a dozen of Mesa's and LLVM among them, to ask each for its GPUs.
-std::vector<VkDirectDriverLoadingInfoLUNARG> needed_drivers() {
+Drivers needed_drivers(const Machine &m) {
   for (const char *name : {"VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE"})
-    if (getenv(name)) return {}; // someone chose
+    if (m.env(name)) return {}; // someone chose
+  if (drivers_elsewhere(m)) return {};
   // The kernel's driver of a GPU, and how the files that describe its Vulkan drivers begin.
   constexpr const char *known[][2] = {{"nvidia", "nvidia_icd."}, {"amdgpu", "radeon_icd."}, {"i915", "intel_icd."}, {"i915", "intel_hasvk_icd."}, {"xe", "intel_icd."}, {"nouveau", "nouveau_icd."}};
-  bool wanted[std::size(known)]{}, any = false;
-  DIR *cards = opendir("/sys/class/drm"); if (!cards) return {};
+  bool wanted[std::size(known)]{};
+  Drivers drivers;
+  const std::string drm = m.root + "/sys/class/drm/";
+  DIR *cards = opendir(drm.c_str()); if (!cards) return {};
   while (dirent *e = readdir(cards)) {
     if (strncmp(e->d_name, "renderD", 7)) continue;
-    std::string link = std::string("/sys/class/drm/") + e->d_name + "/device/driver"; char to[512];
-    ssize_t n = readlink(link.c_str(), to, sizeof to - 1);
+    char to[512]; ssize_t n = readlink((drm + e->d_name + "/device/driver").c_str(), to, sizeof to - 1);
     to[n > 0 ? n : 0] = 0; const char *name = strrchr(to, '/'); name = name ? name + 1 : to;
     bool found = false;
-    for (size_t i = 0; i < std::size(known); ++i) if (!strcmp(name, known[i][0])) wanted[i] = any = found = true;
+    for (size_t i = 0; i < std::size(known); ++i) if (!strcmp(name, known[i][0])) wanted[i] = found = true;
     if (!found) { closedir(cards); return {}; }
+    ++drivers.gpus;
   }
   closedir(cards);
-  std::vector<VkDirectDriverLoadingInfoLUNARG> drivers;
-  for (size_t i = 0; any && i < std::size(known); ++i) {
-    if (!wanted[i]) continue;
-    size_t before = drivers.size();
+  // NVIDIA's Vulkan driver also works where its kernel driver shows no render node.
+  if (!drivers.gpus || (!wanted[0] && !access((m.root + "/sys/module/nvidia").c_str(), F_OK))) return {};
+  for (size_t i = 0; i < std::size(known); ++i) {
+    bool have = !wanted[i];
     for (const char *folder : {"/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"}) {
-      DIR *files = drivers.size() == before ? opendir(folder) : nullptr; if (!files) continue;
+      DIR *files = have ? nullptr : opendir((m.root + folder).c_str()); if (!files) continue;
       while (dirent *e = readdir(files)) {
-        if (drivers.size() != before || strncmp(e->d_name, known[i][1], strlen(known[i][1]))) continue;
+        if (have || strncmp(e->d_name, known[i][1], strlen(known[i][1]))) continue;
         // {"ICD": {"library_path": "libname.so"}}: a name, or a path from the root. Other forms are left to the loader.
-        char text[4096]; FILE *file = fopen((std::string(folder) + "/" + e->d_name).c_str(), "re"); if (!file) continue;
+        char text[4096]; FILE *file = fopen((m.root + folder + "/" + e->d_name).c_str(), "re"); if (!file) continue;
         text[fread(text, 1, sizeof text - 1, file)] = 0; fclose(file);
         char *path = strstr(text, "\"library_path\""); path = path ? strchr(path + 14, ':') : nullptr; path = path ? strchr(path, '"') : nullptr;
         char *end = path ? strchr(++path, '"') : nullptr; if (!end) continue;
         *end = 0; if (strchr(path, '\\') || (strchr(path, '/') && *path != '/')) continue;
-        // One of another architecture does not open.
-        void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL); if (!library) continue;
-        auto entry = reinterpret_cast<PFN_vkGetInstanceProcAddrLUNARG>(dlsym(library, "vk_icdGetInstanceProcAddr"));
-        if (entry) drivers.push_back({VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_INFO_LUNARG, nullptr, 0, entry});
+        auto entry = m.open(path); if (!entry) continue;
+        have = true;
+        // Two kernel drivers can share one: i915 and xe.
+        bool listed = false; for (auto &d : drivers.list) listed |= d.pfnGetInstanceProcAddr == entry;
+        if (!listed) drivers.list.push_back({VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_INFO_LUNARG, nullptr, 0, entry});
       }
       closedir(files);
     }
-    if (drivers.size() == before && strcmp(known[i][1], "intel_hasvk_icd.")) return {}; // a GPU without its driver
+    if (!have && strcmp(known[i][1], "intel_hasvk_icd.")) return {}; // a GPU without its driver
   }
   return drivers;
 }
@@ -427,19 +459,19 @@ int create_device(bool validation, bool fatal, bool rays, const char *cache, Dev
   const char *platform_surface = VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
 #endif
 #ifdef __linux__
-  if (!process_instance && !validation) if (auto drivers = needed_drivers(); !drivers.empty()) {
+  if (!process_instance && !validation) if (auto drivers = needed_drivers({"", [](const char *name) -> const char * { return getenv(name); }, open_driver}); !drivers.list.empty()) {
     VkDirectDriverLoadingListLUNARG list{VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_LIST_LUNARG};
-    list.mode = VK_DIRECT_DRIVER_LOADING_MODE_EXCLUSIVE_LUNARG; list.driverCount = uint32_t(drivers.size()); list.pDrivers = drivers.data();
+    list.mode = VK_DIRECT_DRIVER_LOADING_MODE_EXCLUSIVE_LUNARG; list.driverCount = uint32_t(drivers.list.size()); list.pDrivers = drivers.list.data();
     const char *names[] = {VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME, platform_surface};
     VkInstanceCreateInfo direct{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     direct.pNext = &list; direct.pApplicationInfo = &app; direct.enabledExtensionCount = 3; direct.ppEnabledExtensionNames = names;
-    // An older loader, or a driver that fails here, gets the usual way below.
+    // An older loader, or a driver that fails here or shows fewer GPUs than the kernel, gets the usual way below.
     if (vkCreateInstance(&direct, nullptr, &process_instance) == VK_SUCCESS) {
       volkLoadInstance(process_instance);
-      VkPhysicalDevice found[8]; uint32_t count = 8; bool usable = false;
+      VkPhysicalDevice found[8]; uint32_t count = 8, gpus = 0; bool usable = false;
       if (vkEnumeratePhysicalDevices(process_instance, &count, found) >= 0)
-        for (uint32_t i = 0; i < count; ++i) { VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(found[i], &p); usable |= p.apiVersion >= VK_API_VERSION_1_3; }
-      if (!usable) { vkDestroyInstance(process_instance, nullptr); process_instance = VK_NULL_HANDLE; }
+        for (uint32_t i = 0; i < count; ++i) { VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(found[i], &p); usable |= p.apiVersion >= VK_API_VERSION_1_3; gpus += p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU; }
+      if (!usable || gpus < drivers.gpus) { vkDestroyInstance(process_instance, nullptr); process_instance = VK_NULL_HANDLE; }
     } else process_instance = VK_NULL_HANDLE;
   }
 #endif
@@ -911,6 +943,25 @@ VkResult staged_write(Buffer *b, VkDeviceSize offset, const void *src, VkDeviceS
 extern "C" {
 struct rv_facts { uint64_t max_buffer, max_texture_1d, max_texture_2d, max_texture_3d, max_texture_cube, max_array_layers, device_local_bytes; uint32_t sample_counts, color_sample_counts, depth_sample_counts, max_invocations, api_version, ray_tracing, cpu_device, standard_sample_positions; };
 int32_t rv_device_create(bool validation, bool fatal, bool rays, const char *cache, void **out) { return create_device(validation, fatal, rays, cache, reinterpret_cast<Device **>(out)); }
+#ifdef __linux__
+// For tests: the driver files needed_drivers opens on the machine below the folder root, one a line in out. env has lines of
+// NAME=value. A file with "wrong" in its path does not open.
+uint32_t rv_driver_choice(const char *root, const char *env, char *out, size_t size) {
+  thread_local std::string variables, answer; thread_local std::vector<std::string> opened;
+  variables = std::string("\n") + env + "\n"; opened.clear();
+  Drivers drivers = needed_drivers({root, [](const char *name) -> const char * {
+    size_t at = variables.find("\n" + std::string(name) + "="); if (at == std::string::npos) return nullptr;
+    at += strlen(name) + 2; answer = variables.substr(at, variables.find('\n', at) - at); return answer.c_str();
+  }, [](const char *path) -> PFN_vkGetInstanceProcAddrLUNARG {
+    if (strstr(path, "wrong")) return nullptr;
+    size_t at = 0; while (at < opened.size() && opened[at] != path) ++at;
+    if (at == opened.size()) opened.push_back(path);
+    return reinterpret_cast<PFN_vkGetInstanceProcAddrLUNARG>(at + 1);
+  }});
+  std::string all; for (auto &d : drivers.list) all += opened[reinterpret_cast<size_t>(d.pfnGetInstanceProcAddr) - 1] + "\n";
+  snprintf(out, size, "%s", all.c_str()); return drivers.gpus;
+}
+#endif
 int32_t rv_validation_messages() { return validation_messages.load(std::memory_order_relaxed); }
 int32_t rv_device_facts(void *handle, rv_facts *out) {
   auto *d = static_cast<Device *>(handle); auto *l = &d->properties.limits; VkPhysicalDeviceMemoryProperties m{}; vkGetPhysicalDeviceMemoryProperties(d->physical, &m);
