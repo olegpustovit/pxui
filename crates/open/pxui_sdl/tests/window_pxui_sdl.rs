@@ -312,6 +312,23 @@ fn two_windows_take_only_their_own_events() {
     assert!(pumped(&mut b, &mut eb) && eb == [Event::FocusLost], "b got {eb:?}");
     assert!(pumped(&mut a, &mut ea) && ea.contains(&Event::FocusGained) && moved(&ea), "a got {ea:?}");
 
+    // text input stays on while another window has the keyboard, so that the first key after the focus returns has its text
+    let area = Some(((1, 2, 20, 12), 7));
+    let on = |window: &Window| sdl3_sys::test_util::text_input_active(window.id());
+    a.set_text_input(area).unwrap();
+    assert!(push(a.id(), unfocus) && pumped(&mut a, &mut ea));
+    a.set_text_input(None).unwrap();
+    assert!(on(&a), "the field is only away");
+    assert!(push(a.id(), focus) && pumped(&mut a, &mut ea));
+    a.set_text_input(area).unwrap();
+    assert!(on(&a));
+    a.set_text_input(None).unwrap();
+    assert!(!on(&a), "the field is gone");
+    a.set_text_input(area).unwrap();
+    assert!(push(a.id(), unfocus) && push(a.id(), focus) && pumped(&mut a, &mut ea));
+    a.set_text_input(None).unwrap();
+    assert!(!on(&a), "no field took the focus back");
+
     // a dialog's outcome returns to the window that opened it, even while another has focus
     assert!(push(a.id(), unfocus) && push(b.id(), focus));
     assert!(pumped(&mut a, &mut ea) && pumped(&mut b, &mut eb));
