@@ -735,6 +735,9 @@ fn set_canvas_second(i: &mut Instance, color: [u8; 4]) {
     }
 }
 
+// Boxes from the pointer up to the root: room from the start, as the pointer first arrives in a warm frame.
+const HIT_CHAIN: usize = 64;
+
 // Large canvases rebuild. Small views can recycle between kinds without growing storage in a warm frame.
 const PALETTE_SHAPES: usize = 16;
 
@@ -1946,7 +1949,7 @@ impl Ui {
             hits: Vec::new(),
             hit_count: 0,
             chain_key: 0,
-            chain: Vec::new(),
+            chain: Vec::with_capacity(HIT_CHAIN),
             label: String::new(),
             draw: Vec::new(),
             draw_len: 0,
