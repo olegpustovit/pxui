@@ -364,48 +364,83 @@ pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() {
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
 }
 
-/// A video frame as a decoder leaves it: brightness and colour in two block-linear planes, here filled through a device of its own.
-pub(crate) fn gpu_nv12_video_shows_in_rgb() {
+pub(crate) fn gpu_nv12_video_shows_in_rgb() { video_shows_in_rgb(dmabuf::NV12, [dmabuf::R8, dmabuf::GR88], [dmabuf::R8, dmabuf::GR88]); }
+pub(crate) fn gpu_p010_video_shows_in_rgb() { video_shows_in_rgb(dmabuf::P010, [dmabuf::R16, dmabuf::GR1616], [dmabuf::GR88, dmabuf::ARGB8888]); }
+
+/// Ten bits a colour: the steps between eight-bit ones survive, and red and blue keep their places.
+pub(crate) fn gpu_ten_bit_dmabufs_show() {
+    let mut client_ui = ui();
+    let client = Graphics::headless(&mut client_ui, (32, 32), 1.0).unwrap();
+    for fourcc in [dmabuf::XRGB2101010, dmabuf::ARGB2101010, dmabuf::XBGR2101010, dmabuf::ABGR2101010] {
+        // GBM names few of these formats; the memory of another one of 32 bits is the same.
+        let Some(mut shared) = buffer(&client, (32, 32), dmabuf::ARGB8888) else { return };
+        shared.fourcc = fourcc;
+        fill(&shared, &|_| [200, 100, 50, 255]);
+        let mut ui = ui();
+        let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+        let buffer = import(&mut graphics, &shared);
+        let window = graphics.add_picture(&ui).unwrap();
+        graphics.show_buffer(&mut ui, window, buffer, &[]).unwrap();
+        desk(&mut ui, (64., 64.), &[(graphics.picture(window).unwrap(), Rect::new(16., 16., 32., 32.))]);
+        assert!(graphics.render(&ui).unwrap());
+        assert_eq!(pixel(&mut graphics, 20, 20), [200, 100, 50, 255], "{fourcc:x}");
+    }
+}
+
+/// Writes RGBA pixels, by index, into a buffer through a device of its own, which converts them to its format.
+fn fill(buffer: &gbm::Buffer, color: &dyn Fn(usize) -> [u8; 4]) {
     use ogpu_core::backend as be;
     use ogpu_core::types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage};
+    let device = be::create_device(ogpu_vulkan::backend::create()).unwrap();
+    let queue = be::create_queue(&device).unwrap();
+    let size = buffer.width as usize;
+    let source = be::create_texture(&device, TextureDescriptor { label: None, width: size as i64, height: size as i64, depth: 1, mip_levels: 1, sample_count: 1,
+        format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureCopyDst, TextureUsage::TextureCopySrc] }).unwrap();
+    let bytes: Vec<u8> = (0..size * size).flat_map(color).collect();
+    be::write_texture(&source, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: size as i64, height: size as i64, depth: 1 }, size as i64 * 4, &bytes).unwrap();
+    let plane = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+    let target = be::import_dmabuf(&device, &Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &plane }, true).unwrap();
+    let commands = be::begin_commands(&queue).unwrap();
+    be::blit_texture(&commands, &source, &target, None).unwrap();
+    let receipt = be::commit(&commands).unwrap();
+    be::complete_through(&queue, receipt.epoch).unwrap();
+    for texture in [&source, &target] { be::destroy_texture(texture).unwrap(); }
+    be::destroy_queue(&queue).unwrap();
+    be::destroy_device(&device).unwrap();
+}
+
+/// A video frame as a decoder leaves it: brightness and colour in two block-linear planes. `memory` are formats of the planes' sizes that
+/// GBM knows.
+fn video_shows_in_rgb(fourcc: u32, codes: [u32; 2], memory: [u32; 2]) {
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
     let formats = graphics.dmabuf_formats();
-    let Some(video) = formats.iter().find(|f| f.fourcc == dmabuf::NV12) else { println!("RAYS_TEST_SKIP: pxui_host video: no layout for both planes"); return };
+    let Some(video) = formats.iter().find(|f| f.fourcc == fourcc) else { println!("RAYS_TEST_SKIP: pxui_host video: no layout for both planes"); return };
     assert!(video.modifiers.iter().all(|m| m.planes == 2 && m.texture));
     let planes = video.modifiers.iter().find_map(|m| {
-        let luma = gbm::allocate(32, 32, dmabuf::R8, &[m.modifier])?;
-        Some((luma, gbm::allocate(16, 16, dmabuf::GR88, &[m.modifier])?))
+        let luma = gbm::allocate(32, 32, memory[0], &[m.modifier])?;
+        let chroma = gbm::allocate(16, 16, memory[1], &[m.modifier])?;
+        Some((gbm::Buffer { fourcc: codes[0], ..luma }, gbm::Buffer { fourcc: codes[1], ..chroma }))
     });
     let Some((luma, chroma)) = planes else { println!("RAYS_TEST_SKIP: pxui_host video: GBM allocates no plane in a common layout"); return };
 
-    let device = be::create_device(ogpu_vulkan::backend::create()).unwrap();
-    let queue = be::create_queue(&device).unwrap();
     // Red in limited BT.601, the matrix of a small picture; the right half is black.
     for (buffer, left, right) in [(&luma, [81u8, 0, 0, 255], [16u8, 0, 0, 255]), (&chroma, [90, 240, 0, 255], [128, 128, 0, 255])] {
         let size = buffer.width as usize;
-        let source = be::create_texture(&device, TextureDescriptor { label: None, width: size as i64, height: size as i64, depth: 1, mip_levels: 1, sample_count: 1,
-            format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureCopyDst, TextureUsage::TextureCopySrc] }).unwrap();
-        let bytes: Vec<u8> = (0..size * size).flat_map(|i| if i % size < size / 2 { left } else { right }).collect();
-        be::write_texture(&source, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: size as i64, height: size as i64, depth: 1 }, size as i64 * 4, &bytes).unwrap();
-        let plane = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
-        let target = be::import_dmabuf(&device, &Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &plane }, true).unwrap();
-        let commands = be::begin_commands(&queue).unwrap();
-        be::blit_texture(&commands, &source, &target, None).unwrap();
-        let receipt = be::commit(&commands).unwrap();
-        be::complete_through(&queue, receipt.epoch).unwrap();
-        for texture in [&source, &target] { be::destroy_texture(texture).unwrap(); }
+        fill(buffer, &|i| if i % size < size / 2 { left } else { right });
     }
 
     let planes = [&luma, &chroma].map(|b| Plane { fd: b.fd.as_fd(), offset: b.offset, stride: b.stride });
-    let buffer = graphics.import_buffer(&Dmabuf { width: 32, height: 32, fourcc: dmabuf::NV12, modifier: luma.modifier, planes: &planes }).unwrap();
+    let buffer = graphics.import_buffer(&Dmabuf { width: 32, height: 32, fourcc, modifier: luma.modifier, planes: &planes }).unwrap();
     let window = graphics.add_picture(&ui).unwrap();
     assert!(graphics.show_buffer(&mut ui, window, buffer, &[]).unwrap().rebuild);
     desk(&mut ui, (64., 64.), &[(graphics.picture(window).unwrap(), Rect::new(16., 16., 32., 32.))]);
     assert!(graphics.render(&ui).unwrap());
     let red = pixel(&mut graphics, 20, 20);
     assert!(red[0] >= 250 && red[1] <= 4 && red[2] <= 4 && red[3] == 255, "{red:?}");
-    assert_eq!(pixel(&mut graphics, 44, 44), [0, 0, 0, 255]);
+    // Filling sixteen bits from eight leaves black a sixteenth of a step too bright.
+    let black = pixel(&mut graphics, 44, 44);
+    assert!(black[..3].iter().all(|v| *v <= u8::from(fourcc == dmabuf::P010)) && black[3] == 255, "{black:?}");
     for round in 0..12 {
         if round == 6 { mem_sys::local_reset(); }
         assert!(graphics.show_buffer(&mut ui, window, buffer, &[]).unwrap().visible);
@@ -415,6 +450,4 @@ pub(crate) fn gpu_nv12_video_shows_in_rgb() {
     graphics.remove_picture(&mut ui, window).unwrap();
     graphics.forget_buffer(buffer);
     assert!(graphics.render(&ui).unwrap());
-    be::destroy_queue(&queue).unwrap();
-    be::destroy_device(&device).unwrap();
 }

@@ -37,9 +37,15 @@ pub enum TextureUsage {
 pub enum TextureFormat {
     R8Unorm,
     Rg8Unorm,
+    R16Unorm,
+    Rg16Unorm,
     Rgba8Unorm,
     Bgra8Unorm,
     Bgra8UnormSrgb,
+    /// Ten bits a colour and two of alpha in 32, red in the lowest bits.
+    Rgb10a2Unorm,
+    /// The same with blue in the lowest bits.
+    Bgr10a2Unorm,
     R16Float,
     Rg16Float,
     R32Float,
@@ -63,8 +69,8 @@ pub struct TextureDescriptor {
 pub fn texel_bytes(format: TextureFormat) -> i64 {
     match format {
         TextureFormat::R8Unorm => 1,
-        TextureFormat::Rg8Unorm | TextureFormat::R16Float => 2,
-        TextureFormat::Rg16Float | TextureFormat::R32Float => 4,
+        TextureFormat::Rg8Unorm | TextureFormat::R16Unorm | TextureFormat::R16Float => 2,
+        TextureFormat::Rg16Unorm | TextureFormat::Rgb10a2Unorm | TextureFormat::Bgr10a2Unorm | TextureFormat::Rg16Float | TextureFormat::R32Float => 4,
         TextureFormat::Rgba8Unorm
         | TextureFormat::Bgra8Unorm
         | TextureFormat::Bgra8UnormSrgb

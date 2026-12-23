@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 40u)
+#define PXUI_ABI_BUILT ((2u << 16) | 41u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -253,7 +253,7 @@ typedef struct {
     void (*release_owner)(void *owner_token);
 } PxuiGpu;
 typedef struct { uint32_t size; void *vk_command_buffer, *mtl_command_buffer; } PxuiCommands;
-/* format: 0 R8, 1 RGBA8, 2 BGRA8, 3 BGRA8 sRGB, 4 RGBA16F, 5 RGBA32F, or'ed with how its alpha reads; neither flag is straight alpha */
+/* format: 0 R8, 1 RGBA8, 2 BGRA8, 3 BGRA8 sRGB, 4 RGBA16F, 5 RGBA32F, 11 RGB10A2 (red lowest), 12 BGR10A2, or'ed with how its alpha reads; neither flag is straight alpha */
 #define PXUI_IMAGE_OPAQUE (1u<<8)
 #define PXUI_IMAGE_PREMULTIPLIED (1u<<9)
 typedef struct { uint32_t size; void *vk_image_view, *mtl_texture; uint32_t width,height,format; } PxuiImage;

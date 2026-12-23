@@ -1203,6 +1203,8 @@ pub(crate) fn main() {
         ("gpu_scanout_buffers_take_turns", crate::headless_tests::gpu_scanout_buffers_take_turns),
         ("gpu_nv12_video_shows_in_rgb", crate::headless_tests::gpu_nv12_video_shows_in_rgb),
         ("gpu_fractional_scales_draw_whole_pixels", crate::headless_tests::gpu_fractional_scales_draw_whole_pixels),
+        ("gpu_p010_video_shows_in_rgb", crate::headless_tests::gpu_p010_video_shows_in_rgb),
+        ("gpu_ten_bit_dmabufs_show", crate::headless_tests::gpu_ten_bit_dmabufs_show),
         ("gpu_twenty_windows_draw_without_warm_allocations", crate::headless_tests::gpu_twenty_windows_draw_without_warm_allocations),
         ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
         ("window_vulkan_presents_without_warm_allocations", window_vulkan_presents_without_warm_allocations),

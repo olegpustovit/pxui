@@ -1002,6 +1002,10 @@ impl Image {
     pub const FORMAT_RGBA32F: u32 = 5;
     /// Texture format code for `DEPTH32F`.
     pub const FORMAT_DEPTH32F: u32 = 6;
+    /// Texture format code for ten bits a colour and two of alpha, red in the lowest bits.
+    pub const FORMAT_RGB10A2: u32 = 11;
+    /// Texture format code for ten bits a colour and two of alpha, blue in the lowest bits.
+    pub const FORMAT_BGR10A2: u32 = 12;
     /// Added to a format code: the alpha channel is ignored and the image is opaque (a compositor client's XRGB buffer).
     pub const FORMAT_OPAQUE: u32 = 1 << 8;
     /// Added to a format code: the colour channels are already multiplied by alpha (a compositor client's ARGB buffer).
@@ -1022,7 +1026,7 @@ impl Image {
     pub const fn texel_format(&self) -> u32 { self.format & !(Self::FORMAT_OPAQUE | Self::FORMAT_PREMULTIPLIED) }
 
     /// Whether PXUI can sample this descriptor: a `size` covering this record, a nonzero width and height, a native handle
-    /// (`vk_image_view` or `mtl_texture`) and a colour format (below `FORMAT_DEPTH32F`).
+    /// (`vk_image_view` or `mtl_texture`) and a colour format (not `FORMAT_DEPTH32F`).
     ///
     /// The one rule the library and the wrapper both apply; it does not check that the handle is alive.
     /// Allocates: never.
@@ -1035,7 +1039,7 @@ impl Image {
     /// ```
     pub fn valid(&self) -> bool {
         self.size >= core::mem::size_of::<Image>() as u32 && self.width != 0 && self.height != 0
-            && (!self.vk_image_view.is_null() || !self.mtl_texture.is_null()) && self.texel_format() < Image::FORMAT_DEPTH32F
+            && (!self.vk_image_view.is_null() || !self.mtl_texture.is_null()) && matches!(self.texel_format(), Image::FORMAT_R8..=Image::FORMAT_RGBA32F | Image::FORMAT_RGB10A2 | Image::FORMAT_BGR10A2)
     }
 }
 
@@ -1164,7 +1168,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 40;
+pub const ABI_BUILT: u32 = (2 << 16) | 41;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]

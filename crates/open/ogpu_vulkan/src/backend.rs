@@ -361,6 +361,7 @@ impl DriverResource for TextureResource {
             types::TextureFormat::Rgba16Float => 4, types::TextureFormat::Rgba32Float => 5,
             types::TextureFormat::Depth32Float => 6,
             types::TextureFormat::R16Float => 7, types::TextureFormat::Rg16Float => 8, types::TextureFormat::R32Float => 9, types::TextureFormat::Rg8Unorm => 10,
+            types::TextureFormat::Rgb10a2Unorm => 11, types::TextureFormat::Bgr10a2Unorm => 12, types::TextureFormat::R16Unorm => 13, types::TextureFormat::Rg16Unorm => 14,
         };
         Ok(NativeTexture { size: std::mem::size_of::<NativeTexture>() as u32,
             vk_image_view: self.entry.texture.native_view(), width: self.profile.descriptor.width as u32,
@@ -1911,6 +1912,7 @@ impl DriverDevice for VulkanDevice {
             2 => types::TextureFormat::Bgra8Unorm, 3 => types::TextureFormat::Bgra8UnormSrgb,
             4 => types::TextureFormat::Rgba16Float, 5 => types::TextureFormat::Rgba32Float,
             7 => types::TextureFormat::R16Float, 8 => types::TextureFormat::Rg16Float, 9 => types::TextureFormat::R32Float, 10 => types::TextureFormat::Rg8Unorm,
+            11 => types::TextureFormat::Rgb10a2Unorm, 12 => types::TextureFormat::Bgr10a2Unorm, 13 => types::TextureFormat::R16Unorm, 14 => types::TextureFormat::Rg16Unorm,
             _ => return Err(fail(OP, ErrorKind::InvalidArgument, "unsupported shared texture format")) };
         if native.vk_image_view.is_null() || native.width == 0 || native.height == 0 {
             return Err(fail(OP, ErrorKind::InvalidArgument, "shared image view or dimensions are invalid"));
