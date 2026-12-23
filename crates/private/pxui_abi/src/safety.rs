@@ -1155,6 +1155,7 @@ fn every_box_taking_export_answers_a_foreign_handle_with_the_stale_status() {
         ("focus_box", Box::new(|u, h| unsafe { pxui_ui_focus_box(u, h) })),
         ("focus_default", Box::new(|u, h| unsafe { pxui_ui_focus_default(u, h) })),
         ("focused", Box::new(|u, h| unsafe { pxui_ui_focused(u, h, &mut 0) })),
+        ("key_pressed_in", Box::new(|u, h| unsafe { crate::ui_state::pxui_ui_key_pressed_in(u, h, 13, 16, &mut 0) })),
         ("state", Box::new(|u, h| unsafe { pxui_ui_state(u, h, 0, &mut 0) })),
         ("set_state", Box::new(|u, h| unsafe { pxui_ui_set_state(u, h, 1) })),
         ("signal", Box::new(|u, h| unsafe { let mut out: PxuiSignal = core::mem::zeroed(); out.size = core::mem::size_of::<PxuiSignal>() as u32; pxui_ui_signal(u, h, &mut out) })),

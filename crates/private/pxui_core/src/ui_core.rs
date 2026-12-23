@@ -4114,6 +4114,14 @@ impl Ui {
         false
     }
 
+    /// Whether `key` was pressed this frame while `b` had the keyboard focus, wherever the focus is now; modifiers as in `key_pressed_mods`.
+    pub fn key_pressed_in(&self, b: &UiBox, key: Key, modifiers: u32) -> bool {
+        self.key_events_ref(b).iter().any(|(event, keys)| {
+            let held = keys.iter().fold(0, |mask, &key| mask | modifier_bit(key));
+            matches!(event, Event::KeyPressed(k) if *k == key) && match modifiers { 16 => true, 0 => held == 0, _ => held & modifiers == modifiers }
+        })
+    }
+
     pub fn unfocus(&mut self) {
         self.focus = 0;
         self.composition.clear();

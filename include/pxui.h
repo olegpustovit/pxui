@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 47u)
+#define PXUI_ABI_BUILT ((2u << 16) | 48u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1178,6 +1178,8 @@ int32_t pxui_ui_key_down(PxuiUi *ui, uint32_t code, uint8_t *out);
 /* Match all requested modifiers on one press (Shift=1, Ctrl=2, Alt=4, Meta=8). 0 requires none and 16 accepts any. */
 /* a press a focused widget handled (a list's arrows, Return and Command-A; a focused control's Space and Return) is not reported. */
 int32_t pxui_ui_key_pressed(PxuiUi *ui, uint32_t code, uint32_t modifiers, uint8_t *out);
+/* The same for the keys that came while the box had the focus, also when it lost it later in the frame, and those its widget handled. */
+int32_t pxui_ui_key_pressed_in(PxuiUi *ui, const PxuiBox *box, uint32_t code, uint32_t modifiers, uint8_t *out);
 /* the body size and kit row exactly; the setter keeps fractions (0.5..=1024). */
 int32_t pxui_ui_font_points(PxuiUi *ui, float *out);
 int32_t pxui_ui_row_points(PxuiUi *ui, float *out);
