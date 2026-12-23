@@ -487,7 +487,8 @@ struct ViewRec {
     reflow: bool,
     /// `run` in layer `layer` holds its output, painted at frame and time `kept_paint`
     valid: bool,
-    /// What its output covers, where `built_rect` is. It can reach outside the box: a moat, a shadow.
+    /// What its output covers, where `built_rect` is. It can reach outside the box: a moat, a shadow. Without the views inside it that
+    /// have an entry of their own: those lie elsewhere once moved, and are damaged by their own change.
     drawn: Option<Rect>,
     layer: i64,
     run: (u32, u32),
@@ -8565,14 +8566,11 @@ impl Ui {
             }
         }
         let node_end = (start + fresh.len()) as u32;
-        // a patch may paint further than its view did, and than the views around it
-        for new in fresh.iter().filter_map(bounds) {
-            let mut v = owner;
-            while v != 0 {
-                let r = &mut self.views[v as usize];
-                r.drawn = Some(union(r.drawn, new));
-                v = r.parent;
-            }
+        // a patch may paint further than its view did
+        for new in fresh.iter().filter(|i| i.view != 0) {
+            let Some(b) = bounds(new) else { continue };
+            let v = self.index_owner[new.view as usize] as usize;
+            self.views[v].drawn = Some(union(self.views[v].drawn, b));
         }
         if !fresh.is_empty() || target.instances.len() != old_len {
             let at = target.runs.partition_point(|run| run.to <= start as u32);
@@ -11598,9 +11596,10 @@ impl Ui {
                     // a break back to the atlas (`None`) is replayed too
                     breaks.push((b.at_instance - start, texture(b)));
                 }
-                let drawn = (self.views[v].index != 0).then(|| {
-                    d.instances[start as usize..stop as usize].iter().filter_map(bounds).reduce(|a, b| union(Some(a), b))
-                }).flatten();
+                let index = self.views[v].index;
+                let drawn = if index == 0 { None } else {
+                    d.instances[start as usize..stop as usize].iter().filter(|i| i.view == index).filter_map(bounds).reduce(|a, b| union(Some(a), b))
+                };
                 let r = &mut self.views[v];
                 // the layer moves with the run: until now `verify_runs` reads the kept run where it was
                 (r.layer, r.run, r.valid, r.tex0, r.breaks, r.drawn) = (key, (start, stop), true, tex0, breaks, drawn);

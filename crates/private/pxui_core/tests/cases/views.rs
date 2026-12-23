@@ -263,6 +263,29 @@ pub fn window_pxui_view_overflow_damage() {
     ui.destroy();
 }
 
+/// A view inside a fading one is damaged where it lies now, with what reaches outside its box, and not where it was built.
+pub fn window_pxui_view_overflow_damage_of_moved_children() {
+    let mut ui = new_ui(None);
+    let (outer, inner) = (Cell::new(None), Cell::new(None));
+    let mut build = |ui: &mut Ui| {
+        outer.set(Some(ui.view("outer", 1, Size::Px(40.0), Size::Px(200.0), &mut |ui| {
+            inner.set(Some(ui.view("inner", 1, Size::Px(20.0), Size::Px(20.0), &mut |ui| {
+                ui.node("moat".into(), Node::DEFAULT.w(Size::Px(28.0)).h(Size::Px(28.0)).at(-4.0, -4.0).look(Look::NONE.fill(RED)));
+            })));
+        })));
+    };
+    ui.frame(&at(0.0, vec![]), &mut build);
+    ui.frame(&at(0.1, vec![]), &mut build);
+    ui.view_offset(&inner.get().unwrap(), 200.0, 100.0);
+    ui.drawn(0);
+    ui.view_opacity(&outer.get().unwrap(), 0.5);
+    let damage = ui.output().damage;
+    check(damage.covers(Rect::new(196.0, 96.0, 28.0, 28.0)), &format!("a fade left the moved child's overflow: {damage:?}"));
+    let area: f32 = damage.rects().iter().map(|r| r.w * r.h).sum();
+    check(!damage.is_full() && area <= 40.0 * 200.0 + 28.0 * 28.0 + 1.0, &format!("a fade damaged more than its views show: {damage:?}"));
+    ui.destroy();
+}
+
 /// Two thousand views (one per graph card) each keep a table entry: an offset, opacity and clip
 /// change rewrites no instance and rebuilds no view.
 pub fn window_pxui_view_table_2000() {
@@ -1885,6 +1908,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges", window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges),
     ("window_pxui_view_damage", window_pxui_view_damage),
     ("window_pxui_view_overflow_damage", window_pxui_view_overflow_damage),
+    ("window_pxui_view_overflow_damage_of_moved_children", window_pxui_view_overflow_damage_of_moved_children),
     ("window_pxui_settle_keeps_the_earlier_builds_damage", window_pxui_settle_keeps_the_earlier_builds_damage),
     ("window_pxui_moved_view_under_an_earlier_record_is_damaged", window_pxui_moved_view_under_an_earlier_record_is_damaged),
     ("window_pxui_view_kit_cached", window_pxui_view_kit_cached),
