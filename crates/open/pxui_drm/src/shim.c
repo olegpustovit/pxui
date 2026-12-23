@@ -575,7 +575,8 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
 #ifdef PXUI_DRM_TEST_DEVICE
 // No seat or card. Export real render-node buffers and acknowledge each commit on the next pump, or
 // at the next refresh when PXUI_DRM_TEST_HZ gives a rate.
-// PXUI_DRM_TEST_INPUT names a FIFO of input lines: "k CODE DOWN", "b BUTTON DOWN", "m X Y" in pixels, and
+// PXUI_DRM_TEST_INPUT names a FIFO of input lines: "k CODE DOWN", "b BUTTON DOWN", "m X Y" in pixels,
+// "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them), and
 // "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0".
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 struct host *pxui_drm_test_device(void) {
@@ -1226,6 +1227,8 @@ int pxui_drm_next(struct host *s,struct raw *r) {
         if (kind=='r') { s->refuse=(int)a; return pxui_drm_next(s,r); }
         *r=(struct raw){.us=pxui_drm_now()/1000};
         if (kind=='m') { r->kind=3; r->x=a; r->y=b; return 1; }
+        if (kind=='w') { r->kind=5; r->steps[0]=(int)a; r->steps[1]=(int)b; r->x=a/8; r->y=b/8; return 1; }
+        if (kind=='s') { r->kind=6; r->x=a; r->y=b; return 1; }
         r->kind=kind=='k'?1:4; r->code=a; r->down=b!=0;
         if (r->kind==1) keyboard(s,r);
         return 1;
