@@ -1045,6 +1045,48 @@ pub(crate) fn main() {
 mod harness;
 
 #[cfg(target_os = "linux")]
+fn window_hidden_screenshot_draws_new_pixels_and_show_presents() {
+    use crate::{Graphics, Window};
+    use pxui::{Fill, FrameIn, Node, Rgba, Ui};
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    let mut window = Window::open_with("PXUI capture", 96, 64, false, true, false).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    assert!(graphics.can_draw());
+    graphics.set_no_layers(&mut ui, false);
+    for green in [20, 180] {
+        ui.frame(&FrameIn::new(96., 64.), &mut |ui| {
+            let sample = ui.view_of("sample", &green, |ui| {
+                let node = ui.node("fill", Node::DEFAULT.w_px(24.).h_px(16.));
+                ui.canvas(&node, move |paint, r| {
+                    paint.fill(r, Fill::new(Rgba::rgb(245, green, 10)).fractional());
+                });
+            });
+            if green == 180 {
+                ui.promote(&sample).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(ui.promoted().len(), usize::from(green == 180));
+        let (w, h, rgba) = graphics.screenshot(&mut window, &ui).unwrap();
+        assert_eq!((w, h, rgba.len()), (96, 64, 96 * 64 * 4));
+        assert_eq!(&rgba[..4], &[245, green, 10, 255]);
+        let panel = ui.theme().tokens.panel;
+        assert_eq!(&rgba[rgba.len() - 4..], &[panel.r, panel.g, panel.b, 255]);
+        assert_eq!(graphics.renderer_memory().drawable_bytes, 0);
+        assert_eq!(window.frame_stats().requests, 0);
+    }
+    window.show().unwrap();
+    assert!(graphics.draw(&mut window, &ui, None).unwrap());
+    assert_eq!(window.frame_stats().requests, 1);
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "linux")]
 fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
     use crate::{Graphics, Window};
     use pxui::{FrameIn, Ui};
@@ -1060,7 +1102,7 @@ fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
     for round in 0..20 {
         mem_sys::local_reset();
         ui.frame(&FrameIn::new(160., 100.), &mut |ui| { ui.label("warm", pxui::Label::DEFAULT); }).unwrap();
-        graphics.draw_forced(&mut window, &ui, None).unwrap();
+        assert!(graphics.draw_forced(&mut window, &ui, None).unwrap());
         let memory = graphics.renderer_memory();
         assert!(memory.atlas_texture_bytes >= 1024 * 2048);
         assert_eq!(memory.drawable_bytes, 0);
@@ -1195,6 +1237,10 @@ pub(crate) fn main() {
         ("mip_chain_halves_by_alpha_weight_down_to_one_texel", crate::images::tests::mip_chain_halves_by_alpha_weight_down_to_one_texel),
         ("first_resume_batch_reuses_the_cold_event_reserve", crate::events::tests::first_resume_batch_reuses_the_cold_event_reserve),
         ("touch_payload_growth_owns_full_identities_and_reuses_warm_storage", crate::events::tests::touch_payload_growth_owns_full_identities_and_reuses_warm_storage),
+        (
+            "linux_url_scheme_validation",
+            crate::platform::linux_url_scheme_validation,
+        ),
         ("gpu_shared_memory_shows_opaque_and_premultiplied_pixels", crate::headless_tests::gpu_shared_memory_shows_opaque_and_premultiplied_pixels),
         ("gpu_covered_windows_cost_no_frame", crate::headless_tests::gpu_covered_windows_cost_no_frame),
         ("gpu_resized_pictures_reuse_their_texture", crate::headless_tests::gpu_resized_pictures_reuse_their_texture),
@@ -1213,6 +1259,10 @@ pub(crate) fn main() {
         ("gpu_p010_video_shows_in_rgb", crate::headless_tests::gpu_p010_video_shows_in_rgb),
         ("gpu_ten_bit_dmabufs_show", crate::headless_tests::gpu_ten_bit_dmabufs_show),
         ("gpu_twenty_windows_draw_without_warm_allocations", crate::headless_tests::gpu_twenty_windows_draw_without_warm_allocations),
+        (
+            "window_hidden_screenshot_draws_new_pixels_and_show_presents",
+            window_hidden_screenshot_draws_new_pixels_and_show_presents,
+        ),
         ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
         ("window_vulkan_presents_without_warm_allocations", window_vulkan_presents_without_warm_allocations),
         ("linux_worker_waker_wakes_idle_window_with_zero_warm_allocations", linux_worker_waker_wakes_idle_window_with_zero_warm_allocations),

@@ -97,9 +97,9 @@ collide. A list row is keyed by its model id, so reordering moves its state with
 
 ## Windows and the frame loop
 
-`pxui` itself is data in (events, a size, a scale, a time), data out (a draw list and requests). On macOS and iOS the
+`pxui` itself is data in (events, a size, a scale, a time), data out (a draw list and requests). On macOS and Linux the
 window, GPU and system integration are `pxui_host` (`Window`, `Graphics`, `Platform`, `Events`, `Accessibility`) over
-`pxui_sdl`; a macOS app's whole loop is the runnable `crates/host/pxui_host/examples/window.rs`
+`pxui_sdl` on macOS and `pxui_wayland` on Linux. A macOS app's whole loop is the runnable `crates/host/pxui_host/examples/window.rs`
 (`cargo run -p pxui_host --example window`). Its steps, in order, every frame:
 
 1. `platform.pump(&mut window, &mut events)` appends the window's input; `false` means the window closed.
@@ -108,17 +108,23 @@ window, GPU and system integration are `pxui_host` (`Window`, `Graphics`, `Platf
    area (a focused `text_field` turns the keyboard's text events and the IME on and off by itself; an app never calls
    `Window::set_text_input` for pxui's own fields).
 4. `graphics.draw(&mut window, &ui, None)`, then `window.wait(ui.repaint_at())`: sleep until input arrives or pxui wants
-   the next frame (an animation, a caret blink). No timer, no polling. Another thread wakes the loop with `pxui_sdl::wake()`;
-   the app asks for a frame after changing its model with `ui.request_frame()`.
+   the next frame (an animation, a caret blink). No timer, no polling. Give another thread a `window.waker()` and call `wake()` on it.
+   The app asks for a frame after changing its model with `ui.request_frame()`.
 
 The window: `Window::open(title, w, h)` opens a visible window of a **fixed size** (the green button is dead); call
 `window.set_resizable(true)` for a document window, which is also what makes the system offer zoom and full screen, and
 `window.set_min_size(w, h)` so its layout never has to survive a sliver. `window.set_fullscreen(bool)` enters and leaves
-full screen; `window.resizable()` and `window.fullscreen()` read the state back.
+full screen. Read the state back with `window.min_size()`, `window.resizable()` and `window.fullscreen()`. Change the
+window title with `window.set_title(title)` and read the last title supplied by the app with `window.title()`.
 `window.size()` is in logical points and `window.scale()` the pixels per point; pass both every frame and a resize needs no
-other code. Read the cached appearance and reduced motion each frame with `window.system_preferences()` and apply
-appearance changes with `ui.set_theme`. For the scroller style too, keep a `window.preferences(wake)` monitor. `Chrome`
+other code. After the pump, `platform.frame_input(frame)` supplies system preferences to the frame. Use
+`platform.appearance()` and `platform.reduced_motion()` for your own colours and motion. Linux appearance can be
+unknown until the settings portal answers. On macOS, for the scroller style too, keep a `window.preferences(wake)` monitor. `Chrome`
 (`pxui_host::Chrome`) is the unified title bar with the content under the traffic lights; a plain window does not need it.
+
+For a screenshot, open with `Window::open_with` and `hidden` true. `graphics.screenshot(&mut window, &ui)` returns
+the drawable width and height and top-down RGBA bytes. For a link, request `pxui::ui::Cursor::Pointer` while it is
+hovered and call `platform.open_url` on activation. `ui.request_media_paste()` asks for files or an image on paste.
 
 A second surface is a second `Ui` with its own window. The draw layers stay valid until the next mutable call on the `Ui`.
 

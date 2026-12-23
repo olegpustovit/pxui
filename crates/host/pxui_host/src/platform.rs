@@ -106,6 +106,7 @@ pub(crate) fn preferences_wake_frames_without_warm_allocations() {
 
     for (appearance, motion, expected) in [(2, true, pxui::Appearance::Dark), (1, false, pxui::Appearance::Light)] {
         platform.update_preferences(appearance, motion, &mut events);
+        assert_eq!(platform.reduced_motion(), motion);
         assert_eq!(events, [input::Event::EnvironmentChanged]);
         assert!(ui.wants_frame(wire.encode(&events), 1.));
         let input = platform.frame_input(frame.events(wire.encode(&events)));
@@ -117,6 +118,7 @@ pub(crate) fn preferences_wake_frames_without_warm_allocations() {
     mem_sys::local_reset();
     for _ in 0..100 {
         platform.update_preferences(1, false, &mut events);
+        assert!(!platform.reduced_motion());
         let input = platform.frame_input(frame.events(wire.encode(&events)));
         assert_eq!(input.wire.appearance, pxui::Appearance::Light as u32);
         assert!(events.is_empty());
@@ -138,6 +140,20 @@ fn valid_url_scheme(url: &str) -> bool {
     };
     first.is_ascii_alphabetic()
         && rest.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn linux_url_scheme_validation() {
+    for url in [
+        "https://example.test/",
+        "mailto:a@example.test",
+        "a+b.c-1:foo",
+    ] {
+        assert!(valid_url_scheme(url));
+    }
+    for url in ["", "-option:arg", "bad path", "123bad:x", "https://a\0b"] {
+        assert!(!valid_url_scheme(url));
+    }
 }
 
 impl Platform {
@@ -259,6 +275,18 @@ impl Platform {
         }
     }
 
+    /// Returns the reduced-motion preference cached at construction or by the last pump.
+    /// False until the system reports a preference or when the setting is unavailable.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(!pxui_host::Platform::default().reduced_motion());
+    /// ```
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
     /// Supplies the current appearance, reduced motion, safe area and keyboard to a frame.
     /// Call after `pump`, before building the UI.
     /// Allocates: never.
@@ -270,7 +298,7 @@ impl Platform {
     /// assert_eq!(frame.wire.appearance, pxui::Appearance::Unknown as u32);
     /// ```
     pub fn frame_input<'a>(&self, frame: pxui::FrameIn<'a>) -> pxui::FrameIn<'a> {
-        frame.appearance(self.appearance()).reduced_motion(self.reduced_motion)
+        frame.appearance(self.appearance()).reduced_motion(self.reduced_motion())
             .environment(self.environment).keyboard(self.keyboard)
     }
 
@@ -348,7 +376,8 @@ impl Platform {
     }
 
     /// Opens url through the operating system default handler (NSWorkspace on macOS,
-    /// UIApplication on iOS, xdg-open on Linux).
+    /// UIApplication on iOS, xdg-open on Linux). On Linux success means the launcher
+    /// started. Its exit status is collected off the window thread.
     pub fn open_url(&self, url: &str) -> Result<(), Error> {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
@@ -359,11 +388,16 @@ impl Platform {
             if !valid_url_scheme(url) {
                 return Err(Error::Host("could not open URL"));
             }
-            std::process::Command::new("xdg-open")
+            let mut child = std::process::Command::new("xdg-open")
                 .arg(url)
                 .spawn()
+                .map_err(|_| Error::Host("could not open URL"))?;
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = child.wait();
+                })
                 .map(|_| ())
-                .map_err(|_| Error::Host("could not open URL"))
+                .map_err(|_| Error::Host("could not wait for URL launcher"))
         }
     }
 
@@ -527,7 +561,9 @@ impl Platform {
         }
         #[cfg(target_os = "linux")]
         if out.paste != 0 {
-            let _ = window.request_paste_with_media(ui.media_paste_requested() && !ui.secure_text_input());
+            window
+                .request_paste_with_media(ui.media_paste_requested() && !ui.secure_text_input())
+                .map_err(|_| Error::Host("could not read the clipboard"))?;
         }
 
         self.applied = Some(frame);
