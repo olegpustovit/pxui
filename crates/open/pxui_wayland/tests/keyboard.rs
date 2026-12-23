@@ -110,6 +110,20 @@ fn the_first_letter_has_its_text_when_a_field_may_take_it() {
     server.join().unwrap();
 }
 
+/// What a dead accessibility bus leaves behind ends one wait, and then the window sleeps again.
+#[test]
+fn a_dead_wake_descriptor_does_not_keep_the_window_awake() {
+    let (mut window, _compositor, server) = open("dead-wake");
+    pump(&mut window);
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    window.set_wake_fd(ours.as_raw_fd());
+    drop(theirs);
+    let slept = |window: &mut Window| { let start = window.time(); window.wait(Some(start + 0.05)); window.time() - start >= 0.05 };
+    assert_eq!([slept(&mut window), slept(&mut window)], [false, true]);
+    drop(window);
+    server.join().unwrap();
+}
+
 #[test]
 fn a_key_held_as_the_keyboard_comes_is_not_typed_here() {
     let (mut window, compositor, server) = open("held-key");

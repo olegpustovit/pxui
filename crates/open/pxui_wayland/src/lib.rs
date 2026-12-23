@@ -626,7 +626,7 @@ impl Window {
         self.waker.clone()
     }
 
-    /// Also wake `wait` when `fd` (the accessibility bus connection) is readable; -1 stops.
+    /// Also wake `wait` when `fd` (the accessibility bus connection) is readable; -1 stops, and so does the other end when it closes.
     pub fn set_wake_fd(&mut self, fd: i32) {
         if let Ok(raw) = self.live() {
             // SAFETY: a live window; the shim only polls the descriptor.

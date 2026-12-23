@@ -135,7 +135,8 @@ struct Queue {
   uint32_t timestamp_bits{};
   std::vector<DispatchTiming> dispatch_timings;
 };
-// The lock around a VkQueue, which the two users of create_device's "second" share.
+// The lock around a VkQueue, which the two users of create_device's "second" share. While they do, nobody holds it to wait for the GPU:
+// the other could not submit meanwhile. (A swapchain that is built or destroyed does: that needs the queue idle.)
 struct QueueLock {
   std::shared_ptr<std::recursive_mutex> mutex = std::make_shared<std::recursive_mutex>();
   void lock() { mutex->lock(); }
@@ -155,6 +156,8 @@ struct Device {
   bool borrowed_device{}, owns_pipeline_cache{true};
   // How many `Device`s use this VkDevice, both on one queue; null when it has only this one. The last destroys it.
   std::atomic<int> *users{};
+  // The second user. What another program has yet to finish must not wait on the queue, where it would hold up the first one's frames.
+  bool guest{};
   // Borrowed devices retire by the app's frame serials instead of `ticks`: work recorded into the app's
   // command buffer of frame `adopted_serial` is free once the app reports `retired` >= that serial.
   uint64_t adopted_serial{}, retired{}, features{};
@@ -176,6 +179,7 @@ struct Device {
   VmaAllocation readback_memory{};
   void *readback_bytes{};
   VkDeviceSize readback_size{};
+  std::mutex readback_lock; // taken before qlock
   uint64_t external_serial{};
   VkSemaphore waits[MAX_WAITS]{};
   uint32_t wait_count{};
@@ -305,12 +309,13 @@ int family_with(Device *d, VkQueueFlags want, VkQueueFlags refuse) {
     if ((families[i].queueFlags & want) == want && !(families[i].queueFlags & refuse)) return static_cast<int>(i);
   return -1;
 }
-// vkDeviceWaitIdle needs every queue for itself, also the one that another thread may be submitting to.
+// vkDeviceWaitIdle needs every queue for itself, also the one that another thread may be submitting to. Of two users each waits for
+// what it submitted; a transfer is waited for where it is made.
 void wait_idle(Device *d) {
   if (!d->users) { vkDeviceWaitIdle(d->device); return; }
-  std::lock_guard<QueueLock> main(d->qlock); std::lock_guard<std::mutex> transfer(d->xlock);
-  vkQueueWaitIdle(d->main_queue);
-  if (d->transfer_queue != d->main_queue) vkQueueWaitIdle(d->transfer_queue);
+  uint64_t last; { std::lock_guard<QueueLock> lock(d->qlock); last = d->next_tick - 1; }
+  VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO}; wi.semaphoreCount = 1; wi.pSemaphores = &d->ticks; wi.pValues = &last;
+  vkWaitSemaphores(d->device, &wi, UINT64_MAX);
 }
 // Whether nobody else uses the VkDevice, so that it can go.
 bool last_user(Device *d) {
@@ -503,7 +508,7 @@ Device *second_device(Device *first) {
   d->sync_export = first->sync_export; d->sync_import = first->sync_import;
   d->main_queue = d->transfer_queue = first->main_queue; d->qlock = first->qlock;
   if (open_device(d, nullptr) != VK_SUCCESS) { delete d; return nullptr; }
-  d->users = first->users; d->users->fetch_add(1);
+  d->guest = true; d->users = first->users; d->users->fetch_add(1);
   return d;
 }
 // `rays`: enable ray tracing where the GPU has it. NVIDIA's driver then loads its ray tracing and CUDA libraries, tens of megabytes.
@@ -960,8 +965,6 @@ int64_t commit_cmd(Command *c, VkSemaphore wait, VkSemaphore signal) {
 }
 VkResult transfer_copy(Device *d, VkBuffer src, VkDeviceSize so, VkBuffer dst, VkDeviceSize doff, VkDeviceSize size) {
   if (d->borrowed_device) return static_cast<VkResult>(RV_BORROWED);
-  // Sharing the main queue: take its lock first (same order as everyone else), held across the wait.
-  std::unique_lock<QueueLock> shared_queue(d->qlock, std::defer_lock); if (d->transfer_queue == d->main_queue) shared_queue.lock();
   std::lock_guard<std::mutex> lock(d->xlock); VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   VkResult r = vkBeginCommandBuffer(d->transfer_cb, &bi);
   if (r == VK_SUCCESS) { VkBufferCopy region{so, doff, size}; vkCmdCopyBuffer(d->transfer_cb, src, dst, 1, &region);
@@ -969,7 +972,9 @@ VkResult transfer_copy(Device *d, VkBuffer src, VkDeviceSize so, VkBuffer dst, V
     b.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT; b.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
     VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.memoryBarrierCount = 1; info.pMemoryBarriers = &b; vkCmdPipelineBarrier2(d->transfer_cb, &info); r = vkEndCommandBuffer(d->transfer_cb); }
   if (r == VK_SUCCESS) { VkCommandBufferSubmitInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; cb.commandBuffer = d->transfer_cb;
-    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2}; si.commandBufferInfoCount = 1; si.pCommandBufferInfos = &cb; r = vkQueueSubmit2(d->transfer_queue, 1, &si, d->transfer_fence); }
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2}; si.commandBufferInfoCount = 1; si.pCommandBufferInfos = &cb;
+    std::unique_lock<QueueLock> shared_queue(d->qlock, std::defer_lock); if (d->transfer_queue == d->main_queue) shared_queue.lock();
+    r = vkQueueSubmit2(d->transfer_queue, 1, &si, d->transfer_fence); }
   if (r == VK_SUCCESS) r = vkWaitForFences(d->device, 1, &d->transfer_fence, VK_TRUE, UINT64_MAX);
   if (r == VK_SUCCESS) r = vkResetFences(d->device, 1, &d->transfer_fence); vkResetCommandBuffer(d->transfer_cb, 0); return r;
 }
@@ -1138,7 +1143,7 @@ bool rv_queue_pop_dispatch_timing(void *queue, uint64_t *tag, uint64_t *epoch, d
   return true;
 }
 double rv_queue_total_seconds(void *queue) { return static_cast<Queue *>(queue)->total_seconds; }
-void rv_queue_destroy(void *queue) { auto *q = static_cast<Queue *>(queue); if (!q->device->borrowed_device) { std::lock_guard<QueueLock> lock(q->device->qlock); vkQueueWaitIdle(q->device->main_queue); } reap(q); queue_free(q); }
+void rv_queue_destroy(void *queue) { auto *q = static_cast<Queue *>(queue); if (q->device->users) wait_idle(q->device); else if (!q->device->borrowed_device) { std::lock_guard<QueueLock> lock(q->device->qlock); vkQueueWaitIdle(q->device->main_queue); } reap(q); queue_free(q); }
 int32_t rv_commands_begin(void *queue, bool reusable, void **out) {
   auto *q = static_cast<Queue *>(queue); drain_garbage(q->device); reap_uploads(q->device);
   if (reusable && q->device->borrowed_device) return RV_BORROWED;
@@ -1544,7 +1549,8 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
   VkResult r = flush_uploads_wait(d); if (r != VK_SUCCESS) return r;
   VkDeviceSize total = row * t->height; VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = total; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VmaAllocationCreateInfo ai{}; ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; ai.usage = VMA_MEMORY_USAGE_AUTO; ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-  std::lock_guard<QueueLock> lock(d->qlock);
+  std::lock_guard<std::mutex> reading(d->readback_lock);
+  std::unique_lock<QueueLock> lock(d->qlock);
   reap_uploads(d);
   const bool cache = t->memory_count && total <= (128ULL << 20);
   VkBuffer staging{}; VmaAllocation allocation{}; void *source{};
@@ -1564,6 +1570,7 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
     if (u && use_external_image(u, t)) { VkBufferImageCopy region{}; region.bufferRowLength = static_cast<uint32_t>(row / texel); region.imageSubresource = {t->aspect,0,0,1}; region.imageExtent = {t->width,t->height,1};
       full_barrier(u->cb); vkCmdCopyImageToBuffer(u->cb,t->image,VK_IMAGE_LAYOUT_GENERAL,staging,1,&region); r = submit_locked(d,nullptr,nullptr,0,VK_NULL_HANDLE,VK_NULL_HANDLE,&tick); }
     else r = VK_ERROR_OUT_OF_HOST_MEMORY; }
+  lock.unlock();
   if (r == VK_SUCCESS) { VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO}; wi.semaphoreCount = 1; wi.pSemaphores = &d->ticks; wi.pValues = &tick; r = vkWaitSemaphores(d->device,&wi,UINT64_MAX); }
   // Only each row's texels: the staging memory is not zeroed (lavapipe hands back a freed buffer's bytes), so a row's
   // padding past them keeps the caller's bytes, as Metal's getBytes does.
@@ -2075,16 +2082,16 @@ int32_t rv_sync_file_wait(int32_t fd, int32_t timeout_ms, uint8_t *ready) {
   *ready = r > 0; return VK_SUCCESS;
 }
 // wlroots render_pass_wait_sync_file: a temporary SYNC_FD import gates the next submit. Without semaphore
-// import the CPU waits instead. Takes the fd in every case.
+// import the CPU waits instead, and so it does for the second user of a queue. Takes the fd in every case.
 int32_t rv_sync_file_import(void *device, int32_t fd) {
   auto *d = static_cast<Device *>(device);
-  if (!d->sync_import) { uint8_t ready = 0; int32_t r = rv_sync_file_wait(fd, -1, &ready); close(fd); return r; }
-  std::lock_guard<QueueLock> lock(d->qlock); uint64_t tick = 0, done = 0; VkResult r = VK_SUCCESS;
+  if (!d->sync_import || d->guest) { uint8_t ready = 0; int32_t r = rv_sync_file_wait(fd, -1, &ready); close(fd); return r; }
+  std::unique_lock<QueueLock> lock(d->qlock); uint64_t tick = 0, done = 0; VkResult r = VK_SUCCESS;
   if (d->wait_count == MAX_WAITS) { r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); if (r != VK_SUCCESS) { close(fd); return r; } }
   vkGetSemaphoreCounterValue(d->device, d->ticks, &done);
   // A pending wait carries the tick of the submit it will be part of, so it is never handed out twice.
   auto *free = std::find_if(std::begin(d->wait_pool), std::end(d->wait_pool), [&](auto &w) { return w.tick <= done; });
-  if (free == std::end(d->wait_pool)) { uint8_t ready = 0; r = static_cast<VkResult>(rv_sync_file_wait(fd, -1, &ready)); close(fd); return r; }
+  if (free == std::end(d->wait_pool)) { lock.unlock(); uint8_t ready = 0; r = static_cast<VkResult>(rv_sync_file_wait(fd, -1, &ready)); close(fd); return r; }
   VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
   if (!free->semaphore) { r = vkCreateSemaphore(d->device, &si, nullptr, &free->semaphore); if (r != VK_SUCCESS) { free->semaphore = VK_NULL_HANDLE; close(fd); return r; } }
   VkImportSemaphoreFdInfoKHR ii{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR}; ii.semaphore = free->semaphore; ii.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT; ii.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT; ii.fd = fd;

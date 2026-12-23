@@ -257,6 +257,32 @@ fn gpu_pictures_go_from_one_thread_to_the_other() {
     thread.join().unwrap();
 }
 
+/// What the second thread waits for, another program's drawing, does not hold up the first one: the two have one queue.
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_a_slow_program_holds_up_only_the_second_thread() {
+    use std::{io::Write, sync::atomic::{AtomicBool, Ordering}};
+    let (first, second) = crate::vulkan::Device::create_two(true, true, false, None).unwrap();
+    let second = second.unwrap();
+    // A pipe stands in for the fence of a page that draws for a long time.
+    let (fence, mut page) = std::io::pipe().unwrap();
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let told = done.clone();
+    let (go, started) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        go.send(()).unwrap();
+        second.import_sync_file(fence.into()).unwrap();
+        told.store(true, Ordering::SeqCst);
+        work_alone(&second, 1, 3);
+    });
+    started.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    work_alone(&first, 2, 20);
+    assert!(!done.load(Ordering::SeqCst), "the second waits for the page");
+    page.write_all(&[1]).unwrap();
+    thread.join().unwrap();
+}
+
 /// The first device closes only once the thread that closed the second has ended, or says that nobody joined it.
 #[cfg(target_os = "linux")]
 #[test]

@@ -366,8 +366,9 @@ impl Device {
         Self::created(raw, None)
     }
     /// The same, and a second device for another thread, which takes far less time and memory than opening the driver twice. The
-    /// two share the driver's device and its queue, with a lock around it, and nothing else: each has memory and objects of its own,
+    /// two share the driver's device and its queue, with a lock around each submit, and nothing else: each has memory and objects of its own,
     /// and objects of one do not work with the other. What makes the GPU give up on one (`VK_ERROR_DEVICE_LOST`) ends both. The
+    /// second waits for imported fences on the CPU, so that another program's slow work does not hold up the first one's frames. The
     /// driver's device closes with the last of them. If that is the first, join the thread that used the second before: a debug build
     /// panics if it still runs. None if memory ran out for the second.
     pub fn create_two(validation: bool, fatal: bool, rays: bool, cache: Option<&Cache>) -> Result<(Self, Option<Self>), Error> {
@@ -1071,7 +1072,8 @@ mod linux {
             let fd = unsafe { rv_fence_take(self.raw()) };
             (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
         }
-        /// The next submit waits for `fence` on the GPU; without SYNC_FD semaphore import this waits on the CPU now.
+        /// The next submit waits for `fence` on the GPU; without SYNC_FD semaphore import, or on the second device of `create_two`,
+        /// this waits on the CPU now.
         pub fn import_sync_file(&self, fence: OwnedFd) -> Result<(), Error> {
             status(unsafe { rv_sync_file_import(self.raw(), fence.into_raw_fd()) })
         }

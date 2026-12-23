@@ -1408,6 +1408,7 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   if (w->paste_fd >= 0) fds[count++] = (struct pollfd){.fd = w->paste_fd, .events = POLLIN};
   if (w->drop_fd >= 0) fds[count++] = (struct pollfd){.fd = w->drop_fd, .events = POLLIN};
   /* readable until the host serves it: waking is all poll has to do */
+  int wake = count;
   if (w->wake_fd >= 0) fds[count++] = (struct pollfd){.fd = w->wake_fd, .events = POLLIN};
   if (w->watch_fd >= 0) fds[count++] = (struct pollfd){.fd = w->watch_fd, .events = POLLIN};
   if (worker_fd >= 0) fds[count++] = (struct pollfd){.fd = worker_fd, .events = POLLIN};
@@ -1416,6 +1417,8 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   /* Events queued by an earlier dispatch must not wait for the socket. */
   if (w->queue_len > w->queue_head) timeout_ms = 0;
   int ready = poll(fds, (nfds_t)count, timeout_ms);
+  /* One whose other end is gone would wake every wait from here on. This wait ends, so the host still finds out. */
+  if (ready > 0 && w->wake_fd >= 0 && (fds[wake].revents & (POLLERR | POLLHUP | POLLNVAL))) w->wake_fd = -1;
   if (ready > 0 && (fds[0].revents & POLLIN)) {
     if (wl_display_read_events(d) < 0) return -1;
   } else {
