@@ -1197,6 +1197,8 @@ pub(crate) fn main() {
         ("touch_payload_growth_owns_full_identities_and_reuses_warm_storage", crate::events::tests::touch_payload_growth_owns_full_identities_and_reuses_warm_storage),
         ("gpu_shared_memory_shows_opaque_and_premultiplied_pixels", crate::headless_tests::gpu_shared_memory_shows_opaque_and_premultiplied_pixels),
         ("gpu_covered_windows_cost_no_frame", crate::headless_tests::gpu_covered_windows_cost_no_frame),
+        ("gpu_resized_pictures_reuse_their_texture", crate::headless_tests::gpu_resized_pictures_reuse_their_texture),
+        ("gpu_device_opened_ahead_is_used", crate::headless_tests::gpu_device_opened_ahead_is_used),
         ("gpu_windows_hide_others_together", crate::headless_tests::gpu_windows_hide_others_together),
         ("gpu_fractional_scales_copy_every_pixel", crate::headless_tests::gpu_fractional_scales_copy_every_pixel),
         ("gpu_client_dmabufs_show_and_release_by_fence", crate::headless_tests::gpu_client_dmabufs_show_and_release_by_fence),

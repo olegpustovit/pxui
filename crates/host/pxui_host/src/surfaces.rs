@@ -41,6 +41,9 @@ struct Buffer {
     forgotten: bool,
 }
 
+/// Textures of pictures that change their size come in multiples of this, in texels.
+const STEP: u32 = 256;
+
 struct Picture {
     /// its address is the image's handle: unique while the picture's slot lives
     handle: Box<u8>,
@@ -48,6 +51,8 @@ struct Picture {
     buffer: Option<usize>,
     /// the buffer is the picture's own copy of shared memory or video
     copied: bool,
+    /// the size of the shared memory last copied; its texture may be larger
+    shown: (u32, u32),
     /// a video buffer to convert into that copy with the next frame
     video: Option<usize>,
     /// the pass that converts into it
@@ -255,14 +260,15 @@ impl Graphics {
         // A slot whose image the Ui may still paint must not show another window.
         if let Some(at) = pictures.iter().position(|p| p.removed.is_some_and(|at| at != revision)) {
             let picture = &mut pictures[at];
-            (picture.image, picture.buffer, picture.video, picture.removed) = (Image::default(), None, None, None);
+            (picture.image, picture.buffer, picture.shown, picture.video, picture.removed) = (Image::default(), None, (0, 0), None, None);
             return Ok(PictureId(at as u32));
         }
-        pictures.push(Picture { handle: Box::new(0), image: Image::default(), buffer: None, copied: false, video: None, pass: None, removed: None });
+        pictures.push(Picture { handle: Box::new(0), image: Image::default(), buffer: None, copied: false, shown: (0, 0), video: None, pass: None, removed: None });
         Ok(PictureId(pictures.len() as u32 - 1))
     }
 
-    /// The image to paint a picture with (`Paint::image_region`, `Ui::image`); `None` before anything was shown.
+    /// The image to paint a picture with; `None` before anything was shown. Once [`Graphics::show_pixels`] has shown other sizes in
+    /// it, it may be larger than what was shown last, which is at its top left: paint that part with `Paint::image_region`.
     /// Allocates: never.
     pub fn picture(&self, id: PictureId) -> Option<Image> {
         self.surfaces.pictures.get(id.0 as usize).filter(|p| p.removed.is_none() && p.buffer.is_some()).map(|p| p.image)
@@ -276,16 +282,20 @@ impl Graphics {
         let at = buffer.0 as usize;
         if self.surfaces.buffers.get(at).and_then(Option::as_ref).is_none_or(|b| b.forgotten) { return Err(Error::InvalidInput); }
         let Some(video) = self.surfaces.buffers[at].as_ref().filter(|b| b.chroma.is_some()).map(|b| b.image) else { return self.show(ui, picture, at, false, damage); };
-        let (own, _) = self.own(picture, TextureFormat::Rgba8Unorm, video.format, (video.width, video.height))?;
+        let (own, _) = self.own(picture, TextureFormat::Rgba8Unorm, video.format, (video.width, video.height), false)?;
         let shown = self.show(ui, picture, own, true, damage)?;
         self.surfaces.pictures[picture.0 as usize].video = Some(at);
         Ok(shown)
     }
 
-    /// The picture's own texture of a size and format, and whether it is the one on show already.
-    fn own(&mut self, picture: PictureId, texels: TextureFormat, code: u32, (width, height): (u32, u32)) -> Result<(usize, bool), Error> {
+    /// The picture's own texture for a size and format, and whether it is the one on show already. With `steps` a picture that
+    /// changes its size gets one with room to spare: a window being resized needs a new texture every `STEP` texels, not every frame.
+    fn own(&mut self, picture: PictureId, texels: TextureFormat, code: u32, (mut width, mut height): (u32, u32), steps: bool) -> Result<(usize, bool), Error> {
         let own = self.surfaces.pictures.get_mut(picture.0 as usize).filter(|p| p.removed.is_none()).ok_or(Error::InvalidInput)?;
-        if let Some(at) = own.buffer.filter(|_| own.copied && [own.image.width, own.image.height, own.image.format] == [width, height, code]) { return Ok((at, true)); }
+        let step = |n: u32| n.next_multiple_of(STEP);
+        let fits = |has: u32, n: u32| has == n || steps && has == step(n);
+        if let Some(at) = own.buffer.filter(|_| own.copied && own.image.format == code && fits(own.image.width, width) && fits(own.image.height, height)) { return Ok((at, true)); }
+        if steps && own.copied && own.buffer.is_some() { (width, height) = (step(width), step(height)); }
         own.pass = None;
         let buffer = Buffer::new(texture(&self.device, texels, (width, height))?, code, true)?;
         Ok((self.surfaces.add(buffer), false))
@@ -293,23 +303,44 @@ impl Graphics {
 
     /// Shows pixels of host memory in a picture: copies the damaged rows to the GPU, so the memory is free again on return.
     /// `damage` is in texels (none: all of it); a new size or format copies everything.
-    /// Allocates: when the size or format changes.
+    /// Allocates: when the format changes, and when the size does, in steps.
     pub fn show_pixels(&mut self, ui: &mut Ui, picture: PictureId, pixels: &Pixels, damage: &[[i32; 4]]) -> Result<Shown, Error> {
         let (texels, code) = format(pixels.fourcc).filter(|(format, _)| matches!(format, TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm)).ok_or(Error::InvalidInput)?;
         let (width, height, stride) = (pixels.width as usize, pixels.height as usize, pixels.stride as usize);
         if width == 0 || height == 0 || stride % 4 != 0 || stride < width * 4 || pixels.bytes.len() < stride * (height - 1) + width * 4 { return Err(Error::InvalidInput); }
-        let (at, kept) = self.own(picture, texels, code, (pixels.width, pixels.height))?;
-        let target = &self.surfaces.buffers[at].as_ref().ok_or(Error::State)?.texture;
+        let (at, kept) = self.own(picture, texels, code, (pixels.width, pixels.height), true)?;
+        let known = std::mem::replace(&mut self.surfaces.pictures[picture.0 as usize].shown, (pixels.width, pixels.height)) == (pixels.width, pixels.height);
+        let damage = if kept && known { damage } else { &[] };
+        let target = self.surfaces.buffers[at].as_ref().ok_or(Error::State)?;
+        // A filtered sample at the edge reaches one texel further, which must not show what an earlier size left there.
+        let spare = (target.image.width as usize > width, target.image.height as usize > height);
+        let target = &target.texture;
         let whole = [[0, 0, pixels.width as i32, pixels.height as i32]];
-        for &[x, y, w, h] in if damage.is_empty() || !kept { &whole[..] } else { damage } {
+        let write = |x: usize, y: usize, w: usize, h: usize, from: (usize, usize)| be::write_texture(target, None, Origin { x: x as i64, y: y as i64, z: 0 },
+            Extent { width: w as i64, height: h as i64, depth: 1 }, stride as i64, &pixels.bytes[from.1 * stride + from.0 * 4..]).map_err(|_| Error::Gpu);
+        for &[x, y, w, h] in if damage.is_empty() { &whole[..] } else { damage } {
             let (x0, y0) = (x.clamp(0, width as i32), y.clamp(0, height as i32));
             let (x1, y1) = (x.saturating_add(w).clamp(x0, width as i32), y.saturating_add(h).clamp(y0, height as i32));
             if x0 == x1 || y0 == y1 { continue; }
-            be::write_texture(target, None, Origin { x: x0.into(), y: y0.into(), z: 0 },
-                Extent { width: (x1 - x0).into(), height: (y1 - y0).into(), depth: 1 }, stride as i64,
-                &pixels.bytes[y0 as usize * stride + x0 as usize * 4..]).map_err(|_| Error::Gpu)?;
+            let (x, y, w, h) = (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
+            write(x, y, w, h, (x, y))?;
+            let (right, below) = (spare.0 && x + w == width, spare.1 && y + h == height);
+            if right { write(width, y, 1, h, (width - 1, y))?; }
+            if below { write(x, height, w, 1, (x, height - 1))?; }
+            if right && below { write(width, height, 1, 1, (width - 1, height - 1))?; }
         }
         self.show(ui, picture, at, true, damage)
+    }
+
+    /// Whether new content in `damage` (texels; none: all of it) of a picture could be seen, without showing any yet: a compositor
+    /// asks for a frame with it, and calls [`Graphics::show_pixels`] once, with the newest content, right before drawing that frame.
+    /// The place counts as damaged from now on.
+    /// Allocates: never.
+    pub fn damage_picture(&mut self, ui: &mut Ui, id: PictureId, damage: &[[i32; 4]]) -> Result<bool, Error> {
+        let picture = self.surfaces.pictures.get(id.0 as usize).filter(|p| p.removed.is_none()).ok_or(Error::InvalidInput)?;
+        let (mut rects, damage) = ([Rect::default(); 16], if damage.len() > 16 { &[][..] } else { damage });
+        for (to, &[x, y, w, h]) in rects.iter_mut().zip(damage) { *to = Rect::new(x as f32, y as f32, w as f32, h as f32); }
+        ui.damage_image(&picture.image, &rects[..damage.len()])
     }
 
     fn show(&mut self, ui: &mut Ui, id: PictureId, at: usize, copied: bool, damage: &[[i32; 4]]) -> Result<Shown, Error> {

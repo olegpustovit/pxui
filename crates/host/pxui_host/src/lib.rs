@@ -76,6 +76,9 @@ pub use graphics::{MetalSurface, MetalWarmup};
 mod graphics_vulkan;
 #[cfg(target_os = "linux")]
 pub use graphics_vulkan::{Drawn, Graphics, TargetId};
+/// Opens the Vulkan device while the app opens its window and UI; [`Graphics`] then takes it. Keep it until then.
+#[cfg(target_os = "linux")]
+pub use ogpu_vulkan::backend::Warmup as VulkanWarmup;
 #[cfg(target_os = "linux")]
 mod surfaces;
 #[cfg(target_os = "linux")]
