@@ -493,29 +493,30 @@ pub fn paint(scene: &Scene<'_>, size: [u32; 2], stride: usize, target: &mut [u8]
     gather(scene, extent, &backdrops, usize::MAX, usize::MAX, &mut prims);
     const ROWS: usize = 16;
     let bands = Mutex::new(target.chunks_mut(stride * ROWS).take(height.div_ceil(ROWS)).enumerate());
-    let work = || {
-        let mut pixels = vec![0u32; width * ROWS];
+    each(threads, width * ROWS, &|pixels| {
         loop {
             let Some((band, out)) = bands.lock().unwrap_or_else(PoisonError::into_inner).next() else { break };
             let top = band * ROWS;
             let rows = ROWS.min(height - top);
-            region(&prims, scene.ground, [0, top as i32, extent[0], (top + rows) as i32], &mut pixels);
+            region(&prims, scene.ground, [0, top as i32, extent[0], (top + rows) as i32], pixels);
             for (row, out) in pixels.chunks_exact(width).take(rows).zip(out.chunks_mut(stride)) {
                 for (pixel, out) in row.iter().zip(out.chunks_exact_mut(4)) { out.copy_from_slice(&pixel.to_le_bytes()); }
             }
         }
-    };
-    each(threads, &work);
+    });
 }
 
-/// Runs "work" on so many threads at once; each takes its share itself.
-fn each(threads: usize, work: &(dyn Fn() + Sync)) {
+/// Runs "work" on so many threads at once; each takes its share itself and gets "room" zeros to work in. They are allocated here
+/// and at once: what a thread allocates stays in a heap of its own that glibc keeps after the thread, 4 MB for a 4K picture.
+fn each(threads: usize, room: usize, work: &(dyn Fn(&mut [u32]) + Sync)) {
+    let mut rooms = vec![0u32; threads * room];
+    let (own, others) = rooms.split_at_mut(room);
     std::thread::scope(|scope| {
-        for _ in 1..threads {
+        for room in others.chunks_exact_mut(room.max(1)) {
             // The others do its part when a thread cannot start.
-            let _ = std::thread::Builder::new().name("first-picture".into()).spawn_scoped(scope, work);
+            let _ = std::thread::Builder::new().name("first-picture".into()).spawn_scoped(scope, move || work(room));
         }
-        work();
+        work(own);
     });
 }
 
@@ -583,13 +584,14 @@ fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdr
     let cells = w as usize * h as usize;
     let mut first = vec![[0.0f32; 3]; cells];
     let rows = Mutex::new(first.chunks_exact_mut(w as usize).enumerate());
-    each(threads.min(1 + cells / 4_000), &|| {
-        let mut pixels = vec![0u32; across * down as usize];
-        let mut sums = vec![[0u32; 3]; across + 1];
+    let block_rows = across * down as usize;
+    each(threads.min(1 + cells / 4_000), block_rows + 3 * (across + 1), &|room| {
+        let (pixels, sums) = room.split_at_mut(block_rows);
+        let sums = sums.as_chunks_mut::<3>().0;
         loop {
             let Some((j, out)) = rows.lock().unwrap_or_else(PoisonError::into_inner).next() else { break };
             let y = block(j as i32, h, y0, y1).clamp(0, (extent[1] - down).max(0));
-            region(&prims, scene.ground, [left, y, right, (y + down).min(extent[1])], &mut pixels);
+            region(&prims, scene.ground, [left, y, right, (y + down).min(extent[1])], pixels);
             // Running sums along the row of columns, so that a block at any place is one subtraction.
             for x in 0..across {
                 let mut sum = sums[x];
@@ -615,17 +617,18 @@ fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdr
     });
     let mut bytes = vec![255u8; cells * 4];
     let rows = Mutex::new(bytes.chunks_exact_mut(w as usize * 4).enumerate());
-    each(threads.min(1 + cells / 16_000), &|| {
-        let mut sums = vec![[0.0f32; 3]; w as usize];
+    each(threads.min(1 + cells / 16_000), 3 * w as usize, &|room| {
+        let sums = room.as_chunks_mut::<3>().0;
         loop {
             let Some((j, out)) = rows.lock().unwrap_or_else(PoisonError::into_inner).next() else { break };
-            sums.fill([0.0; 3]);
+            sums.fill([0; 3]);
             for k in -radius..=radius {
                 let row = (j as i32 + k).clamp(0, h - 1) as usize * w as usize;
                 let weight = weights[k.unsigned_abs() as usize] / total;
-                for (sum, c) in sums.iter_mut().zip(&first[row..row + w as usize]) { for n in 0..3 { sum[n] += weight * c[n]; } }
+                for (sum, c) in sums.iter_mut().zip(&first[row..row + w as usize]) { for n in 0..3 { sum[n] = (f32::from_bits(sum[n]) + weight * c[n]).to_bits(); } }
             }
             for (c, out) in sums.iter().zip(out.chunks_exact_mut(4)) {
+                let c = c.map(f32::from_bits);
                 let gray = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
                 let c = c.map(|v| ((gray + (v - gray) * blur.saturation).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
                 out[..3].copy_from_slice(&c);
