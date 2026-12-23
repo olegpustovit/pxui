@@ -798,13 +798,15 @@ struct Entry {
 
 impl Entry {
     /// An evicted entry made ready to be laid out again; its storage is kept.
-    fn recycle(&mut self, frame: u32) {
-        self.rich.clear();
-        self.is_rich = false;
-        self.width = 0;
+    fn recycle(&mut self, frame: u32, same_layout: bool) {
+        if !same_layout {
+            self.rich.clear();
+            self.is_rich = false;
+            self.width = 0;
+            self.m = Metrics::default();
+        }
         self.frame = frame;
         (self.list, self.row, self.view) = (0, 0, 0);
-        self.m = Metrics::default();
         self.glyphs.clear();
         self.cached = false;
         self.unpainted_prepared = false;
@@ -960,6 +962,7 @@ impl Text {
             if self.g.fs.db().faces().next().is_none() && !system.resolve("A",&mut self.g.fs) { return false; }
             self.system=Some(Box::new(system));
             self.entries.clear();
+            self.spare.clear();
             self.keys.clear();
             self.sweep=0;
             self.cache_bytes=0;
@@ -1007,6 +1010,7 @@ impl Text {
         self.names.push(name);
         self.font_metrics.push(metrics);
         self.font_bytes += bytes.len();
+        self.spare.clear();
         self.font_generation=Arc::new(());
         Some(self.names.len() - 1)
     }
@@ -1181,7 +1185,6 @@ impl Text {
         }
         #[cfg(debug_assertions)]
         self.report_style_mismatch(key, text, style, width);
-        self.layouts = self.layouts.saturating_add(1);
         // shaping dwarfs one hash of the text
         if spans.is_empty() && width.is_finite() { self.note_width(layout_key(style, 0.0, text_hash(text), &[]), width); }
         let lh = if style.line_height > 0.0 { style.line_height } else { style.size * 1.2 };
@@ -1190,14 +1193,20 @@ impl Text {
         let before = self.entries.get(&key).map_or(0, |e| layout_cost(e.text.len()));
         let keys = &mut self.keys;
         let (spare, cache_bytes) = (&mut self.spare, &mut self.cache_bytes);
+        let mut restored = false;
         let e = self.entries.entry(key).or_insert_with(|| {
             keys.push(key);
-            // one whose text storage already fits, so a changing label grows storage only until the pool has seen its longest
-            let fit = spare.iter().rposition(|e| e.text.capacity() >= text.len()).or(spare.len().checked_sub(1));
+            // A muted speaker or a keyboard layout may return long after the age sweep.
+            // Look for its exact shaping in the existing bounded pool before reusing storage.
+            let same = if spans.is_empty() && text.len() <= LABEL_BYTES {
+                spare.iter().rposition(|e| !e.is_rich && e.width == width.to_bits() && e.text == text && e.style == *style)
+            } else { None };
+            restored = same.is_some();
+            let fit = same.or_else(|| spare.iter().rposition(|e| e.text.capacity() >= text.len())).or(spare.len().checked_sub(1));
             match fit.map(|at| spare.swap_remove(at)) {
                 Some(mut e) => {
                     *cache_bytes += e.glyphs.capacity() * size_of::<CachedGlyph>();
-                    e.recycle(frame);
+                    e.recycle(frame, restored);
                     e
                 }
                 None => {
@@ -1211,6 +1220,13 @@ impl Text {
         });
         e.frame = frame;
         if self.scope.0 != 0 { (e.list, e.row) = self.scope; }
+        if restored {
+            let m = e.m;
+            self.layout_bytes += layout_cost(text.len());
+            self.fit_budget(key, frame);
+            return m;
+        }
+        self.layouts = self.layouts.saturating_add(1);
         e.cached = false;
         e.cacheable = true;
         let appended = if e.width == width.to_bits() && e.style == *style && e.rich.is_empty() && spans.is_empty()
@@ -1315,7 +1331,7 @@ impl Text {
             }
         }
         if let Some(system)=&mut self.system {
-            if system::shape(b,&mut self.g.fs,system) { self.font_generation=Arc::new(()); }
+            if system::shape(b,&mut self.g.fs,system) { spare.clear(); self.font_generation=Arc::new(()); }
         }
         let mut m = Metrics::default();
         let mut raw = 0.0;
@@ -2170,6 +2186,35 @@ mod layout_cache_tests {
         assert!(text.entries.is_empty());
         assert!(text.keys.is_empty());
         assert_eq!(text.cache_bytes, 0);
+    }
+
+    #[test]
+    fn expired_label_recovers_only_matching_shaping_from_spare_storage() {
+        let mut text = Text::new(&[PRAGMASEVKA]);
+        let style = Style::default();
+        let expire = |text: &mut Text| {
+            for _ in 0..KEEP_FRAMES + 2 * SWEEP_FRAMES { text.end_frame(); }
+            assert!(text.entries.is_empty());
+            assert_eq!((text.layout_bytes, text.cache_bytes), (0, 0));
+        };
+        let m = text.layout(1, "Wired", &style, 100.0);
+        let mut glyphs = 0;
+        text.glyphs(1, (0.0, 0.0), 1.0, &mut |_| glyphs += 1);
+        let bytes = (text.layout_bytes, text.cache_bytes);
+        expire(&mut text);
+        mem_sys::local_reset();
+        let again = text.layout(2, "Wired", &style, 100.0);
+        let mut seen = 0;
+        text.glyphs(2, (0.0, 0.0), 1.0, &mut |_| seen += 1);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        assert_eq!(text.layout_count(), 1);
+        assert_eq!((again.w, again.baseline, seen), (m.w, m.baseline, glyphs));
+        assert_eq!((text.layout_bytes, text.cache_bytes), bytes);
+        expire(&mut text);
+        text.layout(2, "Wired", &style, 80.0);
+        expire(&mut text);
+        text.layout(2, "Wired", &Style { size: style.size + 1.0, ..style }, 80.0);
+        assert_eq!(text.layout_count(), 3);
     }
 
     fn is_shaping_allocation(report: &str) -> bool {
