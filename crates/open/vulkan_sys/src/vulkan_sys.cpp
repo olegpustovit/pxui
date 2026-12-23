@@ -458,10 +458,12 @@ Drivers needed_drivers(const Machine &m) {
         char *path = strstr(text, "\"library_path\""); path = path ? strchr(path + 14, ':') : nullptr; path = path ? strchr(path, '"') : nullptr;
         char *end = path ? strchr(++path, '"') : nullptr; if (!end) continue;
         *end = 0; if (strchr(path, '\\') || (strchr(path, '/') && *path != '/')) continue;
-        // NVIDIA's file names the variant for X11. That one also loads the one for EGL, and through it Mesa's driver and LLVM: 7 MB in
-        // every process, and time at each start. Both are the same Vulkan driver, and nothing here draws on X11.
+        // NVIDIA's file names the variant for X11. Without an X display that one also loads the one for EGL, and through it Mesa's
+        // driver and LLVM: 9 MB and 20 ms. With a display it does not, and is the one that opens sooner, by 25 ms. Both are the same
+        // Vulkan driver with the same GPUs and extensions, but each has its own kept shaders.
+        const char *display = m.env("DISPLAY"); const bool x11 = display && *display;
         std::string lean = path; size_t at = lean.rfind("libGLX_nvidia.so");
-        PFN_vkGetInstanceProcAddrLUNARG entry = at == std::string::npos ? nullptr : m.open(lean.replace(at, 6, "libEGL").c_str());
+        PFN_vkGetInstanceProcAddrLUNARG entry = x11 || at == std::string::npos ? nullptr : m.open(lean.replace(at, 6, "libEGL").c_str());
         if (!entry) entry = m.open(path);
         if (!entry) continue;
         have = true;
