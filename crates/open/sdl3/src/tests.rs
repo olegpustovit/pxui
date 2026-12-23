@@ -110,6 +110,9 @@ fn dummy_video_window_lifecycle_and_typed_errors() {
     ).unwrap();
     assert_eq!(window.size().unwrap(), (96, 64));
     assert_eq!(window.title().unwrap(), "SDL3 Rust ownership test");
+    window.set_title("Document — 2").unwrap();
+    assert!(window.set_title("bad\0title").is_err());
+    assert_eq!(window.title().unwrap(), "Document — 2");
     assert_eq!(window.size_in_pixels().unwrap(), (96, 64));
     assert_eq!(window.pixel_density().unwrap(), 1.0);
     let _ = window.position().unwrap();
@@ -137,6 +140,7 @@ fn dummy_video_window_lifecycle_and_typed_errors() {
         matches!(window.set_minimum_size(-1, 10), Err(error) if error.kind == ErrorKind::InvalidArgument)
     );
     window.set_minimum_size(100, 70).unwrap();
+    assert_eq!(window.minimum_size().unwrap(), (100, 70));
     window.set_size(40, 30).unwrap();
     window.sync().unwrap();
     assert_eq!(

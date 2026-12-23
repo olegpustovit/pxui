@@ -150,6 +150,14 @@ bool pxui_sdl3_set_window_size(SDL_Window *window, int width, int height)
 {
   return SDL_SetWindowSize(window, width, height);
 }
+bool pxui_sdl3_set_window_title(SDL_Window *window, const char *title)
+{
+  return SDL_SetWindowTitle(window, title);
+}
+bool pxui_sdl3_window_minimum_size(SDL_Window *window, int *width, int *height)
+{
+  return SDL_GetWindowMinimumSize(window, width, height);
+}
 bool pxui_sdl3_set_window_resizable(SDL_Window *window, bool enabled)
 {
   return SDL_SetWindowResizable(window, enabled);

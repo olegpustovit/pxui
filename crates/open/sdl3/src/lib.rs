@@ -349,6 +349,16 @@ pub mod window {
             }
             self.native("SDL3.Window.set_size")?.set_size(width, height).map_err(|failure| native_error("SDL3.Window.set_size", failure))
         }
+        pub fn set_title(&self, title: &str) -> std::result::Result<(), Error> {
+            self.native("SDL3.Window.set_title")?
+                .set_title(title)
+                .map_err(|failure| native_error("SDL3.Window.set_title", failure))
+        }
+        pub fn minimum_size(&self) -> std::result::Result<(i32, i32), Error> {
+            self.native("SDL3.Window.minimum_size")?
+                .minimum_size()
+                .map_err(|failure| native_error("SDL3.Window.minimum_size", failure))
+        }
         pub fn set_resizable(&self, enabled: bool) -> std::result::Result<(), Error> {
             self.native("SDL3.Window.set_resizable")?.set_resizable(enabled).map_err(|failure| native_error("SDL3.Window.set_resizable", failure))
         }
