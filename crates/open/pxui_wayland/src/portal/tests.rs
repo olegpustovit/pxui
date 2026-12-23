@@ -597,7 +597,7 @@ fn the_tray_refuses_paths_that_are_not_valid() {
 }
 
 /// A disk service with one drive of two parts, the system's own disk and a loop image.
-struct Udisks { conn: Conn, mounted: bool, calls: Vec<(String, String)> }
+struct Udisks { conn: Conn, mounted: bool, held: bool, calls: Vec<(String, String)> }
 
 impl Udisks {
     /// Answers calls until `stop` says so.
@@ -615,6 +615,7 @@ impl Udisks {
                 ("Mount", _) => { self.mounted = true; reply.s("/run/media/me/STICK"); }
                 ("Unmount", _) if self.calls.iter().all(|(member, _)| member != "Unmount") => reply = call.refuse("org.freedesktop.UDisks2.Error.DeviceBusy", "target is busy"),
                 ("Unmount", _) => self.mounted = false,
+                ("PowerOff", _) if self.held => reply = call.refuse("org.freedesktop.UDisks2.Error.DeviceBusy", "/dev/sdb3 is mounted"),
                 _ => {}
             }
             self.calls.push((call.member().to_owned(), path));
@@ -671,7 +672,7 @@ fn disks_are_listed_opened_and_ejected() {
     // The service may start later than we do.
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(disks.take(), None);
-    let mut service = Udisks { conn: Conn::open(&address).unwrap(), mounted: false, calls: Vec::new() };
+    let mut service = Udisks { conn: Conn::open(&address).unwrap(), mounted: false, held: false, calls: Vec::new() };
     let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
     request.s("org.freedesktop.UDisks2").u(4);
     service.conn.call(request, 2000).unwrap();
@@ -700,6 +701,12 @@ fn disks_are_listed_opened_and_ejected() {
     assert_eq!(disk.name, "Ultra Fit");
     service.calls.retain(|(member, _)| member != "GetManagedObjects");
     assert_eq!(service.calls[1..], [("Unmount".to_owned(), "sdb1".to_owned()), ("PowerOff".to_owned(), "stick".to_owned())]);
+
+    // Another part of the drive is in use where the list does not show it: it cannot be pulled out.
+    service.held = true;
+    disks.eject(&list[1].id);
+    let DiskNews::Failed { ejecting: true, busy: true, reason, .. } = news(&mut service) else { panic!("said to be safe to pull out") };
+    assert_eq!(reason, "/dev/sdb3 is mounted");
     drop(service);
     drop(daemon);
     let end = Instant::now() + Duration::from_secs(5);
