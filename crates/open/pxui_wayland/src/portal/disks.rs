@@ -1,11 +1,12 @@
 //! The disks a person can open and take out, through `org.freedesktop.UDisks2` on the system bus. All bus I/O stays on one
 //! thread asleep in poll; it reads the whole list again when the service says something about a disk changed.
-use super::{Conn, DBUS, ERROR, METHOD_RETURN, Msg, SIGNAL, clean, sleep, valid_path};
+use super::{ANSWER_MS, Conn, DBUS, ERROR, METHOD_RETURN, Msg, SIGNAL, clean, sleep, valid_path};
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 const UDISKS: &str = "org.freedesktop.UDisks2";
 const ROOT: &str = "/org/freedesktop/UDisks2";
@@ -108,7 +109,9 @@ enum Ask {
     LetGo(Known),
 }
 
-struct Service { conn: Conn, shared: Arc<Mutex<Shared>>, known: Vec<Known>, asked: Vec<(u32, Ask)>, stale: bool }
+struct Service { conn: Conn, shared: Arc<Mutex<Shared>>, known: Vec<Known>, asked: Vec<(u32, Ask)>, stale: bool,
+    /// When the list that was asked for has to be here. A person may take any time over the password for a disk.
+    due: Option<Instant> }
 
 fn run(address: Option<String>, listen: &UnixStream, shared: &Arc<Mutex<Shared>>, wake: &dyn Fn()) -> Result<(), String> {
     let address = address.or_else(|| std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok().filter(|address| !address.is_empty()))
@@ -117,7 +120,7 @@ fn run(address: Option<String>, listen: &UnixStream, shared: &Arc<Mutex<Shared>>
     conn.limit(BACKLOG);
     conn.add_match(&format!("type='signal',sender='{UDISKS}',path_namespace='{ROOT}'"))?;
     conn.add_match(&format!("type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{UDISKS}'"))?;
-    let mut service = Service { conn, shared: shared.clone(), known: Vec::new(), asked: Vec::new(), stale: true };
+    let mut service = Service { conn, shared: shared.clone(), known: Vec::new(), asked: Vec::new(), stale: true, due: None };
     loop {
         // Taken before the loop, which would hold the lock that an answer needs.
         let wishes = std::mem::take(&mut lock(shared).wishes);
@@ -130,9 +133,10 @@ fn run(address: Option<String>, listen: &UnixStream, shared: &Arc<Mutex<Shared>>
         // One read for all that was said since the last.
         if service.stale && !service.asked.iter().any(|(_, ask)| matches!(ask, Ask::List)) {
             service.stale = false;
+            service.due = Some(Instant::now() + Duration::from_millis(ANSWER_MS as u64));
             service.ask(Msg::call(UDISKS, ROOT, OBJECTS, "GetManagedObjects"), Ask::List);
         }
-        if !sleep(&service.conn, listen)? { return Ok(()); }
+        if !sleep(&service.conn, listen, service.due)? { return Ok(()); }
     }
 }
 
@@ -205,6 +209,7 @@ impl Service {
         let fail = |disk: Disk, ejecting: bool, (busy, reason): (bool, String)| DiskNews::Failed { disk, ejecting, busy, reason };
         match ask {
             Ask::List => {
+                self.due = None;
                 self.known = if failed.is_some() { Vec::new() } else { list(m) };
                 let disks: Vec<_> = self.known.iter().map(|known| known.disk.clone()).collect();
                 let mut shared = lock(&self.shared);

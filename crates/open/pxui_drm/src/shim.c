@@ -282,6 +282,9 @@ struct host {
     struct picture cursors[SHAPES];
     unsigned cursor_side,scale120;
     struct picture pictures[3];
+    struct picture early[2]; // the whole screen painted by the processor, until a frame of the GPU has replaced it
+    unsigned painted; // which of the two is on the screen or on its way
+    bool replaced;
     uint32_t *image; // the scaled picture, side x side, kept for a new output
     int side,last_side,slot,scanned[2],hot_x,hot_y;
     struct cached imports[4];
@@ -295,7 +298,8 @@ struct host {
 #ifdef PXUI_DRM_TEST_DEVICE
     uint64_t pace, vblank; // ns between simulated refreshes, 0 for a flip that completes at the next pump, and the one a flip waits for
     int script; // a FIFO of input lines, or -1
-    bool log, refuse;
+    bool log;
+    int refuse;
 #endif
 };
 
@@ -367,8 +371,8 @@ void pxui_drm_scale(struct host *s,unsigned scale120) {
         }
     }
 }
-static bool make_picture(int fd,struct picture *p,unsigned side) {
-    struct drm_mode_create_dumb d={.width=side,.height=side,.bpp=32};
+static bool make_picture(int fd,struct picture *p,unsigned w,unsigned h,uint32_t format) {
+    struct drm_mode_create_dumb d={.width=w,.height=h,.bpp=32};
     if (drmIoctl(fd,DRM_IOCTL_MODE_CREATE_DUMB,&d)) return false;
     p->buffer.dumb=d.handle;
     struct drm_mode_map_dumb m={.handle=d.handle};
@@ -377,7 +381,7 @@ static bool make_picture(int fd,struct picture *p,unsigned side) {
     if (map==MAP_FAILED) return false;
     p->map=map; p->size=d.size; p->pitch=d.pitch;
     uint32_t handles[4]={d.handle},pitches[4]={d.pitch},offsets[4]={0};
-    return !drmModeAddFB2(fd,side,side,DRM_FORMAT_ARGB8888,handles,pitches,offsets,&p->buffer.fb,0);
+    return !drmModeAddFB2(fd,w,h,format,handles,pitches,offsets,&p->buffer.fb,0);
 }
 // Premultiplied ARGB rows scaled to w x h at the top left of a clear side x side image: a copy at 1:1, else bilinear.
 static void scale_picture(uint32_t *to,int side,int w,int h,const uint8_t *from,size_t stride,int sw,int sh) {
@@ -419,6 +423,18 @@ static void release(int fd,struct buffer *f) {
         drmIoctl(fd,DRM_IOCTL_MODE_DESTROY_DUMB,&d);
     }
     *f=(struct buffer){0};
+}
+static void drop_picture(int fd,struct picture *p) {
+    if (p->map) munmap(p->map,p->size);
+    release(fd,&p->buffer);
+    *p=(struct picture){0};
+}
+static void drop_early(struct host *s) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) for (unsigned i=0;i<2;i++) s->early[i].buffer.fb=0;
+#endif
+    for (unsigned i=0;i<2;i++) drop_picture(s->card.fd,&s->early[i]);
+    s->painted=0; s->replaced=false;
 }
 static void cursor(struct host *s,struct batch *b) {
     struct output *o=&s->output;
@@ -560,7 +576,7 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
 // No seat or card. Export real render-node buffers and acknowledge each commit on the next pump, or
 // at the next refresh when PXUI_DRM_TEST_HZ gives a rate.
 // PXUI_DRM_TEST_INPUT names a FIFO of input lines: "k CODE DOWN", "b BUTTON DOWN", "m X Y" in pixels, and
-// "r 1 0" to refuse client buffers until "r 0 0".
+// "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0".
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 struct host *pxui_drm_test_device(void) {
     struct host *s=calloc(1,sizeof(*s));
@@ -614,6 +630,71 @@ int pxui_drm_power(struct host *s,int on) {
     if (on && s->dirty) pxui_drm_cursor(s,s->shape,s->x,s->y);
     return 0;
 }
+// Memory for a picture of the whole screen that needs no graphics driver, until the first frame of the GPU.
+uint8_t *pxui_drm_early(struct host *s,uint32_t *pitch) {
+    const drmModeModeInfo *m=&s->output.timing;
+    struct picture *p=&s->early[!s->painted];
+    if (!s->enabled || s->pending || s->replaced || s->front || (s->started && !s->early[s->painted].buffer.fb)) return NULL;
+    if (!p->map) {
+#ifdef PXUI_DRM_TEST_DEVICE
+        if (!s->seat) {
+            size_t size=(size_t)m->hdisplay*m->vdisplay*4;
+            void *map=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+            if (map==MAP_FAILED) return NULL;
+            *p=(struct picture){.buffer.fb=4+!s->painted,.map=map,.size=size,.pitch=m->hdisplay*4};
+        } else
+#endif
+        if (s->card.fd<0 || !make_picture(s->card.fd,p,m->hdisplay,m->vdisplay,DRM_FORMAT_XRGB8888)) {
+            drop_picture(s->card.fd,p);
+            return NULL;
+        }
+    }
+    *pitch=p->pitch;
+    return p->map;
+}
+static int painted_frame(struct host *s,unsigned next,int *out,atomic_submit send) {
+    bool basic=s->basic,vrr=s->vrr;
+    int rc=commit(s,s->early[next].buffer.fb,-1,NULL,0,out,NULL,send);
+    if (!rc) s->painted=next;
+    else { s->basic=basic; s->vrr=vrr; } // it says nothing about the frames of the GPU
+    return rc;
+}
+// As pxui_drm_present. A refusal leaves the screen to the first frame of the GPU.
+int pxui_drm_present_early(struct host *s) {
+    int out=-1;
+    unsigned next=!s->painted;
+    if (!s->enabled || s->pending || s->replaced || !s->early[next].buffer.fb) return -1;
+    atomic_submit send=submit;
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) {
+        if (s->suspended) return 1;
+        if (s->refuse==2) return -1;
+        send=simulated_flip;
+        if (s->pace) s->vblank=(pxui_drm_now()/s->pace+1)*s->pace;
+        if (s->log) fprintf(stderr,"flip early %llu\n",(unsigned long long)pxui_drm_now());
+    } else
+#endif
+    {
+        int status=check_seat(s);
+        if (status) return status;
+    }
+    int rc=painted_frame(s,next,&out,send);
+    if (out>=0) close(out);
+    return rc?-1:0;
+}
+static int next_frame(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client,atomic_submit send) {
+    bool early=s->early[s->painted].buffer.fb && !s->replaced;
+    // What the picture on the screen lacks is not in the damage.
+    int rc=commit(s,s->frames[index].fb,fence,damage,early?0:count,out,client,send);
+    if (rc && !client && early) {
+        // A driver may not flip from the processor's linear picture to its own layout. Then as without one: the first frame sets the mode.
+        s->started=false;
+        rc=commit(s,s->frames[index].fb,fence,NULL,0,out,NULL,send);
+        s->started=true;
+    }
+    if (!rc) s->replaced=s->early[0].buffer.fb || s->early[1].buffer.fb; // also one that was never shown
+    return rc;
+}
 int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
     if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
 #ifdef PXUI_DRM_TEST_DEVICE
@@ -621,9 +702,9 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
     if (!s->seat) {
         // A client buffer gets the size and format checks of a real card, but no import.
         if (client) {
-            if (s->refuse || client->overlay || !eligible(&s->output,client) || (client->fence>=0 && !readable(client->fence,1000))) return -1;
+            if (s->refuse==1 || client->overlay || !eligible(&s->output,client) || (client->fence>=0 && !readable(client->fence,1000))) return -1;
             s->front=3; s->started=s->pending=true;
-        } else if (commit(s,s->frames[index].fb,fence,damage,count,out,NULL,simulated_flip)) return -1;
+        } else if (next_frame(s,index,fence,damage,count,out,NULL,simulated_flip)) return -1;
         if (s->pace) s->vblank=(pxui_drm_now()/s->pace+1)*s->pace;
         if (s->log) fprintf(stderr,"flip %s %llu\n",client?"client":"drawn",(unsigned long long)pxui_drm_now());
         return 0;
@@ -631,7 +712,7 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
 #endif
     int status=check_seat(s);
     if (status) return status;
-    if (!commit(s,s->frames[index].fb,fence,damage,count,out,client,submit)) return 0;
+    if (!next_frame(s,index,fence,damage,count,out,client,submit)) return 0;
     int error=errno;
     if (check_seat(s)>0) return 1;
     if (!client) fprintf(stderr,"KMS %s failed: %s\n",s->started?"flip":"modeset",strerror(error));
@@ -698,16 +779,9 @@ static void disconnect(struct host *s) {
     if (s->saved) drmModeFreeCrtc(s->saved);
     s->saved=NULL;
     for (unsigned i=0;i<2;i++) release(fd,&s->frames[i]);
-    for (unsigned i=0;i<SHAPES;i++) {
-        if (s->cursors[i].map) munmap(s->cursors[i].map,s->cursors[i].size);
-        release(fd,&s->cursors[i].buffer);
-        s->cursors[i]=(struct picture){0};
-    }
-    for (unsigned i=0;i<COUNT(s->pictures);i++) {
-        if (s->pictures[i].map) munmap(s->pictures[i].map,s->pictures[i].size);
-        release(fd,&s->pictures[i].buffer);
-        s->pictures[i]=(struct picture){0};
-    }
+    for (unsigned i=0;i<SHAPES;i++) drop_picture(fd,&s->cursors[i]);
+    for (unsigned i=0;i<COUNT(s->pictures);i++) drop_picture(fd,&s->pictures[i]);
+    drop_early(s);
     s->side=0;
     for (unsigned i=0;i<COUNT(s->imports);i++) release(fd,&s->imports[i].buffer);
     s->front=0; s->overlay=false;
@@ -731,12 +805,12 @@ static bool setup(struct host *s) {
         int side=cw<ch?cw:ch;
         side=side>SIDE?SIDE:side<64?64:side;
         s->cursor_side=side>=128?128:64;
-        for (unsigned i=0;i<SHAPES;i++) if (!make_picture(fd,&s->cursors[i],s->cursor_side)) {
+        for (unsigned i=0;i<SHAPES;i++) if (!make_picture(fd,&s->cursors[i],s->cursor_side,s->cursor_side,DRM_FORMAT_ARGB8888)) {
             o->cursor.id=0; break;
         }
         pxui_drm_scale(s,120);
         bool ok=s->image || (s->image=calloc(SIDE*SIDE,4));
-        for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=make_picture(fd,&s->pictures[i],side);
+        for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=make_picture(fd,&s->pictures[i],side,side,DRM_FORMAT_ARGB8888);
         s->scanned[0]=s->scanned[1]=-1;
         // Another card may want another size: the client's next picture fills it.
         if (ok && side!=s->last_side) memset(s->image,0,SIDE*SIDE*4);
@@ -909,6 +983,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
     if (!s->seat) {
         uint64_t now=pxui_drm_now();
         if (s->pending && now>=s->vblank) { s->flips++; s->stamp=s->pace?s->vblank:now; s->pending=false; }
+        if (s->replaced && !s->pending) drop_early(s);
         *state=(struct snapshot){s->flips,s->stamp,16666667,s->generation,3840,2160,!s->suspended};
         return 0;
     }
@@ -927,6 +1002,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
     }
     if (s->input && libinput_dispatch(s->input)) return -1;
     if (s->card.fd>=0 && readable(s->card.fd,0)) events(s);
+    if (s->replaced && !s->pending) drop_early(s); // their memory goes back with the first frame of the GPU on the screen
     if (s->pending && !flip_wait(s,pxui_drm_now(),-1)) {
         fprintf(stderr,"KMS flip did not complete in two seconds\n");
         return -1;
@@ -1147,7 +1223,7 @@ int pxui_drm_next(struct host *s,struct raw *r) {
         while (n<sizeof(line)-1 && read(s->script,line+n,1)==1 && line[n]!='\n') n++;
         line[n]=0;
         if (!n || sscanf(line,"%c %lf %lf",&kind,&a,&b)!=3) return 0;
-        if (kind=='r') { s->refuse=a!=0; return pxui_drm_next(s,r); }
+        if (kind=='r') { s->refuse=(int)a; return pxui_drm_next(s,r); }
         *r=(struct raw){.us=pxui_drm_now()/1000};
         if (kind=='m') { r->kind=3; r->x=a; r->y=b; return 1; }
         r->kind=kind=='k'?1:4; r->code=a; r->down=b!=0;
@@ -1184,6 +1260,17 @@ static int reject_optional(int fd,struct batch *b,unsigned flags,uint64_t tag) {
     errno=EIO;
     return -1;
 }
+static int only_modeset(int fd,struct batch *b,unsigned flags,uint64_t tag) {
+    (void)fd; (void)b; (void)tag;
+    if (flags&DRM_MODE_ATOMIC_ALLOW_MODESET) return 0;
+    errno=EINVAL;
+    return -1;
+}
+static int refuse_all(int fd,struct batch *b,unsigned flags,uint64_t tag) {
+    (void)fd; (void)b; (void)flags; (void)tag;
+    errno=EINVAL;
+    return -1;
+}
 int pxui_drm_fake_client(int fd) {
     struct stat st;
     if (fstat(fd,&st)) return 0;
@@ -1197,7 +1284,19 @@ int pxui_drm_fake_client(int fd) {
     s.imports[0]=(struct cached){.buffer.fb=42,.layout=c,.dev=st.st_dev,.ino=st.st_ino};
     if (!commit(&s,9,-1,NULL,0,&out,&c,fake_submit) || s.pending || s.tag) return 0;
     if (commit(&s,9,-1,NULL,0,&out,NULL,fake_submit) || !s.pending || s.front) return 0;
-    s.started=s.pending=false;
+    // From a painted picture to the first frame: a refused flip sets the mode instead, and only a picture gets that second try.
+    s.frames[0].fb=9; s.early[0].buffer.fb=5; s.started=true; s.pending=false;
+    if (!next_frame(&s,0,-1,NULL,0,&out,NULL,refuse_all) || s.replaced || s.pending || !s.started) return 0;
+    if (next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || !s.replaced || !s.pending || !s.started) return 0;
+    s.pending=false;
+    if (!next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || s.pending) return 0;
+    // A refused first picture: the GPU still gets its fences and VRR, and its first frame gives the memory back.
+    s.early[0].buffer.fb=0; s.early[1].buffer.fb=5; s.vrr=true;
+    s.started=s.pending=s.basic=s.replaced=false;
+    if (!painted_frame(&s,1,&out,refuse_all) || s.basic || !s.vrr || s.painted || s.started) return 0;
+    if (next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || !s.replaced) return 0;
+    s.early[1].buffer.fb=0; s.vrr=false;
+    s.started=s.pending=s.basic=s.replaced=false;
     s.imports[0].buffer.fb=41;
     if (commit(&s,9,-1,NULL,0,&out,&c,fake_submit) || s.front!=41 || s.overlay) return 0;
     s.started=s.pending=false;

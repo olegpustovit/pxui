@@ -1,5 +1,5 @@
 //! The bridge on a real bus: a private session dbus-daemon, the accessibility bus from at-spi-bus-launcher (with
-//! the registry activated by Socket.Embed) when it is installed, else the private daemon standing in as the
+//! a real registry) when it is installed, else the private daemon standing in as the
 //! accessibility bus. A second connection through the same shim walks the tree with AT-SPI calls, invokes
 //! actions and watches the change events. With python3 + gi + Atspi present, libatspi walks it too.
 //! Skips with a note when dbus-daemon is missing.
@@ -211,6 +211,25 @@ fn atspi_bus_walk_actions_and_events() {
     let address = address.unwrap_or_else(|| {
         println!("pxui_atspi: no at-spi-bus-launcher: the private bus stands in for the accessibility bus; registry embedding is not exercised");
         session_address.clone()
+    });
+    // The test's private session has no systemd user activation. Start the installed registry
+    // directly where possible so Fedora's broker and SELinux do not refuse the activation.
+    let registry_bin = ["/usr/libexec/at-spi2-registryd", "/usr/lib/at-spi2-core/at-spi2-registryd"]
+        .into_iter().find(|p| std::path::Path::new(p).exists());
+    let registry_process = registry_bin.filter(|_| registry).map(|bin| {
+        let process = Daemon(Command::new(bin).env("DBUS_SESSION_BUS_ADDRESS", &session_address)
+            .env("AT_SPI_BUS_ADDRESS", &address).spawn().expect("start AT-SPI registry"));
+        let conn = Conn::open(Some(&address)).expect("open accessibility bus");
+        let bus = "org.freedesktop.DBus";
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut query = Msg::call(bus, "/org/freedesktop/DBus", bus, "NameHasOwner");
+            query.s("org.a11y.atspi.Registry");
+            if conn.call(query, 100).ok().and_then(|mut r| r.read_bool()) == Some(true) { break; }
+            assert!(Instant::now() < deadline, "AT-SPI registry did not acquire its bus name");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        process
     });
 
     assert!(matches!(Bridge::connect_to("unix:path=/nonexistent/pxui-a11y", "x"), Err(pxui_atspi::Error::NoBus(_))));
@@ -424,6 +443,7 @@ fn atspi_bus_walk_actions_and_events() {
     atspi_python_walk(&mut c, &address);
     second_surface(&mut c, &t);
     drop(c);
+    drop(registry_process);
     drop(launcher);
     drop(session);
     println!("pxui_atspi: registry {}; {:.2}s", if registry { "embedded" } else { "not exercised" }, started.elapsed().as_secs_f64());
@@ -448,6 +468,7 @@ if not app:
 else:
     walk(app[0], 0)
     button = app[0].get_child_at_index(0).get_child_at_index(0).get_child_at_index(0)
+    assert button.get_role() == Atspi.Role.PUSH_BUTTON and button.get_name() == "Apply all"
     print("ACTION", button.get_action_name(0), button.do_action(0))
 "#;
     let python = std::env::var("RAYS_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into());
@@ -470,7 +491,7 @@ else:
         println!("pxui_atspi: libatspi saw no registry application (plain bus), walk not checked");
         return;
     }
-    assert!(text.contains("application: pxui test") && text.contains("push button: Apply all") && text.contains("entry: Title"), "{text}");
+    assert!(out.status.success() && text.contains("application: pxui test") && text.contains("entry: Title"), "{text}{errors}");
     assert!(text.contains("ACTION click True"), "{text}");
     assert_eq!(c.actions.last().map(|(surface, a)| (*surface, a.id, a.action)), Some((SURFACE, node_id(BUTTON as usize, 1), Action::Press)));
 }

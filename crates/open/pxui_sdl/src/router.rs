@@ -3,8 +3,8 @@
 //!
 //! Per process by design (the SDL queue is), and it lives on the initial thread with SDL itself: a
 //! thread-local the other threads never reach. Bounds: one route per open window, each holding at most
-//! `QUEUE_CAP` events between its pumps, plus one pending close; a closed window's route and queued
-//! events go with `unregister`.
+//! `QUEUE_CAP` events between its pumps, plus one drop cancellation and one pending close. A closed
+//! window's route and queued events go with `unregister`.
 //!
 //! Routing rules: an event naming a window goes to that window, or is dropped when it is closed or not
 //! one of ours. Quit goes to every window. An event naming none (synthetic, a trackpad sample with no
@@ -12,6 +12,7 @@
 //! focus, else to the only open window; with two or more windows and none focused it reaches no window
 //! and is counted as unrouted on every window, which reports it. Past `QUEUE_CAP` an event is dropped
 //! and counted as overflow, except a close request or quit: it is kept aside and always delivered.
+//! A truncated file drop cancels hover and discards the rest of that drop, even across pumps.
 use std::cell::RefCell;
 
 /// Most events a window holds between two of its pumps; later ones are dropped and counted.
@@ -22,6 +23,7 @@ struct Route {
     queue: Vec<sdl3::Event>,
     /// a close request or quit that arrived while the queue was full
     closing: Option<sdl3::Event>,
+    discard_drop: bool,
     /// events dropped at `QUEUE_CAP`
     overflow: usize,
     /// window-less events no window could take (2+ windows, none focused)
@@ -48,6 +50,18 @@ thread_local! {
 }
 
 fn deliver(route: &mut Route, event: sdl3::Event) {
+    if let sdl3::Event::Drop { change, .. } = &event {
+        if matches!(change, sdl3::DropChange::Begin) { route.discard_drop = false; }
+        if route.queue.len() >= QUEUE_CAP || route.discard_drop {
+            if route.queue.len() == QUEUE_CAP {
+                // Begin abandons any collected paths without delivering them.
+                route.queue.push(sdl3::Event::Drop { change: sdl3::DropChange::Begin, x: 0.0, y: 0.0 });
+            }
+            route.discard_drop = !matches!(change, sdl3::DropChange::Complete);
+            route.overflow += 1;
+            return;
+        }
+    }
     if route.queue.len() < QUEUE_CAP {
         route.queue.push(event);
     } else if matches!(event, sdl3::Event::Quit | sdl3::Event::Window(sdl3::WindowChange::CloseRequested)) {
@@ -103,7 +117,8 @@ pub(crate) fn register(window: u32) {
     ROUTER.with(|router| {
         let mut router = router.borrow_mut();
         if !router.routes.iter().any(|route| route.window == window) {
-            router.routes.push(Route { window, queue: Vec::with_capacity(256), closing: None, overflow: 0, unrouted: 0 });
+            router.routes.push(Route { window, queue: Vec::with_capacity(256), closing: None,
+                discard_drop: false, overflow: 0, unrouted: 0 });
         }
     });
 }
@@ -156,4 +171,31 @@ pub(crate) fn take(window: u32, out: &mut Vec<sdl3::Event>) -> Lost {
 /// Whether `window` has events waiting that an earlier pump of another window routed to it.
 pub(crate) fn pending(window: u32) -> bool {
     ROUTER.with(|router| router.borrow().routes.iter().any(|route| route.window == window && (!route.queue.is_empty() || route.closing.is_some())))
+}
+
+#[test]
+fn truncated_drop_cancels_and_cannot_deliver_a_later_suffix() {
+    use sdl3::{DropChange, Event};
+    let drop = |change| Event::Drop { change, x: 1.0, y: 2.0 };
+    register(1);
+    ROUTER.with(|router| {
+        let mut router = router.borrow_mut();
+        for _ in 1..QUEUE_CAP { router.route(1, Event::Window(sdl3::WindowChange::Shown)); }
+        router.route(1, drop(DropChange::File("/one".into())));
+        router.route(1, drop(DropChange::File("/two".into())));
+    });
+    let mut events = Vec::new();
+    assert_eq!(take(1, &mut events).overflow, 1);
+    let mut drops = super::drops::Drops::default();
+    assert_eq!(events.drain(QUEUE_CAP-1..).filter_map(|e| drops.translate(e)).collect::<Vec<_>>(),
+        [input::Event::FileDragMoved((1.0, 2.0)), input::Event::FileDragEnded]);
+    ROUTER.with(|router| {
+        let mut router = router.borrow_mut();
+        router.route(1, drop(DropChange::File("/three".into())));
+        router.route(1, drop(DropChange::Complete));
+        router.route(1, drop(DropChange::Begin));
+    });
+    take(1, &mut events);
+    assert_eq!(events, [drop(DropChange::Begin)]);
+    unregister(1);
 }

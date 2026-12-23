@@ -4747,3 +4747,44 @@ fn frame_reasons_reports_the_selected_finite_keyframe() {
         assert_eq!((reasons.step_state, reasons.stepped, reasons.finite_keys), (0, 0, 0));
     }
 }
+
+#[test]
+fn inline_strike_keeps_node_and_label_glyphs_in_list_views() {
+    use crate::{Label, ListState, SelectionList, TextSpan, draw::kind, ui::SectionPart};
+    let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+    ui.verify_views(false);
+    let mut theme = crate::ThemeHandle::default();
+    let ink = crate::theme::ColorToken(0);
+    theme.set_color(ink, crate::Rgba::rgb(10, 20, 30));
+    ui.set_theme(&theme).unwrap();
+    let style = Label::BODY.size(12.5).color(ink).literal().weight(600);
+    let mut state = ListState::new();
+    for nested in [false, true] {
+        for (label, fixed) in [(false, false), (true, false), (false, true)] {
+            for (end, strike) in [(0, false), (6, false), (6, true), (3, true), (3, false)] {
+                let span = TextSpan::new(0, end);
+                let spans = [if strike { span.strikethrough() } else { span }];
+                let handle = std::cell::Cell::new(None);
+                let build = |ui: &mut Ui| {
+                    let node = if fixed { Node::DEFAULT.h_px(20.0) } else { Node::DEFAULT };
+                    let b = if label { ui.label("lib.rs", style) } else { ui.node("name", node) };
+                    ui.text_spans(&b, "lib.rs", style, &spans[..usize::from(end > 0)]).unwrap();
+                    handle.set(Some(b));
+                };
+                for _ in 0..2 {
+                    ui.frame(&input(), &mut |ui| {
+                        if nested {
+                            ui.selection_list("files", 1, &|i| i as i64, &mut state, &SelectionList::DEFAULT.bare(), &mut |ui, part, _| {
+                                if let SectionPart::Row(_) = part { ui.view_of("row", &(label, fixed, end, strike), build); }
+                            });
+                        } else { build(ui); }
+                    }).unwrap();
+                    let height = ui.rect(&handle.get().unwrap()).h;
+                    assert!((height - if fixed { 20.0 } else { 15.0 }).abs() < 0.001, "height={height}");
+                    let count = |kind| ui.layers().flat_map(|l| l.instances).filter(|i| i.kind == kind && i.color == [10, 20, 30, 255]).count();
+                    assert_eq!((count(kind::MASK), count(kind::RECT)), (6, usize::from(strike)), "nested={nested} label={label} fixed={fixed} end={end} strike={strike}");
+                }
+            }
+        }
+    }
+}

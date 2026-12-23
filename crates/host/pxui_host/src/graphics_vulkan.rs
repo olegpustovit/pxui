@@ -314,8 +314,9 @@ impl Graphics {
         self.draw_inner(window, ui, trace, true)
     }
 
-    /// Keeps what this build changed until a frame shows it.
-    fn hold(&mut self, ui: &Ui) {
+    /// Keeps what this build changed until a frame shows it. For a build that another follows before the next draw.
+    /// Allocates: never.
+    pub fn hold(&mut self, ui: &Ui) {
         let viewport = Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32);
         let reported = ui.damage_list();
         let count_rects = usize::from(reported.count);
@@ -367,7 +368,7 @@ impl Graphics {
             || self.canvas_pending;
         if !wanted { return Ok(false); }
         // A frame the damage list says nothing about: forced, the first one, or a present still owed.
-        if force || self.held.is_none() { self.held = Some(DamageList::full(viewport)); }
+        if force || self.held.is_none() || self.presented_revision.is_none() { self.held = Some(DamageList::full(viewport)); }
 
         let frame = match self.surface.as_ref() {
             Some(surface) => match be::acquire_sync_reusing(surface, &mut self.frame).map_err(|_| Error::Host("could not acquire swapchain image"))? {
@@ -651,6 +652,8 @@ impl Graphics {
         match (present, target) {
             (Some((window, frame)), _) => {
                 window.request_frame();
+                #[cfg(target_os = "linux")]
+                window.end_pixels();
                 let mut rects = [scissor([0; 4]); 8];
                 let rects = match damage {
                     Some(rect) => { rects[0] = scissor(rect); Some(&rects[..1]) }

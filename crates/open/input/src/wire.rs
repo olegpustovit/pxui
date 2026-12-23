@@ -90,8 +90,13 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn decode_hex_token(s: &str) -> Option<Vec<u8>> {
+    if s.len() > 4096 { return None; }
+    decode_hex(s)
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.len() % 2 != 0 || bytes.len() > 4096 { return None; }
+    if !bytes.len().is_multiple_of(2) { return None; }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
         out.push((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
@@ -99,11 +104,39 @@ fn decode_hex_token(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Append a NUL-separated list of hex paths to UTF-8 event or carry storage.
+pub fn append_file_bytes(text: &mut String, paths: &[Vec<u8>]) {
+    for (i, path) in paths.iter().enumerate() {
+        if i != 0 { text.push('\0'); }
+        for &byte in path {
+            text.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+            text.push(HEX_DIGITS[(byte & 15) as usize] as char);
+        }
+    }
+}
+
 /// Semantic wire fields. Touch carries a typed borrow; other payloads use UTF-8 text.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Raw<'a> { pub kind: u32, pub code: u32, pub x: f64, pub y: f64, pub value: f64, pub text: Option<&'a str>, pub touch:Option<&'a crate::Touch> }
 
 impl Event {
+    /// Keep the ordinary UTF-8 event whenever possible. Refuse a whole batch that cannot fit one wire event.
+    pub fn files_dropped(position: (f64, f64), paths: Vec<Vec<u8>>) -> Event {
+        let utf8 = paths.iter().all(|p| std::str::from_utf8(p).is_ok());
+        let bytes = paths.iter().map(Vec::len).sum::<usize>();
+        if paths.len() > 1_000_000 || bytes.saturating_mul(if utf8 { 1 } else { 2 }).saturating_add(paths.len().saturating_sub(1)) > 16 * 1024 * 1024
+            || paths.iter().any(|p| p.is_empty() || p.contains(&0))
+        {
+            return Event::FilesDropped { position, paths: Err("The file drop was invalid or too large.".into()) };
+        }
+        if utf8 {
+            let paths = paths.into_iter().map(String::from_utf8).collect::<Result<_, _>>().map_err(|e| e.to_string());
+            Event::FilesDropped { position, paths }
+        } else {
+            Event::FilesDroppedBytes { position, paths }
+        }
+    }
+
     /// The event as the wire carries it. `scratch` holds the text a dialog result joins; it must outlive the `Raw`.
     pub fn raw<'a>(&'a self, scratch: &'a mut String) -> Raw<'a> {
         let raw = |kind, code, x, y, value, text| Raw { kind, code, x, y, value, text: Some(text), touch:None };
@@ -127,6 +160,11 @@ impl Event {
                 }
                 Err(error) => raw(FILES_DROPPED,1,*x,*y,0.0,error),
             },
+            Event::FilesDroppedBytes { position: (x, y), paths } => {
+                scratch.clear();
+                append_file_bytes(scratch, paths);
+                raw(FILES_DROPPED, 2, *x, *y, 0.0, scratch)
+            }
             Event::FileDragMoved((x, y)) => raw(FILE_DRAG_MOVED, 0, *x, *y, 0.0, ""),
             Event::FileDragEnded => raw(FILE_DRAG_ENDED, 0, 0.0, 0.0, 0.0, ""),
             Event::Pinched(v) => raw(PINCHED, 0, 0.0, 0.0, *v, ""),
@@ -187,6 +225,16 @@ impl Event {
             TEXT_EDITING => Event::TextEditing { text: s?.to_owned(), start: e.x as i64, length: e.y as i64 },
             FILES_DROPPED => {
                 if !e.x.is_finite() || !e.y.is_finite() {return None;}
+                if e.code == 2 {
+                    let mut paths = Vec::new();
+                    for hex in s?.split('\0') {
+                        if hex.is_empty() || paths.len() == 1_000_000 { return None; }
+                        let path = decode_hex(hex)?;
+                        if path.contains(&0) { return None; }
+                        paths.push(path);
+                    }
+                    return Some(Event::FilesDroppedBytes { position: (e.x, e.y), paths });
+                }
                 Event::FilesDropped {position:(e.x,e.y),paths:match e.code {
                     0=>Ok(if s?.is_empty() {Vec::new()} else {s?.split('\0').map(str::to_owned).collect()}),
                     1=>Err(s?.to_owned()),
@@ -267,6 +315,7 @@ mod tests {
             Event::PointerCancelled(MouseButton::LeftButton), Event::Scrolled((0.0, -1.0)), Event::TextInput("hé".into()), Event::Paste("p".into()),
             Event::TextEditing { text: "ime".into(), start: 1, length: 2 }, Event::FileDragMoved((1.0, 2.0)),
             Event::FilesDropped {position:(-1.25,123.5),paths:Ok(vec!["/Music/名前.flac".into(),"/Björk.m4a".into()])},
+            Event::files_dropped((2.5, 1.0), vec![b"/a\xff".to_vec(), b"/b\n%ff".to_vec()]),
             Event::FilesDropped {position:(0.0,0.0),paths:Ok(Vec::new())},
             Event::FilesDropped {position:(0.0,0.0),paths:Err("limit exceeded".into())},
             Event::FileDragEnded, Event::Pinched(1.25), Event::FileDialog { id: 7, result: Ok(vec!["/a".into(), "/b".into()]) },

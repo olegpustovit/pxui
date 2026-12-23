@@ -802,6 +802,30 @@ impl Window {
         })
     }
     /// Submit back_index after rendering. The optional returned sync_file retires the previous front buffer.
+    /// A whole picture painted by the processor, for the time the graphics driver takes to open. `paint` gets rows of the given number
+    /// of bytes, four bytes a pixel, blue first, in memory that is slow to read; what it held before is undefined. Call it only
+    /// while `frame_ready`. The first `present` replaces the pictures and gives their memory back.
+    /// False when the output cannot show one, and after that frame: go on with the GPU.
+    pub fn present_pixels(&mut self, paint: &mut dyn FnMut(&mut [u8], usize)) -> Result<bool, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_early(host: *mut c_void, pitch: *mut u32) -> *mut u8;
+            fn pxui_drm_present_early(host: *mut c_void) -> i32;
+        }
+        self.frames.requested = false;
+        let host = self.live()?;
+        if !self.frame_ready() { return Err("output busy"); }
+        let mut pitch = 0;
+        let map = unsafe { pxui_drm_early(host, &mut pitch) };
+        if map.is_null() { return Ok(false); }
+        let pitch = pitch as usize;
+        // SAFETY: the host maps a whole screen of rows and keeps them past pxui_drm_present_early.
+        paint(unsafe { std::slice::from_raw_parts_mut(map, pitch * self.frames.state.height as usize) }, pitch);
+        if unsafe { pxui_drm_present_early(host) } != 0 { return Ok(false); }
+        self.frames.direct = true; // not one of the two frames
+        self.frames.pending = true;
+        self.frames.stats.requests += 1;
+        Ok(true)
+    }
     pub fn present(
         &mut self,
         fence: Option<BorrowedFd<'_>>,
@@ -959,6 +983,42 @@ mod tests {
         assert!(screen.set_pointer(1.1, false).is_err());
         assert!(screen.set_pointer(f64::NAN, true).is_err());
         assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    /// Painted pictures alternate between two buffers, the first frame replaces them, and then there are none.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn painted_pictures_until_the_first_frame() {
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        let mut places = Vec::new();
+        for shade in 1..=4u8 {
+            assert!(screen.frame_ready());
+            let shown = screen.present_pixels(&mut |pixels, stride| {
+                assert_eq!((pixels.len(), stride), (3840 * 2160 * 4, 3840 * 4));
+                pixels[0] = shade;
+                places.push(pixels.as_ptr() as usize);
+            });
+            assert_eq!(shown, Ok(true));
+            assert!(!screen.frame_ready() && screen.present_pixels(&mut |_, _| panic!("busy")).is_err());
+            assert!(screen.pump(&mut events));
+        }
+        assert!(places[0] == places[2] && places[1] == places[3] && places[0] != places[1]);
+        assert_eq!(screen.back_index(), 0);
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        assert!(screen.pump(&mut events));
+        assert_eq!(screen.present_pixels(&mut |_, _| panic!("over")), Ok(false));
+        // The memory went back: nothing is mapped there any more.
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let mapped = |at: usize| maps.lines().any(|line| {
+            let (a, b) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+            (usize::from_str_radix(a, 16).unwrap()..usize::from_str_radix(b, 16).unwrap()).contains(&at)
+        });
+        assert!(!mapped(places[0]) && !mapped(places[1]));
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        assert!(screen.pump(&mut events));
+        assert_eq!(screen.frame_stats().presented, 6);
     }
     #[cfg(feature = "test-device")]
     #[test]

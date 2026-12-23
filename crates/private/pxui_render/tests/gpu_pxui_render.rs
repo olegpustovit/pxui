@@ -7,7 +7,7 @@ use ogpu_core::error::{self, Error};
 use ogpu_core::pipeline::{ColorFormat, DepthFormat};
 use ogpu_core::render_pass::{Load, Store};
 use ogpu_core::types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage};
-use pxui_core::draw::{borders, fit, nine_slice, Fit};
+use pxui_core::draw::{borders, fit, kind, nine_slice, Fit};
 use pxui_core::ui_core::{cull_bounds, CullRun, Layer};
 use pxui_render::{flags, ramp, AtlasKind, Blurred, Break, Instance, Painter, View};
 
@@ -196,10 +196,12 @@ fn main() {
         ("gpu_cull_preserves_texture_breaks", gpu_cull_preserves_texture_breaks),
         ("gpu_backdrop_reuse_requires_damage_contract", partial_equals_full::backdrop_reuse),
         ("gpu_scene_golden_and_spot_checks", gpu_scene_golden_and_spot_checks),
+        ("gpu_processor_paints_the_same_picture", gpu_processor_paints_the_same_picture),
         #[cfg(target_os = "macos")]
         ("gpu_shared_atlas_initialization_bounds_scratch", gpu_shared_atlas_initialization_bounds_scratch),
         ("gpu_second_atlas_pages_sample_in_one_draw", gpu_second_atlas_pages_sample_in_one_draw),
         ("shared_second_atlas_activates_after_prepare_without_replacing_first_page", shared_second_atlas_activates_after_prepare_without_replacing_first_page),
+        ("shared_second_atlas_keeps_visible_glyphs_after_activation", shared_second_atlas_keeps_visible_glyphs_after_activation),
         ("shared_system_preferences_change_native_pixels_without_warm_allocations", shared_system_preferences_change_native_pixels_without_warm_allocations),
         ("shared_public_view_controls_keep_native_draws_and_instances", shared_public_view_controls_keep_native_draws_and_instances),
         ("shared_view_changes_between_scissored_draws", shared_view_changes_between_scissored_draws),
@@ -1242,6 +1244,107 @@ fn gpu_backdrop_blur_panel() {
     finish(device, queue);
 }
 
+/// The largest difference of a colour channel between the processor's picture (blue first) and the GPU's, and how many pixels differ by
+/// more than one step.
+fn picture_difference(processor: &[u8], gpu: &[u8]) -> (u8, usize) {
+    processor.chunks_exact(4).zip(gpu.chunks_exact(4)).fold((0, 0), |(most, count), (a, b)| {
+        let d = (0..3).map(|n| a[2 - n].abs_diff(b[n])).max().unwrap_or(0);
+        (most.max(d), count + usize::from(d > 2))
+    })
+}
+
+/// `cpu::paint` stands in for the painter until the GPU is ready: every kind, picture filter and backdrop blur at the scales screens have.
+fn gpu_processor_paints_the_same_picture() {
+    use pxui_core::ui::BlurOut;
+    use pxui_render::cpu;
+    let Some(device) = open() else { return };
+    let queue = ok(be::create_queue(&device));
+    let (glyph, checker) = atlas_bytes();
+    let (mut mask, mut color) = (vec![0u8; 64 * 64], vec![0u8; 256 * 32 * 4]);
+    for y in 0..8 { mask[(16 + y) * 64 + 16..][..8].copy_from_slice(&glyph[y * 8..][..8]); }
+    for y in 0..4 { color[y * 1024..][..16].copy_from_slice(&checker[y * 16..][..16]); }
+    let mut row = [0u8; 1024];
+    ramp(&[(0.0, RED), (0.5, GREEN), (1.0, BLUE)], &mut row);
+    color[8 * 1024..][..1024].copy_from_slice(&row);
+    let photo: Vec<u8> = (0..32 * 24).flat_map(|i| [(i % 32 * 8) as u8, (i / 32 * 10) as u8, 90, if i % 5 == 0 { 120 } else { 255 }]).collect();
+    let source = texture(&device, 32, 24, &[TextureUsage::TextureBinding, TextureUsage::TextureCopyDst]);
+    ok(be::write_texture(&source, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: 32, height: 24, depth: 1 }, 128, &photo));
+    let views = [View::IDENTITY, View { offset: [8.0, 0.0], opacity: 0.5, ..View::IDENTITY }, View::rotation(0.3, [117.0, 88.0]),
+        View { clip: [10.0, 10.0, 100.0, 60.5], ..View::IDENTITY }];
+    let mut shapes = scene();
+    shapes.extend([
+        Instance::rect([5.3, 40.2, 60.7, 58.9], [10, 120, 200, 140]).radii([7.5; 4]).border(1.0, [255, 255, 255, 90]).view(3),
+        Instance { flags: flags::rect::AREA, ..Instance::rect([4.0, 95.2, 124.0, 95.5], RED) },
+        Instance::rect([0.0, 0.0, 128.0, 96.0], [20, 20, 20, 60]),
+        borders([70.0, 74.0, 90.0, 92.0], [5.0, 0.0, 5.0, 0.0], [1.0, 2.0, 3.0, 0.5], [RED, GREEN, BLUE, INK]).0[0],
+        Instance::grid([30.0, 50.0, 62.0, 70.0], [31.0, 51.0], 6.0, 1.5, INK),
+    ]);
+    use flags::image::{OPAQUE, PIXELS, PREMULTIPLIED, SMOOTH};
+    let atlas = |bytes, width, height| cpu::Texels { bytes, width, height };
+    for scale in [1.0f32, 1.25, 1.65, 2.0] {
+        let size = [(W as f32 * scale) as u32, (H as f32 * scale) as u32];
+        let picture = |flags, rect| Instance { flags, ..Instance::image(rect, [0.0, 0.0, 1.0, 1.0], [255; 4]) };
+        // One of them has a texel for each pixel, as its flag promises, from a place between pixels.
+        let pictures = [picture(SMOOTH, [3.3, 4.1, 60.2, 44.7]), picture(PIXELS, [64.3, 4.4, 64.3 + 32.0 / scale, 4.4 + 24.0 / scale]),
+            picture(SMOOTH | OPAQUE, [64.0, 40.0, 120.0, 82.0]).radii([6.0; 4]), picture(SMOOTH | PREMULTIPLIED, [4.0, 50.0, 44.0, 80.0])];
+        let target = texture(&device, size[0], size[1], &[TextureUsage::RenderAttachment, TextureUsage::TextureCopySrc, TextureUsage::TextureBinding]);
+        let read = || ok(be::read_texture(&target, (size[0] * 4) as i64));
+        let mut painter = painter(&device);
+        upload_atlases(&mut painter, &glyph, &checker);
+        for (n, view) in views.iter().enumerate().skip(1) { ok(painter.set_view(n as u16, *view)); }
+        ok(painter.prepare_blur(size));
+        let paint = |layer: cpu::Layer<'_>, blurs: &[BlurOut]| {
+            let mut pixels = vec![0u8; (size[0] * size[1] * 4) as usize];
+            let scene = cpu::Scene { layers: &[layer], views: &views, blurs, ground: [BG[0], BG[1], BG[2]], scale,
+                atlases: [atlas(&mask, 64, 64), atlas(&color, 256, 32), atlas(&[], 0, 0), atlas(&[], 0, 0)] };
+            cpu::paint(&scene, size, size[0] as usize * 4, &mut pixels);
+            pixels
+        };
+
+        // Two steps of 255; a pixel or two on the line between two colours of a border may take either.
+        let same = |what: &str, found: (u8, usize)| {
+            println!("{what} at {scale}: {found:?}");
+            assert!(found.0 <= 2 || found.1 <= 2, "{what} at {scale}: {found:?}");
+        };
+        for (n, shape) in shapes.iter().enumerate() {
+            painter.begin_frame();
+            pass(&queue, &target, &mut |encoder| ok(painter.draw(encoder, size, scale, &[*shape], &[])));
+            let found = picture_difference(&paint(cpu::Layer { instances: &[*shape], ..Default::default() }, &[]), &read());
+            same(&format!("shape {n} of kind {}", shape.kind), found);
+        }
+        painter.begin_frame();
+        pass(&queue, &target, &mut |encoder| ok(painter.draw(encoder, size, scale, &shapes, &[])));
+        same("all shapes", picture_difference(&paint(cpu::Layer { instances: &shapes, ..Default::default() }, &[]), &read()));
+
+        painter.begin_frame();
+        pass(&queue, &target, &mut |encoder| ok(painter.draw(encoder, size, scale, &pictures, &[Break { at_instance: 0, texture: Some(source.clone()) }])));
+        let breaks = [pxui_core::draw::Break { at_instance: 0, image: 0 }];
+        let layer = cpu::Layer { instances: &pictures, breaks: &breaks, images: &[atlas(&photo, 32, 24)] };
+        same("pictures", picture_difference(&paint(layer, &[]), &read()));
+
+        for sigma in [2.0f32, 9.0] {
+            let rect = [20.0f32, 14.0, 100.0, 70.0];
+            let px = [(rect[0] * scale).floor() as u32, (rect[1] * scale).floor() as u32, (rect[2] * scale).ceil() as u32, (rect[3] * scale).ceil() as u32];
+            painter.begin_frame();
+            pass(&queue, &target, &mut |encoder| ok(painter.draw(encoder, size, scale, &shapes, &[])));
+            let commands = ok(be::begin_commands(&queue));
+            let blurred = ok(painter.blur_in_with_saturation(&commands, &target, px, sigma * scale, 1.4)).clone();
+            let receipt = ok(be::commit(&commands));
+            ok(be::complete_through(&queue, receipt.epoch));
+            let glass = Instance::image(px.map(|v| v as f32 / scale), blurred.uv, [255; 4]).clip(rect.map(|v| v as i16), 8.0);
+            pass_with(&queue, &target, Load::Load, &mut |encoder| ok(painter.draw(encoder, size, scale, &[glass], &[Break { at_instance: 0, texture: Some(blurred.texture.clone()) }])));
+            let mut instances = shapes.clone();
+            instances.push(Instance::rect([0.0, 0.0, 0.0, 0.0], [0; 4])); // what the blur comes before
+            let blur = BlurOut { layer: 0, at_instance: shapes.len() as u32, rect: pxui_types::geom::Rect::new(20.0, 14.0, 80.0, 56.0), sigma, saturation: 1.4, radii: [8.0; 4], opacity: 1.0 };
+            same(&format!("blur {sigma}"), picture_difference(&paint(cpu::Layer { instances: &instances, ..Default::default() }, &[blur]), &read()));
+        }
+        ok(be::destroy_texture(&target));
+        drop(painter);
+    }
+    ok(be::destroy_texture(&source));
+    finish(device, queue);
+}
+
 fn blurred_width(blurred: &Blurred) -> u32 { blurred.size[0] }
 
 fn read_blurred(blurred: &Blurred) -> Vec<u8> {
@@ -1458,6 +1561,57 @@ fn shared_second_atlas_activates_after_prepare_without_replacing_first_page() {
     drop(renderer);
     ok(be::destroy_texture(&target));
     finish(device,queue);
+}
+
+fn shared_second_atlas_keeps_visible_glyphs_after_activation() {
+    let Some(device) = open() else { return };
+    let queue = ok(be::create_queue(&device));
+    let target = texture(&device, 640, 600, &[TextureUsage::RenderAttachment, TextureUsage::TextureCopySrc]);
+    let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut renderer = shared_renderer(&device, &ui);
+    let mut theme = pxui::ThemeHandle::default();
+    let ink = pxui::theme::ColorToken(0);
+    theme.set_color(ink, pxui::geom::Rgba::rgb(0, 0, 0));
+    ui.set_theme(&theme).unwrap();
+    let style = pxui::Label::BODY.size(600.0).color(ink);
+    let mut second_pixel_count = None;
+    for frame in 1..=6 {
+        let text = if frame == 1 { "A" } else { "ABCDEF" };
+        let input = pxui::FrameIn::new(320.0, 300.0).scale(2.0).time(frame as f64 / 60.0);
+        mem_sys::local_reset();
+        ui.frame(&input, &mut |ui| {
+            let view = ui.view_of("title", &text, |ui| {
+                let canvas = ui.node("text", pxui::Node::DEFAULT.w_px(320.0).h_px(300.0));
+                ui.canvas(&canvas, move |paint, _| {
+                    paint.text(pxui::Point::new(0.0, 0.0), style, 0.0, text);
+                });
+            });
+            // Rasterize at full density so the second page is needed, then fit the text on screen.
+            ui.set_view(&view, &pxui::ViewTransform::DEFAULT.about(0.125, [1.0, 0.0, 0.0, 1.0], (0.0, 0.0)));
+        }).unwrap();
+        let allocations = mem_sys::local_alloc_count();
+        let second = ui.layers().flat_map(|layer| layer.instances.iter())
+            .find(|glyph| glyph.kind == kind::MASK && glyph.flags & flags::mask::GLYPH_PAGE_2 != 0).copied();
+        assert_eq!(second.is_some(), frame > 1);
+        let draw_allocations = shared_app_frame(&queue, &target, &mut renderer, frame, frame - 1);
+        if frame >= 4 {
+            assert_eq!((allocations, draw_allocations), (0, 0));
+            assert!(ui.repaint_at().is_none());
+        }
+        if let Some(glyph) = second {
+            let pixels = ok(be::read_texture(&target, 640 * 4));
+            let [x0, y0, x1, y1] = glyph.rect.map(|coord| (coord * 0.25).round() as usize);
+            assert!(x0 < x1 && x1 <= 640 && y0 < y1 && y1 <= 600);
+            let ink = pixels.chunks_exact(640 * 4).skip(y0).take(y1 - y0)
+                .map(|row| row[x0 * 4..x1 * 4].chunks_exact(4).filter(|pixel| pixel[0] < 100).count())
+                .sum::<usize>();
+            assert!(ink > 0, "second-page glyph disappeared on frame {frame}");
+            assert_eq!(ink, *second_pixel_count.get_or_insert(ink));
+        }
+    }
+    drop(renderer);
+    ok(be::destroy_texture(&target));
+    finish(device, queue);
 }
 
 fn shared_system_preferences_change_native_pixels_without_warm_allocations() {

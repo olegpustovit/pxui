@@ -7,8 +7,30 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define PD_DEPTH 16
+/* A bus that takes no more than this long to read what we say is alive. */
+#define PD_WRITE_MS 5000
+
+static int64_t now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* The time `ms` from now, never early: now_ms drops the fraction of its millisecond. */
+static int64_t after_ms(int ms) { return now_ms() + ms + 1; }
+
+/* Write all that is queued, by `end`; 0 when the bus did not take it. dbus_connection_flush, and every libdbus call that
+ * waits, first waits without any limit for this, and for good on a bus that accepts and then says nothing. */
+static int drain(DBusConnection *c, int64_t end) {
+  while (dbus_connection_has_messages_to_send(c)) {
+    int64_t left = end - now_ms();
+    if (left <= 0 || !dbus_connection_read_write(c, (int)left)) return 0;
+  }
+  return 1;
+}
 
 typedef struct {
   DBusMessage *m;
@@ -37,19 +59,62 @@ static pd_msg *wrap(DBusMessage *m, int reading) {
   return x;
 }
 
-DBusConnection *pd_open(const char *address, char *err, size_t errlen) {
+/* Say Hello and copy the unique name the bus gives. Not dbus_bus_register: it holds a lock of the whole process while it
+ * waits, so one bus that does not answer would stop every other user of libdbus. */
+static int hello(DBusConnection *c, int64_t end, char *name, size_t namelen, DBusError *e) {
+  DBusMessage *call = dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS, DBUS_INTERFACE_DBUS, "Hello");
+  dbus_uint32_t serial = 0;
+  int sent = call && dbus_connection_send(c, call, &serial);
+  if (call) dbus_message_unref(call);
+  if (!sent) { dbus_set_error_const(e, DBUS_ERROR_NO_MEMORY, "out of memory"); return 0; }
+  int open = drain(c, end);
+  for (;;) {
+    DBusMessage *m;
+    while ((m = dbus_connection_pop_message(c))) {
+      if (dbus_message_get_reply_serial(m) != serial) { dbus_message_unref(m); continue; }
+      const char *given = NULL;
+      int ok = !dbus_set_error_from_message(e, m) && dbus_message_get_args(m, e, DBUS_TYPE_STRING, &given, DBUS_TYPE_INVALID);
+      if (ok) { strncpy(name, given, namelen - 1); name[namelen - 1] = 0; }
+      dbus_message_unref(m);
+      return ok;
+    }
+    int64_t left = end - now_ms();
+    if (!open || left <= 0) break;
+    open = dbus_connection_read_write(c, (int)left);
+  }
+  dbus_set_error_const(e, DBUS_ERROR_NO_REPLY, dbus_connection_get_is_connected(c) ? "the bus does not answer" : "the bus closed the connection");
+  return 0;
+}
+
+DBusConnection *pd_open(const char *address, int timeout_ms, char *name, size_t namelen, char *err, size_t errlen) {
   if (!dbus_threads_init_default()) return NULL;
+  int64_t end = after_ms(timeout_ms);
   DBusError e;
   dbus_error_init(&e);
   DBusConnection *c = dbus_connection_open_private(address, &e);
-  if (c && !dbus_bus_register(c, &e)) {
+  if (c) dbus_connection_set_exit_on_disconnect(c, FALSE);
+  if (c && !hello(c, end, name, namelen, &e)) {
     dbus_connection_close(c);
     dbus_connection_unref(c);
     c = NULL;
   }
-  if (!c) { copy_error(&e, err, errlen); return NULL; }
-  dbus_connection_set_exit_on_disconnect(c, FALSE);
+  if (!c) copy_error(&e, err, errlen);
   return c;
+}
+
+/* libdbus reads the addresses of the buses once, for all of the process. Let it keep one for the system bus that nobody
+ * listens at, and put the environment back, which programs we start still get. Before any thread. */
+void pd_no_system_bus(void) {
+  const char *name = "DBUS_SYSTEM_BUS_ADDRESS", *set = getenv(name);
+  char *was = set ? strdup(set) : NULL;
+  if ((set && !was) || !dbus_threads_init_default()) { free(was); return; }
+  if (!setenv(name, "unix:path=/dev/null", 1)) {
+    DBusConnection *c = dbus_bus_get_private(DBUS_BUS_SYSTEM, NULL);
+    if (c) { dbus_connection_close(c); dbus_connection_unref(c); }
+    if (was) setenv(name, was, 1);
+    else unsetenv(name);
+  }
+  free(was);
 }
 
 void pd_close(DBusConnection *c) {
@@ -70,19 +135,18 @@ int pd_wait_settings(int bus, int stop) {
   return ready > 0 && !fds[1].revents && fds[0].revents;
 }
 
-/* Sleep until the bus or `wake` is readable; nonzero when `wake` is. */
-int pd_wait_either(int bus, int wake) {
+/* Sleep until the bus or `wake` is readable: 1 when `wake` is, 2 when neither was within timeout_ms (-1: no limit). */
+int pd_wait_either(int bus, int wake, int timeout_ms) {
   struct pollfd fds[] = {{.fd = bus, .events = POLLIN}, {.fd = wake, .events = POLLIN}};
   int ready;
-  do { ready = poll(fds, 2, -1); } while (ready < 0 && errno == EINTR);
-  return ready < 0 || fds[1].revents;
+  do { ready = poll(fds, 2, timeout_ms); } while (ready < 0 && errno == EINTR);
+  return ready == 0 ? 2 : ready < 0 || fds[1].revents;
 }
-
-const char *pd_unique_name(DBusConnection *c) { return dbus_bus_get_unique_name(c); }
 
 int pd_add_match(DBusConnection *c, const char *rule, char *err, size_t errlen) {
   DBusError e;
   dbus_error_init(&e);
+  if (!drain(c, after_ms(PD_WRITE_MS))) { strncpy(err, "the bus does not answer", errlen); return 0; }
   dbus_bus_add_match(c, rule, &e);
   if (dbus_error_is_set(&e)) { copy_error(&e, err, errlen); return 0; }
   return 1;
@@ -161,13 +225,15 @@ uint32_t pd_send(DBusConnection *c, pd_msg *x) {
   return serial;
 }
 
-void pd_flush(DBusConnection *c) { dbus_connection_flush(c); }
+/* Write what is queued; 0 when the bus stopped reading. */
+int pd_flush(DBusConnection *c) { return drain(c, after_ms(PD_WRITE_MS)); }
 /* Messages read off the socket and not popped yet: poll would not wake for them. */
 int pd_buffered(DBusConnection *c) { return dbus_connection_get_dispatch_status(c) == DBUS_DISPATCH_DATA_REMAINS; }
 
 /* Send `call` (freed) and wait for its reply, positioned at the first argument. */
 pd_msg *pd_call_block(DBusConnection *c, pd_msg *call, int timeout_ms, char *err, size_t errlen) {
   if (call->failed) { pd_free(call); strncpy(err, "malformed call", errlen); return NULL; }
+  if (!drain(c, after_ms(timeout_ms))) { pd_free(call); strncpy(err, "the bus does not answer", errlen); return NULL; }
   DBusError e;
   dbus_error_init(&e);
   DBusMessage *r = dbus_connection_send_with_reply_and_block(c, call->m, timeout_ms, &e);
