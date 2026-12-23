@@ -23,7 +23,7 @@ const PRESSED: u32 = 1;
 const LEFT: u32 = 0x110;
 
 #[derive(Default)]
-struct Seen { of: HashMap<u32, &'static str>, ids: HashMap<&'static str, u32>, source: u32, offers: Vec<String>, drags: Vec<u32>, destroyed: Vec<u32>, accepted: Vec<bool>, configured: bool }
+struct Seen { of: HashMap<u32, &'static str>, ids: HashMap<&'static str, u32>, source: u32, offers: Vec<String>, drags: Vec<u32>, destroyed: Vec<u32>, let_go: usize, accepted: Vec<bool>, configured: bool }
 
 #[derive(Clone)]
 struct Compositor { socket: Arc<UnixStream>, seen: Arc<Mutex<Seen>> }
@@ -107,6 +107,7 @@ impl Compositor {
             ("wl_data_source", 1) => { seen.destroyed.push(object); return; }
             ("wl_data_device", 0) => { assert_eq!((word(body, 0), word(body, 1)), (seen.source, seen.ids["wl_surface"])); seen.drags.push(word(body, 3)); return; }
             ("wl_data_offer", 0) => { seen.accepted.push(word(body, 1) != 0); return; }
+            ("wl_data_offer", 2) => { seen.let_go += 1; return; }
             _ => return,
         };
         seen.of.insert(word(body, 0), made);
@@ -165,9 +166,12 @@ fn a_link_is_dragged_out_of_a_window() {
     compositor.send(device, 0, &words(&[offer]));
     compositor.send(offer, 0, &string("text/uri-list"));
     compositor.send(device, 1, &words(&[8, surface, 0, 0, offer]));
+    assert_eq!(pump(&mut window), []);
+    // Its offer stays while the drag is over the window: wlroots ends a drag whose offer is destroyed.
+    assert!(seen(&|s| s.accepted == [false] && s.let_go == 0));
     compositor.send(device, 2, &[]);
     assert_eq!(pump(&mut window), []);
-    assert!(seen(&|s| s.accepted == [false]));
+    assert!(seen(&|s| s.let_go == 1));
 
     // The target reads late, from a pipe that is still full, and the next press comes before it is done.
     compositor.source_event(3);
