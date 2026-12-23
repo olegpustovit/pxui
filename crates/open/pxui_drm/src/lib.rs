@@ -895,8 +895,9 @@ impl Window {
         unsafe { pxui_drm_track(host, x, y, max_x, max_y, self.scale(), i32::from(self.pointer.relative), i32::from(self.carry)) }
     }
     /// While `on`, the pointer goes out with each frame, where the events taken last put it, so it moves as one with what
-    /// it drags; without it the screen moves the pointer on its own, ahead of the frames. With no frame for 25 ms (a drag
-    /// held against an edge) it moves alone anyway. Relative motion is never carried.
+    /// it drags; without it the screen moves the pointer on its own, ahead of the frames. With no frame for 25 ms or one and a
+    /// half refreshes (a drag held against an edge) it moves alone anyway, and so it does while frames take longer than that
+    /// to reach the screen or the card refuses them with the pointer. Relative motion is never carried.
     pub fn carry_pointer(&mut self, on: bool) {
         if std::mem::replace(&mut self.carry, on) != on {
             self.track();
@@ -1497,6 +1498,14 @@ mod tests {
             fn pxui_drm_test_movement() -> i32;
         }
         assert_eq!(unsafe { pxui_drm_test_movement() }, 1);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_dragged_pointer_is_never_lost_nor_pulled_back() {
+        unsafe extern "C" {
+            fn pxui_drm_test_drag() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_drag() }, 1);
     }
     #[test]
     fn mode_and_plane_selection() {
