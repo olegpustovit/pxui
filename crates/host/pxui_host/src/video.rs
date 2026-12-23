@@ -10,9 +10,9 @@ use ogpu_core::types::{AddressMode, MipFilter, SamplerDescriptor, SamplerFilter}
 
 pub(crate) struct Converter { pipeline: be::Pipeline, sampler: be::Sampler }
 
-fn stage(stage: Stage, name: &str, bytes: &[u8], slots: &[(i64, BindingKind)]) -> Result<shader::Shader, Error> {
+pub(crate) fn stage(stage: Stage, name: &str, bytes: &[u8], slots: &[(i64, BindingKind)]) -> Result<shader::Shader, Error> {
     shader::create(shader::Descriptor {
-        backend: "vulkan".into(), label: Some("pxui_host.nv12".into()), bytes: bytes.to_vec(),
+        backend: "vulkan".into(), label: Some(name.into()), bytes: bytes.to_vec(),
         entry_points: vec![EntryPoint { name: name.into(), stage }],
         bindings: slots.iter().map(|&(binding, kind)| shader::Binding { group: 0, binding, kind, visibility: vec![stage] }).collect(),
     })

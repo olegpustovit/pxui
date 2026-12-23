@@ -1202,6 +1202,7 @@ pub(crate) fn main() {
         ("gpu_windows_hide_others_together", crate::headless_tests::gpu_windows_hide_others_together),
         ("gpu_fractional_scales_copy_every_pixel", crate::headless_tests::gpu_fractional_scales_copy_every_pixel),
         ("gpu_client_dmabufs_show_and_release_by_fence", crate::headless_tests::gpu_client_dmabufs_show_and_release_by_fence),
+        ("gpu_private_capture", crate::headless_tests::gpu_private_capture),
         ("gpu_scanout_buffers_take_turns", crate::headless_tests::gpu_scanout_buffers_take_turns),
         ("gpu_nv12_video_shows_in_rgb", crate::headless_tests::gpu_nv12_video_shows_in_rgb),
         ("gpu_fractional_scales_draw_whole_pixels", crate::headless_tests::gpu_fractional_scales_draw_whole_pixels),

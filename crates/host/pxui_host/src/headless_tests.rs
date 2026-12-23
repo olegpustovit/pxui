@@ -493,3 +493,41 @@ fn video_shows_in_rgb(fourcc: u32, codes: [u32; 2], memory: [u32; 2]) {
     graphics.forget_buffer(buffer);
     assert!(graphics.render(&ui).unwrap());
 }
+
+/// The chosen window is hidden by blue. Copying that window must still show red and its green child.
+pub(crate) fn gpu_private_capture() {
+    let mut scene = ui();
+    let mut host = Graphics::headless(&mut scene, (64, 64), 1.0).unwrap();
+    let Some(output) = buffer(&host, (64,64), dmabuf::XRGB8888) else {return};
+    let window = buffer(&host, (32,32), dmabuf::XRGB8888).unwrap();
+    let mut add = |b: &gbm::Buffer| host.add_capture(&Dmabuf { width:b.width,height:b.height,fourcc:b.fourcc,modifier:b.modifier,
+        planes:&[Plane{fd:b.fd.as_fd(),offset:b.offset,stride:b.stride}] }).unwrap();
+    let (screen, chosen) = (add(&output),add(&window));
+    let [red,green,blue] = [[0,0,255,0],[0,255,0,0],[255,0,0,0]].map(|color|picture(&mut host,&mut scene,16,dmabuf::XRGB8888,color));
+    desk(&mut scene,(64.,64.),&[(host.picture(blue).unwrap(), Rect::new(0.,0.,64.,64.))]);
+    host.render(&scene).unwrap();
+    let layers = [(red,[0.,0.,32.,32.]),(green,[-8.,0.,16.,12.])].map(|(picture,dest)|crate::CaptureLayer{picture,dest,source:[0.,0.,16.,16.]});
+    for _ in 0..20 { host.capture_to(screen,None).unwrap(); host.capture_to(chosen,Some(&layers)).unwrap(); }
+    let start = std::time::Instant::now();
+    mem_sys::local_reset();
+    for _ in 0..100 { host.capture_to(screen,None).unwrap(); host.capture_to(chosen,Some(&layers)).unwrap(); }
+    assert_eq!(mem_sys::local_alloc_count(),0);
+    println!("200 GPU captures {} ns/capture, zero warm allocations",start.elapsed().as_nanos()/200);
+    let mut check = |target, buffer: &gbm::Buffer, layers| {
+        let fence = host.capture_to(target,layers).unwrap();
+        let mut view=ui();
+        let mut reader=Graphics::headless(&mut view,(buffer.width,buffer.height),1.).unwrap();
+        let image=import(&mut reader,buffer);
+        if let Some(fd)=fence{reader.wait_fence(fd).unwrap();}
+        let picture=reader.add_picture(&view).unwrap();
+        reader.show_buffer(&mut view,picture,image,&[]).unwrap();
+        let side=buffer.width as f32;
+        desk(&mut view,(side,side),&[(reader.picture(picture).unwrap(),Rect::new(0.,0.,side,side))]);
+        reader.render(&view).unwrap();
+        [pixel(&mut reader,4,4),pixel(&mut reader,4,24)]
+    };
+    assert_eq!(check(screen,&output,None),[[0,0,255,255];2]);
+    assert_eq!(check(chosen,&window,Some(&layers)),[[0,255,0,255],[255,0,0,255]]);
+    host.remove_capture(screen);
+    host.remove_capture(chosen);
+}
