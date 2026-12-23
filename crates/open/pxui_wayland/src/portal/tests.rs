@@ -328,3 +328,102 @@ fn fake_portal() {
     answered.sort();
     assert_eq!(answered, ids, "a portal that leaves the bus fails its open dialogs, the accepted one too (NameOwnerChanged)");
 }
+
+fn notify(client: &Conn, app: &str, replaces: u32, summary: &str, body: &str, actions: &[&str], urgency: u8, timeout: i32) -> u32 {
+    let mut call = Msg::call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify");
+    call.s(app).u(replaces).s("icon").s(summary).s(body).open(b'a', "s");
+    for action in actions { call.s(action); }
+    call.close().open(b'a', "{sv}");
+    option(&mut call, "sound-name", "s", &mut |m| { m.s("bell"); });
+    option(&mut call, "urgency", "y", &mut |m| { m.y(urgency); });
+    call.close().put(b'i', (&timeout as *const i32).cast(), 0);
+    client.call(call, 2000).unwrap().read_u32().unwrap()
+}
+
+/// The next signal to `client`: its member, the id, and the reason or the action's key.
+fn heard(client: &Conn) -> (String, u32, String) {
+    loop {
+        let mut connected = 0;
+        // SAFETY: a live connection; the message is ours.
+        let mut m = Msg(NonNull::new(unsafe { pd_wait(client.0.as_ptr(), 2000, &mut connected) }).expect("a signal"));
+        if m.kind() != SIGNAL || m.path() != "/org/freedesktop/Notifications" { continue; }
+        let (member, id) = (m.member().to_owned(), m.read_u32().unwrap());
+        return (member, id, if m.arg() == b'u' { m.read_u32().unwrap().to_string() } else { m.read_str().unwrap().to_owned() });
+    }
+}
+
+#[test]
+fn notifications_are_bounded_cleaned_and_answered() {
+    use super::notifications::{NotificationEnd, Notifications};
+    let Some((daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland notifications: no dbus-daemon to serve on");
+        return;
+    };
+    let (sender, woken) = std::sync::mpsc::channel();
+    let wake = move || { let sender = sender.clone(); Box::new(move || { let _ = sender.send(()); }) as Box<dyn Fn() + Send> };
+    let service = Notifications::serve("PxOS", "1", Some(&address), wake()).unwrap();
+    let client = Conn::open(&address).unwrap();
+    let ask = |member: &str| {
+        let call = || Msg::call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", member);
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match client.call(call(), 2000) {
+                Err(error) if error.contains("was not provided") && Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+                answer => return answer,
+            }
+        }
+    };
+    let mut capabilities = ask("GetCapabilities").unwrap();
+    assert!(capabilities.enter());
+    assert_eq!((capabilities.read_str().map(str::to_owned), capabilities.read_str().map(str::to_owned), capabilities.arg()), (Some("actions".into()), Some("body".into()), 0));
+    assert_eq!(ask("GetServerInformation").unwrap().read_str(), Some("PxOS"));
+    assert!(ask("Notify").is_err() && ask("Bogus").is_err());
+    assert!(service.take().is_none());
+
+    let first = notify(&client, "mail\n", 0, "\u{202e}New\tletter\u{7}", "From  <b>Ada</b>\n\n Hello", &["default", "Open", "later", "Later", "x", ""], 1, 2500);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    let list = service.take().unwrap();
+    assert_eq!((list.len(), list[0].id, list[0].app.as_str(), list[0].summary.as_str(), list[0].body.as_str()), (1, first, "mail", "New letter", "From <b>Ada</b>\nHello"));
+    assert_eq!((list[0].default_action, list[0].actions.as_slice(), list[0].timeout, list[0].critical), (true, &["Later".to_owned()][..], Some(2500), false));
+
+    assert_eq!(notify(&client, "mail", first, "Two letters", &"é".repeat(1000), &["later", "Later"], 2, -1), first);
+    let list = service.take().unwrap();
+    assert_eq!((list.len(), list[0].body.len(), list[0].timeout, list[0].critical), (1, 480, None, true));
+    // Another program cannot write over it, and an unknown id is its own.
+    let other = Conn::open(&address).unwrap();
+    assert_ne!(notify(&other, "evil", first, "Not mail", "", &[], 0, 0), first);
+    assert_eq!(notify(&other, "volume", 9991, "50 %", "", &[], 0, 0), 9991);
+    assert_eq!(notify(&other, "volume", 9991, "60 %", "", &[], 0, 0), 9991);
+    assert_eq!(service.take().unwrap().iter().map(|n| n.summary.as_str()).collect::<Vec<_>>(), ["Two letters", "Not mail", "60 %"]);
+
+    service.end(first, NotificationEnd::Action(0));
+    assert_eq!(heard(&client), ("ActionInvoked".into(), first, "later".into()));
+    assert_eq!(heard(&client), ("NotificationClosed".into(), first, "2".into()));
+    service.end(first, NotificationEnd::Expired);
+    let last = notify(&client, "mail", 0, "Third", "", &[], 1, 0);
+    service.end(last, NotificationEnd::Expired);
+    assert_eq!(heard(&client), ("NotificationClosed".into(), last, "1".into()));
+    let mut close = Msg::call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "CloseNotification");
+    close.u(9991);
+    client.call(close, 2000).unwrap();
+    assert_eq!(service.take().unwrap().len(), 1);
+
+    // One program's flood keeps its three newest and counts the rest; a critical one stays.
+    let flood = Conn::open(&address).unwrap();
+    let critical = notify(&flood, "flood", 0, "Disk full", "", &[], 2, 1);
+    for index in 0..500 { notify(&flood, "flood", 0, &index.to_string(), "", &[], 1, 0); }
+    let list = service.take().unwrap();
+    assert_eq!(list.iter().map(|n| n.summary.as_str()).collect::<Vec<_>>(), ["Not mail", "Disk full", "498", "499"]);
+    assert_eq!((list[1].id, list[2].collapsed, list[3].collapsed), (critical, 0, 498));
+    // Many names together stay within the total, and never push a critical one out.
+    for index in 0..50 { notify(&flood, &format!("app {index}"), 0, "x", "", &[], 1, 0); }
+    let list = service.take().unwrap();
+    assert!(list.len() == 8 && list.iter().any(|n| n.id == critical));
+
+    let second = Notifications::serve("Other", "1", Some(&address), wake()).unwrap();
+    while woken.recv_timeout(Duration::from_secs(2)).is_ok() { if let Some(why) = second.take_failure() { assert_eq!(why, "another program already shows them"); break; } }
+    drop(second);
+    drop(daemon);
+    let end = Instant::now() + Duration::from_secs(5);
+    while service.take_failure().is_none_or(|why| why != "the session bus closed") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+}
