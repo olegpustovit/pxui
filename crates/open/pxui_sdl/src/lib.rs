@@ -337,6 +337,9 @@ impl Window {
         if width <= 0 || height <= 0 {
             return Err("dimensions must be positive".to_owned());
         }
+        // SDL's signal handlers turn SIGINT/SIGTERM into a flag checked only when pumping events, which never
+        // wakes SDL_WaitEventTimeout on Cocoa; leave signals to the OS so Ctrl+C terminates immediately.
+        let _ = sdl3::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
         sdl3::init::init(&[sdl3::init::Subsystem::Video]).map_err(fail)?;
         // The window and view release themselves when `build` returns; a failure then quits video.
         let build = || -> Result<Window, Error> {
