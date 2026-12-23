@@ -487,8 +487,8 @@ struct ViewRec {
     reflow: bool,
     /// `run` in layer `layer` holds its output, painted at frame and time `kept_paint`
     valid: bool,
-    /// What its output covers, where `built_rect` is. It can reach outside the box: a moat, a shadow. Without the views inside it that
-    /// have an entry of their own: those lie elsewhere once moved, and are damaged by their own change.
+    /// `built_rect` with what its output covers outside it: a moat, a shadow. Without the views inside it that have an entry of their own:
+    /// those lie elsewhere once moved, and are damaged by their own change.
     drawn: Option<Rect>,
     layer: i64,
     run: (u32, u32),
@@ -11596,10 +11596,18 @@ impl Ui {
                     // a break back to the atlas (`None`) is replayed too
                     breaks.push((b.at_instance - start, texture(b)));
                 }
-                let index = self.views[v].index;
-                let drawn = if index == 0 { None } else {
-                    d.instances[start as usize..stop as usize].iter().filter(|i| i.view == index).filter_map(bounds).reduce(|a, b| union(Some(a), b))
-                };
+                let (index, b) = (self.views[v].index, self.views[v].built_rect);
+                let run = start as usize..if index == 0 { start } else { stop } as usize;
+                let (mut drawn, mut seen) = (None, [b.x, b.y, b.x + b.w, b.y + b.h]);
+                for (i, &[x0, y0, x1, y1]) in d.instances[run.clone()].iter().zip(&d.bounds[run]) {
+                    // nearly all of it lies in the box, which a change of its entry damages anyway
+                    if (x0 >= seen[0]) & (y0 >= seen[1]) & (x1 <= seen[2]) & (y1 <= seen[3]) { continue; }
+                    if i.view != index { continue; }
+                    if let Some(over) = bounds(i) {
+                        let all = union(drawn.or(Some(b)), over);
+                        (drawn, seen) = (Some(all), [all.x, all.y, all.x + all.w, all.y + all.h]);
+                    }
+                }
                 let r = &mut self.views[v];
                 // the layer moves with the run: until now `verify_runs` reads the kept run where it was
                 (r.layer, r.run, r.valid, r.tex0, r.breaks, r.drawn) = (key, (start, stop), true, tex0, breaks, drawn);
