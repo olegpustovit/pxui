@@ -2,7 +2,7 @@
 
 `ogpu_vulkan` builds on Linux with no window system; any Vulkan 1.3 device works, including the CPU
 driver. Needs `libvulkan-dev` and `mesa-vulkan-drivers`; `libwayland-dev` adds the Wayland surface smoke
-test. The tests also need `glslangValidator`, `spirv-link` and the validation layer. Without root, unpack the
+test. Everything with text also links fontconfig (`libfontconfig-dev`, or `fontconfig-devel` on Fedora). The tests also need `glslangValidator`, `spirv-link` and the validation layer. Without root, unpack the
 `.deb`s of `glslang-tools`, `vulkan-validationlayers` and `vulkan-tools` (`apt-get download`, `dpkg -x <deb> ~/vk/root`) and:
 
 ```sh
