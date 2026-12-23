@@ -286,7 +286,7 @@ fn gpu_closing_waits_for_the_other_thread_to_end() {
     let (send, closed) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || { drop(second); send.send(()).unwrap(); let _ = wait.recv(); });
     closed.recv().unwrap();
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(first)));
+    let caught = std::thread::spawn(move || drop(first)).join();
     assert_eq!(caught.is_err(), cfg!(debug_assertions));
     drop(end);
     thread.join().unwrap();
