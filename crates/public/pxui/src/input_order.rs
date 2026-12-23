@@ -4,7 +4,7 @@ use crate::{AreaCallbacks, Button, Checkbox, Event, Handle, KeyCode, Mods, Searc
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Do { Click(usize), ClickStart(usize), ClickNothing, Tab, Back, Type(&'static str), Key(KeyCode), Command(char) }
+enum Do { Click(usize), ClickStart(usize), Tab, Back, Type(&'static str), Key(KeyCode), Command(char) }
 use Do::*;
 
 const NAMES: [&str; 9] = ["a", "b", "done", "secret", "search", "value", "area", "go", "check"];
@@ -83,7 +83,6 @@ impl App {
                     let part = if matches!(what, Click(_)) { 0.95 } else if matches!(i, A | B | DONE | SECRET) { 0.45 } else { 0.05 };
                     click(&mut out, r.x + r.w * part, r.y + r.h * 0.4);
                 }
-                ClickNothing => click(&mut out, 319.0, 239.0),
                 Tab => key(&mut out, KeyCode::Tab),
                 Back => {
                     out.push(Event::key(Event::KEY_PRESSED, KeyCode::Shift.wire()));

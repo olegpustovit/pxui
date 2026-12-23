@@ -56,6 +56,19 @@ fn window_wayland_present() {
     assert_eq!(presented, 3, "three frames presented");
     assert!(resized, "the next pump announced the programmatic resize");
 
+    let mut full = Window::open_fullscreen("pxui_wayland full screen", 320, 200).unwrap();
+    let screen = full.size();
+    assert!(full.fullscreen().unwrap() && screen.0 > 400 && screen.1 > 260, "the first configure has the screen's size: {screen:?}");
+    full.set_fullscreen(false).unwrap();
+    let deadline = full.time() + 3.0;
+    while full.size() != (320, 200) {
+        assert!(full.time() < deadline, "its own size after full screen: {:?}", full.size());
+        full.wait(Some(full.time() + 0.05));
+        full.pump(&mut events);
+    }
+    events.clear();
+    drop(full);
+
     window.set_cursor(CursorShape::Text).unwrap();
     window.set_cursor(CursorShape::HorizontalResize).unwrap();
     // without cursor-shape-v1 (WSLg) the cursor comes from the XCursor theme when one is installed
