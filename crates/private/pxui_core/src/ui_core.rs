@@ -7166,6 +7166,7 @@ impl Paint {
             }
             let fingerprint = memo.get().filter(|(key, _)| node.flags.any(Flags::FIT_TEXT_PIXEL) && self.text.has_text(*key, text))
                 .map_or_else(|| pxui_text::text_hash(text), |(_, fingerprint)| fingerprint);
+            if spans.is_empty() && self.text.serves(text, fingerprint, &style, width) { return; }
             self.text.defer(pxui_text::layout_key(&style, width, fingerprint, spans), text, &style, width, spans);
             return;
         }
@@ -10068,7 +10069,9 @@ impl Ui {
             return false;
         }
         if !text.is_empty() {
-            self.text_mut().defer(pxui_text::content_key(style, width, text, &[]), text, style, width, &[]);
+            let (t, fingerprint) = (self.text_mut(), pxui_text::text_hash(text));
+            if t.serves(text, fingerprint, style, width) { return true; }
+            t.defer(pxui_text::layout_key(style, width, fingerprint, &[]), text, style, width, &[]);
         }
         true
     }
