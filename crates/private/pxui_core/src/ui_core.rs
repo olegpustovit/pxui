@@ -5799,20 +5799,23 @@ impl Ui {
         }
     }
 
-    /// A new wrapping label can use a retained or fixed ancestor width through full-width columns.
+    /// A new wrapping label can use a retained or fixed ancestor width through full-width columns, a measure (`max_w`) on the way and
+    /// rows that hold nothing else.
     fn prior_column_width(&self, mut index: usize) -> Option<f32> {
-        let mut inset = 0.0;
+        let (mut inset, mut most) = (0.0, f32::INFINITY);
         while index != 0 {
             let node = self.nd(index);
             let slot = &self.slots[self.boxes[index].slot];
-            if !node.w.is_grow() || node.min_w != 0.0 || node.max_w != f32::INFINITY
+            most = most.min(node.max_w - inset);
+            if !node.w.is_grow() || node.min_w != 0.0
                 || (!self.flow(index) && slot.row_of.0 == 0)
             {
                 return None;
             }
             let parent = self.boxes[index].parent;
             let pane = self.nd(parent);
-            if pane.axis != Axis::Column || pane.grid.is_some() || pane.wrap || pane.flags.any(Flags::SCROLL | Flags::SCROLL_X) {
+            let alone = || self.next_flow(self.boxes[parent].first) == index && self.next_flow(self.boxes[index].next) == NONE;
+            if !(pane.axis == Axis::Column || pane.axis == Axis::Row && alone()) || pane.grid.is_some() || pane.wrap || pane.flags.any(Flags::SCROLL | Flags::SCROLL_X) {
                 return None;
             }
             inset += node.margin.l + node.margin.r + pane.padding.l + pane.padding.r;
@@ -5821,7 +5824,7 @@ impl Ui {
                 _ => self.slots[self.boxes[parent].slot].rw,
             };
             if width > 0.0 {
-                return Some((width - inset).max(0.0));
+                return Some((width - inset).min(most).max(0.0));
             }
             index = parent;
         }
