@@ -588,7 +588,8 @@ impl Event {
     pub const ENVIRONMENT_CHANGED: u32 = 24;
     /// Borrowed sized `Touch` record in `text`.
     pub const TOUCH: u32 = 25;
-    /// External drop carrying one or more file paths.
+    /// External file drop at x/y. Code 0 carries NUL-separated paths, 1 an error,
+    /// 2 (since 2.46) NUL-separated hex paths, two digits per nonzero byte.
     pub const FILES_DROPPED: u32 = 26;
     /// URL-scheme open or notification link carrying its UTF-8 URL in `text`.
     pub const OPEN_URL: u32 = 27;
@@ -1172,7 +1173,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 45;
+pub const ABI_BUILT: u32 = (2 << 16) | 46;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]

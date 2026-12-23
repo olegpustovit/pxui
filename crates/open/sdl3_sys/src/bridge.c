@@ -481,10 +481,11 @@ static bool translate_known(const SDL_Event *source, pxui_sdl3_event *event)
     event->x = source->drop.x;
     event->y = source->drop.y;
     if (source->type == SDL_EVENT_DROP_FILE) {
-      if (source->drop.data == NULL) return false;
       // SDL3 retains ownership of the event string; only our copied payload is ours to free.
-      event->text = copy_text(source->drop.data, &event->text_len);
-      return event->text != NULL;
+      // An empty payload rejects the entire batch in pxui_sdl, including on copy failure.
+      const size_t limit = 16 * 1024 * 1024; // Maximum wire payload, even for one UTF-8 path.
+      if (source->drop.data && SDL_strnlen(source->drop.data, limit + 1) <= limit)
+        event->text = copy_text(source->drop.data, &event->text_len);
     }
     return true;
   default:

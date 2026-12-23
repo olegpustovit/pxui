@@ -566,13 +566,19 @@ fn location(at: Option<&str>, kind: DialogKind) -> (Option<&str>, Option<&str>) 
 /// A `file://` URI's path, percent-escapes decoded. Another scheme or host, a malformed escape or a path that is
 /// not UTF-8 (the event carries text) is an error naming the URI.
 pub(crate) fn uri_path(uri: &str) -> Result<String, String> {
-    let rest = uri.strip_prefix("file://").ok_or_else(|| format!("the file dialog chose {uri}, which is not a local file"))?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    if !rest.starts_with('/') {
-        return Err(format!("the file dialog chose {uri}, a file on another host"));
-    }
+    let bytes = local_path(uri.as_bytes())
+        .map_err(|why| format!("the file dialog chose {uri}, {why}"))?
+        .ok_or_else(|| format!("the file dialog chose {uri}, which is not a local file"))?;
+    String::from_utf8(bytes).map_err(|_| format!("the file dialog chose {uri}, whose path is not UTF-8"))
+}
+
+/// Skip other schemes and hosts. Decode only the path, which on Unix can contain arbitrary non-NUL bytes.
+pub(super) fn local_path(uri: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+    let Some(rest) = uri.strip_prefix(b"file://") else { return Ok(None) };
+    let rest = rest.strip_prefix(b"localhost").unwrap_or(rest);
+    if !rest.starts_with(b"/") { return Ok(None); }
     let mut bytes = Vec::with_capacity(rest.len());
-    let mut it = rest.bytes();
+    let mut it = rest.iter().copied();
     while let Some(b) = it.next() {
         if b != b'%' {
             bytes.push(b);
@@ -581,13 +587,13 @@ pub(crate) fn uri_path(uri: &str) -> Result<String, String> {
         let hex = |d: Option<u8>| d.and_then(|d| (d as char).to_digit(16));
         match (hex(it.next()), hex(it.next())) {
             (Some(hi), Some(lo)) => bytes.push((hi * 16 + lo) as u8),
-            _ => return Err(format!("the file dialog chose {uri}, which has a malformed escape")),
+            _ => return Err("which has a malformed escape"),
         }
     }
     if bytes.contains(&0) {
-        return Err("a file URI contains a NUL byte".to_owned());
+        return Err("which contains a NUL byte");
     }
-    String::from_utf8(bytes).map_err(|_| format!("the file dialog chose {uri}, whose path is not UTF-8"))
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]

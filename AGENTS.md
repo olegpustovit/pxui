@@ -90,6 +90,18 @@ nothing may reach outside this repository (no `../../..` paths past the root).
 - `cargo run -p gate -- deps` enforces crate boundaries and `-- shape` code shape (no generic items, no `unsafe` outside `*_sys`, no `impl Trait`, no panics for control flow); policy is `tools/gate/src/policy.rs`.
 - `cargo run -p gate -- tiers` enforces the public/private/open dependency table below.
 
+## Extending widgets
+
+Widgets are made to be extended, inside the design and the contracts above (`specification/pxui.md`, "Contracts").
+
+- The app holds the value; the widget owns keys, focus, accessibility, press, drag and scrolling; the registered body owns
+  structure; the theme owns looks; the caller fills the content. Changing one never costs another.
+- A state or part a body cannot reach is a gap in PXUI. Close it in the existing widget, body or config, as a feature any
+  app can use, with its doc comment, guide row and test, before adding a new widget.
+- An extended widget keeps the performance contract of the stock one: no allocation in a warm frame, no added draw call, no
+  work for rows out of view. A new extension point gets a counting-allocator test with a non-trivial body (static and
+  dynamic; at rest, scrolling, animating), and `abi_bench` shows the stock widget no slower.
+
 ## Public API documentation
 
 The `///` comments are the reference for signatures: there is no separate API reference to keep in step, and

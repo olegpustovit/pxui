@@ -265,6 +265,43 @@ pub fn window_pxui_view_table_2000() {
     ui.destroy();
 }
 
+/// A nested retained view retries text after both atlas pages were busy.
+pub fn window_pxui_view_retries_glyph_after_atlas_miss() {
+    let text = pxui_core::text::Text::new_sized(&[DEPARTURE_MONO], (48, 52), (16, 16));
+    let mut ui = Ui::create(input::Platform::Apple, None, text);
+    let label = Label::DEFAULT.size(30.0).line_height(36.0);
+    let count_masks = |ui: &Ui| {
+        ui.output().draw[0].instances.iter().filter(|q| q.kind == pxui_core::draw::kind::MASK).count()
+    };
+    ui.frame(&at(0.0, vec![]), &mut |ui| ui.label("MW", label));
+    assert_eq!(count_masks(&ui), 2);
+
+    let mut build = |ui: &mut Ui| {
+        ui.view("outer", 1, Size::Px(100.0), Size::Px(60.0), &mut |ui| {
+            let title = ui.view("title", 1, Size::Px(100.0), Size::Px(60.0), &mut |ui| {
+                ui.label("H", label);
+            });
+            ui.view_transform(&title, 0.75, [1.0, 0.0, 0.0, 1.0], (0.0, 0.0));
+        });
+    };
+    ui.frame(&at(0.1, vec![]), &mut build);
+    assert_eq!(count_masks(&ui), 0);
+    assert_eq!(ui.text_mut().misses(), 1);
+    assert_eq!(ui.text_mut().retirements(), 0);
+    assert!(ui.output().platform.repaint_at.is_some());
+    ui.frame(&at(0.2, vec![]), &mut build);
+    ui.frame(&at(0.3, vec![]), &mut build);
+    assert_eq!(count_masks(&ui), 1);
+    let settled = at(0.4, vec![]);
+    mem_sys::local_reset();
+    ui.frame(&settled, &mut build);
+    assert_eq!(mem_sys::local_alloc_count(), 0);
+    assert_eq!(ui.rebuilt_views(), 0);
+    assert_eq!(count_masks(&ui), 1);
+    assert!(ui.output().platform.repaint_at.is_none());
+    ui.destroy();
+}
+
 /// A kept view that draws an image and then text keeps its break back to the atlas when its layer
 /// is placed again around it (the text must not sample the image).
 pub fn window_pxui_view_kept_atlas_break() {
@@ -1777,6 +1814,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("window_pxui_view_table_2000", window_pxui_view_table_2000),
     ("window_pxui_view_resize_settles", window_pxui_view_resize_settles),
     ("window_pxui_view_kept_atlas_break", window_pxui_view_kept_atlas_break),
+    ("window_pxui_view_retries_glyph_after_atlas_miss", window_pxui_view_retries_glyph_after_atlas_miss),
     ("window_pxui_fragmented_fresh_uploads_match_dirty_range_reference", window_pxui_fragmented_fresh_uploads_match_dirty_range_reference),
     ("window_pxui_dense_fill_damage_covers_both_poses", window_pxui_dense_fill_damage_covers_both_poses),
     ("window_pxui_dense_text_in_a_view_damages_its_clip_once", window_pxui_dense_text_in_a_view_damages_its_clip_once),

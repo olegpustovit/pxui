@@ -750,7 +750,7 @@ pub enum WindowChange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DropChange { Begin, Position, Complete, File(String) }
+pub enum DropChange { Begin, Position, Complete, File(String), FileBytes(Vec<u8>) }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogOutcome { Chosen(Vec<FileSelection>), Cancelled, Failed(String) }
 
@@ -817,10 +817,14 @@ unsafe fn event_text(event: &RawEvent) -> String {
     }
 }
 
-unsafe fn chosen_paths(event: &RawEvent) -> Vec<String> {
-    if event.text.is_null() || event.text_len == 0 { return Vec::new(); }
+unsafe fn event_bytes(event: &RawEvent) -> &[u8] {
+    if event.text.is_null() { return &[]; }
     // SAFETY: text_len is set by the native bridge for this malloc-owned payload.
-    let bytes = unsafe { std::slice::from_raw_parts(event.text.cast::<u8>(), event.text_len) };
+    unsafe { std::slice::from_raw_parts(event.text.cast::<u8>(), event.text_len) }
+}
+
+unsafe fn chosen_paths(event: &RawEvent) -> Vec<String> {
+    let bytes = unsafe { event_bytes(event) };
     bytes.split(|byte| *byte == 0).filter(|path| !path.is_empty())
         .map(|path| String::from_utf8_lossy(path).into_owned()).collect()
 }
@@ -866,7 +870,10 @@ unsafe fn decode(event: &mut RawEvent) -> Option<Event> {
         8 => Event::Pinch { phase: match event.a { 0 => PinchPhase::Began, 1 => PinchPhase::Updated,
             2 => PinchPhase::Ended, _ => return None }, scale: event.x },
         9 => Event::Drop { change: match event.a { 0 => DropChange::Begin, 1 => DropChange::Position,
-            2 => DropChange::Complete, 3 => DropChange::File(unsafe { event_text(event) }), _ => return None },
+            2 => DropChange::Complete, 3 => match String::from_utf8(unsafe { event_bytes(event) }.to_vec()) {
+                Ok(path) => DropChange::File(path),
+                Err(error) => DropChange::FileBytes(error.into_bytes()),
+            }, _ => return None },
             x: event.x, y: event.y },
         10 => Event::Dialog { id: event.id, outcome: match event.a {
             0 => {

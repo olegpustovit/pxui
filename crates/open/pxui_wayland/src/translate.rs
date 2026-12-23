@@ -104,7 +104,7 @@ pub(super) fn pinch(last: &mut f64, begin: bool, scale: f64, events: &mut Vec<Ev
     }
 }
 
-/// A dropped text/uri-list (RFC 2483: CRLF lines, `#` comments) as the local paths it names; other URIs, and
+/// A clipboard text/uri-list (RFC 2483: CRLF lines, `#` comments) as the local paths it names; other URIs, and
 /// paths that are not UTF-8, are skipped.
 pub fn uri_list(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|uri| crate::portal::uri_path(uri).ok()).collect()
@@ -120,13 +120,19 @@ pub(super) fn dropped(
         events.push(Event::FileDragEnded);
         return clipboard_media(format, bytes);
     }
-    let paths = std::str::from_utf8(bytes)
-        .ok()
-        .filter(|s| !s.is_empty() && !s.contains('\0'))
-        .map(uri_list)
-        .ok_or_else(|| "The file drop was invalid or too large.".to_owned());
-    if !matches!(&paths, Ok(list) if list.is_empty()) {
-        events.push(Event::FilesDropped { position, paths });
+    // The shim reports a failed or oversized transfer as an empty slice. Never deliver a partial list.
+    let paths = if bytes.is_empty() || bytes.contains(&0) {
+        Err("invalid transfer")
+    } else {
+        bytes.split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line).trim_ascii_start())
+            .filter_map(|line| crate::portal::local_path(line).transpose())
+            .collect::<Result<Vec<_>, _>>()
+    };
+    match paths {
+        Ok(paths) if paths.is_empty() => {}
+        Ok(paths) => events.push(Event::files_dropped(position, paths)),
+        Err(_) => events.push(Event::FilesDropped { position, paths: Err("The file drop was invalid or too large.".into()) }),
     }
     events.push(Event::FileDragEnded);
     None
@@ -469,6 +475,26 @@ mod tests {
         out.clear();
         scroll.frame(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn drops_decode_local_bytes_once_and_reject_malformed_batches() {
+        let at = (12.5, 28.25);
+        let mut events = Vec::new();
+        let list = b"# comment\r\nfile:///one\r\nfile://localhost/%FF%0A%25ff\r\nfile:///\xfe \nfile://localhost.example/x\nhttps://example.org/y";
+        assert!(dropped(1, list, at, &mut events).is_none());
+        assert_eq!(events, [Event::FilesDroppedBytes {
+            position: at, paths: vec![b"/one".to_vec(), b"/\xff\n%ff".to_vec(), b"/\xfe ".to_vec()],
+        }, Event::FileDragEnded]);
+        assert!(clipboard_media(1, b"file:///%FF").is_none());
+        events.clear();
+        dropped(1, b"file://remote/x\nfile://localhost@remote/y\n", at, &mut events);
+        assert_eq!(events, [Event::FileDragEnded]);
+        for bad in [b"".as_slice(), b"file:///ok\nfile:///bad%00name", b"file:///bad%g0", b"file:///bad%2"] {
+            events.clear();
+            dropped(1, bad, at, &mut events);
+            assert!(matches!(events.as_slice(), [Event::FilesDropped { position, paths: Err(_) }, Event::FileDragEnded] if *position == at));
+        }
     }
 
     #[test]

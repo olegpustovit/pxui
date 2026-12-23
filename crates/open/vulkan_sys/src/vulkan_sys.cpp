@@ -1579,6 +1579,9 @@ static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, c
 }
 int32_t rv_texture_write(void *texture, const void *bytes, const rv_blit_desc *a) {
   auto *t = static_cast<Texture *>(texture); Device *d = t->device; std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  // Keep the initialization after the layout transition in the adopted buffer. A clear
+  // queued for the next frame would overwrite the atlas data uploaded in this frame.
+  if (d->adopted_open) return record_texture_write(d->adopted_open, t, bytes, a);
   Command *upload = upload_cmd(d);
   if (upload && t->memory_count && upload->external_image_count == std::size(upload->external_images)
       && std::find(std::begin(upload->external_images), std::end(upload->external_images), t->image) == std::end(upload->external_images)) {
