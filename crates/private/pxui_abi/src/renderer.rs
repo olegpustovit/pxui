@@ -60,6 +60,8 @@ pub struct PxuiRenderer {
     no_cull: bool,
     exclude_promoted: bool,
     breaks: Vec<Break>,
+    /// instances of a batch that are not drawn: promoted runs, and images whose device is gone
+    excluded: Vec<u32>,
     blur_commands: Option<gpu_backend::Commands>,
     blur_reuse: bool,
     blur_slots: usize,
@@ -136,7 +138,7 @@ unsafe fn make(ui: &mut PxuiUi, gpu: pxui_types::Gpu, target: PxuiTargetDesc, mu
     };
     let blur_reuse=target.reserved_tail & PxuiTargetDesc::BACKDROP_UI_DAMAGE != 0
         && std::env::var_os("PXUI_NO_BLUR_REUSE").as_deref() != Some(std::ffi::OsStr::new("1"));
-    Ok(PxuiRenderer { painter, queue, device, textures:std::collections::HashMap::new(), blur_sources:std::collections::HashMap::new(), redirects:std::collections::HashMap::new(), engine:ui.engine, shared:ui.shared, format, samples:i64::from(target.samples), frame_serial:0, view_revision:None, completed:0, atlas_initialized:[false;4], prepared:None, drawn:None, split_points:Vec::new(), breaks:Vec::with_capacity(33 + 2 * 16), blur_commands:None, exclude_promoted:false, no_cull:std::env::var_os("PXUI_NO_CULL").as_deref()==Some(std::ffi::OsStr::new("1")), blur_reuse, blur_slots:0, blur_cache:Default::default() })
+    Ok(PxuiRenderer { painter, queue, device, textures:std::collections::HashMap::new(), blur_sources:std::collections::HashMap::new(), redirects:std::collections::HashMap::new(), engine:ui.engine, shared:ui.shared, format, samples:i64::from(target.samples), frame_serial:0, view_revision:None, completed:0, atlas_initialized:[false;4], prepared:None, drawn:None, split_points:Vec::new(), breaks:Vec::with_capacity(33 + 2 * 16), excluded:Vec::with_capacity(16), blur_commands:None, exclude_promoted:false, no_cull:std::env::var_os("PXUI_NO_CULL").as_deref()==Some(std::ffi::OsStr::new("1")), blur_reuse, blur_slots:0, blur_cache:Default::default() })
 }
 
 export!(bare pub unsafe fn pxui_renderer_create(ui:*mut PxuiUi, gpu:*const pxui_types::Gpu, target:*const PxuiTargetDesc, out:*mut *mut PxuiRenderer) -> i32 {
@@ -525,11 +527,10 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
         let mut parts: [(u32,&[Instance],&[(u32,u32)]); pxui_types::MAX_LAYERS]=[(0,&[],&[]); pxui_types::MAX_LAYERS];
         renderer.breaks.clear();
         renderer.split_points.clear();
+        renderer.excluded.clear();
         // the texture the batch's last segment samples is the colour atlas
         let mut atlas_last=true;
         let mut offset=0u32;
-        let mut excluded = [0; 16];
-        let mut excluded_len = 0;
         for (part,index) in (index..batch_end).enumerate() {
             let layer=&ui.output().draw[index];
             parts[part]=(layer.id,&layer.instances,&layer.dirty);
@@ -542,7 +543,15 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
                 match renderer.textures.get_mut(&key) {
                     Some(entry)=>entry.used=renderer.frame_serial,
                     None=>{
-                        let texture=match crate::image::adopt_texture(&renderer.device,image) { Ok(texture)=>texture, Err(())=>return renderer.fail(PXUI_ERR_GPU, "an app image could not be wrapped") };
+                        let texture=match crate::image::adopt_texture(&renderer.device,image) {
+                            Ok(Some(texture))=>texture,
+                            Ok(None)=>{
+                                let to=layer.breaks.get(index+1).map_or(layer.instances.len(),|b|(b.at_instance as usize).min(layer.instances.len()));
+                                renderer.excluded.extend((b.at_instance as usize..to).filter(|&at| layer.instances[at].kind==pxui_render::kind::IMAGE).map(|at| offset+at as u32));
+                                continue;
+                            }
+                            Err(())=>return renderer.fail(PXUI_ERR_GPU, "an app image could not be wrapped"),
+                        };
                         renderer.textures.insert(key,CachedTexture { texture, used:renderer.frame_serial, image:Some(std::rc::Rc::downgrade(&image.handle)), pinned:false, shown:0 });
                     }
                 }
@@ -564,18 +573,19 @@ unsafe fn draw(renderer:*mut PxuiRenderer, pass:*const pxui_types::Pass, scissor
             }
             if renderer.exclude_promoted {
                 for run in ui.output().promoted.iter().filter(|run| run.layer as usize == index) {
-                    excluded[excluded_len] = offset + run.instance;
-                    excluded_len += 1;
+                    renderer.excluded.push(offset + run.instance);
                 }
             }
             offset+=layer.instances.len() as u32;
         }
         let parts=&parts[..batch_end-index];
         let stream_spare = ui.output().draw[index..batch_end].iter().map(|layer| layer.stream_spare).sum();
-        let excluded = &excluded[..excluded_len];
-        if !excluded.is_empty() {
-            renderer.breaks.reserve(excluded.len() * 2);
+        if !renderer.excluded.is_empty() {
+            renderer.excluded.sort_unstable();
+            renderer.excluded.dedup();
+            renderer.breaks.reserve(renderer.excluded.len() * 2);
         }
+        let excluded = &renderer.excluded[..];
         for at in renderer.split_points.iter().copied().chain(excluded.iter().flat_map(|&at| [at, at+1])) {
             let i=renderer.breaks.partition_point(|b| b.at_instance<at);
             if i==renderer.breaks.len() || renderer.breaks[i].at_instance!=at {

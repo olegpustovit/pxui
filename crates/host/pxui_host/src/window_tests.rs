@@ -1325,8 +1325,11 @@ pub(crate) fn main() {
         ("gpu_covered_windows_cost_no_frame", crate::headless_tests::gpu_covered_windows_cost_no_frame),
         ("gpu_resized_pictures_reuse_their_texture", crate::headless_tests::gpu_resized_pictures_reuse_their_texture),
         ("gpu_device_opened_ahead_is_used", crate::headless_tests::gpu_device_opened_ahead_is_used),
+        ("gpu_images_of_closed_graphics_show_nothing", crate::headless_tests::gpu_images_of_closed_graphics_show_nothing),
         #[cfg(target_os = "linux")]
         ("gpu_device_opened_ahead_for_two_threads", crate::headless_tests::gpu_device_opened_ahead_for_two_threads),
+        #[cfg(target_os = "linux")]
+        ("gpu_images_of_closed_graphics_show_nothing_with_two_devices", crate::headless_tests::gpu_images_of_closed_graphics_show_nothing_with_two_devices),
         #[cfg(target_os = "linux")]
         ("gpu_pipelines_are_kept_in_a_file", crate::headless_tests::gpu_pipelines_are_kept_in_a_file),
         #[cfg(target_os = "linux")]

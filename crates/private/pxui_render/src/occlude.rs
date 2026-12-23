@@ -31,7 +31,7 @@ fn instance<'a>(parts: &[Part<'a>], mut at: usize) -> Option<&'a Instance> {
 }
 
 impl Occluders {
-    pub(crate) fn collect(&mut self, parts: &[Part], breaks: &[Break], splits: &[u32], views: &[View], scale: f32) {
+    pub(crate) fn collect(&mut self, parts: &[Part], breaks: &[Break], splits: &[u32], excluded: &[u32], views: &[View], scale: f32) {
         self.len = 0;
         let len: usize = parts.iter().map(|p| p.1.len()).sum();
         // Only a batch with opaque images is worth the look at every fill.
@@ -44,6 +44,9 @@ impl Occluders {
             for (at, i) in (start..end).zip(part.1).rev().filter(|(_, i)| matches!(i.kind, kind::IMAGE | kind::RECT)) {
                 let cover = opaque_cover(i, &views[i.view as usize], scale);
                 if cover == [0; 4] { continue; }
+                // A promoted image still covers what is below it; one without a texture shows nothing.
+                if excluded.binary_search(&(at as u32)).is_ok()
+                    && breaks[..breaks.partition_point(|b| b.at_instance as usize <= at)].last().is_none_or(|b| b.texture.is_none()) { continue; }
                 if self.len == LIMIT { return; }
                 self.covers[self.len] = (at as u32, cover);
                 self.lowest[self.len] = splits.iter().copied().filter(|&split| split as usize <= at).max().unwrap_or(0);

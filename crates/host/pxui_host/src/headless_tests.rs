@@ -189,6 +189,63 @@ pub(crate) fn gpu_device_opened_ahead_for_two_threads() {
     assert!(pair.closed());
 }
 
+/// New graphics draw a Ui that still shows the images of closed ones: those show nothing, and what is below them is there.
+fn images_of_closed_graphics_show_nothing() {
+    let (left, right, all) = (Rect::new(0., 0., 32., 64.), Rect::new(32., 0., 32., 64.), Rect::new(0., 0., 64., 64.));
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    desk(&mut ui, (64., 64.), &[]);
+    graphics.render(&ui).unwrap();
+    let empty = pixel(&mut graphics, 16, 32);
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let old = [(graphics.picture(window).unwrap(), left), (graphics.image_rgba8(64, 64, &solid(64, [0, 255, 0, 255])).unwrap(), right)];
+    desk(&mut ui, (64., 64.), &old);
+    graphics.render(&ui).unwrap();
+    assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[255, 0, 0, 255], [0, 255, 0, 255]]);
+    drop(graphics);
+
+    // The frame the closed graphics drew last.
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    graphics.render(&ui).unwrap();
+    assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [empty; 2]);
+    // New frames with the old images over and under new ones, which get the places the old ones had.
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [255, 0, 0, 0]);
+    let (blue, white) = (graphics.picture(window).unwrap(), graphics.image_rgba8(64, 64, &solid(64, [255; 4])).unwrap());
+    for _ in 0..3 {
+        desk(&mut ui, (64., 64.), &[(blue, all), old[0], old[1]]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[0, 0, 255, 255]; 2]);
+        // An opaque one over everything hides nothing either.
+        desk(&mut ui, (64., 64.), &[(white, all), (old[0].0, all)]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[255; 4]; 2]);
+        desk(&mut ui, (64., 64.), &[(blue, all), (old[0].0, all)]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[0, 0, 255, 255]; 2]);
+        desk(&mut ui, (64., 64.), &[old[0], (white, right), (old[1].0, left)]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [empty, [255; 4]]);
+    }
+}
+
+pub(crate) fn gpu_images_of_closed_graphics_show_nothing() { images_of_closed_graphics_show_nothing(); }
+
+/// The same when the second device of a pair keeps the driver's device open.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_images_of_closed_graphics_show_nothing_with_two_devices() {
+    let warmup = crate::VulkanWarmup::start_for_two(None).unwrap();
+    let (send, opened) = std::sync::mpsc::channel();
+    warmup.when_ready(Box::new(move || send.send(()).unwrap()));
+    opened.recv().unwrap();
+    let Some(second) = warmup.take_second() else { eprintln!("skip: one queue"); return };
+    images_of_closed_graphics_show_nothing();
+    let buffer = second.buffer(4, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
+    buffer.read(0, &mut [0; 4]).unwrap();
+    drop(buffer);
+    drop(second);
+    drop(warmup);
+}
+
 /// Draws once on a device that keeps its pipelines in `file`; the file's bytes afterwards.
 #[cfg(target_os = "linux")]
 fn draw_with_pipelines(file: &std::path::Path) -> Vec<u8> {

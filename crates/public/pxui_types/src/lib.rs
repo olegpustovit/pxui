@@ -964,7 +964,8 @@ pub struct Image {
     pub size: u32,
     /// Vulkan image view sampled by the renderer.
     pub vk_image_view: *mut core::ffi::c_void,
-    /// Metal texture sampled by the renderer.
+    /// Metal texture sampled by the renderer. With Vulkan it is null, or the number of the device that made the view, when both come
+    /// from OGPU's `native_texture` and the renderer's `Gpu` from `native_leased`: images of another device then show nothing.
     pub mtl_texture: *mut core::ffi::c_void,
     /// Native texture width in pixels.
     pub width: u32,

@@ -292,6 +292,38 @@ fn gpu_closing_waits_for_the_other_thread_to_end() {
     thread.join().unwrap();
 }
 
+/// A device refuses the native view of another one, also of one that has closed and may have had the same handles.
+#[test]
+fn gpu_native_textures_belong_to_their_device() {
+    let texture = |device: &Device| be::create_texture(device, TextureDescriptor { label: None, width: 4, height: 4, depth: 1, mip_levels: 1, sample_count: 1,
+        format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureBinding] }).unwrap();
+    let Some(first) = open() else { return };
+    let old = texture(&first);
+    let left = be::native_texture(&old).unwrap();
+    be::destroy_texture(&old).unwrap();
+    be::destroy_device(&first).unwrap();
+    let device = open().unwrap();
+    let own = texture(&device);
+    let native = be::native_texture(&own).unwrap();
+    // Another copy of OGPU on this device knows its textures, and exports its own as this device's.
+    let adopted = be::create_device(crate::adopt(be::native_leased(&device).unwrap()).unwrap()).unwrap();
+    let theirs = texture(&adopted);
+    assert_eq!(be::native_texture(&theirs).unwrap().mtl_texture, native.mtl_texture);
+    be::destroy_texture(&theirs).unwrap();
+    for device in [&device, &adopted] {
+        // An app's own view has no number.
+        for native in [native, be::NativeTexture { mtl_texture: std::ptr::null_mut(), ..native }] {
+            be::destroy_texture(&be::wrap_texture(device, native).unwrap()).unwrap();
+        }
+        for foreign in [left, be::NativeTexture { mtl_texture: left.mtl_texture, ..native }, be::NativeTexture { mtl_texture: be::NO_DEVICE, ..native }] {
+            assert!(matches!(be::wrap_texture(device, foreign), Err(error) if error.kind == ErrorKind::CrossDevice));
+        }
+    }
+    be::destroy_device(&adopted).unwrap();
+    be::destroy_texture(&own).unwrap();
+    be::destroy_device(&device).unwrap();
+}
+
 #[test]
 fn gpu_compute_storage_range_keeps_neighbouring_storage() {
     let Some(device) = open() else { return };

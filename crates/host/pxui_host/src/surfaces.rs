@@ -44,9 +44,11 @@ struct Buffer {
 /// Textures of pictures that change their size come in multiples of this, in texels.
 const STEP: u32 = 256;
 
+static NAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
 struct Picture {
-    /// its address is the image's handle: unique while the picture's slot lives
-    handle: Box<u8>,
+    /// the image's handle, which no other picture of this process ever had: a Ui may still show one of closed graphics
+    name: usize,
     image: Image,
     buffer: Option<usize>,
     /// the buffer is the picture's own copy of shared memory or video
@@ -269,7 +271,8 @@ impl Graphics {
             (picture.image, picture.buffer, picture.shown, picture.video, picture.removed) = (Image::default(), None, (0, 0), None, None);
             return Ok(PictureId(at as u32));
         }
-        pictures.push(Picture { handle: Box::new(0), image: Image::default(), buffer: None, copied: false, shown: (0, 0), video: None, pass: None, removed: None });
+        let name = NAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        pictures.push(Picture { name, image: Image::default(), buffer: None, copied: false, shown: (0, 0), video: None, pass: None, removed: None });
         Ok(PictureId(pictures.len() as u32 - 1))
     }
 
@@ -352,7 +355,7 @@ impl Graphics {
     fn show(&mut self, ui: &mut Ui, id: PictureId, at: usize, copied: bool, damage: &[[i32; 4]]) -> Result<Shown, Error> {
         let picture = self.surfaces.pictures.get_mut(id.0 as usize).filter(|p| p.removed.is_none()).ok_or(Error::InvalidInput)?;
         let current = self.surfaces.buffers[at].as_ref().ok_or(Error::InvalidInput)?.image;
-        let image = Image { vk_image_view: std::ptr::from_mut(&mut *picture.handle).cast(), ..current };
+        let image = Image { vk_image_view: std::ptr::without_provenance_mut(picture.name), mtl_texture: be::NO_DEVICE, ..current };
         self.renderer.as_mut().ok_or(Error::State)?.redirect_image(&image, &current)?;
         let rebuild = [image.width, image.height, image.format] != [picture.image.width, picture.image.height, picture.image.format];
         if picture.buffer != Some(at) { picture.pass = None; }

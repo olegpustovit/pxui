@@ -66,16 +66,21 @@ pub(crate) type HandleKey = (usize, usize);
 
 pub(crate) fn handle_key(raw: &pxui_types::Image) -> HandleKey { (raw.vk_image_view as usize, raw.mtl_texture as usize) }
 
-pub(crate) fn adopt_texture(device: &Device, image: &CoreImage) -> Result<Texture, ()> {
+/// The texture of an image; `None` if that was another device's, such as one that has closed since the Ui drew.
+pub(crate) fn adopt_texture(device: &Device, image: &CoreImage) -> Result<Option<Texture>, ()> {
     let raw = image.handle.downcast_ref::<ForeignImage>().ok_or(())?.0;
-    backend::wrap_texture(device, NativeTexture {
+    match backend::wrap_texture(device, NativeTexture {
         size: core::mem::size_of::<NativeTexture>() as u32,
         vk_image_view: raw.vk_image_view,
         mtl_texture: raw.mtl_texture,
         width: raw.width,
         height: raw.height,
         format: raw.texel_format(),
-    }).map_err(|_| ())
+    }) {
+        Ok(texture) => Ok(Some(texture)),
+        Err(error) if error.kind == ogpu_core::error::ErrorKind::CrossDevice => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 #[cfg(test)]
