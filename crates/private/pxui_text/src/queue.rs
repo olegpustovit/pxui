@@ -520,7 +520,37 @@ mod tests {
         assert_eq!((exact.w, exact.lines), (mnat.w, mnat.lines), "the bounded layout at the natural width is not cut");
         let bounded = content_key(&style, 500.0, "1234567 plays", &[]);
         text.layout(bounded, "1234567 plays", &style, 500.0);
-        assert!(text.reusable_layout(bounded, "1234567 plays", &style, 600.0).is_none(), "only an unbounded entry is natural");
+        assert_eq!(text.reusable_layout(bounded, "1234567 plays", &style, 600.0), Some(natural), "whole on one line: more room changes nothing");
+    }
+
+    /// A label of a window being resized: once whole on its line it is never shaped again while it fits, and has a fresh layout's glyphs.
+    #[test]
+    fn a_whole_line_serves_every_width_with_room_for_it() {
+        let mut text = Text::new(&[PRAGMASEVKA]);
+        let label = "file-0001 with spaces  ";
+        for ellipsis in [Ellipsis::None, Ellipsis::End, Ellipsis::Middle, Ellipsis::Head] {
+            for wrap in [Wrap::None, Wrap::Word, Wrap::WordSpaces] {
+                let style = Style { size: 13.0, wrap, ellipsis, max_lines: 1, ..Style::default() };
+                let needs = text.layout(content_key(&style, 0.0, label, &[]), label, &style, 0.0).w;
+                let key = content_key(&style, needs + 20.0, label, &[]);
+                let m = text.layout(key, label, &style, needs + 20.0);
+                for i in 0..200 {
+                    let width = needs - 10.0 + i as f32 * 0.5;
+                    let Some(hit) = text.reusable_layout(key, label, &style, width) else {
+                        assert!(width < needs + 10.0, "{style:?} {width}: has room");
+                        continue;
+                    };
+                    if width < m.w { assert!(ellipsis == Ellipsis::None && wrap == Wrap::None); continue; }
+                    let fresh = content_key(&style, width + 0.125, label, &[]);
+                    assert_eq!(text.layout(fresh, label, &style, width), hit, "{style:?} {width}");
+                    assert_eq!(drawn(&mut text, key), drawn(&mut text, fresh), "{style:?} {width}");
+                }
+                // What was cut is laid out again at each width.
+                let cut = content_key(&style, needs / 2.0, label, &[]);
+                text.layout(cut, label, &style, needs / 2.0);
+                assert!(text.reusable_layout(cut, label, &style, needs + 50.0).is_none());
+            }
+        }
     }
 
     fn drawn(text: &mut Text, key: u64) -> Vec<Rect> {
