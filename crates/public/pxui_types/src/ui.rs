@@ -947,6 +947,8 @@ pub enum Cursor {
     VerticalResize,
     /// The text insertion (I-beam) pointer.
     Text,
+    /// The pointing hand over a link.
+    Pointer,
 }
 
 /// Which history step a keystroke asked for (`Ui::passed_undo`).

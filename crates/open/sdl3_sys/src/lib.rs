@@ -219,11 +219,12 @@ pub enum CursorShape {
     Text,
     EwResize,
     NsResize,
+    Pointer,
 }
 
 impl CursorShape {
     fn code(self) -> i32 {
-        match self { Self::Default => 0, Self::Text => 1, Self::EwResize => 2, Self::NsResize => 3 }
+        match self { Self::Default => 0, Self::Text => 1, Self::EwResize => 2, Self::NsResize => 3, Self::Pointer => 4 }
     }
 }
 

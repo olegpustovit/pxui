@@ -145,6 +145,7 @@ pub enum CursorShape {
     HorizontalResize,
     VerticalResize,
     Text,
+    Pointer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -722,6 +723,7 @@ impl Window {
                         CursorShape::HorizontalResize => Shape::EwResize,
                         CursorShape::VerticalResize => Shape::NsResize,
                         CursorShape::Text => Shape::Text,
+                        CursorShape::Pointer => Shape::Pointer,
                     };
                     // Lookup is by key; retained list order determines destruction order.
                     self.cursors.insert(0, (shape, Cursor::create(native).map_err(fail)?));

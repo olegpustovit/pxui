@@ -195,7 +195,7 @@ pub(crate) fn build_output(shared: &mut Shared, engine: &Ui, nodes: bool) {
     let platform = output.platform;
     let (cursor, has_cursor) = match platform.cursor {
         Some(pxui_core::ui::Cursor::HorizontalResize) => (1, true), Some(pxui_core::ui::Cursor::VerticalResize) => (2, true),
-        Some(pxui_core::ui::Cursor::Text) => (3, true), None => (0, false),
+        Some(pxui_core::ui::Cursor::Text) => (3, true), Some(pxui_core::ui::Cursor::Pointer) => (4, true), None => (0, false),
     };
     let (ime_rect, ime_caret, has_ime) = platform.ime.map_or(([0; 4], 0, false), |(r, c)| ([r.0, r.1, r.2, r.3], c, true));
     let (background, has_background) = platform.background.map_or((pxui_types::geom::Rgba::default(), false), |c| (c, true));

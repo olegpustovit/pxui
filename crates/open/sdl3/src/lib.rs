@@ -454,7 +454,7 @@ pub mod cursor {
     use super::{Error, ErrorKind, before_main, error, native_error, sys};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Shape { Default, Text, EwResize, NsResize }
+    pub enum Shape { Default, Text, EwResize, NsResize, Pointer }
 
     pub struct Cursor { native: Option<sys::Cursor> }
 
@@ -467,6 +467,7 @@ pub mod cursor {
                 Shape::Text => sys::CursorShape::Text,
                 Shape::EwResize => sys::CursorShape::EwResize,
                 Shape::NsResize => sys::CursorShape::NsResize,
+                Shape::Pointer => sys::CursorShape::Pointer,
             };
             sys::Cursor::create(shape).map(|native| Self { native: Some(native) })
                 .map_err(|failure| native_error(OPERATION, failure))
