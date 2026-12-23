@@ -2127,14 +2127,34 @@ fn take_warm(of: Option<std::thread::ThreadId>) -> Option<vk::Device> {
 /// A device for [`create_for_ui`] being opened on another thread, which loading the driver makes slow. The next UI device on any
 /// thread takes it. Drop this after that device: the thread lives until then. NVIDIA's driver takes 10 ms to forget a thread, and when one
 /// that used it ends while another is in vkDestroyDevice, both can wait for each other forever (620.85.02). Dropping it closes a device
-/// nobody took, so the process never ends inside the driver.
+/// nobody took, so the process never ends inside the driver; it waits for an opening that still runs.
 pub struct Warmup { thread: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>, opened: std::sync::Arc<Opened> }
 
 #[derive(Default)]
 struct Opened(std::sync::Mutex<OpenedState>);
 #[derive(Default)]
-struct OpenedState { ended: bool, waiting: Option<Box<dyn FnOnce() + Send>>, /* the device for another thread */ second: Option<vk::Device>, pair: Option<vk::Pair> }
-impl Opened { fn state(&self) -> std::sync::MutexGuard<'_, OpenedState> { self.0.lock().unwrap_or_else(|e| e.into_inner()) } }
+struct OpenedState { opened: Moment, ready: Moment, /* the device for another thread */ second: Option<vk::Device>, pair: Option<vk::Pair> }
+#[derive(Default)]
+struct Moment { come: bool, waiting: Option<Box<dyn FnOnce() + Send>> }
+
+impl Opened {
+    fn state(&self) -> std::sync::MutexGuard<'_, OpenedState> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+    fn come(&self, moment: fn(&mut OpenedState) -> &mut Moment) {
+        let waiting = { let mut state = self.state(); let moment = moment(&mut state); moment.come = true; moment.waiting.take() };
+        if let Some(wake) = waiting { wake(); }
+    }
+    fn when(&self, moment: fn(&mut OpenedState) -> &mut Moment, wake: Box<dyn FnOnce() + Send>) {
+        let mut state = self.state();
+        let moment = moment(&mut state);
+        if !moment.come { moment.waiting = Some(wake); return; }
+        drop(state);
+        wake();
+    }
+}
+
+/// The opening is over, also when it panicked: nobody waits for it forever.
+struct Over(std::sync::Arc<Opened>);
+impl Drop for Over { fn drop(&mut self) { self.0.come(|state| &mut state.opened); self.0.come(|state| &mut state.ready); } }
 
 impl Warmup {
     /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
@@ -2149,8 +2169,9 @@ impl Warmup {
     pub fn start_for_two(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, true, None) }
 
     /// The same as [`Warmup::start_with_cache`], or with `two` as [`Warmup::start_for_two`], and calls `prepare` on the opening thread
-    /// with the device before anything else has it. What compiles pipelines there leaves them in the device's cache, so the UI's thread
-    /// need not wait for the compiler. The device is only lent: `prepare` must have destroyed all it made when it returns.
+    /// with the UI's device before the UI has it. What compiles pipelines there leaves them in the device's cache, so the UI's thread
+    /// need not wait for the compiler. The device is only lent: `prepare` must have destroyed all it made when it returns. The second
+    /// device does not wait for it: [`Warmup::when_opened`].
     pub fn start_prepared(cache: Option<std::ffi::CString>, two: bool, prepare: fn(NativeDevice)) -> Option<Self> { Self::open(cache, two, Some(prepare)) }
 
     fn open(cache: Option<std::ffi::CString>, two: bool, prepare: Option<fn(NativeDevice)>) -> Option<Self> {
@@ -2162,16 +2183,17 @@ impl Warmup {
         let ready = std::sync::Arc::new(Opened::default());
         let tell = ready.clone();
         let thread = std::thread::Builder::new().name("vulkan-open".into()).spawn(move || {
+            let over = Over(tell);
             let (first, second) = if two {
                 match vk::Device::create_two(validation, fatal, false, cache.as_deref()) { Ok((first, second)) => (Ok(first), second), Err(error) => (Err(error), None) }
             } else {
                 (vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()), None)
             };
+            { let mut state = over.0.state(); state.pair = second.as_ref().and_then(vk::Device::pair); state.second = second; }
+            over.0.come(|state| &mut state.opened);
             if let (Some(prepare), Ok(Ok(native))) = (prepare, first.as_ref().map(lent)) { prepare(native); }
-            { let mut state = tell.state(); state.pair = second.as_ref().and_then(vk::Device::pair); state.second = second; }
             let _ = opened.send(first);
-            let waiting = { let mut state = tell.state(); state.ended = true; state.waiting.take() };
-            if let Some(wake) = waiting { wake(); }
+            drop(over);
             let _ = ended.recv();
         }).ok()?;
         *warm = Some((thread.thread().id(), opening));
@@ -2179,21 +2201,22 @@ impl Warmup {
     }
 
     /// Whether the next UI device can be had without waiting for the driver, or the opening failed.
-    pub fn ready(&self) -> bool { self.opened.state().ended }
+    pub fn ready(&self) -> bool { self.opened.state().ready.come }
 
-    /// The device for another thread, once `ready` is true. It shares the UI's driver device and has a queue, memory and objects of
+    /// Whether [`Warmup::take_second`] has its answer: the driver is open, or that failed. The UI's device may still be prepared.
+    pub fn opened(&self) -> bool { self.opened.state().opened.come }
+
+    /// The device for another thread, once `opened` is true. It shares the UI's driver device and has a queue, memory and objects of
     /// its own (see [`vk::Device::create_two`]). None without [`Warmup::start_for_two`], or if the GPU has no second queue: open one
     /// with [`vk::Device::create`] then. Drop it on the other thread and join that before the UI's device closes: a debug build
     /// panics if the thread still runs then, and a release build gives it a moment to end.
     pub fn take_second(&self) -> Option<vk::Device> { self.opened.state().second.take() }
 
     /// Calls `wake` once, on the opening thread, when `ready` turns true; at once if it is.
-    pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) {
-        let mut state = self.opened.state();
-        if !state.ended { state.waiting = Some(wake); return; }
-        drop(state);
-        wake();
-    }
+    pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) { self.opened.when(|state| &mut state.ready, wake); }
+
+    /// The same for `opened`.
+    pub fn when_opened(&self, wake: Box<dyn FnOnce() + Send>) { self.opened.when(|state| &mut state.opened, wake); }
 }
 
 impl Drop for Warmup {

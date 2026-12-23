@@ -35,8 +35,10 @@ impl VulkanWarmup {
     pub fn start_for_two(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, true) }
     fn open(cache: Option<std::ffi::CString>, two: bool) -> Option<Self> { ogpu_vulkan::backend::Warmup::start_prepared(cache, two, compile).map(Self) }
     pub fn ready(&self) -> bool { self.0.ready() }
+    pub fn opened(&self) -> bool { self.0.opened() }
     pub fn take_second(&self) -> Option<ogpu_vulkan::vulkan::Device> { self.0.take_second() }
     pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) { self.0.when_ready(wake); }
+    pub fn when_opened(&self, wake: Box<dyn FnOnce() + Send>) { self.0.when_opened(wake); }
 }
 
 /// Makes a renderer like the one a window or a screen gets and drops it: its pipelines stay in the device's cache. If this fails, that

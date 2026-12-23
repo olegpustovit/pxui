@@ -1371,6 +1371,10 @@ pub(crate) fn main() {
         ("gpu_processor_shows_the_same_windows", crate::headless_tests::gpu_processor_shows_the_same_windows),
         ("gpu_device_opened_ahead_is_used", crate::headless_tests::gpu_device_opened_ahead_is_used),
         #[cfg(target_os = "linux")]
+        ("gpu_the_second_device_does_not_wait_for_the_first", crate::headless_tests::gpu_the_second_device_does_not_wait_for_the_first),
+        #[cfg(target_os = "linux")]
+        ("gpu_a_failed_preparation_leaves_the_ui_its_own_device", crate::headless_tests::gpu_a_failed_preparation_leaves_the_ui_its_own_device),
+        #[cfg(target_os = "linux")]
         ("gpu_a_device_opened_ahead_is_prepared_first", crate::headless_tests::gpu_a_device_opened_ahead_is_prepared_first),
         ("gpu_images_of_closed_graphics_show_nothing", crate::headless_tests::gpu_images_of_closed_graphics_show_nothing),
         #[cfg(target_os = "linux")]

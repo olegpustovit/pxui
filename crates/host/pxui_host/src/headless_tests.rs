@@ -195,6 +195,47 @@ pub(crate) fn gpu_a_device_opened_ahead_is_prepared_first() {
         be::destroy_device(&device).unwrap();
         assert!(two || warmup.take_second().is_none());
     }
+    drop(ogpu_vulkan::backend::Warmup::start_prepared(None, true, prepare).unwrap());
+    assert_eq!(PREPARED.load(SeqCst), 3, "dropping it waits for what still runs");
+    drop(crate::VulkanWarmup::start().expect("the dropped one is gone"));
+}
+
+/// The second device is there while the first is still being prepared, and works meanwhile.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_the_second_device_does_not_wait_for_the_first() {
+    static HELD: std::sync::Barrier = std::sync::Barrier::new(2);
+    fn prepare(_: ogpu_core::backend::NativeDevice) { HELD.wait(); }
+    let warmup = ogpu_vulkan::backend::Warmup::start_prepared(None, true, prepare).unwrap();
+    let (send, opened) = std::sync::mpsc::channel();
+    let ready = send.clone();
+    warmup.when_opened(Box::new(move || send.send("opened").unwrap()));
+    warmup.when_ready(Box::new(move || ready.send("ready").unwrap()));
+    assert_eq!(opened.recv().unwrap(), "opened");
+    assert!(warmup.opened() && !warmup.ready());
+    let second = warmup.take_second();
+    if let Some(second) = &second {
+        let mut buffer = second.buffer(4, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
+        buffer.write(0, &[7; 4]).unwrap();
+        let mut read = [0; 4];
+        buffer.read(0, &mut read).unwrap();
+        assert_eq!(read, [7; 4]);
+    }
+    assert!(!warmup.ready());
+    HELD.wait();
+    assert_eq!(opened.recv().unwrap(), "ready");
+    images_of_closed_graphics_show_nothing();
+    drop(second);
+}
+
+/// When preparing panics, nobody waits forever and the UI opens a device of its own.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_a_failed_preparation_leaves_the_ui_its_own_device() {
+    fn prepare(_: ogpu_core::backend::NativeDevice) { panic!("on purpose"); }
+    let warmup = ogpu_vulkan::backend::Warmup::start_prepared(None, false, prepare).unwrap();
+    let (send, ready) = std::sync::mpsc::channel();
+    warmup.when_ready(Box::new(move || send.send(()).unwrap()));
+    ready.recv().unwrap();
+    images_of_closed_graphics_show_nothing();
 }
 
 /// Another thread copies on the second device while the UI draws on the first.
