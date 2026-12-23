@@ -1352,6 +1352,14 @@ pub fn window_pxui_prewarmed_natural_text_is_the_layout_drawn_at_a_wider_width()
     // narrower than the natural width: its own cut layout, shaped on the UI thread
     let (_, layouts) = show(&mut ui, &mut draw, 27, natural * 0.5);
     check(layouts > 0, "a width under the natural one must lay out its own layout");
+    // A row past the edge of a list being resized is asked for at every new width: prepared once, none of them changes it.
+    check(ui.prewarm_text(&texts[28], &style, 200.0), "prewarm refused");
+    queue_frames(&mut ui, &[at(t + 1.0, vec![]), at(t + 1.1, vec![])], &mut draw);
+    let asked = ui.text_mut().queue_counts().0;
+    for step in 0..40 { ui.prewarm_text(&texts[28], &style, natural.ceil() + step as f32 * 7.5); }
+    check(ui.text_mut().queue_counts().0 == asked, "text that fits was prepared again at another width");
+    ui.prewarm_text(&texts[28], &style, natural * 0.5);
+    check(ui.text_mut().queue_counts().0 == asked + 1, "text that is cut there is another layout");
     ui.destroy();
 }
 
