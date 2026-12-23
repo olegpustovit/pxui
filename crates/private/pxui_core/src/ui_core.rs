@@ -2423,6 +2423,8 @@ impl Ui {
     /// so does the damage (between frames it accumulates over every patch until a draw consumes it).
     pub fn drawn(&mut self, index: usize) {
         self.damage = DamageList::default();
+        // What changes from here on is not drawn, also when it equals the last frame's damage.
+        self.frame_damage = DamageList::default();
         if let Some(layer) = self.draw[..self.draw_len].get_mut(index) {
             layer.dirty.clear();
         }

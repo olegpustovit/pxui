@@ -58,14 +58,25 @@ pub(crate) fn gpu_shared_memory_shows_opaque_and_premultiplied_pixels() {
     assert_eq!(pixel(&mut graphics, 60, 60), [0x20, 0x40, 0x60, 255]);
     assert!(!graphics.render(&ui).unwrap(), "nothing changed, nothing drawn");
 
-    // Pixels change, the Ui does not: a small part redraws, and only it is uploaded.
+    // Preserve the small image update across an otherwise unchanged UI rebuild.
     let red = solid(16, [0, 0, 255, 0]);
     let shown = graphics.show_pixels(&mut ui, opaque, &pixels(16, dmabuf::XRGB8888, &red), &[[4, 4, 4, 4]]).unwrap();
     assert!(shown.visible && !shown.rebuild);
+    desk(&mut ui, (64., 64.), &windows);
     assert!(graphics.render(&ui).unwrap());
     assert_eq!(pixel(&mut graphics, 5, 5), [255, 0, 0, 255]);
     assert_eq!(pixel(&mut graphics, 12, 12), [200, 20, 10, 255]);
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap(), "a partial repaint equals a full one");
+
+    // The same place changes again and again, each time with a rebuild before the draw: its damage equals the last frame's.
+    for color in [[0, 255, 0, 0], [0, 0, 255, 0], [255, 0, 0, 0]] {
+        graphics.show_pixels(&mut ui, opaque, &pixels(16, dmabuf::XRGB8888, &solid(16, color)), &[[4, 4, 4, 4]]).unwrap();
+        desk(&mut ui, (64., 64.), &windows);
+        assert!(graphics.render(&ui).unwrap(), "new pixels were taken for drawn");
+        assert_eq!(pixel(&mut graphics, 5, 5), [color[2], color[1], color[0], 255]);
+        desk(&mut ui, (64., 64.), &windows);
+        assert!(!graphics.render(&ui).unwrap(), "nothing changed, nothing drawn");
+    }
 
     // A removed window's pixels are gone even before the Ui is built without it; an opaque one leaves black.
     graphics.remove_picture(&mut ui, opaque).unwrap();
@@ -116,6 +127,36 @@ pub(crate) fn gpu_device_opened_ahead_is_used() {
     desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
     assert!(graphics.render(&ui).unwrap());
     assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
+}
+
+/// Pipelines go to the file once drawing pauses. The next device reads them and has none to add; a damaged file counts as none.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_pipelines_are_kept_in_a_file() {
+    let file = std::env::temp_dir().join(format!("pxui-pipelines-{}", std::process::id()));
+    let draw = || {
+        let name = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        let _warmup = crate::VulkanWarmup::start_with_cache(Some(name)).unwrap();
+        let mut ui = ui();
+        let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+        let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+        let image = graphics.picture(window).unwrap();
+        desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
+        assert!(graphics.render(&ui).unwrap());
+        assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
+        graphics.trim().unwrap();
+        std::fs::read(&file).unwrap()
+    };
+    let _ = std::fs::remove_file(&file);
+    let first = draw();
+    assert!(first.len() > 1000, "{} bytes", first.len());
+    let written = || std::fs::metadata(&file).unwrap().modified().unwrap();
+    let before = written();
+    assert!(draw() == first && written() == before, "nothing to add, so nothing is written");
+    for damaged in [&first[..first.len() / 2], &[&first[..first.len() - 1], &[first[first.len() - 1] ^ 1]].concat()] {
+        std::fs::write(&file, damaged).unwrap();
+        assert_eq!(draw().len(), first.len());
+    }
+    std::fs::remove_file(&file).unwrap();
 }
 
 pub(crate) fn gpu_covered_windows_cost_no_frame() {
