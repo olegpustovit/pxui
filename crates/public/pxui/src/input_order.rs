@@ -4,7 +4,7 @@ use crate::{AreaCallbacks, Button, Checkbox, Event, Handle, KeyCode, Mods, Searc
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Do { Click(usize), ClickStart(usize), Tab, Back, Type(&'static str), Key(KeyCode), Command(char) }
+enum Do { Click(usize), ClickStart(usize), Tab, Back, Type(&'static str), Key(KeyCode), Command(char), Away }
 use Do::*;
 
 const NAMES: [&str; 9] = ["a", "b", "done", "secret", "search", "value", "area", "go", "check"];
@@ -20,7 +20,7 @@ const CHECK: usize = 8;
 
 /// An app with every kind of editor, and what it saw: the presses and clicks of any frame, and the texts as they changed.
 #[derive(Default)]
-struct App { texts: [String; 7], at: [Option<Handle>; 9], focused: [bool; 9], clicked: [bool; 9], enter: bool, space: bool, escape: bool, all: bool, focus: Option<usize> }
+struct App { texts: [String; 7], at: [Option<Handle>; 9], focused: [bool; 9], clicked: [bool; 9], entered: [bool; 9], enter: bool, space: bool, escape: bool, all: bool, focus: Option<usize> }
 
 impl App {
     fn new() -> App { App { texts: ["one", "two", "three", "four", "five", "6", "seven"].map(str::to_owned), ..App::default() } }
@@ -53,6 +53,7 @@ impl App {
             if let Some(changed) = changed { self.texts[i] = changed; }
             (self.at[i], self.focused[i]) = (Some(response.handle), response.focused);
             self.clicked[i] |= response.clicked && i >= GO;
+            self.entered[i] |= i < GO && ui.key_pressed_in(&response.handle, KeyCode::Enter, Mods::NONE);
             if self.focus == Some(i) { self.focus = None; ui.focus_box(&response.handle); }
         }
     }
@@ -62,9 +63,10 @@ impl App {
     /// What the user sees and what the app was told.
     fn seen(&self, ui: &Ui) -> String {
         let mut out = String::new();
-        let _ = write!(out, "{:?} focused {:?} clicked {:?} enter {} space {} escape {} all {} editor {} secure {}", self.texts,
+        let _ = write!(out, "{:?} focused {:?} clicked {:?} entered {:?} enter {} space {} escape {} all {} editor {} secure {}", self.texts,
             (0..NAMES.len()).filter(|i| self.focused[*i]).map(|i| NAMES[i]).collect::<Vec<_>>(),
             (0..NAMES.len()).filter(|i| self.clicked[*i]).map(|i| NAMES[i]).collect::<Vec<_>>(),
+            (0..NAMES.len()).filter(|i| self.entered[*i]).map(|i| NAMES[i]).collect::<Vec<_>>(),
             self.enter, self.space, self.escape, self.all, ui.text_input_focused(), ui.secure_text_input());
         out
     }
@@ -95,6 +97,7 @@ impl App {
                     if text == " " { out.push(Event::key(Event::KEY_RELEASED, KeyCode::Space.wire())); }
                 }
                 Key(code) => key(&mut out, code),
+                Away => out.push(Event::new(Event::FOCUS_LOST)),
                 Command(letter) => {
                     out.push(Event::key(Event::KEY_PRESSED, command.wire()));
                     key(&mut out, KeyCode::Char(letter));
@@ -130,12 +133,12 @@ fn same(what: &[Do]) -> [String; 2] {
 /// Every three of these after each other, `part` of four.
 fn every_three(part: usize) {
     let all = [Click(A), ClickStart(A), Click(B), Click(DONE), Click(SECRET), Click(SEARCH), Click(VALUE), Click(AREA), Click(GO),
-        Tab, Back, Type("5"), Type(" "), Key(KeyCode::Enter), Key(KeyCode::Escape), Command('a')];
+        Tab, Back, Type("5"), Type(" "), Key(KeyCode::Enter), Key(KeyCode::Escape), Command('a'), Away];
     for first in all.into_iter().skip(part).step_by(4) { for second in all { for third in all {
         // shortcut: the build, not the routing, closes an editor on Done, Escape or a value's Enter. A Tab in the same frame goes on from
-        // it instead of from the window's start, and a click does not open the value again; upgrade when routing knows which key ends one
+        // it instead of from the window's start, a click does not open the value again, and an Enter after Escape is still its; upgrade when routing knows which key ends one
         let closes = matches!((first, second), (Click(DONE | VALUE), Key(KeyCode::Enter)) | (Click(AREA | VALUE), Key(KeyCode::Escape)));
-        if closes && (matches!(third, Tab | Back) || first == Click(VALUE) && third == first) { continue; }
+        if closes && (matches!(third, Tab | Back) || second == Key(KeyCode::Escape) && third == Key(KeyCode::Enter) || first == Click(VALUE) && third == first) { continue; }
         same(&[first, second, third]);
     } } }
 }
@@ -202,6 +205,21 @@ fn a_field_takes_the_first_letter_after_the_window_was_away() {
         events.extend(app.events(&ui, &[Type("r"), Type("c")]));
         for events in events.chunks(if together { events.len() } else { 1 }) { app.frame(&mut ui, events); }
         assert_eq!(app.texts[A], "onerc");
+    }
+}
+
+/// Each field hears the Enter that came while it had the keys, whatever takes the focus away after it in the same frame.
+#[test]
+fn enter_is_the_fields_that_had_the_keys() {
+    for field in [A, B, DONE, SECRET, SEARCH, VALUE, AREA] {
+        for then in [Away, Tab, Click(if field == B { A } else { B }), Click(GO)] {
+            // Done and a value's Enter close the editor in the build: see `every_three`
+            if matches!((field, then), (DONE | VALUE, Tab)) { continue; }
+            let [seen, _] = same(&[Click(field), Type("5"), Key(KeyCode::Enter), then]);
+            assert!(seen.contains(&format!("entered [{:?}]", NAMES[field])), "{then:?} after Enter in {}: {seen}", NAMES[field]);
+        }
+        let [seen, _] = same(&[Click(field), Away, Key(KeyCode::Enter)]);
+        assert!(seen.contains("entered []") && seen.contains("focused []"), "{seen}");
     }
 }
 

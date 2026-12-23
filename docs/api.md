@@ -1299,6 +1299,7 @@ pxui::Ui::instance_id fn (&self) -> usize @U1b.6
 pxui::Ui::item_text fn (&mut self, text: &str) @HEAD
 pxui::Ui::key_down fn (&self, key: KeyCode) -> bool @U1a.4
 pxui::Ui::key_pressed fn (&self, key: KeyCode, mods: Mods) -> bool @U1a.4
+pxui::Ui::key_pressed_in fn (&self, box_: &Handle, key: KeyCode, mods: Mods) -> bool @U1a.4
 pxui::Ui::keyboard fn (&self) -> Keyboard @HEAD
 pxui::Ui::label fn (&mut self, text: &str, style: Label) -> Handle @HEAD
 pxui::Ui::label_at fn (&mut self, key: Key, rect: Rect, text: &str, style: Label) -> Result<Handle, Error> @HEAD
@@ -2340,6 +2341,7 @@ pxui::ui::Ui::instance_id fn (&self) -> usize @U1b.6
 pxui::ui::Ui::item_text fn (&mut self, text: &str) @HEAD
 pxui::ui::Ui::key_down fn (&self, key: KeyCode) -> bool @U1a.4
 pxui::ui::Ui::key_pressed fn (&self, key: KeyCode, mods: Mods) -> bool @U1a.4
+pxui::ui::Ui::key_pressed_in fn (&self, box_: &Handle, key: KeyCode, mods: Mods) -> bool @U1a.4
 pxui::ui::Ui::keyboard fn (&self) -> Keyboard @HEAD
 pxui::ui::Ui::label fn (&mut self, text: &str, style: Label) -> Handle @HEAD
 pxui::ui::Ui::label_at fn (&mut self, key: Key, rect: Rect, text: &str, style: Label) -> Result<Handle, Error> @HEAD

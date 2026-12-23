@@ -28,6 +28,7 @@ library!(lib {
     fn pxui_ui_passed_undo(ui: *mut PxuiUi) -> u32;
     fn pxui_ui_key_down(ui: *mut PxuiUi, code: u32, out: *mut u8) -> i32;
     fn pxui_ui_key_pressed(ui: *mut PxuiUi, code: u32, modifiers: u32, out: *mut u8) -> i32;
+    fn pxui_ui_key_pressed_in(ui: *mut PxuiUi, box_: *const crate::Handle, code: u32, modifiers: u32, out: *mut u8) -> i32;
     fn pxui_ui_set_font_points(ui: *mut PxuiUi, points: f32) -> i32;
     fn pxui_ui_unfocus(ui: *mut PxuiUi) -> i32;
     fn pxui_ui_dismiss_popup(ui: *mut PxuiUi) -> i32;
@@ -474,6 +475,29 @@ impl Ui {
         let mut out = 0;
         check(self, unsafe { lib::pxui_ui_key_pressed(self.0.as_ptr(), key.wire(), mods.0, &mut out) });
         out != 0
+    }
+    /// Reports whether `key` was pressed this frame while `box_` had the keyboard focus.
+    ///
+    /// This is how a text field's Enter is read: `ui.key_pressed_in(&field.response.handle, KeyCode::Enter, Mods::NONE)`. A late frame can
+    /// hold the Enter and what took the focus away after it (a click, a Tab, the window losing the keyboard); `Response::focused` tells
+    /// only who has the focus in the end. The modifiers are matched as in `key_pressed`, but a press the widget handled counts too.
+    /// Allocates: never.
+    /// Identity: `box_` is the node that takes the focus, `Response::handle` of a widget; one that has gone had no key.
+    /// Panics: when the Ui has failed or the character is NUL.
+    ///
+    /// ```
+    /// use pxui::{KeyCode, Mods};
+    /// let mut ui = pxui::doc::frames(1, &mut |_| {});
+    /// pxui::testing::key(&mut ui, KeyCode::Enter, &mut |ui| {
+    ///     let field = ui.text_field("Address", "", &pxui::TextField::DEFAULT).response;
+    ///     assert!(!ui.key_pressed_in(&field.handle, KeyCode::Enter, Mods::NONE), "no field had the focus");
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn key_pressed_in(&self, box_: &crate::Handle, key: KeyCode, mods: Mods) -> bool {
+        let mut out = 0;
+        crate::live(self, unsafe { lib::pxui_ui_key_pressed_in(self.0.as_ptr(), box_, key.wire(), mods.0, &mut out) }) && out != 0
     }
     /// Sets the surface's body font size in logical points.
     ///

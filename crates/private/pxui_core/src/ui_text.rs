@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 mod prose;
 pub use prose::{ProseArea, ProsePreview};
-pub(crate) use prose::ProseState;
+pub(crate) use prose::{Layout, ProseState};
 
 pub fn previous_utf8(text: &str, index: usize) -> usize {
     if index == 0 {

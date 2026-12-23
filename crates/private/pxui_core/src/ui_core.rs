@@ -1543,6 +1543,8 @@ pub struct Ui {
     pub(crate) edit_work: String,
     edit_paint_text: String,
     prose_strips: Vec<Rect>,
+    /// The prose layout before the one on screen, whose storage the next change uses.
+    pub(crate) prose_spare: Option<Rc<crate::ui_text::Layout>>,
     /// the text `search_field`, `value_field` and `text_area_submit` return borrowed: valid until the next call on the Ui
     pub(crate) returned: String,
     /// The box of the text input widget (text field, line field, search field, text area, value field) built last.
@@ -1906,6 +1908,7 @@ impl Ui {
             edit_work: String::new(),
             edit_paint_text: String::new(),
             prose_strips: Vec::new(),
+            prose_spare: None,
             returned: String::new(),
             input_box: None,
             area_cache: Vec::new(),
@@ -4112,6 +4115,14 @@ impl Ui {
             }
         }
         false
+    }
+
+    /// Whether `key` was pressed this frame while `b` had the keyboard focus, wherever the focus is now; modifiers as in `key_pressed_mods`.
+    pub fn key_pressed_in(&self, b: &UiBox, key: Key, modifiers: u32) -> bool {
+        self.key_events_ref(b).iter().any(|(event, keys)| {
+            let held = keys.iter().fold(0, |mask, &key| mask | modifier_bit(key));
+            matches!(event, Event::KeyPressed(k) if *k == key) && match modifiers { 16 => true, 0 => held == 0, _ => held & modifiers == modifiers }
+        })
     }
 
     pub fn unfocus(&mut self) {
