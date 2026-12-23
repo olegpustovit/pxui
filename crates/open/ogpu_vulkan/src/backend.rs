@@ -2109,12 +2109,16 @@ pub struct Warmup(());
 
 impl Warmup {
     /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
-    pub fn start() -> Option<Self> {
+    pub fn start() -> Option<Self> { Self::start_with_cache(None) }
+
+    /// The same with a file that keeps the compiled pipelines for the next process, on Linux; its folder must exist.
+    /// `Graphics::trim` writes it when it lacks some.
+    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> {
         let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
         if warm.is_some() { return None; }
         let (validation, fatal) = validation_mode();
         *warm = Some(std::thread::Builder::new().name("vulkan-open".into())
-            .spawn(move || vk::Device::create(validation, fatal, false)).ok()?);
+            .spawn(move || vk::Device::create_with_cache(validation, fatal, false, cache.as_deref())).ok()?);
         Some(Self(()))
     }
 }

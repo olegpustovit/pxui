@@ -120,6 +120,36 @@ pub(crate) fn gpu_device_opened_ahead_is_used() {
     assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
 }
 
+/// Pipelines go to the file once drawing pauses. The next device reads them and has none to add; a damaged file counts as none.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_pipelines_are_kept_in_a_file() {
+    let file = std::env::temp_dir().join(format!("pxui-pipelines-{}", std::process::id()));
+    let draw = || {
+        let name = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        let _warmup = crate::VulkanWarmup::start_with_cache(Some(name)).unwrap();
+        let mut ui = ui();
+        let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+        let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+        let image = graphics.picture(window).unwrap();
+        desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
+        assert!(graphics.render(&ui).unwrap());
+        assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
+        graphics.trim().unwrap();
+        std::fs::read(&file).unwrap()
+    };
+    let _ = std::fs::remove_file(&file);
+    let first = draw();
+    assert!(first.len() > 1000, "{} bytes", first.len());
+    let written = || std::fs::metadata(&file).unwrap().modified().unwrap();
+    let before = written();
+    assert!(draw() == first && written() == before, "nothing to add, so nothing is written");
+    for damaged in [&first[..first.len() / 2], &[&first[..first.len() - 1], &[first[first.len() - 1] ^ 1]].concat()] {
+        std::fs::write(&file, damaged).unwrap();
+        assert_eq!(draw().len(), first.len());
+    }
+    std::fs::remove_file(&file).unwrap();
+}
+
 pub(crate) fn gpu_covered_windows_cost_no_frame() {
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
