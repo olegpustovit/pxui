@@ -275,6 +275,10 @@ enum { HOLD_NS=50000000 };
 struct track { double x,y,max_x,max_y,scale; bool relative; };
 // What a cursor plane shows: fb 0 nothing.
 struct placed { uint32_t fb; int x,y,hot_x,hot_y; unsigned shape,side; int slot; const uint8_t *map; };
+struct host;
+// Keys spell what was typed, a password at the lock screen too: nothing of them stays behind.
+static void forget(struct raw *r,size_t n) { explicit_bzero(r,n*sizeof(*r)); }
+static void drop_input(struct host *s);
 struct host {
     struct libseat *seat;
     struct udev *udev;
@@ -1218,7 +1222,7 @@ static void deactivate(struct host *s) {
     s->input=NULL;
     s->held=0;
     s->live=false;
-    if (s->seat) s->head=s->count=0; // what is not taken yet went to the screen we are leaving
+    if (s->seat) drop_input(s); // what is not taken yet went to the screen we are leaving
     for (unsigned i=0;i<COUNT(s->pointers);i++) if (s->pointers[i]) {
         libinput_device_unref(s->pointers[i]);
         s->pointers[i]=NULL;
@@ -1283,6 +1287,7 @@ void pxui_drm_close(struct host *s) {
     if (s->ctx) xkb_context_unref(s->ctx);
     if (s->monitor) udev_monitor_unref(s->monitor);
     if (s->udev) udev_unref(s->udev);
+    drop_input(s);
     free(s);
 }
 // Keep the serialized map until replacement or close. A layout toggle changes the group, not the map.
@@ -1611,6 +1616,10 @@ static void follow(struct host *s,const struct raw *r) {
     s->at.y=y<0?0:y>t->max_y?t->max_y:y;
     aim(s);
 }
+static void drop_input(struct host *s) {
+    forget(s->queue,QUEUE);
+    s->head=s->count=0;
+}
 static void receive(struct host *s,const struct raw *r) {
     follow(s,r);
     struct raw *last=s->count?&s->queue[(s->head+s->count-1)%QUEUE]:NULL;
@@ -1657,6 +1666,7 @@ static void *input_thread(void *data) {
                 if (translate(s,e,&r)) receive(s,&r);
                 libinput_event_destroy(e);
             }
+            forget(&r,1);
             if (!s->lost_input) fd=libinput_get_fd(s->input);
         }
         // A full queue waits for the caller to take from it, which says so.
@@ -1708,7 +1718,7 @@ int pxui_drm_next(struct host *s,struct raw *r) {
     for (;;) {
         pthread_mutex_lock(&s->in);
         bool got=s->count>0;
-        if (got) { *r=s->queue[s->head]; s->head=(s->head+1)%QUEUE; s->count--; }
+        if (got) { *r=s->queue[s->head]; forget(&s->queue[s->head],1); s->head=(s->head+1)%QUEUE; s->count--; }
         if (!s->count && s->threads) hush(s->ready);
         if (s->full && s->threads) { s->full=false; tell(s->kick); }
         pthread_mutex_unlock(&s->in);
@@ -1909,6 +1919,33 @@ out:
     close(pipes[1]);
     pxui_drm_close(s);
     return step;
+}
+#endif
+#ifdef PXUI_DRM_TEST_DEVICE
+// Whether nothing of any key is left in the queue's storage.
+static bool blank(const struct host *s) {
+    const unsigned char *p=(const unsigned char *)s->queue;
+    for (size_t i=0;i<sizeof(s->queue);i++) if (p[i]) return false;
+    return true;
+}
+// What is typed does not stay in the queue, once taken or once dropped.
+int pxui_drm_test_wipe(void) {
+    struct host *s=pxui_drm_test_device();
+    if (!s || !(s->keys=xkb_state_new(s->map))) return 0;
+    struct raw typed={.kind=1,.code=30,.down=1},got;
+    pthread_mutex_lock(&s->in);
+    receive(s,&typed); typed.down=0; receive(s,&typed);
+    pthread_mutex_unlock(&s->in);
+    int ok=pxui_drm_next(s,&got) && got.code==30 && pxui_drm_next(s,&got) && !got.down && !pxui_drm_next(s,&got);
+    pthread_mutex_lock(&s->in);
+    ok=ok && blank(s);
+    receive(s,&typed);
+    ok=ok && !blank(s);
+    drop_input(s);
+    ok=ok && blank(s) && !s->count;
+    pthread_mutex_unlock(&s->in);
+    pxui_drm_close(s);
+    return ok;
 }
 #endif
 // Exercise the real event decoder and atomic property layout without opening a device.

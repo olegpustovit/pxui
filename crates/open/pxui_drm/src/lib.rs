@@ -1445,6 +1445,15 @@ mod tests {
         }
         assert_eq!(unsafe { pxui_drm_test_picture() }, 1);
     }
+    /// Keys spell passwords: the input queue keeps nothing of one taken or dropped.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn typed_keys_do_not_stay_queued() {
+        unsafe extern "C" {
+            fn pxui_drm_test_wipe() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_wipe() }, 1);
+    }
     /// The plane follows the input while the caller takes none of it.
     #[cfg(feature = "test-device")]
     #[test]
