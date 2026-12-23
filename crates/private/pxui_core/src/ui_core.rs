@@ -10799,9 +10799,9 @@ impl Ui {
         if s.stream_spare != 0 {
             let target = fresh_capacity.next_multiple_of(256);
             s.instances.reserve_exact(target - s.instances.len());
-            // Scroll-driven reflow can dirty many short ranges in an otherwise warm layer.
-            d.dirty.reserve_exact((DIRTY_RANGES + 1).saturating_sub(d.dirty.len()));
         }
+        // Scroll-driven reflow, a fade or a clock can dirty many short ranges in an otherwise warm layer.
+        d.dirty.reserve_exact((DIRTY_RANGES + 1).saturating_sub(d.dirty.len()));
         if kept != 0 || self.views.len() > 1 {
             // Existing fresh views may all be kept next frame (a fresh UI's second frame too); reserve their run padding now.
             let reserve = pack_capacity.saturating_add(SLACK.saturating_mul(self.views.len().saturating_sub(kept)))
