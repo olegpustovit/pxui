@@ -1015,8 +1015,8 @@ unsafe fn resolved(ui: *mut PxuiUi, style: &LabelFields) -> Option<PxuiTextStyle
 
 #[inline(always)]
 pub unsafe fn label_text_spans(ui: *mut PxuiUi, box_: *const PxuiBox, value: Str, style: &LabelFields, spans: *const TextSpans) -> i32 {
-    let Some(style) = (unsafe { resolved(ui, style) }) else { return unsafe { fail(ui, "label style does not resolve") } };
-    unsafe { crate::text::ui_text_spans(ui, box_, value, &style, spans) }
+    let Some(resolved) = (unsafe { resolved(ui, style) }) else { return unsafe { fail(ui, "label style does not resolve") } };
+    unsafe { crate::text::ui_text_spans(ui, box_, value, &resolved, spans, style.color) }
 }
 
 #[inline(always)]

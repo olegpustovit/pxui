@@ -1580,8 +1580,8 @@ pub struct Ui {
     payload: Option<(Payload, Origin)>,
     dropped: Option<(Payload, i64)>,
     files: files::FileDrag,
-    /// Consumers before 2.45 route all file events to the application.
-    pub file_targets: bool,
+    /// The minor this client was built for. Older callers retain their input and layout rules.
+    pub client_minor: u16,
     spare_payload: Option<Payload>,
     carry_fraction: [f64; 2],
     carry_latch: Option<i64>,
@@ -1924,7 +1924,7 @@ impl Ui {
             payload: None,
             dropped: None,
             files: files::FileDrag::default(),
-            file_targets: true,
+            client_minor: pxui_types::ABI_BUILT as u16,
             spare_payload: None,
             carry_fraction: [0.0; 2],
             carry_latch: None,
@@ -3877,7 +3877,7 @@ impl Ui {
                 }
             }
         }
-        if self.file_targets {
+        if self.client_minor >= 45 {
             self.route_files(routing != FrameRouting::Settle);
         }
         self.gesture_tick(frame.input.t);
@@ -4830,7 +4830,11 @@ impl Ui {
     fn write_styled_text(&mut self, b: &Handle, text: &str, style: &Style, spans: &[TextSpan], line_box: bool) -> bool {
         if !self.live(b) || !pxui_text::valid_spans(text,spans) { return false; }
         let slot = b.box_slot;
-        self.store_styled_text(slot, text, style, spans, line_box);
+        // A Fit leaf gets its height from line boxes, just as it does in build_label.
+        let line_box = line_box || (self.client_minor >= 45 && matches!(self.slots[slot].node.h, Size::Fit));
+        let mut style = *style;
+        if line_box && style.line_height <= 0.0 { style.line_height = style.size * 1.2; }
+        self.store_styled_text(slot, text, &style, spans, line_box);
         true
     }
 
@@ -5390,7 +5394,7 @@ impl Ui {
     /// A drop remains readable by the target and its ancestors throughout this frame.
     /// Asking makes `b` a drop zone for this frame's hit tree, so a plain node (no input flags) takes the drop too.
     pub fn drop_target_ref(&mut self, b: &UiBox) -> Option<(bool, &Payload)> {
-        if !self.file_targets && !self.drop_pending() { return None; }
+        if self.client_minor < 45 && !self.drop_pending() { return None; }
         if self.live(b) { (self.slots[b.box_slot].drop_zone, self.drop_zones) = (self.frame_number, self.frame_number); }
         if self.files.hot != 0 {
             if !self.hit_within(self.files.hot, b.box_key) { return None; }

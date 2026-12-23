@@ -82,7 +82,7 @@ unsafe fn create_ui(desc: *const PxuiUiDesc, fonts: *const Str, count: usize, st
     let platform = match desc.platform { 0 => platform(), 1 => Platform::Apple, _ => Platform::Other };
     let font_size = (desc.font_size != 0).then_some(desc.font_size as f32);
     let mut ui = Ui::create(platform, font_size, text);
-    ui.file_targets = desc.abi_built >= (2 << 16 | 45);
+    ui.client_minor = desc.abi_built as u16;
     let engine = Box::into_raw(Box::new(ui));
     let shared = Box::into_raw(Box::new(Shared::new()));
     let owner = Box::into_raw(Box::new(PxuiUi { theme: core::ptr::null(), engine, shared, owner: true }));
@@ -703,7 +703,7 @@ unsafe fn frame_body_impl(ui: *mut PxuiUi, input: &FrameIn, snapshot: Option<&Px
     } else { None };
     if let Some(point) = motion {
         base.input.events.push(Event::PointerMoved(point));
-    } else if !decode_events(&mut base.input.events, events, registered, engine.file_targets) {
+    } else if !decode_events(&mut base.input.events, events, registered, engine.client_minor >= 45) {
         let message=if valid_touches(events) { "invalid event kind, code, or UTF-8 payload" } else { "invalid touch payload" };
         base.input.events.clear();
         unsafe { restore_input(ui, base); }

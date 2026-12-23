@@ -85,12 +85,14 @@ pub(crate) unsafe fn text_width_spans(ui:*mut PxuiUi,key:u64,value:Str,style_:*c
     unsafe { measure_spans(engine.text_mut(),key,value,style_,max_width,spans,out) }
 }
 
-pub(crate) unsafe fn ui_text_spans(ui:*mut PxuiUi,box_:*const crate::PxuiBox,value:Str,style_:*const TextStyle,spans:*const TextSpans)->i32 { if let Some(code) = unsafe { entered(ui) } { return code; }
+pub(crate) unsafe fn ui_text_spans(ui:*mut PxuiUi,box_:*const crate::PxuiBox,value:Str,style_:*const TextStyle,spans:*const TextSpans,color:Option<pxui_types::theme::ColorToken>)->i32 { if let Some(code) = unsafe { entered(ui) } { return code; }
     let Some(state)=(unsafe { crate::state::get(ui) }) else { return PXUI_ERR_ARGUMENT };
     if !state.shared().in_frame || box_.is_null() || style_.is_null() { return unsafe { crate::fail(ui,"text spans need a frame, a node and a style") }; }
     let Some(box_)=(unsafe { crate::state::core_box_of(ui, *box_) }) else { return unsafe { crate::state::fail_code(ui,"stale text box",crate::PXUI_ERR_STALE) } };
     let (Some(value),Some(style),Some(spans))=(unsafe { crate::state::checked(value) },unsafe { read_style(style_) },unsafe { span_packet(spans) }) else { return unsafe { crate::fail(ui,"invalid text spans") } };
-    if !unsafe { &mut *state.engine }.text_spans(&box_,value,&style,spans) { return unsafe { crate::fail(ui,"invalid text span ranges or node") }; }
+    let engine = unsafe { &mut *state.engine };
+    if !engine.text_spans(&box_,value,&style,spans) { return unsafe { crate::fail(ui,"invalid text span ranges or node") }; }
+    if engine.client_minor >= 45 && let Some(token) = color { engine.node_mut(&box_).look.text = engine.color(token.0); }
     0
 }
 
