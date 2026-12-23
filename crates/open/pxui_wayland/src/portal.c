@@ -100,6 +100,8 @@ pd_msg *pd_new_error(pd_msg *call, const char *name, const char *text) { return 
 void pd_address_to(pd_msg *x, const char *name) {
   if (!dbus_validate_bus_name(name, NULL) || !dbus_message_set_destination(x->m, name)) x->failed = 1;
 }
+/* A call or a signal at any other path ends the process: libdbus asserts it. */
+int pd_valid_path(const char *path) { return dbus_validate_path(path, NULL); }
 int pd_no_reply(pd_msg *x) { return dbus_message_get_no_reply(x->m); }
 /* Stop reading the bus while messages of this many bytes wait here. */
 void pd_limit(DBusConnection *c, int64_t bytes) { dbus_connection_set_max_received_size(c, (long)bytes); }
