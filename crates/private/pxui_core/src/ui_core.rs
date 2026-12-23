@@ -11597,15 +11597,19 @@ impl Ui {
                     breaks.push((b.at_instance - start, texture(b)));
                 }
                 let (index, b) = (self.views[v].index, self.views[v].built_rect);
-                let run = start as usize..if index == 0 { start } else { stop } as usize;
                 let (mut drawn, mut seen) = (None, [b.x, b.y, b.x + b.w, b.y + b.h]);
-                for (i, &[x0, y0, x1, y1]) in d.instances[run.clone()].iter().zip(&d.bounds[run]) {
-                    // nearly all of it lies in the box, which a change of its entry damages anyway
-                    if (x0 >= seen[0]) & (y0 >= seen[1]) & (x1 <= seen[2]) & (y1 <= seen[3]) { continue; }
-                    if i.view != index { continue; }
-                    if let Some(over) = bounds(i) {
-                        let all = union(drawn.or(Some(b)), over);
-                        (drawn, seen) = (Some(all), [all.x, all.y, all.x + all.w, all.y + all.h]);
+                // nearly all of it lies in the box, which a change of its entry damages anyway
+                let inside = |[x0, y0, x1, y1]: [f32; 4], seen: [f32; 4]| x0 >= seen[0] && y0 >= seen[1] && x1 <= seen[2] && y1 <= seen[3];
+                let first_run = if index == 0 { d.runs.len() } else { d.runs.partition_point(|run| run.to <= start) };
+                for run in d.runs[first_run..].iter().take_while(|run| run.from < stop) {
+                    if run.view != index || inside(run.bounds, seen) { continue; }
+                    let at = run.from as usize..run.to as usize;
+                    for (i, &covered) in d.instances[at.clone()].iter().zip(&d.bounds[at]) {
+                        if inside(covered, seen) { continue; }
+                        if let Some(over) = bounds(i) {
+                            let all = union(drawn.or(Some(b)), over);
+                            (drawn, seen) = (Some(all), [all.x, all.y, all.x + all.w, all.y + all.h]);
+                        }
                     }
                 }
                 let r = &mut self.views[v];

@@ -196,11 +196,16 @@ fn stay(address: Option<&str>, listen: &UnixStream, serve: &mut dyn FnMut(Conn) 
             Ok(conn) => {
                 soon = 0;
                 let since = Instant::now();
-                match serve(conn) {
-                    // One that throws us out at once would do it again.
-                    Err(why) if why == CLOSED && folder.is_some() && since.elapsed() >= Duration::from_secs(1) => { lost(why); said = true; continue; }
+                let why = match serve(conn) {
+                    Err(why) if folder.is_some() => why,
                     end => return end,
-                }
+                };
+                // One that throws us out at once would do it again: then the folder says when there is another.
+                let again = why == CLOSED && since.elapsed() >= Duration::from_secs(1);
+                lost(why.clone());
+                said = true;
+                if again { continue; }
+                why
             }
             Err(why) => why,
         };
