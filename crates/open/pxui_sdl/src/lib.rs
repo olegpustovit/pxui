@@ -145,6 +145,7 @@ pub enum CursorShape {
     HorizontalResize,
     VerticalResize,
     Text,
+    Pointer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +164,7 @@ pub struct DialogFilter {
 
 pub struct Window {
     handle: SdlWindow,
+    title: String,
     /// SDL's id for the window: the key the process router delivers its events by
     id: u32,
     view: NativeView,
@@ -386,6 +388,7 @@ impl Window {
             router::register(id);
             Ok(Window {
                 handle,
+                title: title.to_owned(),
                 id,
                 view,
                 #[cfg(target_os = "macos")]
@@ -637,6 +640,28 @@ impl Window {
         Ok(())
     }
 
+    /// Sets the title, rejecting embedded NUL bytes.
+    pub fn set_title(&mut self, title: &str) -> Result<(), Error> {
+        self.live()?;
+        self.handle.set_title(title).map_err(fail)?;
+        title.clone_into(&mut self.title);
+        Ok(())
+    }
+
+    /// The last title supplied by the app. Fails after destruction.
+    pub fn title(&self) -> Result<&str, Error> {
+        self.live()?;
+        Ok(&self.title)
+    }
+
+    /// The minimum content size in logical points, zero on unrestricted axes.
+    pub fn min_size(&self) -> Result<(i64, i64), Error> {
+        self.live()?;
+        let (width, height) = self.handle.minimum_size().map_err(fail)?;
+        let points = |n| if n == 0 { 0 } else { to_points(self.unit, n) };
+        Ok((points(width), points(height)))
+    }
+
     /// Lets the person resize the window (`open` gives a fixed size). On macOS this is also what enables the zoom (green)
     /// button and the system's full screen. `Resized` and `PixelSizeChanged` events report each new size; pass `size()` and
     /// `scale()` to the frame as always.
@@ -722,6 +747,7 @@ impl Window {
                         CursorShape::HorizontalResize => Shape::EwResize,
                         CursorShape::VerticalResize => Shape::NsResize,
                         CursorShape::Text => Shape::Text,
+                        CursorShape::Pointer => Shape::Pointer,
                     };
                     // Lookup is by key; retained list order determines destruction order.
                     self.cursors.insert(0, (shape, Cursor::create(native).map_err(fail)?));

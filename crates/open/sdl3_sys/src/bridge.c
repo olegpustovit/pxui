@@ -150,6 +150,14 @@ bool pxui_sdl3_set_window_size(SDL_Window *window, int width, int height)
 {
   return SDL_SetWindowSize(window, width, height);
 }
+bool pxui_sdl3_set_window_title(SDL_Window *window, const char *title)
+{
+  return SDL_SetWindowTitle(window, title);
+}
+bool pxui_sdl3_window_minimum_size(SDL_Window *window, int *width, int *height)
+{
+  return SDL_GetWindowMinimumSize(window, width, height);
+}
 bool pxui_sdl3_set_window_resizable(SDL_Window *window, bool enabled)
 {
   return SDL_SetWindowResizable(window, enabled);
@@ -191,7 +199,7 @@ SDL_Cursor *pxui_sdl3_create_cursor(int shape)
 {
   static const SDL_SystemCursor shapes[] = {
     SDL_SYSTEM_CURSOR_DEFAULT, SDL_SYSTEM_CURSOR_TEXT,
-    SDL_SYSTEM_CURSOR_EW_RESIZE, SDL_SYSTEM_CURSOR_NS_RESIZE
+    SDL_SYSTEM_CURSOR_EW_RESIZE, SDL_SYSTEM_CURSOR_NS_RESIZE, SDL_SYSTEM_CURSOR_POINTER
   };
   if (shape < 0 || (size_t)shape >= sizeof(shapes) / sizeof(shapes[0])) {
     SDL_SetError("invalid system cursor shape");

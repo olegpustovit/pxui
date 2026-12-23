@@ -234,10 +234,10 @@ impl Ui {
             let mut invoke = |_: &mut pxui_abi_link::trusted::Engine, index, c: &pxui_abi_link::trusted::ListCell| {
                 build(&mut ManuallyDrop::new(Ui(outer)), crate::collections::part_of(index), crate::collections::cell_from(c))
             };
-            check(self, unsafe { pxui_abi_link::trusted::section_list(outer.as_ptr(), label, &desc, Some(id), &mut invoke, &mut out) });
+            check(self, unsafe { pxui_abi_link::trusted::section_list(outer.as_ptr(), label, &desc, section.content_w, Some(id), &mut invoke, &mut out) });
         }
         #[cfg(not(feature = "static"))]
-        self.section_list_c(label, &desc, id, build, &mut out);
+        self.section_list_c(label, &desc, section.content_w, id, build, &mut out);
         crate::collections::list_response(&out)
     }
 

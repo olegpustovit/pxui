@@ -24,6 +24,7 @@
 #include "../protocol/text-input-unstable-v3.h"
 #include "../protocol/relative-pointer-unstable-v1.h"
 #include "../protocol/pointer-constraints-unstable-v1.h"
+#include "../protocol/pointer-gestures-unstable-v1.h"
 #include "../protocol/xdg-foreign-unstable-v2.h"
 #include "../protocol/keyboard-shortcuts-inhibit-unstable-v1.h"
 #include "../protocol/primary-selection-unstable-v1.h"
@@ -33,11 +34,11 @@ enum { CURSOR_PICTURE = -1, PICTURE_SIDE = 256, PICTURE_SLOTS = 4, PICTURE_BYTES
 /* Mirrors translate::Raw on the Rust side. */
 enum { RW_KEY = 1, RW_MOTION, RW_BUTTON, RW_AXIS, RW_AXIS_DISCRETE, RW_AXIS_SOURCE, RW_AXIS_STOP, RW_FRAME,
        RW_FOCUS, RW_CLOSE, RW_PREEDIT, RW_COMMIT, RW_PASTE, RW_VISIBLE, RW_RELATIVE, RW_DRAG, RW_DRAG_END, RW_DROP,
-       RW_DELETE, RW_PASTE_MEDIA, RW_MODIFIERS };
+       RW_DELETE, RW_PASTE_MEDIA, RW_MODIFIERS, RW_PINCH };
 /* Protocol bits reported by rw_protocols. */
 enum { HAS_VIEWPORTER = 1, HAS_FRACTIONAL = 2, HAS_CURSOR_SHAPE = 4, HAS_DECORATION = 8, HAS_TEXT_INPUT = 16,
        HAS_DATA_DEVICE = 32, HAS_SEAT = 64, HAS_POINTER = 128, HAS_KEYBOARD = 256, SERVER_DECORATED = 512,
-       HAS_CURSOR_THEME = 1024, HAS_PRESENTATION = 2048 };
+       HAS_CURSOR_THEME = 1024, HAS_PRESENTATION = 2048, HAS_GESTURES = 4096 };
 
 typedef struct {
   int32_t kind, a, b, c, d, e;
@@ -71,6 +72,8 @@ typedef struct rw {
   struct xdg_wm_base *wm;
   struct wl_seat *seat;
   struct wl_pointer *pointer;
+  struct zwp_pointer_gestures_v1 *gestures;
+  struct zwp_pointer_gesture_pinch_v1 *pinch;
   struct wl_keyboard *keyboard;
   struct wl_data_device_manager *data_manager;
   struct wl_data_device *data_device;
@@ -123,6 +126,8 @@ typedef struct rw {
   int output_count;
 
   int32_t width, height, pending_width, pending_height;
+  int32_t normal_width, normal_height, min_width, min_height;
+  int resizable, fullscreen, pending_fullscreen;
   int configured, suspended, pending_suspended, server_decorated;
   int32_t fractional120, preferred_scale, applied_scale120;
   int32_t buffer_scale; /* the wl_surface buffer scale last set (no viewport), 0 none */
@@ -163,7 +168,9 @@ typedef struct rw {
   int paste_media; /* 0 text, otherwise one-based media_mimes index */
   struct wl_data_offer *drag; /* the offer of a drag over the window carrying files */
   int dropping; /* the drop is being read: the drag ends when it is */
-  int drop_fd; /* the dropped text/uri-list being read, or -1 */
+  int drop_fd; /* the dropped data being read, or -1 */
+  int image_drops, drop_media; /* zero-based media_mimes index, URI list first */
+  double drop_x, drop_y;
   char *drop_buf;
   size_t drop_len, drop_cap;
   int wake_fd; /* a descriptor the host also sleeps on (the accessibility bus), or -1 */
@@ -234,10 +241,36 @@ void rw_buffer_scale(rw *w, int32_t scale) {
 static void wm_ping(void *data, struct xdg_wm_base *wm, uint32_t serial) { (void)data; xdg_wm_base_pong(wm, serial); }
 static const struct xdg_wm_base_listener wm_listener = {.ping = wm_ping};
 
+/* Fixed hints describe the windowed size, even while the output dictates fullscreen geometry. */
+static void size_hints(rw *w) {
+  /* Lift the old maximum before growing a fixed window. */
+  xdg_toplevel_set_max_size(w->toplevel, 0, 0);
+  if (w->resizable) xdg_toplevel_set_min_size(w->toplevel, w->min_width, w->min_height);
+  else {
+    xdg_toplevel_set_min_size(w->toplevel, w->normal_width, w->normal_height);
+    xdg_toplevel_set_max_size(w->toplevel, w->normal_width, w->normal_height);
+  }
+}
+static void windowed_size(rw *w, int32_t width, int32_t height) {
+  w->normal_width = width < w->min_width ? w->min_width : width;
+  w->normal_height = height < w->min_height ? w->min_height : height;
+  if (!w->fullscreen) {
+    w->width = w->normal_width;
+    w->height = w->normal_height;
+  }
+}
 static void xdg_surface_configure(void *data, struct xdg_surface *surface, uint32_t serial) {
   rw *w = data;
   xdg_surface_ack_configure(surface, serial);
-  if (w->pending_width > 0 && w->pending_height > 0) { w->width = w->pending_width; w->height = w->pending_height; }
+  w->fullscreen = w->pending_fullscreen;
+  if (w->fullscreen) {
+    if (w->pending_width > 0) w->width = w->pending_width;
+    if (w->pending_height > 0) w->height = w->pending_height;
+  } else {
+    windowed_size(w, w->resizable && w->pending_width > 0 ? w->pending_width : w->normal_width,
+                  w->resizable && w->pending_height > 0 ? w->pending_height : w->normal_height);
+  }
+  w->pending_width = w->pending_height = 0;
   if (w->configured && w->pending_suspended != w->suspended) push_kind(w, RW_VISIBLE, !w->pending_suspended, 0, 0, 0, 0);
   w->suspended = w->pending_suspended;
   w->configured = 1;
@@ -252,7 +285,11 @@ static void toplevel_configure(void *data, struct xdg_toplevel *toplevel, int32_
   w->pending_height = height;
   w->pending_suspended = 0;
   uint32_t *state;
-  wl_array_for_each(state, states) if (*state == 9 /* XDG_TOPLEVEL_STATE_SUSPENDED, v6 */) w->pending_suspended = 1;
+  w->pending_fullscreen = 0;
+  wl_array_for_each(state, states) {
+    if (*state == XDG_TOPLEVEL_STATE_SUSPENDED) w->pending_suspended = 1;
+    if (*state == XDG_TOPLEVEL_STATE_FULLSCREEN) w->pending_fullscreen = 1;
+  }
 }
 static void toplevel_close(void *data, struct xdg_toplevel *toplevel) { (void)toplevel; push_kind(data, RW_CLOSE, 0, 0, 0, 0, 0); }
 static void toplevel_bounds(void *data, struct xdg_toplevel *t, int32_t w, int32_t h) { (void)data; (void)t; (void)w; (void)h; }
@@ -572,15 +609,39 @@ static const struct wl_keyboard_listener keyboard_listener = {
   .keymap = keyboard_keymap, .enter = keyboard_enter, .leave = keyboard_leave, .key = keyboard_key,
   .modifiers = keyboard_modifiers, .repeat_info = keyboard_repeat};
 
+static void pinch_begin(void *data, struct zwp_pointer_gesture_pinch_v1 *p, uint32_t serial, uint32_t time,
+                        struct wl_surface *surface, uint32_t fingers) {
+  (void)p; (void)serial; (void)surface; (void)fingers;
+  push_kind(data, RW_PINCH, 1, 0, time, 1, 0);
+}
+static void pinch_update(void *data, struct zwp_pointer_gesture_pinch_v1 *p, uint32_t time, wl_fixed_t dx,
+                         wl_fixed_t dy, wl_fixed_t scale, wl_fixed_t rotation) {
+  (void)p; (void)dx; (void)dy; (void)rotation;
+  push_kind(data, RW_PINCH, 0, 0, time, wl_fixed_to_double(scale), 0);
+}
+static void pinch_end(void *data, struct zwp_pointer_gesture_pinch_v1 *p, uint32_t serial, uint32_t time, int32_t cancelled) {
+  (void)data; (void)p; (void)serial; (void)time; (void)cancelled;
+}
+static const struct zwp_pointer_gesture_pinch_v1_listener pinch_listener = {
+  .begin = pinch_begin, .update = pinch_update, .end = pinch_end};
+static void bind_pinch(rw *w) {
+  if (w->gestures && w->pointer && !w->pinch) {
+    w->pinch = zwp_pointer_gestures_v1_get_pinch_gesture(w->gestures, w->pointer);
+    zwp_pointer_gesture_pinch_v1_add_listener(w->pinch, &pinch_listener, w);
+  }
+}
+
 static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
   rw *w = data;
   if ((caps & WL_SEAT_CAPABILITY_POINTER) && !w->pointer) {
     w->pointer = wl_seat_get_pointer(seat);
     wl_pointer_add_listener(w->pointer, &pointer_listener, w);
+    bind_pinch(w);
   } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && w->pointer) {
     if (w->locked_pointer) { zwp_locked_pointer_v1_destroy(w->locked_pointer); w->locked_pointer = NULL; }
     if (w->relative_pointer) { zwp_relative_pointer_v1_destroy(w->relative_pointer); w->relative_pointer = NULL; }
     if (w->cursor_device) { wp_cursor_shape_device_v1_destroy(w->cursor_device); w->cursor_device = NULL; }
+    if (w->pinch) { zwp_pointer_gesture_pinch_v1_destroy(w->pinch); w->pinch = NULL; }
     wl_pointer_destroy(w->pointer);
     w->pointer = NULL;
   }
@@ -707,9 +768,22 @@ static void device_offer(void *data, struct wl_data_device *d, struct wl_data_of
   (void)data; (void)d;
   wl_data_offer_add_listener(offer, &offer_listener, calloc(1, sizeof(offered)));
 }
-/* Drag and drop of files: a drag offering text/uri-list is accepted (copy) and followed (RW_DRAG); a drop reads
- * the list through a pipe in service() and becomes RW_DROP (the Rust side turns it into FileDropped events and
- * FileDragEnded); a drag that leaves ends with RW_DRAG_END. Other drags are refused. */
+/* Only the reader is nonblocking. A sender using a blocking write must be able to send more than a pipeful. */
+static int transfer_pipe(int fds[2]) {
+  if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+  if (fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0) return 0;
+  close(fds[0]);
+  close(fds[1]);
+  return -1;
+}
+
+/* Drag and drop prefers local file URIs. Clients may also opt into encoded images. */
+void rw_set_image_drops(rw *w, int32_t enabled) { w->image_drops = enabled; }
+static void drag_position(rw *w, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
+  w->drop_x = wl_fixed_to_double(x);
+  w->drop_y = wl_fixed_to_double(y);
+  push_kind(w, RW_DRAG, 0, 0, time, w->drop_x, w->drop_y);
+}
 static void drag_done(rw *w) {
   if (!w->drag) return;
   if (w->dropping && wl_data_offer_get_version(w->drag) >= 3) wl_data_offer_finish(w->drag);
@@ -723,12 +797,16 @@ static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, 
   if (w->dropping) { if (offer) offer_free(offer); return; } /* the last drop is still being read */
   drag_done(w);
   if (!offer) return;
-  if (!(offer_bits(offer) & URI_LIST)) { wl_data_offer_accept(offer, serial, NULL); offer_free(offer); return; }
+  int last = w->image_drops ? CLIPBOARD_IMAGES : 0;
+  int i = 0;
+  while (i <= last && !(offer_bits(offer) & (URI_LIST << i))) ++i;
+  if (i > last) { wl_data_offer_accept(offer, serial, NULL); offer_free(offer); return; }
   w->drag = offer;
-  wl_data_offer_accept(offer, serial, "text/uri-list");
+  w->drop_media = i;
+  wl_data_offer_accept(offer, serial, media_mimes[i]);
   if (wl_data_offer_get_version(offer) >= 3)
     wl_data_offer_set_actions(offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
-  push_kind(w, RW_DRAG, 0, 0, 0, wl_fixed_to_double(x), wl_fixed_to_double(y));
+  drag_position(w, 0, x, y);
 }
 static void device_leave(void *data, struct wl_data_device *d) {
   rw *w = data;
@@ -740,14 +818,14 @@ static void device_leave(void *data, struct wl_data_device *d) {
 static void device_motion(void *data, struct wl_data_device *d, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
   rw *w = data;
   (void)d;
-  if (w->drag && !w->dropping) push_kind(w, RW_DRAG, 0, 0, t, wl_fixed_to_double(x), wl_fixed_to_double(y));
+  if (w->drag && !w->dropping) drag_position(w, t, x, y);
 }
 static void device_drop(void *data, struct wl_data_device *d) {
   rw *w = data;
   (void)d;
   int fds[2];
-  if (!w->drag || w->drop_fd >= 0 || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) { drag_done(w); push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0); return; }
-  wl_data_offer_receive(w->drag, "text/uri-list", fds[1]);
+  if (!w->drag || w->drop_fd >= 0 || transfer_pipe(fds) != 0) { drag_done(w); push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0); return; }
+  wl_data_offer_receive(w->drag, media_mimes[w->drop_media], fds[1]);
   close(fds[1]);
   w->drop_fd = fds[0];
   w->dropping = 1;
@@ -937,10 +1015,11 @@ static void service(rw *w) {
     int result = drain(w->paste_fd, &w->paste_buf, &w->paste_len, &w->paste_cap, limit);
     if (result) finish_paste(w, result > 0);
   }
-  int drop = w->drop_fd >= 0 ? drain(w->drop_fd, &w->drop_buf, &w->drop_len, &w->drop_cap, MAX_URI_BYTES) : 0;
+  size_t limit = w->drop_media ? MAX_IMAGE_BYTES : MAX_URI_BYTES;
+  int drop = w->drop_fd >= 0 ? drain(w->drop_fd, &w->drop_buf, &w->drop_len, &w->drop_cap, limit) : 0;
   if (drop) {
-    if (drop < 0) { free(w->drop_buf); w->drop_buf = NULL; } /* a broken or oversized list drops nothing */
-    push(w, (rw_event){.kind = RW_DROP, .text = w->drop_buf});
+    push(w, (rw_event){.kind = RW_DROP, .a = w->drop_media + 1, .b = drop < 0 ? -1 : (int32_t)w->drop_len,
+                       .x = w->drop_x, .y = w->drop_y, .text = w->drop_buf});
     w->drop_buf = NULL;
     w->drop_len = w->drop_cap = 0;
     close(w->drop_fd);
@@ -973,6 +1052,9 @@ static void registry_global(void *data, struct wl_registry *r, uint32_t name, co
     w->seat_version = at_most(version, 8);
     w->seat = wl_registry_bind(r, name, &wl_seat_interface, w->seat_version);
     wl_seat_add_listener(w->seat, &seat_listener, w);
+  } else if (!strcmp(interface, zwp_pointer_gestures_v1_interface.name) && !w->gestures) {
+    w->gestures = wl_registry_bind(r, name, &zwp_pointer_gestures_v1_interface, 1);
+    bind_pinch(w);
   } else if (!strcmp(interface, wl_output_interface.name) && w->output_count < MAX_OUTPUTS) {
     int i = w->output_count++;
     w->outputs[i].output = wl_registry_bind(r, name, &wl_output_interface, at_most(version, 2));
@@ -1043,8 +1125,8 @@ rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
   w->wake_fd = -1;
   w->watch_fd = -1;
   w->portal_fd = -1;
-  w->width = width;
-  w->height = height;
+  w->resizable = 1;
+  windowed_size(w, width, height);
   w->cursor_shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
   w->repeat_rate = 25;
   w->repeat_delay = 600;
@@ -1131,6 +1213,8 @@ void rw_close(rw *w) {
   if (w->fractional) wp_fractional_scale_v1_destroy(w->fractional);
   if (w->viewport) wp_viewport_destroy(w->viewport);
   if (w->surface) wl_surface_destroy(w->surface);
+  if (w->pinch) zwp_pointer_gesture_pinch_v1_destroy(w->pinch);
+  if (w->gestures) zwp_pointer_gestures_v1_destroy(w->gestures);
   if (w->pointer) wl_pointer_destroy(w->pointer);
   if (w->keyboard) wl_keyboard_destroy(w->keyboard);
   for (int i = 0; i < w->output_count; ++i) wl_output_destroy(w->outputs[i].output);
@@ -1174,7 +1258,7 @@ int32_t rw_protocols(rw *w) {
        | (w->decoration_manager ? HAS_DECORATION : 0) | (w->text_input ? HAS_TEXT_INPUT : 0) | (w->data_device ? HAS_DATA_DEVICE : 0)
        | (w->seat ? HAS_SEAT : 0) | (w->pointer ? HAS_POINTER : 0) | (w->keyboard ? HAS_KEYBOARD : 0)
        | (w->server_decorated ? SERVER_DECORATED : 0) | (w->cursor_theme ? HAS_CURSOR_THEME : 0)
-       | (w->presentation ? HAS_PRESENTATION : 0);
+       | (w->presentation ? HAS_PRESENTATION : 0) | (w->gestures ? HAS_GESTURES : 0);
 }
 /* Logical size, scale in 120ths, key repeat (rate per second, delay ms). */
 void rw_state(rw *w, int32_t *width, int32_t *height, int32_t *scale120, int32_t *rate, int32_t *delay) {
@@ -1244,8 +1328,8 @@ int32_t rw_next(rw *w, rw_event *out) {
 void rw_event_free(char *text) { free(text); }
 
 void rw_resize(rw *w, int32_t width, int32_t height) {
-  w->width = width;
-  w->height = height;
+  windowed_size(w, width, height);
+  if (!w->resizable) size_hints(w);
   apply_geometry(w);
 }
 /* Asks the compositor to minimise the window; it then gets no frame callbacks until shown again. */
@@ -1263,8 +1347,26 @@ int32_t rw_inhibit_shortcuts(rw *w, int32_t enabled) {
   return 1;
 }
 void rw_set_resizable(rw *w, int32_t enabled) {
-  xdg_toplevel_set_min_size(w->toplevel, enabled ? 0 : w->width, enabled ? 0 : w->height);
-  xdg_toplevel_set_max_size(w->toplevel, enabled ? 0 : w->width, enabled ? 0 : w->height);
+  w->resizable = enabled;
+  size_hints(w);
+  wl_surface_commit(w->surface);
+}
+int32_t rw_resizable(rw *w) { return w->resizable; }
+int32_t rw_fullscreen(rw *w) { return w->fullscreen; }
+void rw_set_title(rw *w, const char *title) {
+  xdg_toplevel_set_title(w->toplevel, title);
+  wl_display_flush(w->display);
+}
+void rw_min_size(rw *w, int32_t *width, int32_t *height) {
+  *width = w->min_width;
+  *height = w->min_height;
+}
+void rw_set_min_size(rw *w, int32_t width, int32_t height) {
+  w->min_width = width;
+  w->min_height = height;
+  windowed_size(w, w->normal_width, w->normal_height);
+  size_hints(w);
+  apply_geometry(w);
   wl_surface_commit(w->surface);
 }
 /* shape is a cursor-shape-v1 code, or 0 to hide the cursor.
@@ -1480,8 +1582,7 @@ static intptr_t outside_bits(rw *w) { return w->source && !w->source_forwards ? 
 int32_t rw_clipboard_has_text(rw *w) {
   return own_text(w) || (outside_bits(w) & (URI_LIST - 1)) != 0;
 }
-/* Starts reading the selection; an RW_PASTE event follows (empty text when there is none). Returns where the text
- * comes from: 0 the compositor's selection offer, 1 this window's own source (no offer was sent to it), 2 none. */
+/* Starts a text or media paste. 0 the compositor's offer, 1 this window's own source, 2 none. */
 int32_t rw_request_paste(rw *w, int32_t media) {
   if (w->paste_fd >= 0) return 0;
   if (media && w->source) for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) {
@@ -1492,7 +1593,7 @@ int32_t rw_request_paste(rw *w, int32_t media) {
       bytes = w->source_text;
       len = w->source_len;
     }
-    if (bytes && len <= (i == 0 ? MAX_URI_BYTES : MAX_IMAGE_BYTES)) {
+    if (bytes && len && len <= (i == 0 ? MAX_URI_BYTES : MAX_IMAGE_BYTES)) {
       char *owned = malloc(len + 1);
       if (!owned) break;
       memcpy(owned, bytes, len);
@@ -1504,7 +1605,7 @@ int32_t rw_request_paste(rw *w, int32_t media) {
   intptr_t mimes = outside_bits(w);
   int fds[2];
   if (media) for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) {
-    if (!(mimes & (URI_LIST << i)) || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) continue;
+    if (!(mimes & (URI_LIST << i)) || transfer_pipe(fds) != 0) continue;
     wl_data_offer_receive(w->selection, media_mimes[i], fds[1]);
     close(fds[1]);
     w->paste_fd = fds[0];
@@ -1513,7 +1614,7 @@ int32_t rw_request_paste(rw *w, int32_t media) {
     return 0;
   }
   for (int i = 0; i < TEXT_MIMES; ++i) {
-    if (!(mimes & (1 << i)) || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) continue;
+    if (!(mimes & (1 << i)) || transfer_pipe(fds) != 0) continue;
     wl_data_offer_receive(w->selection, text_mimes[i], fds[1]);
     close(fds[1]);
     w->paste_fd = fds[0];
@@ -1525,14 +1626,15 @@ int32_t rw_request_paste(rw *w, int32_t media) {
   return text ? 1 : 2;
 }
 /* Synchronous clipboard text: this window's own selection, else the offer read through a pipe until EOF, timeout_ms in
- * all or MAX_TEXT_BYTES; a payload cut short by either is dropped. NULL when there is no text. The writer is another client, so nothing here needs this connection dispatched. */
+ * all or MAX_TEXT_BYTES; a payload cut short by either is dropped. NULL when there is no text. The writer is another
+ * client, so nothing here needs this connection dispatched. */
 char *rw_clipboard_get(rw *w, int32_t timeout_ms) {
   const char *local = own_text(w);
   if (local) return copy(local);
   intptr_t mimes = w->source ? 0 : offer_bits(w->selection);
   for (int i = 0; i < TEXT_MIMES; ++i) {
     int fds[2];
-    if (!(mimes & (1 << i)) || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) continue;
+    if (!(mimes & (1 << i)) || transfer_pipe(fds) != 0) continue;
     wl_data_offer_receive(w->selection, text_mimes[i], fds[1]);
     close(fds[1]);
     wl_display_flush(w->display);

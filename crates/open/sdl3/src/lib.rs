@@ -349,6 +349,16 @@ pub mod window {
             }
             self.native("SDL3.Window.set_size")?.set_size(width, height).map_err(|failure| native_error("SDL3.Window.set_size", failure))
         }
+        pub fn set_title(&self, title: &str) -> std::result::Result<(), Error> {
+            self.native("SDL3.Window.set_title")?
+                .set_title(title)
+                .map_err(|failure| native_error("SDL3.Window.set_title", failure))
+        }
+        pub fn minimum_size(&self) -> std::result::Result<(i32, i32), Error> {
+            self.native("SDL3.Window.minimum_size")?
+                .minimum_size()
+                .map_err(|failure| native_error("SDL3.Window.minimum_size", failure))
+        }
         pub fn set_resizable(&self, enabled: bool) -> std::result::Result<(), Error> {
             self.native("SDL3.Window.set_resizable")?.set_resizable(enabled).map_err(|failure| native_error("SDL3.Window.set_resizable", failure))
         }
@@ -454,7 +464,7 @@ pub mod cursor {
     use super::{Error, ErrorKind, before_main, error, native_error, sys};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Shape { Default, Text, EwResize, NsResize }
+    pub enum Shape { Default, Text, EwResize, NsResize, Pointer }
 
     pub struct Cursor { native: Option<sys::Cursor> }
 
@@ -467,6 +477,7 @@ pub mod cursor {
                 Shape::Text => sys::CursorShape::Text,
                 Shape::EwResize => sys::CursorShape::EwResize,
                 Shape::NsResize => sys::CursorShape::NsResize,
+                Shape::Pointer => sys::CursorShape::Pointer,
             };
             sys::Cursor::create(shape).map(|native| Self { native: Some(native) })
                 .map_err(|failure| native_error(OPERATION, failure))

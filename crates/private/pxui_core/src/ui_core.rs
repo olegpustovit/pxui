@@ -721,6 +721,20 @@ struct PaletteShape {
     stroke: Rgba,
 }
 
+// A canvas rectangle keeps the second ink of a gradient in aux. Other shapes
+// (a filled and stroked disc, for instance) keep their second ink in color2.
+fn canvas_gradient(i: &Instance) -> bool {
+    i.kind == crate::draw::kind::RECT && i.flags & 3 != 0
+}
+
+fn set_canvas_second(i: &mut Instance, color: [u8; 4]) {
+    if canvas_gradient(i) {
+        i.aux[0] = u32::from_le_bytes(color);
+    } else {
+        i.color2 = color;
+    }
+}
+
 // Large canvases rebuild. Small views can recycle between kinds without growing storage in a warm frame.
 const PALETTE_SHAPES: usize = 16;
 
@@ -2166,7 +2180,7 @@ impl Ui {
                 let stroke = shape.stroke.as_token().map(|_| rgba(resolve(shape.stroke)));
                 for instance in &mut layer.instances[start..end] {
                     if let Some(color) = fill { instance.color = color; }
-                    if let Some(color) = stroke { instance.color2 = color; }
+                    if let Some(color) = stroke { set_canvas_second(instance, color); }
                 }
                 dirty = true;
             }
@@ -5470,6 +5484,11 @@ impl Ui {
         self.slots[area.box_slot].prose.get_or_insert_with(Box::default)
     }
 
+    /// Single-line pointer hits follow the typography of the last displayed editor.
+    pub(crate) fn editor_line_style(&self, part: &UiBox) -> Option<Style> {
+        self.slots[part.box_slot].rich.as_ref().filter(|text| text.line_box).map(|text| text.style)
+    }
+
     pub(crate) fn stage_edit_paint(&mut self, text: &str) -> std::ops::Range<usize> {
         let start = self.edit_paint_text.len();
         self.edit_paint_text.push_str(text);
@@ -7358,6 +7377,27 @@ impl Paint {
 
     /// `text_styled` with styled byte ranges; `None` when the spans are invalid.
     pub fn text_spans(&mut self,at:(f32,f32),style:&Style,width:f32,color:Option<Rgba>,text:&str,spans:&[TextSpan])->Option<Metrics> {
+        if width == 0.0 && !text.is_empty() {
+            let scale = self.scale();
+            let paint = pxui_text::GlyphPaint {
+                clip: clip_of(self.clip_rect),
+                view: self.view,
+                color: rgba(color.unwrap_or(self.theme.foreground)),
+                opacity: 1.0,
+                growing: false,
+            };
+            let layer = &mut self.layers[self.layer];
+            if let Some(metrics) = self.text.draw_canvas_line(
+                at,
+                scale,
+                style,
+                (text, spans),
+                paint,
+                (&mut layer.instances, &mut layer.breaks),
+            ) {
+                return Some(metrics);
+            }
+        }
         let (key,metrics)=lay_out_spans(&mut self.text,style,width,text,spans)?;
         Some(self.text_laid(at,metrics.baseline,color,key,metrics,1.0,!spans.is_empty()))
     }
@@ -7692,11 +7732,11 @@ impl Ui {
         for (at, instance) in instances.iter_mut().enumerate().skip(start) {
             let [r, g, b, a] = instance.color;
             let fill = Rgba { r, g, b, a };
-            let [r, g, b, a] = instance.color2;
+            let [r, g, b, a] = if canvas_gradient(instance) { instance.aux[0].to_le_bytes() } else { instance.color2 };
             let stroke = Rgba { r, g, b, a };
             if fill.as_token().is_some() || stroke.as_token().is_some() {
                 instance.color = rgba(palette_color(&paint.colors, paint.theme.accent, fill));
-                instance.color2 = rgba(palette_color(&paint.colors, paint.theme.accent, stroke));
+                set_canvas_second(instance, rgba(palette_color(&paint.colors, paint.theme.accent, stroke)));
                 let v = &mut self.views[view];
                 if !v.palette_paint { continue; }
                 let at = at as u32;
@@ -9678,6 +9718,26 @@ impl Ui {
         fallback
     }
 
+    fn section_viewport(&mut self, label: &str, section: &pxui_types::ui::SectionList) -> Handle {
+        let mut flags = Flags::SCROLL | Flags::CLIP;
+        if section.overlay_scrollbar {
+            flags |= Flags::OVER_THUMB;
+        }
+        let mut node = Node {
+            flags,
+            w: Size::Grow,
+            h: Size::Grow,
+            scroll_step: section.row_height,
+            role: Role::List,
+            ..Node::DEFAULT
+        };
+        if section.content_w > 0.0 {
+            node.flags |= Flags::SCROLL_X;
+            node.bar = Some(self.thumb()).into();
+        }
+        self.node_ref(label, &node)
+    }
+
     fn section_rows_fixed(&mut self,label:&str,section:&pxui_types::ui::SectionList,row_key:Option<&dyn Fn(usize)->i64>,trailer:bool,f:&mut dyn FnMut(&mut Ui,usize))->Handle {
         let padding = self.list_padding(key_of(self.current_seed(), label));
         let rows_h=section.count as f32*section.row_height;
@@ -9685,8 +9745,7 @@ impl Ui {
         let total=before+rows_h+section.trailing_height;
         assert!(section.row_height>0.0 && section.row_height.is_finite() && total.is_finite()
             && [section.leading_height,section.header_height,section.trailing_height].iter().all(|v|v.is_finite() && *v>=0.0),"Ui.section_list: invalid section geometry");
-        let flags=Flags::SCROLL|Flags::CLIP|if section.overlay_scrollbar {Flags::OVER_THUMB} else {Flags::NONE};
-        let body=self.node_ref(label, &Node {flags,w:Size::Grow,h:Size::Grow,scroll_step:section.row_height,role:Role::List,..Node::DEFAULT});
+        let body = self.section_viewport(label, section);
         let height = self.section_height(&body);
         // rows that all fit at rest keep fitting while the room still holds them (the grid's exemption, one column wide)
         let grid=(height-padding.t-padding.b>=total).then_some(GridFit{extent:total,across:f32::INFINITY,per:1,padding,sideways:false});
@@ -9702,11 +9761,11 @@ impl Ui {
         let saved=self.enter(&body);
         for (key,h,flags,index) in [("leading",section.leading_height,Flags::NONE,usize::MAX),("header",section.header_height,Flags::STICKY|Flags::BLOCKING,usize::MAX-1)] {
             if h>0.0 {
-                let part=self.node_ref(key, &Node {flags,w:Size::Grow,h:Size::Px(h),..Node::DEFAULT});
+                let part=self.node_ref(key, &Node {flags,w:Size::Grow,min_w:section.content_w,h:Size::Px(h),..Node::DEFAULT});
                 let inner=self.enter(&part); f(self,index); self.leave(inner);
             }
         }
-        let extent=self.node("rows".into(),Node {w:Size::Grow,h:Size::Px(rows_h),..Node::DEFAULT});
+        let extent=self.node("rows".into(),Node {w:Size::Grow,min_w:section.content_w,h:Size::Px(rows_h),..Node::DEFAULT});
         let inner=self.enter(&extent);
         self.slots[extent.box_slot].holds_rows = true;
         self.text_mut().list_window(body.box_key as u64,first,last);
@@ -9729,7 +9788,7 @@ impl Ui {
         if let Some(m)=moves.as_mut() { self.rows_move_end(m,&body); self.list_moved=m.moved; }
         self.leave(inner);
         if section.trailing_height>0.0 {
-            let t=self.node("trailing".into(),Node {w:Size::Grow,h:Size::Px(section.trailing_height),..Node::DEFAULT});
+            let t=self.node("trailing".into(),Node {w:Size::Grow,min_w:section.content_w,h:Size::Px(section.trailing_height),..Node::DEFAULT});
             if trailer {let inner=self.enter(&t); f(self,usize::MAX-2); self.leave(inner);}
         }
         self.leave(saved);
@@ -9822,8 +9881,7 @@ impl Ui {
         let total=before+rows_h+section.trailing_height;
         assert!(section.row_height>0.0 && section.row_height.is_finite() && total.is_finite()
             && [section.leading_height,section.header_height,section.trailing_height].iter().all(|v|v.is_finite() && *v>=0.0),"Ui.section_list: invalid section geometry");
-        let flags=Flags::SCROLL|Flags::CLIP|if section.overlay_scrollbar {Flags::OVER_THUMB} else {Flags::NONE};
-        let body=self.node_ref(label, &Node {flags,w:Size::Grow,h:Size::Grow,scroll_step:section.row_height,role:Role::List,..Node::DEFAULT});
+        let body = self.section_viewport(label, section);
         let height = self.section_height(&body).min(max_height);
         self.set_l_h(&body,height);
         self.set_l_content(&body,total+padding.t+padding.b);
@@ -9850,11 +9908,11 @@ impl Ui {
         let saved=self.enter(&body);
         for (key,h,flags,index) in [("leading",section.leading_height,Flags::NONE,usize::MAX),("header",section.header_height,Flags::STICKY|Flags::BLOCKING,usize::MAX-1)] {
             if h>0.0 {
-                let part=self.node_ref(key, &Node {flags,w:Size::Grow,h:Size::Px(h),..Node::DEFAULT});
+                let part=self.node_ref(key, &Node {flags,w:Size::Grow,min_w:section.content_w,h:Size::Px(h),..Node::DEFAULT});
                 let inner=self.enter(&part); f(self,index,if index==usize::MAX {0.0} else {section.leading_height}); self.leave(inner);
             }
         }
-        let extent=self.node("rows".into(),if follow { Node::column() } else { Node {w:Size::Grow,h:Size::Px(rows_h),..Node::DEFAULT} });
+        let extent=self.node("rows".into(),if follow { Node::column().min_w(section.content_w) } else { Node {w:Size::Grow,min_w:section.content_w,h:Size::Px(rows_h),..Node::DEFAULT} });
         let inner=self.enter(&extent);
         self.slots[extent.box_slot].holds_rows = true;
         if follow && first != 0 {
@@ -9880,7 +9938,7 @@ impl Ui {
         if let Some(m)=moves.as_mut() { self.rows_move_end(m,&body); self.list_moved=m.moved; }
         self.leave(inner);
         if section.trailing_height>0.0 {
-            let t=self.node("trailing".into(),Node {w:Size::Grow,h:Size::Px(section.trailing_height),..Node::DEFAULT});
+            let t=self.node("trailing".into(),Node {w:Size::Grow,min_w:section.content_w,h:Size::Px(section.trailing_height),..Node::DEFAULT});
             if trailer {let inner=self.enter(&t); f(self,usize::MAX-2,before+rows_h); self.leave(inner);}
         }
         self.leave(saved);

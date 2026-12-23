@@ -97,9 +97,9 @@ collide. A list row is keyed by its model id, so reordering moves its state with
 
 ## Windows and the frame loop
 
-`pxui` itself is data in (events, a size, a scale, a time), data out (a draw list and requests). On macOS and iOS the
+`pxui` itself is data in (events, a size, a scale, a time), data out (a draw list and requests). On macOS and Linux the
 window, GPU and system integration are `pxui_host` (`Window`, `Graphics`, `Platform`, `Events`, `Accessibility`) over
-`pxui_sdl`; a macOS app's whole loop is the runnable `crates/host/pxui_host/examples/window.rs`
+`pxui_sdl` on macOS and `pxui_wayland` on Linux. A macOS app's whole loop is the runnable `crates/host/pxui_host/examples/window.rs`
 (`cargo run -p pxui_host --example window`). Its steps, in order, every frame:
 
 1. `platform.pump(&mut window, &mut events)` appends the window's input; `false` means the window closed.
@@ -108,17 +108,23 @@ window, GPU and system integration are `pxui_host` (`Window`, `Graphics`, `Platf
    area (a focused `text_field` turns the keyboard's text events and the IME on and off by itself; an app never calls
    `Window::set_text_input` for pxui's own fields).
 4. `graphics.draw(&mut window, &ui, None)`, then `window.wait(ui.repaint_at())`: sleep until input arrives or pxui wants
-   the next frame (an animation, a caret blink). No timer, no polling. Another thread wakes the loop with `pxui_sdl::wake()`;
-   the app asks for a frame after changing its model with `ui.request_frame()`.
+   the next frame (an animation, a caret blink). No timer, no polling. Give another thread a `window.waker()` and call `wake()` on it.
+   The app asks for a frame after changing its model with `ui.request_frame()`.
 
-The window: `Window::open(title, w, h)` opens a visible window of a **fixed size** (the green button is dead); call
-`window.set_resizable(true)` for a document window, which is also what makes the system offer zoom and full screen, and
-`window.set_min_size(w, h)` so its layout never has to survive a sliver. `window.set_fullscreen(bool)` enters and leaves
-full screen; `window.resizable()` and `window.fullscreen()` read the state back.
+`Window::open(title, w, h)` opens a window with a fixed size on macOS and a resizable one on Wayland.
+Call `window.set_resizable(true)` for a document window on either host. This also enables zoom and full screen on macOS.
+Call `window.set_min_size(w, h)` to keep its layout usable. `window.set_fullscreen(bool)` enters and leaves
+full screen. Read the state back with `window.min_size()`, `window.resizable()` and `window.fullscreen()`. Change the
+window title with `window.set_title(title)` and read the last title supplied by the app with `window.title()`.
 `window.size()` is in logical points and `window.scale()` the pixels per point; pass both every frame and a resize needs no
-other code. Read the cached appearance and reduced motion each frame with `window.system_preferences()` and apply
-appearance changes with `ui.set_theme`. For the scroller style too, keep a `window.preferences(wake)` monitor. `Chrome`
+other code. After the pump, `platform.frame_input(frame)` supplies system preferences to the frame. Use
+`platform.appearance()` and `platform.reduced_motion()` for your own colours and motion. Linux appearance can be
+unknown until the settings portal answers. On macOS, for the scroller style too, keep a `window.preferences(wake)` monitor. `Chrome`
 (`pxui_host::Chrome`) is the unified title bar with the content under the traffic lights; a plain window does not need it.
+
+For a screenshot, open with `Window::open_with` and `hidden` true. `graphics.screenshot(&mut window, &ui)` returns
+the drawable width and height and top-down RGBA bytes. For a link, request `pxui::ui::Cursor::Pointer` while it is
+hovered and call `platform.open_url` on activation. `ui.request_media_paste()` asks for files or an image on paste.
 
 A second surface is a second `Ui` with its own window. The draw layers stay valid until the next mutable call on the `Ui`.
 
@@ -201,7 +207,26 @@ pxui::doc::frames(2, &mut |ui| {
 });
 ```
 
+## Editing text
+
+Use `text_field_styled(key, value, &field, label, placeholder, placeholder_color)` for a borderless line with the
+font, tracking, weight and line height of a label. Its parent supplies the insets. The placeholder uses the same
+metrics and disappears as soon as the user types or starts composing.
+
+For a Markdown draft use `text_area_prose`. Leave the column's height at Fit with a maximum to grow as words wrap
+and scroll after that. Keep the returned text in the model. The editor owns the caret, selection, IME and undo.
+On the frame that accepts a mention or a toolbar edit, call `text_area_prose_replace` instead with the same key and
+the replacement string. This inserts at the caret or replaces the selection as one undo step. Add the area's origin
+to the returned `caret` rectangle to anchor a popup in window points.
+
+Tab traverses by default. Give the node `Flags::KEEP_TAB` to let the app handle Tab. Command/Ctrl-Enter reports
+`submitted` without inserting a newline. A popup that takes a key first can check `ui.key_pressed` and set
+`ProseArea::menu_input` to suspend editor input for that frame.
+
 ## Toggles and segmented controls
+
+For a track with a name and no visible caption use `Slider::DEFAULT.caption(false)`. Add `.step(1.0)` for integer
+steps from the minimum. `Slider`, `Scrubber` and `Segmented` take `.tab_stop(false)` for a pointer-only control.
 
 `toggle(key, text, on, &Toggle)` returns a `Response`: the new value is `on != response.changed`; the app owns
 the value. `segmented(key, &[Segment], selected, &Segmented)` takes the choice as `Option<usize>` (`None`: none
@@ -249,8 +274,9 @@ assert!(chosen.is_none() && confirmed.is_none());
 `panel`, `popup`, `modal`, `anchored`, `menu`, `dialog`, `picker` and `toasts` are placed at the window's root and painted
 on top wherever in the build they are called. Call one every frame while the app's own state says it is open, **before**
 the content it covers (so that the frame it opens on already shields what is under it), and drop that state when the
-response says `open == false`: a popup and a modal close on Escape, on a press outside their rectangle and when the window
-loses focus, and the caller is told only that they closed. A sheet scrolls its own overflow (`Overlay::max_h`; a
+response says `open == false`. Escape and a press outside close either one by default. A popup closes when the window
+loses focus. A modal stays open across a visit to another window. Set `Overlay::dismiss_outside(false)` to keep
+the modal open through outside presses too. A sheet scrolls its own overflow (`Overlay::max_h`; a
 `Presentation::Full` sheet is a scroll box), so its content needs no `scroll_view`.
 
 ```rust
@@ -270,6 +296,14 @@ assert!(details && saved);
 ```
 
 ## Lists, views and layout
+
+Keep a `TextWorker` alive and attach it with `ui.set_text_worker(Some(&worker))` between frames. Virtual lists
+then prepare unseen rows ahead of the viewport, including the spans of a `text_line_box`. For a scroll view, ask for
+upcoming plain text with `prewarm_text` using the same label and inner width as the eventual line box.
+
+Use `SectionList::content_w_px(width)` when long rows should scroll sideways while the list virtualizes vertically.
+A selection list takes `.tab_stop(false)` to leave Tab to the app and `.look(&ROWS)` to style the rows. A row can
+choose its own states with `cell.look(ui, &states)` and use `cell.hovered` to reveal a control.
 
 `ui.list(key, count, row_h, &|i| id, |ui, i| ..)` virtualizes: only the rows in view are built, so a
 100,000-song library costs what a screen costs. The `id` closure gives each row its model id (the key; unique among
@@ -320,6 +354,13 @@ keyboard, focus, IME, accessibility or system scrolling feel until the app rebui
 - The node gets its size from layout like any other; `ui.canvas(&node, |paint, rect| ..)` draws in window points inside
   `rect`, the node's final rectangle. The closure is kept until the node repaints, so it is `'static`, owns what it draws
   (copies, or an `Rc` of the model) and never calls the `Ui`. Clip it with `Flags::CLIP` on the box around it.
+- Draw a two-colour strip with `paint.fill(rect, Fill::linear(start, end, angle))`. As on `Look`, 90 degrees runs left to
+  right and 180 top to bottom. Both colours can name theme tokens, even in a retained canvas.
+- To grow a wire, pass the start and end parameters (0 to 1) to `curve_trim` or `cubic_trim` before the stroke.
+  `dashed_curve` and `dashed_cubic` use the same four points on and three off as `dashed`.
+- A span's colour includes its opacity for that draw. Pass an unbounded width (0) to `text_spans` for a single
+  left-to-right line with no tracking to reuse its shaping at different fractional sizes. Use `ui.now()` for the
+  frame time when animating a camera or a fade.
 - Input is the node's `ui.signal(&node)`: `hovered`, `pressed`, `clicked`, `double_clicked`, `dragging` with `drag`,
   `pointer`, `press_point`, `button`, `scroll`, `pinch`. The node needs `Flags::CLICKABLE` to be hovered, pressed and
   dragged. Never keep your own hover or hit rectangles for the node itself; hit-test only *inside* the drawing (which

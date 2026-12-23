@@ -97,6 +97,8 @@ impl Protocols {
     pub const CURSOR_THEME: i32 = 1024;
     /// wp_presentation: `frame_stats` reports when frames reached the screen.
     pub const PRESENTATION: i32 = 2048;
+    /// Pointer gestures v1 can supply trackpad pinches when a pointer is present.
+    pub const GESTURES: i32 = 4096;
     pub fn has(self, bit: i32) -> bool {
         self.0 & bit != 0
     }
@@ -140,7 +142,7 @@ fn clipboard_set(raw: *mut c_void, bytes: &[u8], image: Option<&str>) -> Result<
 pub enum PasteSource {
     /// The compositor's selection offer, read through a pipe.
     Selection,
-    /// This window's own clipboard text: the compositor sent it no offer (it lacks keyboard focus).
+    /// This window's own clipboard text or encoded image.
     Own,
     /// Nothing to paste: an empty Paste event follows.
     Empty,
@@ -182,6 +184,7 @@ const DROP: i32 = 18;
 const DELETE: i32 = 19;
 const PASTE_MEDIA: i32 = 20;
 const MODIFIERS: i32 = 21;
+const PINCH: i32 = 22;
 
 #[repr(C)]
 struct ClipboardFormat {
@@ -201,6 +204,11 @@ unsafe extern "C" {
     fn rw_set_wake_fd(window: *mut c_void, fd: i32);
     fn rw_set_watch_fd(window: *mut c_void, fd: i32);
     fn rw_take_keymap(window: *mut c_void, text: *mut *const c_char) -> usize;
+    fn rw_set_title(window: *mut c_void, title: *const c_char);
+    fn rw_min_size(window: *mut c_void, width: *mut i32, height: *mut i32);
+    fn rw_set_min_size(window: *mut c_void, width: i32, height: i32);
+    fn rw_resizable(window: *mut c_void) -> i32;
+    fn rw_fullscreen(window: *mut c_void) -> i32;
     fn rw_set_fullscreen(window: *mut c_void, enabled: i32);
     fn rw_inhibit_shortcuts(window: *mut c_void, enabled: i32) -> i32;
     fn rw_buffer_scale(window: *mut c_void, scale: i32);
@@ -223,6 +231,7 @@ unsafe extern "C" {
     fn rw_primary_set_text(window: *mut c_void, bytes: *const c_char, len: usize) -> i32;
     fn rw_receive_primary_text(window: *mut c_void, fd: i32);
     fn rw_clipboard_has_text(window: *mut c_void) -> i32;
+    fn rw_set_image_drops(window: *mut c_void, enabled: i32);
     fn rw_request_paste(window: *mut c_void, media: i32) -> i32;
     fn rw_clipboard_get(window: *mut c_void, timeout_ms: i32) -> *mut c_char;
     fn rw_set_relative(window: *mut c_void, enabled: i32) -> i32;
@@ -287,6 +296,7 @@ impl Waker {
 
 pub struct Window {
     raw: Option<NonNull<c_void>>,
+    title: CString,
     waker: Waker,
     wake_receiver: UnixDatagram,
     token: Token,
@@ -297,12 +307,14 @@ pub struct Window {
     reported: Extent,
     scale120: i32,
     pointer: (f64, f64),
+    pinch_scale: f64,
     scroll: translate::Scroll,
     seat: translate::Seat,
     modifiers: input::Modifiers,
     repeat: translate::Repeat,
     text_input: bool,
     pasted_media: Option<file_access_sys::ClipboardMedia>,
+    dropped_image: Option<((f64, f64), file_access_sys::ClipboardMedia)>,
     cursor_shape: Option<CursorShape>,
     cursor_picture: bool,
     visible: bool,
@@ -321,7 +333,7 @@ pub struct Window {
 }
 
 impl Window {
-    /// A vsynced, high-density window.
+    /// A resizable, vsynced, high-density window. Use `set_resizable(false)` to fix its size.
     pub fn open(title: &str, width: i64, height: i64) -> Result<Window, Error> {
         Window::open_with(title, width, height, true, false, true)
     }
@@ -363,6 +375,7 @@ impl Window {
         let extent = Extent { logical: (width, height), drawable: (width, height) };
         let mut window = Window {
             raw: Some(raw),
+            title,
             waker,
             wake_receiver,
             token,
@@ -372,12 +385,14 @@ impl Window {
             reported: extent,
             scale120: 120,
             pointer: (0.0, 0.0),
+            pinch_scale: 1.0,
             scroll: translate::Scroll::default(),
             seat: translate::Seat::default(),
             modifiers: input::Modifiers::default(),
             repeat: translate::Repeat::new(),
             text_input: false,
             pasted_media: None,
+            dropped_image: None,
             cursor_shape: None,
             cursor_picture: false,
             visible: true,
@@ -414,6 +429,8 @@ impl Window {
 
     /// Appends the events that arrived (positions in logical points) without blocking, and says whether the
     /// window is still open: false once the compositor asked to close it or the connection was lost.
+    /// Pointer gestures v1 supplies incremental pinch factors. Drops retain the last drag position.
+    /// URI lists over 1 MiB report a drop error. For encoded image drops see [`Self::set_image_drops`].
     pub fn pump(&mut self, events: &mut Vec<input::Event>) -> bool {
         self.pump_with(events, &mut |_, _| {})
     }
@@ -423,6 +440,7 @@ impl Window {
     /// or for relative motion). A key repeat this window makes has no seat event.
     pub fn pump_with(&mut self, events: &mut Vec<input::Event>, seat: &mut dyn FnMut(usize, Input)) -> bool {
         self.pasted_media = None;
+        self.dropped_image = None;
         let Ok(raw) = self.live() else { return false };
         // SAFETY: a live window.
         let mut open = unsafe { rw_dispatch(raw, 0, -1) } == 0;
@@ -433,16 +451,27 @@ impl Window {
         let mut event = RawEvent { kind: 0, a: 0, b: 0, c: 0, d: 0, e: 0, time: 0, x: 0.0, y: 0.0, text: std::ptr::null_mut() };
         // SAFETY: a live window; each popped event's text is copied, then released to the shim.
         while unsafe { rw_next(raw, &mut event) } != 0 {
-            if event.kind == PASTE_MEDIA {
-                if !event.text.is_null() && (1..=file_access_sys::MAX_CLIPBOARD_IMAGE as i32).contains(&event.b) {
-                    let bytes = unsafe { std::slice::from_raw_parts(event.text.cast::<u8>(), event.b as usize) };
+            if matches!(event.kind, PASTE_MEDIA | DROP) {
+                // The shim supplies an explicit byte count for binary data and -1 for a failed drop.
+                let bytes = if event.text.is_null() || event.b <= 0 {
+                    &[][..]
+                } else {
+                    // SAFETY: this event owns the buffer until rw_event_free below.
+                    unsafe { std::slice::from_raw_parts(event.text.cast::<u8>(), event.b as usize) }
+                };
+                if event.kind == DROP {
+                    let at = (event.x, event.y);
+                    if let Some(image) = translate::dropped(event.a, bytes, at, events) {
+                        self.dropped_image = Some((at, image));
+                    }
+                } else {
                     self.pasted_media = translate::clipboard_media(event.a, bytes);
+                    if self.pasted_media.is_none() {
+                        // A URI offer can name remote links. Retry as ordinary text in that case.
+                        unsafe { rw_request_paste(raw, 0) };
+                    }
                 }
                 unsafe { rw_event_free(event.text) };
-                if self.pasted_media.is_none() {
-                    // A URI offer can name remote links. Retry as ordinary text in that case.
-                    unsafe { rw_request_paste(raw, 0) };
-                }
                 continue;
             }
             let text = if event.text.is_null() {
@@ -507,6 +536,7 @@ impl Window {
                     events.push(if raw.b != 0 { Event::PointerPressed(button, self.pointer) } else { Event::PointerReleased(button, self.pointer) });
                 }
             }
+            PINCH => translate::pinch(&mut self.pinch_scale, raw.a != 0, raw.x, events),
             AXIS => self.scroll.axis(raw.a, raw.x, raw.time),
             AXIS_DISCRETE => self.scroll.steps(raw.a, raw.b),
             AXIS_SOURCE => self.scroll.source(raw.a),
@@ -531,13 +561,6 @@ impl Window {
             RELATIVE => self.motion = (self.motion.0 + raw.x, self.motion.1 + raw.y),
             DRAG => events.push(Event::FileDragMoved((raw.x, raw.y))),
             DRAG_END => events.push(Event::FileDragEnded),
-            DROP => {
-                let paths = translate::uri_list(&text);
-                if !paths.is_empty() {
-                    events.push(Event::FilesDropped { position: (raw.x, raw.y), paths: Ok(paths) });
-                }
-                events.push(Event::FileDragEnded);
-            }
             // the input method deletes around the caret in the surrounding text it was sent: as key presses
             DELETE => {
                 let (back, forward) = self.surrounding.as_ref().map_or((0, 0), |(text, cursor)| translate::deletes(text, *cursor, raw.a as usize, raw.b as usize));
@@ -606,6 +629,57 @@ impl Window {
     pub fn inhibit_shortcuts(&mut self, enabled: bool) -> Result<bool, Error> {
         // SAFETY: a live window.
         Ok(unsafe { rw_inhibit_shortcuts(self.live()?, i32::from(enabled)) } != 0)
+    }
+
+    /// Changes the title without changing the app id. A NUL or a destroyed window is an error.
+    /// Allocates: to copy the title or report an error.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn example(window: &mut pxui_wayland::Window) -> Result<(), pxui_wayland::Error> {
+    ///     window.set_title("Document")?;
+    ///     Ok(())
+    /// }
+    /// let _ = example;
+    /// ```
+    pub fn set_title(&mut self, title: &str) -> Result<(), Error> {
+        let title = CString::new(title).map_err(|_| "title contains a NUL byte".to_owned())?;
+        // SAFETY: Wayland copies the string before returning.
+        unsafe { rw_set_title(self.live()?, title.as_ptr()) };
+        self.title = title;
+        Ok(())
+    }
+
+    /// Returns the last title supplied by the app. Fails after destruction.
+    /// Allocates: only on error.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn example(window: &mut pxui_wayland::Window) -> Result<(), pxui_wayland::Error> {
+    ///     let _title = window.title()?;
+    ///     Ok(())
+    /// }
+    /// let _ = example;
+    /// ```
+    pub fn title(&self) -> Result<&str, Error> {
+        self.live()?;
+        self.title.to_str().map_err(|error| error.to_string())
+    }
+
+    /// Reports fullscreen as confirmed by the last compositor configure. Fails after destruction.
+    /// Allocates: only on error.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn example(window: &mut pxui_wayland::Window) -> Result<(), pxui_wayland::Error> {
+    ///     let _confirmed = window.fullscreen()?;
+    ///     Ok(())
+    /// }
+    /// let _ = example;
+    /// ```
+    pub fn fullscreen(&self) -> Result<bool, Error> {
+        // SAFETY: reads the live window's last acknowledged configure.
+        Ok(unsafe { rw_fullscreen(self.live()?) } != 0)
     }
 
     /// Asks the compositor to cover the output with the window, or to restore it. A later `pump` announces the size.
@@ -719,8 +793,8 @@ impl Window {
         Ok(Protocols(unsafe { rw_protocols(self.live()?) }))
     }
 
-    /// Resizes to `width`x`height` logical points: a Wayland client picks its own size, so this takes effect
-    /// with the next present, and the next `pump` announces it.
+    /// Sets the windowed size in logical points, respecting the minimum. The next pump announces
+    /// size changes. While fullscreen, this sets the size to restore if the compositor leaves it open.
     pub fn resize(&mut self, width: i64, height: i64) -> Result<(), Error> {
         let raw = self.live()?;
         let (w, h) = (dimension(width)?, dimension(height)?);
@@ -730,6 +804,63 @@ impl Window {
         Ok(())
     }
 
+    /// Sets the windowed minimum in logical points and grows a smaller window to fit.
+    /// Zero clears that axis. Fails for a destroyed window or dimensions outside 0..=i32::MAX.
+    /// Allocates: only on error.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn example(window: &mut pxui_wayland::Window) -> Result<(), pxui_wayland::Error> {
+    ///     window.set_min_size(320, 200)?;
+    ///     Ok(())
+    /// }
+    /// let _ = example;
+    /// ```
+    pub fn set_min_size(&mut self, width: i64, height: i64) -> Result<(), Error> {
+        let minimum = |n| if n == 0 { Ok(0) } else { dimension(n) };
+        let (w, h) = (minimum(width)?, minimum(height)?);
+        // SAFETY: a live window and nonnegative dimensions.
+        unsafe { rw_set_min_size(self.live()?, w, h) };
+        self.read_state();
+        Ok(())
+    }
+
+    /// Returns the requested minimum in logical points, zero on unrestricted axes.
+    /// This survives toggling user resizing. Fails after destruction.
+    /// Allocates: only on error.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn example(window: &mut pxui_wayland::Window) -> Result<(), pxui_wayland::Error> {
+    ///     let _size = window.min_size()?;
+    ///     Ok(())
+    /// }
+    /// let _ = example;
+    /// ```
+    pub fn min_size(&self) -> Result<(i64, i64), Error> {
+        let (mut width, mut height) = (0, 0);
+        // SAFETY: a live window and two writable dimensions.
+        unsafe { rw_min_size(self.live()?, &mut width, &mut height) };
+        Ok((i64::from(width), i64::from(height)))
+    }
+
+    /// Reports whether the window permits user resizing. Fails after destruction.
+    /// Allocates: only on error.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn example(window: &mut pxui_wayland::Window) -> Result<(), pxui_wayland::Error> {
+    ///     let _enabled = window.resizable()?;
+    ///     Ok(())
+    /// }
+    /// let _ = example;
+    /// ```
+    pub fn resizable(&self) -> Result<bool, Error> {
+        // SAFETY: reads the live window's sizing policy.
+        Ok(unsafe { rw_resizable(self.live()?) } != 0)
+    }
+
+    /// Enables user resizing with the configured minimum or fixes the current windowed size.
     pub fn set_resizable(&mut self, enabled: bool) -> Result<(), Error> {
         // SAFETY: a live window.
         unsafe { rw_set_resizable(self.live()?, i32::from(enabled)) };
@@ -825,6 +956,40 @@ impl Window {
         }
         self.surrounding = sent.map(|(part, cursor, _)| (part.into_string().unwrap_or_default(), cursor as usize));
         Ok(())
+    }
+
+    /// Accepts encoded PNG, JPEG and TIFF drops when no file list is offered.
+    /// Off by default. Fails after destruction. Read the result with `take_dropped_image`.
+    /// Allocates: only on error.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn example(window: &mut pxui_wayland::Window) -> Result<(), pxui_wayland::Error> {
+    ///     window.set_image_drops(true)?;
+    ///     Ok(())
+    /// }
+    /// let _ = example;
+    /// ```
+    pub fn set_image_drops(&mut self, enabled: bool) -> Result<(), Error> {
+        // SAFETY: sets a flag on the live window.
+        unsafe { rw_set_image_drops(self.live()?, i32::from(enabled)) };
+        Ok(())
+    }
+
+    /// Takes the last encoded image dropped in this pump and its position in logical points.
+    /// Read once on FileDragEnded, before the next pump. Images over 20 MiB are rejected.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// fn example(window: &mut pxui_wayland::Window) -> Result<(), pxui_wayland::Error> {
+    ///     let _image = window.take_dropped_image();
+    ///     Ok(())
+    /// }
+    /// let _ = example;
+    /// ```
+    pub fn take_dropped_image(&mut self) -> Option<((f64, f64), file_access_sys::ClipboardMedia)> {
+        self.dropped_image.take()
     }
 
     /// Offers `text` as the clipboard selection. Fails without a data device.

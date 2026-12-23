@@ -219,11 +219,12 @@ pub enum CursorShape {
     Text,
     EwResize,
     NsResize,
+    Pointer,
 }
 
 impl CursorShape {
     fn code(self) -> i32 {
-        match self { Self::Default => 0, Self::Text => 1, Self::EwResize => 2, Self::NsResize => 3 }
+        match self { Self::Default => 0, Self::Text => 1, Self::EwResize => 2, Self::NsResize => 3, Self::Pointer => 4 }
     }
 }
 
@@ -486,6 +487,30 @@ impl Window {
             fullscreen: bits & 2 != 0,
             maximized: bits & 4 != 0,
         })
+    }
+
+    pub fn set_title(&self, title: &str) -> std::result::Result<(), Error> {
+        let raw = self.raw()?;
+        let title = input(title, "window title")?;
+        clear_error();
+        // SAFETY: the window is live and SDL copies the title during the call.
+        if unsafe { ffi::pxui_sdl3_set_window_title(raw.as_ptr(), title.as_ptr()) } {
+            Ok(())
+        } else {
+            Err(sdl_error(ErrorKind::Sdl, "SDL could not set the window title"))
+        }
+    }
+
+    pub fn minimum_size(&self) -> std::result::Result<(i32, i32), Error> {
+        let raw = self.raw()?;
+        let (mut width, mut height) = (0, 0);
+        clear_error();
+        // SAFETY: the window is live and both output integers are writable.
+        if unsafe { ffi::pxui_sdl3_window_minimum_size(raw.as_ptr(), &mut width, &mut height) } {
+            Ok((width, height))
+        } else {
+            Err(sdl_error(ErrorKind::Sdl, "SDL could not read the window's minimum size"))
+        }
     }
 
     /// The smallest content size a resize can reach, in window coordinates; (0, 0) lifts it.
@@ -975,6 +1000,12 @@ mod ffi {
         pub fn pxui_sdl3_window_title(window: *mut SDLWindow) -> *const c_char;
         pub fn pxui_sdl3_center_window(window: *mut SDLWindow) -> bool;
         pub fn pxui_sdl3_set_window_size(window: *mut SDLWindow, width: c_int, height: c_int) -> bool;
+        pub fn pxui_sdl3_set_window_title(window: *mut SDLWindow, title: *const c_char) -> bool;
+        pub fn pxui_sdl3_window_minimum_size(
+            window: *mut SDLWindow,
+            width: *mut c_int,
+            height: *mut c_int,
+        ) -> bool;
         pub fn pxui_sdl3_set_window_resizable(window: *mut SDLWindow, enabled: bool) -> bool;
         pub fn pxui_sdl3_set_window_minimum_size(
             window: *mut SDLWindow,

@@ -87,7 +87,11 @@ fn window_visibility() {
     window.set_resizable(true).unwrap();
     assert!(window.resizable().unwrap());
     assert!(window.set_min_size(-1, 10).is_err());
+    window.set_title("Draft — 1").unwrap();
+    assert!(window.set_title("bad\0title").is_err());
+    assert_eq!(window.title().unwrap(), "Draft — 1");
     window.set_min_size(64, 48).unwrap();
+    assert_eq!(window.min_size().unwrap(), (64, 48));
     assert_eq!(
         window.size(),
         (64, 48),
@@ -100,6 +104,7 @@ fn window_visibility() {
         "the minimum holds a smaller size request"
     );
     window.set_min_size(0, 0).unwrap();
+    assert_eq!(window.min_size().unwrap(), (0, 0));
     window.resize(32, 24).unwrap();
     assert_eq!(window.size(), (32, 24));
     window.set_resizable(false).unwrap();

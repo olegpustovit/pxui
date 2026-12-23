@@ -6,7 +6,7 @@ library!(keyed_lib {
     fn pxui_ui_checkbox(ui: *mut PxuiUi, desc: *const pxui_types::ffi::PxuiCheckboxDesc, out: *mut PxuiResponse) -> i32;
     fn pxui_ui_section_index(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, letters: Slice<Str>, out: *mut PxuiResponse, result: *mut pxui_types::ffi::PxuiSegmentedResult) -> i32;
     fn pxui_ui_disclosure(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, open: u8, build: pxui_types::ffi::UiBuild, user: *mut core::ffi::c_void, out: *mut PxuiResponse) -> i32;
-    fn pxui_ui_slider(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, value: f32, min: f32, max: f32, out: *mut PxuiResponse, result: *mut pxui_types::ffi::PxuiScrubOut) -> i32;
+    fn pxui_ui_slider_options(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, value: f32, min: f32, max: f32, step: f32, flags: u8, out: *mut PxuiResponse, result: *mut pxui_types::ffi::PxuiScrubOut) -> i32;
     fn pxui_ui_pick(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, kind: u32, items: Slice<pxui_types::ffi::PxuiPickItem>, has_selected: u8, selected: usize, out: *mut PxuiResponse, result: *mut pxui_types::ffi::PxuiSegmentedResult) -> i32;
     fn pxui_ui_tabs(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, items: Slice<pxui_types::ffi::PxuiPickItem>, has_selected: u8, selected: usize, focus_on_click: u8, out: *mut PxuiResponse, result: *mut pxui_types::ffi::PxuiSegmentedResult) -> i32;
     fn pxui_ui_progress(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, has_value: u8, value: f32, out: *mut PxuiBox) -> i32;
@@ -15,7 +15,7 @@ library!(keyed_lib {
 });
 
 library!(scrub_lib {
-    fn pxui_ui_scrub(ui: *mut PxuiUi, label: pxui_types::Str, value: f32, min: f32, max: f32, step: f32, response: *mut PxuiResponse, out: *mut pxui_types::ffi::PxuiScrubOut) -> i32;
+    fn pxui_ui_scrub_options(ui: *mut PxuiUi, label: pxui_types::Str, value: f32, min: f32, max: f32, step: f32, tab_stop: u8, response: *mut PxuiResponse, out: *mut pxui_types::ffi::PxuiScrubOut) -> i32;
 });
 
 #[cfg(not(feature = "static"))]
@@ -110,7 +110,7 @@ impl Ui {
         let mut id_label = [0u8; 17];
         let label = key.label(&mut id_label);
         let (mut response, mut out) = (PxuiResponse::EMPTY, pxui_types::ffi::PxuiScrubOut::default());
-        check(self, unsafe { scrub_lib::pxui_ui_scrub(self.0.as_ptr(), crate::as_str(label), value, *range.start(), *range.end(), scrubber.step, &mut response, &mut out) });
+        check(self, unsafe { scrub_lib::pxui_ui_scrub_options(self.0.as_ptr(), crate::as_str(label), value, *range.start(), *range.end(), scrubber.step, scrubber.tab_stop as u8, &mut response, &mut out) });
         self.a11y_name(&out.node, scrubber.name);
         slider_response(&response, &out, value.clamp(*range.start(), *range.end()))
     }
@@ -207,6 +207,7 @@ impl Ui {
     /// The one body of `slider`.
     #[track_caller]
     pub(crate) fn slider_key(&mut self, key: Key, text: &str, value: f32, range: core::ops::RangeInclusive<f32>, slider: &crate::Slider) -> SliderResponse {
+        assert!(slider.step_bits.map(f32::from_bits) != Some(0.0), "slider step must be positive");
         let (min, max, variant) = (*range.start(), *range.end(), slider.variant);
         let mut id_label = [0u8; 17];
         let label = key.label(&mut id_label);
@@ -215,7 +216,7 @@ impl Ui {
         let mut r = {
             let mut out = pxui_abi_link::trusted::SliderResult::default();
             self.variant_on(BodyKind::slider, variant);
-            check(self, unsafe { pxui_abi_link::trusted::slider_engine(self.0.as_ptr(), label, text, value, min, max, &pxui_types::ui::Slider::DEFAULT, &mut out) });
+            check(self, unsafe { pxui_abi_link::trusted::slider_engine(self.0.as_ptr(), label, text, value, min, max, slider, &mut out) });
             self.variant_off(BodyKind::slider, variant);
             let (r, v, preview, commit) = out;
             SliderResponse { response: crate::kit_ext::engine_response(&r), value: preview.unwrap_or(v), preview, commit }
@@ -226,7 +227,9 @@ impl Ui {
             let keyed = PxuiKeyedDesc::new(label, crate::clip(text));
             let keyed = PxuiKeyedDesc { variant, ..keyed };
             self.variant_on(BodyKind::slider, variant);
-            check(self, unsafe { keyed_lib::pxui_ui_slider(self.0.as_ptr(), &keyed, value, min, max, &mut out, &mut phases) });
+            let flags = u8::from(!slider.caption) | (u8::from(!slider.tab_stop) << 1);
+            let step = slider.step_bits.map(f32::from_bits).unwrap_or(0.0);
+            check(self, unsafe { keyed_lib::pxui_ui_slider_options(self.0.as_ptr(), &keyed, value, min, max, step, flags, &mut out, &mut phases) });
             self.variant_off(BodyKind::slider, variant);
             slider_response(&out, &phases, phases.preview)
         };

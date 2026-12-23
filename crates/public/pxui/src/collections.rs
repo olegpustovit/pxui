@@ -44,8 +44,8 @@ mod link {
     #[link(name = "pxui")]
     unsafe extern "C" {
         fn pxui_ui_tree(ui: *mut crate::sys::PxuiUi, desc: *const PxuiTreeViewDesc, out: *mut usize) -> i32;
-        fn pxui_ui_section_list(ui: *mut crate::sys::PxuiUi, keyed: *const pxui_types::ffi::PxuiKeyedDesc, desc: *const pxui_types::ffi::PxuiSectionListDesc, key: pxui_types::ffi::PxuiRowKey, build: pxui_types::ffi::PxuiListCell, user: *mut c_void, out: *mut PxuiListResult) -> i32;
-        fn pxui_ui_selection_list(ui: *mut crate::sys::PxuiUi, keyed: *const pxui_types::ffi::PxuiKeyedDesc, desc: *const PxuiSelectionListDesc, key: pxui_types::ffi::PxuiRowKey, cell: pxui_types::ffi::PxuiListCell, user: *mut c_void, out: *mut PxuiListResult) -> i32;
+        fn pxui_ui_section_list_width(ui: *mut crate::sys::PxuiUi, keyed: *const pxui_types::ffi::PxuiKeyedDesc, desc: *const pxui_types::ffi::PxuiSectionListDesc, content_w: f32, key: pxui_types::ffi::PxuiRowKey, build: pxui_types::ffi::PxuiListCell, user: *mut c_void, out: *mut PxuiListResult) -> i32;
+        fn pxui_ui_selection_list_options(ui: *mut crate::sys::PxuiUi, keyed: *const pxui_types::ffi::PxuiKeyedDesc, desc: *const PxuiSelectionListDesc, states: *const pxui_types::ffi::PxuiLookDesc, tab_stop: u8, key: pxui_types::ffi::PxuiRowKey, cell: pxui_types::ffi::PxuiListCell, user: *mut c_void, out: *mut PxuiListResult) -> i32;
         fn pxui_ui_table_head(ui: *mut crate::sys::PxuiUi, keyed: *const pxui_types::ffi::PxuiKeyedDesc, desc: *const PxuiTableHeadDesc, out: *mut PxuiHeadResult) -> i32;
         fn pxui_ui_table(ui: *mut crate::sys::PxuiUi, keyed: *const pxui_types::ffi::PxuiKeyedDesc, desc: *const PxuiTableDesc, key: pxui_types::ffi::PxuiRowKey, cell: pxui_types::ffi::PxuiTableCellBuild, user: *mut c_void, out: *mut PxuiTableResult) -> i32;
     }
@@ -95,14 +95,17 @@ mod link {
 
     impl Ui {
         /// `section_list`'s C route: the part builder and the row ids as a selection list's (`ListRows`), one trampoline for both.
-        pub(crate) fn section_list_c(&mut self, label: &str, desc: &pxui_types::ffi::PxuiSectionListDesc, id: &dyn Fn(usize) -> i64, cell: &mut dyn FnMut(&mut Ui, SectionPart, CellState), out: &mut PxuiListResult) {
+        pub(crate) fn section_list_c(&mut self, label: &str, desc: &pxui_types::ffi::PxuiSectionListDesc, content_w: f32, id: &dyn Fn(usize) -> i64, cell: &mut dyn FnMut(&mut Ui, SectionPart, CellState), out: &mut PxuiListResult) {
             let mut rows = ListRows { cell, id };
-            let rc = unsafe { pxui_ui_section_list(self.0.as_ptr(), &pxui_types::ffi::PxuiKeyedDesc::new(label, ""), desc, Some(call_list_id), Some(call_list_cell), (&mut rows as *mut ListRows).cast(), out) };
+            let rc = unsafe { pxui_ui_section_list_width(self.0.as_ptr(), &pxui_types::ffi::PxuiKeyedDesc::new(label, ""), desc, content_w, Some(call_list_id), Some(call_list_cell), (&mut rows as *mut ListRows).cast(), out) };
             crate::composite::resume_deferred();
             check(self, rc);
         }
-        pub(super) fn selection_list_c(&mut self, label: &str, variant: u16, desc: &PxuiSelectionListDesc, rows: &mut ListRows, out: &mut PxuiListResult) {
-            let rc = unsafe { pxui_ui_selection_list(self.0.as_ptr(), &pxui_types::ffi::PxuiKeyedDesc { variant, ..pxui_types::ffi::PxuiKeyedDesc::new(label, "") }, desc, Some(call_list_id), Some(call_list_cell), (rows as *mut ListRows).cast(), out) };
+        pub(super) fn selection_list_c(&mut self, label: &str, list: &SelectionList, desc: &PxuiSelectionListDesc, rows: &mut ListRows, out: &mut PxuiListResult) {
+            let looks = list.look.map(crate::kit_ext::six);
+            let states = looks.as_ref().map_or(core::ptr::null(), |s| s.as_ptr());
+            let keyed = pxui_types::ffi::PxuiKeyedDesc { variant: list.variant, ..pxui_types::ffi::PxuiKeyedDesc::new(label, "") };
+            let rc = unsafe { pxui_ui_selection_list_options(self.0.as_ptr(), &keyed, desc, states, list.tab_stop as u8, Some(call_list_id), Some(call_list_cell), (rows as *mut ListRows).cast(), out) };
             crate::composite::resume_deferred();
             check(self, rc);
         }
@@ -156,13 +159,13 @@ pub(crate) fn part_of(index: usize) -> SectionPart {
 pub(crate) fn cell_from(c: &pxui_abi_link::trusted::ListCell) -> CellState {
     let h = c.handle;
     let handle = crate::Handle { index: h.index as u64, box_key: h.box_key, box_slot: h.box_slot as u64, generation: h.generation, ui: h.ui };
-    CellState { selected: c.selected, enabled: c.enabled, focused: c.focused, held: c.held, handle, y: c.y }
+    CellState { selected: c.selected, enabled: c.enabled, focused: c.focused, held: c.held, hovered: c.reserved & 1 != 0, handle, y: c.y }
 }
 
 /// The library's cell record as the row's `CellState`: its flags read as `!= 0` (a byte is never taken as a `bool`). The two
 /// records share the handle's and the Y's offsets (checked below), so the record is copied whole and its four flag bytes, made 0 or 1
 /// together (one word: a byte's high bit, or its low seven bits plus 0x7f carrying into it, is set when the byte is not zero), go
-/// over the `CellState`'s four `bool`s.
+/// over the first four `bool`s. The fifth, `hovered`, comes from bit zero of `reserved`.
 #[cfg(not(feature = "static"))]
 #[inline(always)]
 fn cell_of(c: &PxuiCellState) -> CellState {
@@ -173,6 +176,7 @@ fn cell_of(c: &PxuiCellState) -> CellState {
     unsafe {
         core::ptr::copy_nonoverlapping((c as *const PxuiCellState).cast::<u8>(), out.as_mut_ptr().cast::<u8>(), core::mem::size_of::<CellState>());
         out.as_mut_ptr().cast::<u32>().write(set);
+        core::ptr::addr_of_mut!((*out.as_mut_ptr()).hovered).write(c.reserved & 1 != 0);
         out.assume_init()
     }
 }
@@ -181,6 +185,7 @@ const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(size_of::<CellState>() == size_of::<PxuiCellState>() && align_of::<CellState>() == align_of::<PxuiCellState>());
     assert!(offset_of!(CellState, selected) == 0 && offset_of!(CellState, enabled) == 1 && offset_of!(CellState, focused) == 2 && offset_of!(CellState, held) == 3);
+    assert!(offset_of!(CellState, hovered) == 4);
     assert!(offset_of!(CellState, handle) == offset_of!(PxuiCellState, handle) && offset_of!(CellState, y) == offset_of!(PxuiCellState, y));
 };
 
@@ -219,7 +224,7 @@ fn head_response(out: &PxuiHeadResult, widths: &[PxuiColumnWidth], state: &mut T
 
 impl Ui {
     /// The one body of `selection_list`: keyed by `key`; the list record, `state`'s flags (sized to `count`) and anchor cross in one
-    /// call (`pxui_ui_selection_list`), the whole `ListResponse` comes back in one record.
+    /// call (`pxui_ui_selection_list_options`), the whole `ListResponse` comes back in one record.
     #[track_caller]
     #[inline]
     pub(crate) fn selection_list_key(&mut self, key: Key, count: usize, row_key: &dyn Fn(usize) -> i64, state: &mut ListState, list: &SelectionList, cell: &mut dyn FnMut(&mut Ui, SectionPart, CellState)) -> ListResponse {
@@ -241,13 +246,13 @@ impl Ui {
         #[cfg(feature = "static")]
         let outer = self.0.as_ptr();
         #[cfg(feature = "static")]
-        check(self, unsafe { pxui_abi_link::trusted::selection_list(outer, label, &desc, list.drop_look, Some(row_key), &mut |engine: &mut pxui_abi_link::trusted::Engine, index, c| {
+        check(self, unsafe { pxui_abi_link::trusted::selection_list(outer, label, &desc, list.drop_look, list.look, list.tab_stop, Some(row_key), &mut |engine: &mut pxui_abi_link::trusted::Engine, index, c| {
             let mut slot = None;
             let handle = pxui_abi_link::trusted::Borrowed::handle(engine, outer, &mut slot);
             cell(&mut *core::mem::ManuallyDrop::new(Ui(core::ptr::NonNull::new_unchecked(handle))), part_of(index), cell_from(c))
         }, &mut out) });
         #[cfg(not(feature = "static"))]
-        self.selection_list_c(label, list.variant, &desc, &mut link::ListRows { cell, id: row_key }, &mut out);
+        self.selection_list_c(label, list, &desc, &mut link::ListRows { cell, id: row_key }, &mut out);
         if list.variant != 0 { self.set_variant(BodyKind::selection_list, 0); }
         state.anchor = (out.anchor != usize::MAX).then_some(out.anchor);
         list_response(&out)

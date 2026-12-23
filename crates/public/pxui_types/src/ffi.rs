@@ -2092,7 +2092,7 @@ pub struct PxuiSheetDesc {
     pub has_width: u8,
     /// `PXUI_PRESENT_CENTERED` 0, `PXUI_PRESENT_BOTTOM` 1, `PXUI_PRESENT_FULL` 2 or `PXUI_PRESENT_TOP` 3 (ABI 1.90).
     pub present: u8,
-    /// Zero.
+    /// ABI 2.44: byte 0 is 1 to ignore outside presses, 0 to dismiss. Byte 1 is zero.
     pub reserved: [u8; 2],
     /// The width in points (finite, not negative).
     pub width: f32,
@@ -2407,7 +2407,7 @@ pub struct PxuiSegmentedDesc {
     /// ABI 1.69 (a record shorter than this is read as 0): 1 for a press on an option to focus it (`Segmented::focus_on_click`), 0 for a press that
     /// chooses without focusing.
     pub focus_on_click: u8,
-    /// Zero.
+    /// ABI 2.44: byte 0 is 1 to skip keyboard focus, 0 by default. Other bytes are zero.
     pub reserved4: [u8; 7],
 }
 
@@ -2574,7 +2574,7 @@ pub struct PxuiCellState {
     pub handle: PxuiBox,
     /// The part's logical content Y in points.
     pub y: f32,
-    /// Zero.
+    /// ABI 2.44: bit 0 is hover within an enabled row of pxui_ui_selection_list_options. Otherwise zero.
     pub reserved: u32,
 }
 /// A section or selection list part builder (ABI 1.87; the section list's since 1.103): `(user, ui, index, cell)`, index `usize::MAX`

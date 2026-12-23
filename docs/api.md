@@ -7121,6 +7121,7 @@ pxui_types::ui::Cursor impl Eq @HEAD
 pxui_types::ui::Cursor impl PartialEq @HEAD
 pxui_types::ui::Cursor impl StructuralPartialEq @HEAD
 pxui_types::ui::Cursor::HorizontalResize variant @HEAD
+pxui_types::ui::Cursor::Pointer variant @HEAD
 pxui_types::ui::Cursor::Text variant @HEAD
 pxui_types::ui::Cursor::VerticalResize variant @HEAD
 pxui_types::ui::DRAG_THRESHOLD const f32 @HEAD

@@ -546,7 +546,7 @@ impl Instance {
     /// assert_eq!(i.aux[1], 4);
     /// ```
     pub fn ramp(self, row: u32) -> Self { Instance { aux: [self.aux[0], row + 1], ..self } }
-    /// A linear gradient from the instance's colour at point `from` to `color` at point `to` (points).
+    /// A linear gradient from the instance's colour at point `from` to `color` at point `to` (rectangle-relative, 0 to 1).
     ///
     /// Allocates: never.
     /// Panics: never.
