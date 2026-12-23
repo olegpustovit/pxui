@@ -1279,7 +1279,7 @@ fn gpu_processor_paints_the_same_picture() {
         Instance::grid([30.0, 50.0, 62.0, 70.0], [31.0, 51.0], 6.0, 1.5, INK),
     ]);
     use flags::image::{OPAQUE, PIXELS, PREMULTIPLIED, SMOOTH};
-    let atlas = |bytes, width, height| cpu::Texels { bytes, width, height };
+    let atlas = |bytes, width, height| cpu::Texels { bytes, width, height, blue: false };
     for scale in [1.0f32, 1.25, 1.65, 2.0] {
         let size = [(W as f32 * scale) as u32, (H as f32 * scale) as u32];
         let picture = |flags, rect| Instance { flags, ..Instance::image(rect, [0.0, 0.0, 1.0, 1.0], [255; 4]) };

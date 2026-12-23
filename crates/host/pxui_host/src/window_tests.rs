@@ -1321,6 +1321,7 @@ pub(crate) fn main() {
         ("gpu_shared_memory_shows_opaque_and_premultiplied_pixels", crate::headless_tests::gpu_shared_memory_shows_opaque_and_premultiplied_pixels),
         ("gpu_covered_windows_cost_no_frame", crate::headless_tests::gpu_covered_windows_cost_no_frame),
         ("gpu_resized_pictures_reuse_their_texture", crate::headless_tests::gpu_resized_pictures_reuse_their_texture),
+        ("gpu_processor_shows_the_same_windows", crate::headless_tests::gpu_processor_shows_the_same_windows),
         ("gpu_device_opened_ahead_is_used", crate::headless_tests::gpu_device_opened_ahead_is_used),
         #[cfg(target_os = "linux")]
         ("gpu_pipelines_are_kept_in_a_file", crate::headless_tests::gpu_pipelines_are_kept_in_a_file),

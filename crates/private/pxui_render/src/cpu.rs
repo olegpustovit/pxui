@@ -9,9 +9,9 @@ use pxui_core::draw::{flags, kind, Break, Instance, ATLAS, NO_CLIP};
 use pxui_core::ui::BlurOut;
 use pxui_types::View;
 
-/// Straight-alpha texels in ordinary memory: one byte each for a mask, else RGBA.
+/// Straight-alpha texels in ordinary memory: one byte each for a mask, else RGBA, or BGRA when "blue" comes first.
 #[derive(Clone, Copy, Default)]
-pub struct Texels<'a> { pub bytes: &'a [u8], pub width: u32, pub height: u32 }
+pub struct Texels<'a> { pub bytes: &'a [u8], pub width: u32, pub height: u32, pub blue: bool }
 
 /// One layer: its instances, the texture breaks and the texels of its images (an empty one is not drawn).
 #[derive(Clone, Copy, Default)]
@@ -368,7 +368,7 @@ impl Texels<'_> {
     fn mask(&self, at: [i32; 2]) -> f32 { self.bytes.get(self.index(at)).map_or(0.0, |v| f32::from(*v) / 255.0) }
     fn color(&self, at: [i32; 2]) -> V4 {
         let n = self.index(at) * 4;
-        self.bytes.get(n..n + 4).map_or([0.0; 4], |t| unorm([t[0], t[1], t[2], t[3]]))
+        self.bytes.get(n..n + 4).map_or([0.0; 4], |t| unorm(if self.blue { [t[2], t[1], t[0], t[3]] } else { [t[0], t[1], t[2], t[3]] }))
     }
     /// Linear, without the smaller levels a minified picture has on the GPU.
     fn smooth(&self, uv: V2) -> V4 {
@@ -529,7 +529,7 @@ fn gather<'a>(scene: &Scene<'a>, extent: [i32; 2], backdrops: &'a [Backdrop], la
         let end = if index == layer { at.min(l.instances.len()) } else { l.instances.len() };
         for (n, i) in l.instances[..end].iter().enumerate() {
             for b in backdrops.iter().filter(|b| b.layer == index && b.at == n) {
-                out.extend(Prim::new(&b.instance, &still, scene.scale, extent, Texels { bytes: &b.bytes, width: b.size[0], height: b.size[1] }, &scene.atlases));
+                out.extend(Prim::new(&b.instance, &still, scene.scale, extent, Texels { bytes: &b.bytes, width: b.size[0], height: b.size[1], blue: false }, &scene.atlases));
             }
             while let Some(b) = breaks.next_if(|b| b.at_instance as usize <= n) {
                 texels = if b.image == ATLAS { scene.atlases[1] } else { l.images.get(b.image as usize).copied().unwrap_or_default() };

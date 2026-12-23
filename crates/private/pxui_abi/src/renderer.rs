@@ -706,6 +706,21 @@ export!(pub unsafe fn pxui_renderer_draw_calls(renderer:*mut PxuiRenderer) -> u6
 // renderer's first frame shows all of it. "pixels" are rows of "stride" bytes, four bytes a pixel, blue first; the target is opaque.
 // A picture that only the GPU has is left out.
 export!(pub unsafe fn pxui_ui_draw_pixels(ui:*mut PxuiUi, pixels:*mut u8, stride:usize, width:u32, height:u32, scale:f32) -> i32 {
+    unsafe { draw_pixels(ui, pixels, stride, [width,height], scale, &[], &[]) }
+});
+
+// ABI 2.46: the same with "count" pictures the app has in ordinary memory: "texels" holds a pointer for each of "images", to its rows
+// of four bytes a texel in the image's format, without gaps. An image is found by its handle, size and format, as on the GPU.
+export!(pub unsafe fn pxui_ui_draw_pixels_images(ui:*mut PxuiUi, pixels:*mut u8, stride:usize, width:u32, height:u32, scale:f32, images:*const pxui_types::Image, texels:*mut *const u8, count:usize) -> i32 {
+    if (unsafe { get(ui) }).is_none() { return PXUI_ERR_ARGUMENT; }
+    let four=|i:&pxui_types::Image| matches!(i.texel_format(), pxui_types::Image::FORMAT_RGBA8|pxui_types::Image::FORMAT_BGRA8);
+    if count>4096 || count!=0 && (images.is_null() || texels.is_null()) { return unsafe { fail(ui, "invalid pictures") }; }
+    let (images,texels)=if count==0 { (&[][..],&[][..]) } else { unsafe { (core::slice::from_raw_parts(images,count), core::slice::from_raw_parts(texels,count)) } };
+    if images.iter().zip(texels).any(|(i,t)| !crate::image::valid(*i) || !four(i) || i.width>16384 || i.height>16384 || t.is_null()) { return unsafe { fail(ui, "invalid pictures") }; }
+    unsafe { draw_pixels(ui, pixels, stride, [width,height], scale, images, texels) }
+});
+
+unsafe fn draw_pixels(ui:*mut PxuiUi, pixels:*mut u8, stride:usize, [width,height]:[u32;2], scale:f32, images:&[pxui_types::Image], texels:&[*const u8]) -> i32 {
     let Some(state)=(unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
     if state.shared().in_frame { return unsafe { fail_code(ui, "a frame is drawn after it", PXUI_ERR_STATE) }; }
     let bytes=(height as usize).checked_mul(stride).filter(|bytes| *bytes<=isize::MAX as usize);
@@ -715,13 +730,24 @@ export!(pub unsafe fn pxui_ui_draw_pixels(ui:*mut PxuiUi, pixels:*mut u8, stride
     let engine=unsafe { &mut *state.engine };
     let ground=engine.theme().tokens.panel;
     let engine=&*engine;
-    let atlases=TextKind::ALL.map(|kind| { let (width,height)=engine.text_ref().atlas_size(kind); pxui_render::cpu::Texels { bytes:engine.text_ref().atlas_rows(kind).1, width, height } });
+    let atlases=TextKind::ALL.map(|kind| { let (width,height)=engine.text_ref().atlas_size(kind); pxui_render::cpu::Texels { bytes:engine.text_ref().atlas_rows(kind).1, width, height, blue:false } });
     let out=engine.output();
+    // The pictures of every layer one after another, each layer's where it starts.
+    let known=out.draw.iter().flat_map(|layer| &layer.images).map(|image| {
+        let key=crate::image::raw_image(image).map(|raw| crate::image::image_key(&raw));
+        images.iter().zip(texels).find(|(i,_)| key==Some(crate::image::image_key(i))).map_or_else(Default::default, |(i,t)| pxui_render::cpu::Texels {
+            bytes:unsafe { core::slice::from_raw_parts(*t, i.width as usize*i.height as usize*4) }, width:i.width, height:i.height, blue:i.texel_format()==pxui_types::Image::FORMAT_BGRA8,
+        })
+    }).collect::<Vec<_>>();
+    let mut rest=&known[..];
     let mut layers=[pxui_render::cpu::Layer::default(); pxui_types::MAX_LAYERS];
-    for (to,layer) in layers.iter_mut().zip(out.draw) { *to=pxui_render::cpu::Layer { instances:&layer.instances, breaks:&layer.breaks, images:&[] }; }
+    for (to,layer) in layers.iter_mut().zip(out.draw) {
+        let (images,next)=rest.split_at(layer.images.len());
+        (*to,rest)=(pxui_render::cpu::Layer { instances:&layer.instances, breaks:&layer.breaks, images }, next);
+    }
     let mut views=vec![View::IDENTITY; out.views.iter().map(|(index,_)| usize::from(*index)+1).max().unwrap_or(1)];
     for (index,v) in out.views { views[usize::from(*index)]=View { offset:v.offset,opacity:v.opacity,clip:v.clip,scale:v.scale,transform:v.transform,pivot:v.pivot }; }
     let scene=pxui_render::cpu::Scene { layers:&layers[..out.draw.len()], views:&views, blurs:out.blurs, atlases, ground:[ground.r,ground.g,ground.b], scale };
     pxui_render::cpu::paint(&scene, [width,height], stride, unsafe { core::slice::from_raw_parts_mut(pixels,bytes) });
     0
-});
+}

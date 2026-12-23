@@ -87,6 +87,42 @@ pub(crate) fn gpu_shared_memory_shows_opaque_and_premultiplied_pixels() {
     assert_ne!(next, opaque, "the Ui still paints the old slot");
 }
 
+/// Before the GPU is ready the processor shows programs' windows from ordinary memory as the GPU does later.
+pub(crate) fn gpu_processor_shows_the_same_windows() {
+    let mut ui = ui();
+    let (size, scale) = ((160, 120), 1.25);
+    let mut graphics = Graphics::headless(&mut ui, size, scale).unwrap();
+    let texels = |alpha: bool| -> Vec<u8> { (0..64 * 48u32).flat_map(|i| {
+        let a = if alpha { i % 64 * 4 } else { 0 };
+        let most = if alpha { a } else { 255 };
+        [(i % 7 * 36).min(most) as u8, (i / 64 * 5).min(most) as u8, (i % 64 * 3).min(most) as u8, a as u8]
+    }).collect() };
+    let (front, back) = (texels(true), texels(false));
+    let own: Vec<Image> = [(&back, dmabuf::XRGB8888), (&front, dmabuf::ABGR8888)].map(|(bytes, fourcc)| {
+        let id = graphics.add_picture(&ui).unwrap();
+        graphics.show_pixels(&mut ui, id, &Pixels { width: 64, height: 48, fourcc, stride: 256, bytes }, &[]).unwrap();
+        graphics.picture(id).unwrap()
+    }).to_vec();
+    // One texel a pixel, enlarged between pixels, and reduced.
+    let places = [Rect::new(4., 4., 64. / scale, 48. / scale), Rect::new(30.3, 20.2, 90., 70.), Rect::new(70., 2., 40., 30.)];
+    let windows = [(own[0], places[0]), (own[1], places[1]), (own[1], places[0]), (own[0], places[2])];
+    desk(&mut ui, (128., 96.), &windows);
+    assert!(graphics.render(&ui).unwrap());
+    let (_, _, painted) = graphics.read_canvas().unwrap();
+    let mut pixels = vec![0u8; 160 * 120 * 4];
+    ui.draw_pixels_images(&mut pixels, 640, size, scale, &own, &[&back, &front]).unwrap();
+    let (mut most, mut off) = (0, 0);
+    for (a, b) in painted.chunks_exact(4).zip(pixels.chunks_exact(4)) {
+        let step = (0..3).map(|n| a[n].abs_diff(b[2 - n])).max().unwrap();
+        (most, off) = (most.max(step), off + usize::from(step > 2));
+    }
+    // The reduced one has smaller levels on the GPU, which windows' pictures do not.
+    assert!(most <= 2, "{off} pixels differ by up to {most}");
+    assert!(ui.draw_pixels_images(&mut pixels, 640, size, scale, &own, &[&back, &front[4..]]).is_err());
+    ui.draw_pixels(&mut pixels, 640, size, scale).unwrap();
+    assert_eq!(pixels[(60 * 160 + 80) * 4..][..4], [0x60, 0x40, 0x20, 255], "without its texels a picture is left out");
+}
+
 /// A window being resized keeps its texture for many sizes, and what an earlier size left in it never shows.
 pub(crate) fn gpu_resized_pictures_reuse_their_texture() {
     let mut ui = ui();

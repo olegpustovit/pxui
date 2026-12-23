@@ -16,6 +16,7 @@ library!(lib {
     fn pxui_ui_damage_image(ui: *mut PxuiUi, image: *const Image, rects: *const Rect, count: usize, visible: *mut u8) -> i32;
     fn pxui_ui_image_alone(ui: *mut PxuiUi, image: *const Image, alone: *mut u8) -> i32;
     fn pxui_ui_draw_pixels(ui: *mut PxuiUi, pixels: *mut u8, stride: usize, width: u32, height: u32, scale: f32) -> i32;
+    fn pxui_ui_draw_pixels_images(ui: *mut PxuiUi, pixels: *mut u8, stride: usize, width: u32, height: u32, scale: f32, images: *const Image, texels: *mut *const u8, count: usize) -> i32;
 });
 
 #[inline]
@@ -169,6 +170,28 @@ impl Ui {
     pub fn draw_pixels(&mut self, pixels: &mut [u8], stride: usize, size: (u32, u32), scale: f32) -> Result<(), Error> {
         if stride.checked_mul(size.1 as usize).is_none_or(|bytes| bytes > pixels.len()) { return Err(Error::InvalidInput); }
         let rc = unsafe { lib::pxui_ui_draw_pixels(self.0.as_ptr(), pixels.as_mut_ptr(), stride, size.0, size.1, scale) };
+        if rc == 0 { Ok(()) } else { Err(Error::from_code(rc)) }
+    }
+
+    /// Paints the last frame with the processor like `draw_pixels`, and with it the images whose texels the app has in ordinary
+    /// memory: rows of four bytes a texel in the image's format ("RGBA8" or "BGRA8"), without gaps. A compositor shows its programs'
+    /// windows with it before its GPU is ready. The handle only names such an image; every other image is left out.
+    /// Allocates: working memory while it paints.
+    /// Panics: never; refusals are the errors below.
+    /// Errors: `Error::InvalidInput` when the pixels or some texels are too few or an image is invalid, `Error::State` inside a frame.
+    ///
+    /// ```
+    /// use pxui::{Image, ImageStyle};
+    /// let image = { let mut record = Image::default(); record.mtl_texture = std::ptr::dangling_mut(); record.width = 1; record.height = 1; record.format = Image::FORMAT_BGRA8; record };
+    /// let mut ui = pxui::doc::frames(1, &mut |ui| { ui.image("art", "Art", &image, &ImageStyle::DEFAULT.w_px(64.0).h_px(32.0)).unwrap(); });
+    /// let mut pixels = vec![0; 64 * 32 * 4];
+    /// ui.draw_pixels_images(&mut pixels, 64 * 4, (64, 32), 1.0, &[image], &[&[255, 0, 0, 255]]).unwrap();
+    /// ```
+    pub fn draw_pixels_images(&mut self, pixels: &mut [u8], stride: usize, size: (u32, u32), scale: f32, images: &[Image], texels: &[&[u8]]) -> Result<(), Error> {
+        let short = |(image, texels): (&Image, &&[u8])| texels.len() as u64 != u64::from(image.width) * u64::from(image.height) * 4;
+        if stride.checked_mul(size.1 as usize).is_none_or(|bytes| bytes > pixels.len()) || images.len() != texels.len() || images.iter().zip(texels).any(short) { return Err(Error::InvalidInput); }
+        let mut texels: Vec<*const u8> = texels.iter().map(|texels| texels.as_ptr()).collect();
+        let rc = unsafe { lib::pxui_ui_draw_pixels_images(self.0.as_ptr(), pixels.as_mut_ptr(), stride, size.0, size.1, scale, images.as_ptr(), texels.as_mut_ptr(), images.len()) };
         if rc == 0 { Ok(()) } else { Err(Error::from_code(rc)) }
     }
 }

@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 45u)
+#define PXUI_ABI_BUILT ((2u << 16) | 46u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -674,6 +674,10 @@ int32_t pxui_ui_image_alone(PxuiUi *ui, const PxuiImage *image, uint8_t *alone);
 /* The last frame painted by the processor, to show before the GPU is ready: rows of "stride" bytes, four bytes a pixel, blue first, opaque.
    Pictures that only the GPU has are left out. The frame counts as undrawn, so a renderer's first frame shows all of it. */
 int32_t pxui_ui_draw_pixels(PxuiUi *ui, uint8_t *pixels, size_t stride, uint32_t width, uint32_t height, float scale);
+/* The same with count images the app has in ordinary memory: texels[i] points at the rows of images[i], four bytes a texel in its format
+   (RGBA8 or BGRA8) without gaps. An image is found by its handles, size and format. */
+int32_t pxui_ui_draw_pixels_images(PxuiUi *ui, uint8_t *pixels, size_t stride, uint32_t width, uint32_t height, float scale,
+    const PxuiImage *images, const uint8_t **texels, size_t count);
 /* Enable the compositor contract between frames. The host draws these runs separately. */
 int32_t pxui_ui_set_promotion(PxuiUi *ui, uint8_t enabled);
 /* Returned runs borrow the UI until its next mutation. */
