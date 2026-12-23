@@ -796,6 +796,38 @@ fn framework_platform_applies_focused_ime_reuses_warm_frames_and_rejects_dead_wi
     assert!(platform.apply(&mut window, &ui).is_err());
 }
 
+/// Tab and a letter read at once, as after a slow frame: the letter is typed in the field that Tab reaches.
+#[cfg(target_os = "macos")]
+fn window_a_letter_read_with_the_key_before_it_reaches_the_field() {
+    use pxui::{FrameIn, Ui};
+    use pxui_sdl::test_util::{key_window, post_input};
+    let mut window = crate::Window::open_with("PXUI late letter", 160, 60, false, true, true).unwrap();
+    pxui_sdl::test_order_front(&window.token().unwrap(), false);
+    let mut platform = crate::Platform::default();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let (mut events, mut encoded, mut value) = (Vec::new(), crate::Events::default(), String::new());
+    let mut frame = |window: &mut crate::Window| {
+        events.clear();
+        assert!(platform.pump(window, &mut events).unwrap());
+        let input = FrameIn::new(160., 60.).time(window.time()).events(encoded.encode(&events));
+        ui.frame(&input, &mut |ui: &mut Ui| {
+            let typed = ui.text_field("Name", &value, &pxui::TextField::DEFAULT).changed.map(str::to_owned);
+            if let Some(typed) = typed { value = typed; }
+        }).unwrap();
+        platform.apply(window, &ui).unwrap();
+        value.clone()
+    };
+    key_window(window.id(), true);
+    assert_eq!(frame(&mut window), "");
+    for (code, text) in [(48, c"\t"), (0, c"a"), (11, c"b")] {
+        post_input(window.id(), 2, code, text);
+        post_input(window.id(), 4, code, text);
+    }
+    assert_eq!([frame(&mut window), frame(&mut window)], ["", "ab"]);
+    key_window(window.id(), false);
+    window.destroy().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 fn voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged() {
     use pxui::{FrameIn, Ui};
@@ -1120,6 +1152,7 @@ pub(crate) fn main() {
         ("window_voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged",voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged),
         ("window_framework_host_constructor_refusals_release_devices_and_queues",framework_host_constructor_refusals_release_devices_and_queues),
         ("window_framework_host_damage_redraws_only_the_change_and_keeps_the_rest",framework_host_damage_redraws_only_the_change_and_keeps_the_rest),
+        ("window_a_letter_read_with_the_key_before_it_reaches_the_field",window_a_letter_read_with_the_key_before_it_reaches_the_field),
         ("window_images_of_closed_graphics_show_nothing",window_images_of_closed_graphics_show_nothing),
         ("window_partial_equals_full",partial_equals_full),
         ("window_display_link_presents_promoted_layers",window_display_link_presents_promoted_layers),

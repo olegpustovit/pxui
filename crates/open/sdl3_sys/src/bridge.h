@@ -104,6 +104,14 @@ void pxui_sdl3_test_queue_resize_during_poll(void);
 bool pxui_sdl3_poll_event(pxui_sdl3_event *event);
 bool pxui_sdl3_wait_event_timeout(int timeout_ms);
 bool pxui_sdl3_wake(void);
+#ifdef PXUI_SDL3_MACOS
+/* SDL makes a key's text while it takes the key from AppKit. A key typed right after the press that opens a text field has none if
+   both are read at once, so keys_mac.m leaves such a key in AppKit's queue until the app has seen the press. */
+void pxui_sdl3_presses_seen(void);
+bool pxui_sdl3_press_unseen(void);
+bool pxui_sdl3_hold_key(void);
+void pxui_sdl3_keys_install(void);
+#endif
 void pxui_sdl3_event_free(pxui_sdl3_event *event);
 bool pxui_sdl3_scroll_take(double *x, double *y, int *phase, double *seconds);
 

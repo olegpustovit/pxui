@@ -699,6 +699,74 @@ fn window_background_api_uses_the_full_metal_view_and_preserves_resize() {
     assert!(sdl3_sys::chrome::background_state(&token).is_none());
 }
 
+/// A click and a letter read at once: the letter comes after the app has shown the field that the click opens, with its text.
+#[cfg(target_os = "macos")]
+fn window_a_key_waits_for_the_field_that_a_press_opens() {
+    use input::{Event, Key};
+    use sdl3_sys::test_util::{key_window, post_input};
+    let mut window = Window::open_with("PXUI late keys", 80, 60, false, true, true).unwrap();
+    let mut other = Window::open_with("PXUI other", 80, 60, false, true, true).unwrap();
+    // AppKit gives a window its number, by which it finds it for an event, with its first place on the screen.
+    sdl3_sys::pacing::test_order_front(&window.token().unwrap(), false);
+    let id = window.id();
+    let pumped = |window: &mut Window| { let mut events = Vec::new(); assert!(window.pump(&mut events)); events };
+    key_window(id, true);
+    pumped(&mut window);
+    pumped(&mut other);
+    let click = || { post_input(id, 0, 0, c""); post_input(id, 1, 0, c""); };
+    let key = |code, text| { post_input(id, 2, code, text); post_input(id, 4, code, text); };
+    let clicked = |events: &[Event]| events.iter().any(|event| matches!(event, Event::PointerPressed(..)));
+    let released = |events: &[Event]| events.iter().any(|event| matches!(event, Event::PointerReleased(..)));
+    // What the keys typed: a letter for a key, and in quotes its text.
+    let typed = |events: &[Event]| -> String { events.iter().map(|event| match event {
+        Event::KeyPressed(Key::KeyChar(key)) => key.to_string(),
+        Event::KeyPressed(Key::Tab) => ">".into(),
+        Event::TextInput(text) => format!("'{}'", text.as_str()),
+        _ => String::new(),
+    }).collect() };
+    let field = Some(((1, 2, 20, 12), 7));
+
+    // The keys come with the field, in order, and no wait sleeps through them.
+    click();
+    key(0, c"a");
+    key(11, c"b");
+    let events = pumped(&mut window);
+    assert!(clicked(&events) && released(&events) && typed(&events).is_empty(), "{events:?}");
+    window.set_text_input(field).unwrap();
+    let started = window.time();
+    window.wait(Some(started + 1.0));
+    assert!(window.time() - started < 0.5, "a wait slept with a key in the queue");
+    assert_eq!(typed(&pumped(&mut window)), "a'a'b'b'");
+
+    // With text input on nothing waits.
+    click();
+    key(0, c"a");
+    let events = pumped(&mut window);
+    assert!(clicked(&events) && typed(&events) == "a'a'", "{events:?}");
+
+    // A press that opens nothing costs a key one pump. Repeats go with their key.
+    window.set_text_input(None).unwrap();
+    click();
+    post_input(id, 2, 0, c"a");
+    post_input(id, 3, 0, c"a");
+    post_input(id, 4, 0, c"a");
+    assert_eq!(typed(&pumped(&mut window)), "");
+    assert_eq!(typed(&pumped(&mut window)), "aa");
+
+    // A key can open a field too. The other window's pump, before the app has seen the first key, does not let the second go.
+    key(48, c"\t");
+    key(0, c"a");
+    pumped(&mut other);
+    pumped(&mut other);
+    assert_eq!(typed(&pumped(&mut window)), ">");
+    window.set_text_input(field).unwrap();
+    assert_eq!(typed(&pumped(&mut window)), "a'a'");
+
+    key_window(id, false);
+    other.destroy().unwrap();
+    window.destroy().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 fn window_preferences_snapshot_and_notifications() {
     let mut window = Window::open_with("PXUI preferences", 160, 100, false, true, false).unwrap();
@@ -717,6 +785,8 @@ fn main() {
         fatal_child(&mode);
     }
     common::run(&[
+        #[cfg(target_os = "macos")]
+        ("window_a_key_waits_for_the_field_that_a_press_opens", window_a_key_waits_for_the_field_that_a_press_opens),
         #[cfg(target_os = "macos")]
         ("window_preferences_snapshot_and_notifications", window_preferences_snapshot_and_notifications),
         #[cfg(target_os = "macos")]

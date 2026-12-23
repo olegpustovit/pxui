@@ -588,6 +588,38 @@ static void begin_pump(void)
   }
 }
 
+#ifdef PXUI_SDL3_MACOS
+/* Main thread only, as AppKit's events are. A host that never says what it has seen holds no keys. */
+enum { HELD_KEYS_MAX = 16 };
+static bool holds_keys, press_unseen;
+static unsigned int held_keys;
+
+/* Everything read so far has reached the app. */
+void pxui_sdl3_presses_seen(void)
+{
+  holds_keys = true;
+  press_unseen = false;
+  held_keys = 0;
+}
+
+/* The running pump has read a press that the app does not know yet: in SDL's queue, or taken from it since. */
+bool pxui_sdl3_press_unseen(void)
+{
+  return holds_keys && pump_depth != 0
+      && (press_unseen || SDL_HasEvent(SDL_EVENT_KEY_DOWN) || SDL_HasEvent(SDL_EVENT_MOUSE_BUTTON_DOWN)
+          || SDL_HasEvent(SDL_EVENT_MOUSE_BUTTON_UP));
+}
+
+/* Whether the next key waits. The bound lets keys through to a host that stops saying what it has seen. */
+bool pxui_sdl3_hold_key(void)
+{
+  SDL_Window *focus = SDL_GetKeyboardFocus();
+  if (focus == NULL || SDL_TextInputActive(focus) || held_keys >= HELD_KEYS_MAX) return false;
+  held_keys++;
+  return true;
+}
+#endif
+
 static bool take_app_event(pxui_sdl3_event *event)
 {
   pxui_sdl3_app_event item;
@@ -640,6 +672,10 @@ bool pxui_sdl3_poll_event(pxui_sdl3_event *event)
     if (native_event.type == SDL_EVENT_USER && native_event.user.data1 == &wake_pending) {
       atomic_store_explicit(&wake_pending, false, memory_order_release);
     }
+#endif
+#ifdef PXUI_SDL3_MACOS
+    if ((native_event.type == SDL_EVENT_KEY_DOWN && !native_event.key.repeat) || native_event.type == SDL_EVENT_MOUSE_BUTTON_DOWN
+        || native_event.type == SDL_EVENT_MOUSE_BUTTON_UP) press_unseen = true;
 #endif
     if (translate_event(&native_event, event)) {
       pump_depth--;
