@@ -10621,6 +10621,7 @@ impl Ui {
         self.paint_xf = xf;
         let child_clip = if table != 0 { UNBOUNDED } else { clip };
         paint.cut();
+        let misses = paint.text.misses();
         let outer = paint.text.marks();
         paint.text.set_marks([0; 8]);
         let (first, hit_start) = (paint.layers[paint.layer].pieces.len() - 1, self.hit_count);
@@ -10641,6 +10642,10 @@ impl Ui {
         r.hits.clear();
         r.hits.extend_from_slice(&self.hits[hit_start..self.hit_count]);
         (paint.view, self.paint_xf) = saved;
+        if paint.text.misses() != misses {
+            // Repainting the frame alone would replay this view with glyphs still missing.
+            self.mark_view(v);
+        }
     }
 
     /// Children of a view box with no table index are laid out at its offset.
