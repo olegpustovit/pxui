@@ -41,25 +41,67 @@ pub fn image_pixels(i: &Instance, view: &View, scale: f32) -> Option<Pixels> {
     only_moves(view).then(|| outwards(edges(i, view.offset, scale)))
 }
 
-/// The device pixels `i` certainly hides everything below it in: an opaque image under a view that only moves it, inside its
-/// rounded corners. Empty for anything else.
+/// Whether an image's opaque texels hide what is below it.
+pub fn opaque_image(i: &Instance) -> bool { i.kind == kind::IMAGE && i.flags & flags::image::OPAQUE != 0 && i.color[3] == 255 }
+
+/// The device pixels `i` certainly hides everything below it in: an opaque image or a plain opaque fill of some size (a
+/// window's title bar) under a view that only moves it, inside its border and rounded corners. Empty for anything else.
 pub fn opaque_cover(i: &Instance, view: &View, scale: f32) -> Pixels {
-    if i.kind != kind::IMAGE || i.flags & flags::image::OPAQUE == 0 || i.color[3] != 255 || view.opacity < 1.0 || !only_moves(view) { return [0; 4]; }
-    let inset = |[x0, y0, x1, y1]: [f32; 4], radius: f32| { let r = radius * 0.3 * scale; [x0 + r, y0 + r, x1 - r, y1 - r] };
-    let mut cover = inset(edges(i, view.offset, scale), i.radii.iter().fold(0.0, |r, &c| half(c).max(r)));
-    let clip = |edges: [f32; 4]| if i.flags & flags::image::PIXELS == 0 { edges } else { outwards(edges).map(|v| v as f32) };
+    let image = opaque_image(i);
+    // Smaller fills are rows and buttons: they hide no window and would crowd out what does.
+    let fill = i.kind == kind::RECT && i.color[3] == 255 && i.flags & 7 == 0 && i.rect[2] - i.rect[0] >= 64.0 && i.rect[3] - i.rect[1] >= 16.0;
+    if !(image || fill) || view.opacity < 1.0 || !only_moves(view) { return [0; 4]; }
+    let inset = |[x0, y0, x1, y1]: [f32; 4], points: f32| { let r = points * scale; [x0 + r, y0 + r, x1 - r, y1 - r] };
+    let pixels = image && i.flags & flags::image::PIXELS != 0;
+    let border = if fill { half(i.width).max(0.0) } else { 0.0 };
+    let edges = if fill { edges(&Instance { flags: 0, ..*i }, view.offset, scale) } else { edges(i, view.offset, scale) };
+    let mut cover = inset(edges, border + i.radii.iter().fold(0.0, |r, &c| half(c).max(r)) * 0.3);
+    let clip = |edges: [f32; 4]| if pixels { outwards(edges).map(|v| v as f32) } else { edges };
     cover = within(cover, clip(view.clip.map(|v| v * scale)));
     if i.clip != NO_CLIP {
         let [x0, y0, x1, y1] = i.clip.map(f32::from);
         let [x, y] = view.offset;
-        cover = within(cover, inset(clip([x0 + x, y0 + y, x1 + x, y1 + y].map(|v| v * scale)), half(i.clip_radius)));
+        cover = within(cover, inset(clip([x0 + x, y0 + y, x1 + x, y1 + y].map(|v| v * scale)), half(i.clip_radius) * 0.3));
     }
     let cover = inwards(cover);
     if cover[2] > cover[0] && cover[3] > cover[1] { cover } else { [0; 4] }
 }
 
-/// Whether `a` holds all of `b`.
-pub fn contains(a: Pixels, b: Pixels) -> bool { b[0] >= a[0] && b[1] >= a[1] && b[2] <= a[2] && b[3] <= a[3] }
+/// What is left to see of a box as covers are laid over it.
+pub struct Uncovered {
+    parts: [Pixels; 32],
+    len: usize,
+}
+
+impl Uncovered {
+    /// All of `area`.
+    pub fn new(area: Pixels) -> Uncovered {
+        let mut parts = [[0; 4]; 32];
+        parts[0] = area;
+        Uncovered { parts, len: usize::from(area[2] > area[0] && area[3] > area[1]) }
+    }
+
+    /// Takes away what `cover` hides and says whether nothing is left. A shape too intricate to keep counts as visible.
+    pub fn hide(&mut self, cover: Pixels) -> bool {
+        let (parts, len) = (self.parts, self.len);
+        self.len = 0;
+        for (at, &[x0, y0, x1, y1]) in parts[..len].iter().enumerate() {
+            let [cx0, cy0, cx1, cy1] = [cover[0].max(x0), cover[1].max(y0), cover[2].min(x1), cover[3].min(y1)];
+            let mut rest = [[x0, y0, x1, y1], [0; 4], [0; 4], [0; 4]];
+            if cx0 < cx1 && cy0 < cy1 {
+                let around = [[x0, y0, x1, cy0], [x0, cy1, x1, y1], [x0, cy0, cx0, cy1], [cx1, cy0, x1, cy1]];
+                let pieces = around.iter().filter(|p| p[0] < p[2] && p[1] < p[3]).count();
+                // Every part still to come needs its place.
+                if self.len + pieces + (len - at - 1) <= self.parts.len() { rest = around; }
+            }
+            for part in rest.into_iter().filter(|p| p[0] < p[2] && p[1] < p[3]) {
+                self.parts[self.len] = part;
+                self.len += 1;
+            }
+        }
+        self.len == 0
+    }
+}
 
 impl Ui {
     /// New pixels in `rects` (texels; none: all of it) of the images `matches` picks, with the Ui unchanged: damages where they
@@ -127,17 +169,14 @@ impl Ui {
         (r.w > 0.0 && r.h > 0.0).then_some(r)
     }
 
-    /// Whether one opaque image painted after instance `at` of layer `l` hides all of `shown`.
+    /// Whether the opaque images and fills painted after instance `at` of layer `l` together hide all of `shown`.
     fn hidden_above(&self, l: usize, at: usize, shown: Rect, scale: f32) -> bool {
         let shown = outwards([shown.x, shown.y, shown.x + shown.w, shown.y + shown.h].map(|v| v * scale));
+        let mut left = Uncovered::new(shown);
         self.draw[l..self.draw_len].iter().enumerate().any(|(above, layer)| {
             let after = if above == 0 { at + 1 } else { 0 };
-            layer.breaks.iter().enumerate().any(|(b, start)| {
-                let to = layer.breaks.get(b + 1).map_or(layer.instances.len(), |b| b.at_instance as usize).min(layer.instances.len());
-                start.image != crate::draw::ATLAS && layer.instances.get((start.at_instance as usize).max(after)..to).is_some_and(|run| run.iter().any(|i| {
-                    i.kind == kind::IMAGE && i.flags & flags::image::OPAQUE != 0 && contains(opaque_cover(i, &self.table_view(i.view), scale), shown)
-                }))
-            })
+            layer.instances.get(after..).is_some_and(|run| run.iter()
+                .any(|i| matches!(i.kind, kind::IMAGE | kind::RECT) && left.hide(opaque_cover(i, &self.table_view(i.view), scale))))
         })
     }
 }

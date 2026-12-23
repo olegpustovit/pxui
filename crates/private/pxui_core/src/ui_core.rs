@@ -50,7 +50,7 @@ pub mod gesture;
 mod reorder;
 mod promotion;
 mod images;
-pub use images::{contains, image_pixels, opaque_cover, Pixels};
+pub use images::{image_pixels, opaque_cover, opaque_image, Pixels, Uncovered};
 use string_pool::{EmptyStrings, Field as StringField};
 
 impl StringField {

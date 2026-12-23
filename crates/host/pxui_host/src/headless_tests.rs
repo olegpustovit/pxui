@@ -96,6 +96,41 @@ pub(crate) fn gpu_covered_windows_cost_no_frame() {
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
 }
 
+/// Two windows side by side and the title bar over them hide a third together; a gap of a pixel shows it again.
+pub(crate) fn gpu_windows_hide_others_together() {
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (128, 128), 1.0).unwrap();
+    let below = picture(&mut graphics, &mut ui, 96, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let [left, right] = [[0, 255, 0, 0], [0, 128, 0, 0]].map(|color| picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, color));
+    let build = |ui: &mut Ui, graphics: &Graphics, gap: f32| {
+        let windows = [(below, 8., 40., 48.), (left, 0., 40., 64.), (right, 64. + gap, 40., 64.)].map(|(id, x, y, size)| (graphics.picture(id).unwrap(), Rect::new(x, y, size, size)));
+        ui.frame(&FrameIn::new(128., 128.), &mut |ui| {
+            for (at, (image, rect)) in windows.iter().enumerate() {
+                let (image, rect) = (*image, if at == 0 { Rect::new(16., 20., 96., 80.) } else { *rect });
+                let node = ui.node(at as u64, Node::stack().at(rect.x, rect.y).w_px(rect.w).h_px(rect.h));
+                ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., rect.w.min(96.), rect.h.min(96.)), [0.; 4], WHITE).unwrap());
+            }
+            let title = ui.node("title", Node::stack().at(0., 16.).w_px(128.).h_px(24.));
+            ui.canvas(&title, |paint, rect| paint.fill(rect, Fill::new(Rgba::rgb(9, 9, 9))));
+        }).unwrap();
+    };
+    build(&mut ui, &graphics, 0.);
+    graphics.render(&ui).unwrap();
+    let blue = solid(96, [255, 0, 0, 0]);
+    let before = mem_sys::local_alloc_count();
+    let shown = graphics.show_pixels(&mut ui, below, &pixels(96, dmabuf::XRGB8888, &blue), &[]).unwrap();
+    assert!(!shown.visible && !shown.rebuild);
+    assert!(!graphics.render(&ui).unwrap(), "a window hidden by several needs no frame");
+    assert_eq!(mem_sys::local_alloc_count(), before);
+    build(&mut ui, &graphics, 1.);
+    graphics.render(&ui).unwrap();
+    assert_eq!(pixel(&mut graphics, 64, 60), [0, 0, 255, 255], "the gap shows what it was given meanwhile");
+    assert!(graphics.show_pixels(&mut ui, below, &pixels(96, dmabuf::XRGB8888, &solid(96, [255; 4])), &[]).unwrap().visible);
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 64, 60), [255; 4]);
+    assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+}
+
 /// Programs draw `points * scale` pixels, rounded. Wherever the window stands, each lands on one pixel of the screen.
 pub(crate) fn gpu_fractional_scales_copy_every_pixel() {
     // Firefox rounds down, foot and Qt to the nearest.
