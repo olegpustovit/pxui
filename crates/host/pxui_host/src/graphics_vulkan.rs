@@ -13,6 +13,39 @@ use ogpu_core::dmabuf::Dmabuf;
 const TARGET_RGBA8: u32 = 1;
 const TARGET_BGRA8: u32 = 2;
 
+fn gpu(native: be::NativeDevice) -> Gpu {
+    Gpu {
+        size: native.size, backend: native.backend, instance: native.instance,
+        physical_device: native.physical_device, device: native.device, queue: native.queue,
+        queue_family: native.queue_family, api_version: native.api_version, features: native.features,
+        get_instance_proc_addr: native.get_instance_proc_addr, pipeline_cache: native.pipeline_cache,
+        mtl_device: native.mtl_device, wl_display: native.wl_display, wl_surface: native.wl_surface,
+        metal_layer: native.metal_layer, hwnd: native.hwnd, owner_token: native.owner_token,
+        release_owner: native.release_owner,
+    }
+}
+
+/// Opens the Vulkan device while the app opens its window and UI, and compiles the UI's pipelines, which takes NVIDIA's driver 100 ms;
+/// [`Graphics`] then takes the device. Keep this until after it: see [`ogpu_vulkan::backend::Warmup`], whose methods these are.
+pub struct VulkanWarmup(ogpu_vulkan::backend::Warmup);
+
+impl VulkanWarmup {
+    pub fn start() -> Option<Self> { Self::start_with_cache(None) }
+    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, false) }
+    pub fn start_for_two(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, true) }
+    fn open(cache: Option<std::ffi::CString>, two: bool) -> Option<Self> { ogpu_vulkan::backend::Warmup::start_prepared(cache, two, compile).map(Self) }
+    pub fn ready(&self) -> bool { self.0.ready() }
+    pub fn take_second(&self) -> Option<ogpu_vulkan::vulkan::Device> { self.0.take_second() }
+    pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) { self.0.when_ready(wake); }
+}
+
+/// Makes a renderer like the one a window or a screen gets and drops it: its pipelines stay in the device's cache. If this fails, that
+/// one compiles them.
+fn compile(native: be::NativeDevice) {
+    let Ok(ui) = Ui::new(&pxui::UiDesc::DEFAULT) else { return };
+    drop(Renderer::new_with_target_record(&ui, gpu(native), PxuiTargetDesc { format: TARGET_BGRA8, ..PxuiTargetDesc::default() }));
+}
+
 /// Frames the GPU may still be busy with when the next one is recorded; the renderer keeps one more copy of what it writes.
 const IN_FLIGHT: usize = 2;
 
@@ -178,15 +211,7 @@ impl Graphics {
         let native = be::native_leased(&device).map_err(|_| Error::Host("could not lease graphics device"))?;
         let renderer = Renderer::new_with_target_record(
             ui,
-            Gpu {
-                size: native.size, backend: native.backend, instance: native.instance,
-                physical_device: native.physical_device, device: native.device, queue: native.queue,
-                queue_family: native.queue_family, api_version: native.api_version, features: native.features,
-                get_instance_proc_addr: native.get_instance_proc_addr, pipeline_cache: native.pipeline_cache,
-                mtl_device: native.mtl_device, wl_display: native.wl_display, wl_surface: native.wl_surface,
-                metal_layer: native.metal_layer, hwnd: native.hwnd, owner_token: native.owner_token,
-                release_owner: native.release_owner,
-            },
+            gpu(native),
             PxuiTargetDesc { format: if canvas.is_some() { TARGET_RGBA8 } else { TARGET_BGRA8 }, ..PxuiTargetDesc::default() },
         )?;
         let host = Self {

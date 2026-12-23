@@ -1902,13 +1902,7 @@ impl DriverDevice for VulkanDevice {
         self.capabilities
     }
     fn native(&self) -> Result<NativeDevice, Error> {
-        let dev = self.dev.device("Ogpu_vulkan.native")?;
-        let native = dev.native_handles().map_err(|failure| of_vk("Ogpu_vulkan.native", failure))?;
-        Ok(NativeDevice { size: std::mem::size_of::<NativeDevice>() as u32, backend: NATIVE_VULKAN,
-            instance: native.instance, physical_device: native.physical_device, device: native.device, queue: native.queue,
-            queue_family: native.queue_family, api_version: native.api_version, features: native.features,
-            get_instance_proc_addr: native.get_instance_proc_addr, pipeline_cache: native.pipeline_cache,
-            mtl_device: self.dev.number, ..Default::default() })
+        describe(&*self.dev.device("Ogpu_vulkan.native")?, self.dev.number)
     }
     fn wrap_texture(&self, native: NativeTexture) -> Result<Box<dyn DriverResource>, Error> {
         const OP: &str = "Ogpu_vulkan.wrap_texture";
@@ -2103,6 +2097,22 @@ pub fn create_for_ui() -> Box<dyn Driver> {
     driver(validation_mode(), false)
 }
 
+/// The device's description for [`adopt`], with a lease that keeps nothing.
+fn lent(device: &vk::Device) -> Result<NativeDevice, Error> {
+    extern "C" fn keep(_: *mut c_void) {}
+    let native = describe(device, std::ptr::null_mut())?;
+    Ok(NativeDevice { owner_token: std::ptr::NonNull::dangling().as_ptr(), release_owner: Some(keep), ..native })
+}
+
+fn describe(device: &vk::Device, number: *mut c_void) -> Result<NativeDevice, Error> {
+    let native = device.native_handles().map_err(|failure| of_vk("Ogpu_vulkan.native", failure))?;
+    Ok(NativeDevice { size: std::mem::size_of::<NativeDevice>() as u32, backend: NATIVE_VULKAN,
+        instance: native.instance, physical_device: native.physical_device, device: native.device, queue: native.queue,
+        queue_family: native.queue_family, api_version: native.api_version, features: native.features,
+        get_instance_proc_addr: native.get_instance_proc_addr, pipeline_cache: native.pipeline_cache,
+        mtl_device: number, ..Default::default() })
+}
+
 type Opening = std::sync::mpsc::Receiver<Result<vk::Device, vk::Error>>;
 /// The device being opened and the thread that opens it: a [`Warmup`] closes only its own.
 static WARM: std::sync::Mutex<Option<(std::thread::ThreadId, Opening)>> = std::sync::Mutex::new(None);
@@ -2132,13 +2142,18 @@ impl Warmup {
 
     /// The same with a file that keeps the compiled pipelines for the next process, on Linux; its folder must exist.
     /// `Graphics::trim` writes it when it lacks some.
-    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, false) }
+    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, false, None) }
 
     /// The same with a second device for another thread, which [`Warmup::take_second`] gives. Opening it here costs next to nothing;
     /// NVIDIA's driver would take 100 ms for one of its own, and hold up the UI's thread meanwhile.
-    pub fn start_for_two(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, true) }
+    pub fn start_for_two(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, true, None) }
 
-    fn open(cache: Option<std::ffi::CString>, two: bool) -> Option<Self> {
+    /// The same as [`Warmup::start_with_cache`], or with `two` as [`Warmup::start_for_two`], and calls `prepare` on the opening thread
+    /// with the device before anything else has it. What compiles pipelines there leaves them in the device's cache, so the UI's thread
+    /// need not wait for the compiler. The device is only lent: `prepare` must have destroyed all it made when it returns.
+    pub fn start_prepared(cache: Option<std::ffi::CString>, two: bool, prepare: fn(NativeDevice)) -> Option<Self> { Self::open(cache, two, Some(prepare)) }
+
+    fn open(cache: Option<std::ffi::CString>, two: bool, prepare: Option<fn(NativeDevice)>) -> Option<Self> {
         let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
         if warm.is_some() { return None; }
         let (validation, fatal) = validation_mode();
@@ -2152,6 +2167,7 @@ impl Warmup {
             } else {
                 (vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()), None)
             };
+            if let (Some(prepare), Ok(Ok(native))) = (prepare, first.as_ref().map(lent)) { prepare(native); }
             { let mut state = tell.state(); state.pair = second.as_ref().and_then(vk::Device::pair); state.second = second; }
             let _ = opened.send(first);
             let waiting = { let mut state = tell.state(); state.ended = true; state.waiting.take() };

@@ -168,6 +168,35 @@ pub(crate) fn gpu_device_opened_ahead_is_used() {
     assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
 }
 
+/// What is to be made ahead is made on the opening thread, before the device is there for anybody else, which then works.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_a_device_opened_ahead_is_prepared_first() {
+    use ogpu_core::{backend as be, types::{TextureDescriptor, TextureFormat, TextureUsage}};
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    static PREPARED: AtomicU32 = AtomicU32::new(0);
+    fn prepare(native: be::NativeDevice) {
+        assert_eq!(std::thread::current().name(), Some("vulkan-open"));
+        let device = be::create_device(ogpu_vulkan::adopt(native).unwrap()).unwrap();
+        let queue = be::create_queue(&device).unwrap();
+        let texture = be::create_texture(&device, TextureDescriptor { label: None, width: 4, height: 4, depth: 1, mip_levels: 1, sample_count: 1,
+            format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureBinding] }).unwrap();
+        be::destroy_texture(&texture).unwrap();
+        be::destroy_queue(&queue).unwrap();
+        be::destroy_device(&device).unwrap();
+        PREPARED.fetch_add(1, SeqCst);
+    }
+    for (round, two) in [(1, false), (2, true)] {
+        let warmup = ogpu_vulkan::backend::Warmup::start_prepared(None, two, prepare).unwrap();
+        let (send, ready) = std::sync::mpsc::channel();
+        warmup.when_ready(Box::new(move || send.send(PREPARED.load(SeqCst)).unwrap()));
+        assert_eq!(ready.recv().unwrap(), round);
+        let device = be::create_device(ogpu_vulkan::backend::create_for_ui()).unwrap();
+        be::destroy_queue(&be::create_queue(&device).unwrap()).unwrap();
+        be::destroy_device(&device).unwrap();
+        assert!(two || warmup.take_second().is_none());
+    }
+}
+
 /// Another thread copies on the second device while the UI draws on the first.
 #[cfg(target_os = "linux")]
 pub(crate) fn gpu_device_opened_ahead_for_two_threads() {
