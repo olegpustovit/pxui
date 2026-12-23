@@ -488,6 +488,34 @@ fn window_pxui_dense_fill_damage_covers_both_poses() {
     ui.destroy();
 }
 
+fn window_pxui_dense_text_in_a_view_damages_its_clip_once() {
+    let mut ui = new_ui(None);
+    for frame in 0..5 {
+        mem_sys::local_reset();
+        let mut view = None;
+        ui.frame(&at(frame as f64, vec![]), &mut |ui| {
+            view = Some(ui.view("text", frame, Size::Px(150.0), Size::Px(80.0), &mut |ui| {
+                let size = Node::DEFAULT.w(Size::Px(150.0)).h(Size::Px(80.0));
+                let clip = ui.node_ref("clip", &size.flags(Flags::CLIP));
+                ui.within(&clip, &mut |ui| {
+                    let lines = ui.node_ref("lines", &size);
+                    let shift = if frame == 4 { 1.0 } else { 0.0 };
+                    ui.canvas(&lines, move |paint, rect| {
+                        for i in 0..64 { paint.text((rect.x, rect.y + i as f32 - shift), "aaaaaaaaaaaaaaaaaaaa"); }
+                    });
+                });
+            }));
+        });
+        if frame == 0 { ui.view_offset(&view.unwrap(), 30.0, 10.0); }
+        if frame == 4 {
+            assert!(ui.output().draw[0].instances.iter().filter(|i| i.view != 0).count() >= 1024);
+            assert_eq!(ui.output().damage.rects(), &[Rect::new(30.0, 10.0, 150.0, 80.0)]);
+        }
+        ui.drawn(0);
+    }
+    ui.destroy();
+}
+
 fn window_pxui_full_damage_uploads_changed_instances() {
     let mut ui = new_ui(None);
     let mut theme = Theme::default();
@@ -1751,6 +1779,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("window_pxui_view_kept_atlas_break", window_pxui_view_kept_atlas_break),
     ("window_pxui_fragmented_fresh_uploads_match_dirty_range_reference", window_pxui_fragmented_fresh_uploads_match_dirty_range_reference),
     ("window_pxui_dense_fill_damage_covers_both_poses", window_pxui_dense_fill_damage_covers_both_poses),
+    ("window_pxui_dense_text_in_a_view_damages_its_clip_once", window_pxui_dense_text_in_a_view_damages_its_clip_once),
     ("window_pxui_full_damage_uploads_changed_instances", window_pxui_full_damage_uploads_changed_instances),
     ("window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges", window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges),
     ("window_pxui_view_damage", window_pxui_view_damage),

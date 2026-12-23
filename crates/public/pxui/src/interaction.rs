@@ -1,12 +1,18 @@
 use crate::Handle;
 use crate::{Ui, check};
-use pxui_types::{Event, ffi::PxuiSignal};
+use pxui_types::{
+    Event,
+    ffi::{PxuiSignal, PxuiTravel},
+};
 
 /// What input did to one node this frame: the raw record `Ui::signal` reads, field for field the engine's.
 ///
 /// The widgets' `Response` is the summary of the same frame's signal of `Response::handle` (`clicked`, `hovered`, `held`) plus what only
 /// the widget knows (`focused`, `activated`, `changed`, `secondary`); read `ui.signal(&response.handle)` for the rest (drag, wheel,
 /// pinch, press points, click count). Points are window points.
+///
+/// During a build the signal is this frame's events hit-tested against the layout of the frame before, so a node declared for the
+/// first time reads a quiet signal. A node is hovered and pressed only with `Flags::CLICKABLE` (or another input flag).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Signal {
     /// The node is the topmost one under the pointer, or holds the pointer capture.
@@ -38,14 +44,37 @@ pub struct Signal {
     /// The mouse button of the press or release this frame, or of the held press: `Signal::BUTTON_PRIMARY`, `Signal::BUTTON_SECONDARY`,
     /// 2 the middle button, 3 and 4 the side buttons; `None` with no press.
     pub button: Option<u8>,
-    /// The wheel steps routed to the node this frame (x, y).
+    /// The wheel steps routed to the node this frame (x, y): x positive to the right, y positive away from the user, so content
+    /// moves by (-x, y) steps. Steps, not points, and a trackpad gesture's wheel copy is included: read `Ui::travel` for points
+    /// and for the trackpad's precise travel. The topmost node under the pointer flagged `Flags::SCROLL`, `SCROLL_X` or
+    /// `GESTURES` receives the wheel, preferring a node that takes the dominant axis.
     pub scroll: (f32,f32),
-    /// The product of the trackpad pinch factors routed to the node this frame (1 when none was).
+    /// The product of the trackpad pinch factors routed to the node this frame (1 when none was), above 1 to zoom in. It goes to
+    /// the node the wheel goes to (`scroll` above), and is anchored at `pointer`: zoom about that point.
     pub pinch: f64,
     /// A value an assistive technology set on the node this frame: the widget applies it as one edit.
     pub a11y_value: Option<f64>,
     /// A selection (anchor, caret, in characters) an assistive technology set this frame on a focused text field.
     pub a11y_select: Option<[u32;2]>,
+}
+
+/// How far the wheel or the fingers on a trackpad moved one node's content this frame: what `Ui::travel` reads.
+///
+/// A node that pans itself adds `delta` to its content's position (a scroll offset subtracts it). The gesture belongs to the node it
+/// began over until the fingers lift, and the system's momentum after the lift still comes to that node.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Travel {
+    /// The travel in points as the content moves: right and down positive, so the content follows the fingers.
+    pub delta: (f32, f32),
+    /// The travel is a trackpad's, in the fingers' own points; `false` for a mouse wheel, whose steps are scaled by the node's
+    /// `Node::scroll_step` (and which a map usually zooms by instead: `Signal::scroll` has the steps).
+    pub precise: bool,
+    /// The fingers touched the trackpad this frame: a gesture began on the node.
+    pub touched: bool,
+    /// The fingers lifted this frame.
+    pub lifted: bool,
+    /// Some of `delta` is the system's momentum after a lift (a scroll box ignores it and coasts by itself).
+    pub momentum: bool,
 }
 
 impl Signal {
@@ -57,7 +86,10 @@ impl Signal {
 
 #[cfg(feature = "static")]
 mod sys {
-    pub use pxui_abi_link::{pxui_ui_focus_box, pxui_ui_focus_default, pxui_ui_focused, pxui_ui_set_state, pxui_ui_signal, pxui_ui_state};
+    pub use pxui_abi_link::{
+        pxui_ui_focus_box, pxui_ui_focus_default, pxui_ui_focused, pxui_ui_set_state,
+        pxui_ui_signal, pxui_ui_state, pxui_ui_travel,
+    };
 }
 #[cfg(not(feature = "static"))]
 mod sys {
@@ -106,6 +138,21 @@ mod sys {
         /// });
         /// ```
         pub fn pxui_ui_signal(ui:*mut PxuiUi,box_:*const PxuiBox,out:*mut PxuiSignal)->i32;
+        /// The C entry `Ui::travel` calls: writes how far the wheel or the fingers on a trackpad moved `box_`'s content this frame into `out`; the stale code for a node that has gone.
+        /// Allocates: never.
+        /// Panics: never.
+        ///
+        /// ```
+        /// pxui::doc::frames(1, &mut |ui| {
+        ///     let b = ui.node("n", pxui::Node::DEFAULT.flags(pxui::Flags::GESTURES));
+        ///     assert_eq!(ui.travel(&b).delta, (0.0, 0.0));
+        /// });
+        /// ```
+        pub fn pxui_ui_travel(
+            ui: *mut PxuiUi,
+            box_: *const PxuiBox,
+            out: *mut pxui_types::ffi::PxuiTravel,
+        ) -> i32;
     }
 }
 
@@ -195,6 +242,9 @@ impl Ui {
 
     /// What happened to `box_` this frame: one library call that fills scalars on the stack.
     ///
+    /// This is how a hand-drawn node (`Ui::canvas`) takes input: flag it `Flags::CLICKABLE` for hover, presses and drags, and
+    /// `Flags::GESTURES` for the wheel and pinch (`Ui::travel` for a trackpad's travel). The events are this frame's, hit-tested
+    /// against last frame's layout.
     /// Allocates: nothing.
     /// Panics: when the `Ui` has failed, like every `Ui` call.
     ///
@@ -212,6 +262,48 @@ impl Ui {
         // a node that has gone has no signal: the engine's `signal` answers with an all-quiet one
         if !crate::live(self, rc) { return decode_signal(&PxuiSignal::default()); }
         decode_signal(&raw)
+    }
+
+    /// How far the wheel or the fingers on a trackpad moved `box_`'s content this frame, in points as the content moves (right and
+    /// down positive): the precise form of `Signal::scroll`, for a canvas with its own camera.
+    ///
+    /// The wheel, the trackpad's travel and its pinch go to the topmost node under the pointer flagged `Flags::GESTURES`,
+    /// `Flags::SCROLL` or `Flags::SCROLL_X`; motion prefers the dominant axis. The first motion locks the target and momentum after
+    /// the lift is reported to that node (`Travel::momentum`). A trackpad gesture also arrives as wheel steps: in such a frame the
+    /// travel is the fingers' (`Travel::precise`) and the wheel copy is left out, so add `delta` and nothing else. A node flagged
+    /// `GESTURES` moves its own content by `delta`; a scroll box has already moved by it. Zoom by `Signal::pinch` about
+    /// `Signal::pointer`. Valid during the build and until the next frame, like `signal`; a node that has gone reads no travel.
+    /// Allocates: never.
+    /// Panics: when the `Ui` has failed, like every `Ui` call.
+    ///
+    /// ```
+    /// use pxui::{Flags, Node, Size};
+    /// const MAP: Node = Node::DEFAULT.w(Size::Grow).h(Size::Grow).flags(Flags::CLICKABLE.or(Flags::GESTURES));
+    /// let mut camera = (0.0f32, 0.0f32);
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     let map = ui.node("map", MAP);
+    ///     let travel = ui.travel(&map);
+    ///     camera = (camera.0 + travel.delta.0, camera.1 + travel.delta.1);
+    ///     assert!(!travel.precise && !travel.momentum);
+    /// });
+    /// assert_eq!(camera, (0.0, 0.0));
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn travel(&self, box_: &Handle) -> Travel {
+        let mut raw = PxuiTravel::default();
+        let rc = unsafe { sys::pxui_ui_travel(self.0.as_ptr(), box_, &mut raw) };
+        if !crate::live(self, rc) {
+            return Travel::default();
+        }
+        let f = raw.flags;
+        Travel {
+            delta: (raw.delta[0], raw.delta[1]),
+            precise: f & PxuiTravel::PRECISE != 0,
+            touched: f & PxuiTravel::TOUCHED != 0,
+            lifted: f & PxuiTravel::LIFTED != 0,
+            momentum: f & PxuiTravel::MOMENTUM != 0,
+        }
     }
 
     /// The key and text events routed to `box_` this frame, borrowed from the library's frame buffer:
