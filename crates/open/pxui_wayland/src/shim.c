@@ -25,6 +25,7 @@
 #include "../protocol/pointer-constraints-unstable-v1.h"
 #include "../protocol/xdg-foreign-unstable-v2.h"
 #include "../protocol/keyboard-shortcuts-inhibit-unstable-v1.h"
+#include "../protocol/primary-selection-unstable-v1.h"
 
 enum { CURSOR_PICTURE = -1, PICTURE_SIDE = 256, PICTURE_SLOTS = 4, PICTURE_BYTES = PICTURE_SIDE * PICTURE_SIDE * 4 };
 
@@ -66,6 +67,13 @@ typedef struct rw {
   struct wl_keyboard *keyboard;
   struct wl_data_device_manager *data_manager;
   struct wl_data_device *data_device;
+  struct zwp_primary_selection_device_manager_v1 *primary_manager;
+  struct zwp_primary_selection_device_v1 *primary_device;
+  struct zwp_primary_selection_offer_v1 *primary_offer, *primary_pending;
+  struct zwp_primary_selection_source_v1 *primary_source;
+  char *primary_text;
+  size_t primary_len;
+  unsigned primary_types, primary_pending_types;
   struct wp_viewporter *viewporter;
   struct wp_fractional_scale_manager_v1 *fractional_manager;
   struct wp_presentation *presentation;
@@ -752,17 +760,19 @@ static const struct wl_data_device_listener device_listener = {
 
 static void source_target(void *data, struct wl_data_source *s, const char *mime) { (void)data; (void)s; (void)mime; }
 /* The write is queued and finished by service(): this process may be the reader too, and a blocking write would deadlock. */
-static void write_source(rw *w, int fd) {
-  char *data = w->write_count < MAX_WRITES && w->source_text ? malloc(w->source_len + 1) : NULL;
+static void queue_write(rw *w, const char *bytes, size_t len, int fd) {
+  char *data = w->write_count < MAX_WRITES && bytes ? malloc(len + 1) : NULL;
   if (!data) { close(fd); return; }
-  memcpy(data, w->source_text, w->source_len + 1);
-  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { free(data); close(fd); return; }
+  memcpy(data, bytes, len);
   w->writes[w->write_count].fd = fd;
   w->writes[w->write_count].text = data;
   w->writes[w->write_count].at = 0;
-  w->writes[w->write_count].len = w->source_len;
+  w->writes[w->write_count].len = len;
   w->write_count++;
 }
+static void write_source(rw *w, int fd) { queue_write(w, w->source_text, w->source_len, fd); }
 static void source_send(void *data, struct wl_data_source *s, const char *mime, int32_t fd) {
   rw *w = data;
   if (s != w->source) { close(fd); return; }
@@ -795,6 +805,50 @@ static void source_action(void *data, struct wl_data_source *s, uint32_t a) { (v
 static const struct wl_data_source_listener source_listener = {
   .target = source_target, .send = source_send, .cancelled = source_cancelled, .dnd_drop_performed = source_unused,
   .dnd_finished = source_unused, .action = source_action};
+
+static void primary_type(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime) {
+  rw *w = data;
+  if (offer != w->primary_pending) return;
+  for (int i = 0; i < TEXT_MIMES; ++i) if (!strcmp(mime, text_mimes[i])) w->primary_pending_types |= 1U << i;
+}
+static const struct zwp_primary_selection_offer_v1_listener primary_offer_listener = {.offer = primary_type};
+static void primary_offer(void *data, struct zwp_primary_selection_device_v1 *device, struct zwp_primary_selection_offer_v1 *offer) {
+  (void)device;
+  rw *w = data;
+  if (w->primary_pending) zwp_primary_selection_offer_v1_destroy(w->primary_pending);
+  w->primary_pending = offer;
+  w->primary_pending_types = 0;
+  zwp_primary_selection_offer_v1_add_listener(offer, &primary_offer_listener, w);
+}
+static void primary_selection(void *data, struct zwp_primary_selection_device_v1 *device, struct zwp_primary_selection_offer_v1 *offer) {
+  (void)device;
+  rw *w = data;
+  if (w->primary_offer) zwp_primary_selection_offer_v1_destroy(w->primary_offer);
+  w->primary_offer = offer;
+  w->primary_types = offer && offer == w->primary_pending ? w->primary_pending_types : 0;
+  if (offer && offer == w->primary_pending) w->primary_pending = NULL;
+}
+static const struct zwp_primary_selection_device_v1_listener primary_device_listener = {
+  .data_offer = primary_offer, .selection = primary_selection};
+static void primary_send(void *data, struct zwp_primary_selection_source_v1 *source, const char *mime, int32_t fd) {
+  rw *w = data;
+  for (int i = 0; source == w->primary_source && i < TEXT_MIMES; ++i) {
+    if (!strcmp(mime, text_mimes[i])) { queue_write(w, w->primary_text, w->primary_len, fd); return; }
+  }
+  close(fd);
+}
+static void primary_cancelled(void *data, struct zwp_primary_selection_source_v1 *source) {
+  rw *w = data;
+  if (w->primary_source == source) {
+    w->primary_source = NULL;
+    free(w->primary_text);
+    w->primary_text = NULL;
+    w->primary_len = 0;
+  }
+  zwp_primary_selection_source_v1_destroy(source);
+}
+static const struct zwp_primary_selection_source_v1_listener primary_source_listener = {
+  .send = primary_send, .cancelled = primary_cancelled};
 
 static void finish_paste(rw *w, int valid) {
   if (!valid) { free(w->paste_buf); w->paste_buf = NULL; w->paste_len = 0; }
@@ -892,6 +946,8 @@ static void registry_global(void *data, struct wl_registry *r, uint32_t name, co
     wl_output_add_listener(w->outputs[i].output, &output_listener, w);
   } else if (!strcmp(interface, wl_data_device_manager_interface.name)) {
     w->data_manager = wl_registry_bind(r, name, &wl_data_device_manager_interface, at_most(version, 3));
+  } else if (!strcmp(interface, zwp_primary_selection_device_manager_v1_interface.name)) {
+    w->primary_manager = wl_registry_bind(r, name, &zwp_primary_selection_device_manager_v1_interface, 1);
   } else if (!strcmp(interface, wp_viewporter_interface.name)) {
     w->viewporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
   } else if (!strcmp(interface, wp_presentation_interface.name)) {
@@ -987,6 +1043,10 @@ rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
     w->data_device = wl_data_device_manager_get_data_device(w->data_manager, w->seat);
     wl_data_device_add_listener(w->data_device, &device_listener, w);
   }
+  if (w->primary_manager && w->seat) {
+    w->primary_device = zwp_primary_selection_device_manager_v1_get_device(w->primary_manager, w->seat);
+    zwp_primary_selection_device_v1_add_listener(w->primary_device, &primary_device_listener, w);
+  }
   if (w->text_manager && w->seat) {
     w->text_input = zwp_text_input_manager_v3_get_text_input(w->text_manager, w->seat);
     zwp_text_input_v3_add_listener(w->text_input, &text_listener, w);
@@ -1015,6 +1075,12 @@ void rw_close(rw *w) {
   free(w->selection_mimes);
   if (w->selection) offer_free(w->selection);
   if (w->data_device) wl_data_device_destroy(w->data_device);
+  if (w->primary_source) zwp_primary_selection_source_v1_destroy(w->primary_source);
+  if (w->primary_offer) zwp_primary_selection_offer_v1_destroy(w->primary_offer);
+  if (w->primary_pending) zwp_primary_selection_offer_v1_destroy(w->primary_pending);
+  if (w->primary_device) zwp_primary_selection_device_v1_destroy(w->primary_device);
+  if (w->primary_manager) zwp_primary_selection_device_manager_v1_destroy(w->primary_manager);
+  free(w->primary_text);
   if (w->text_input) zwp_text_input_v3_destroy(w->text_input);
   if (w->locked_pointer) zwp_locked_pointer_v1_destroy(w->locked_pointer);
   if (w->relative_pointer) zwp_relative_pointer_v1_destroy(w->relative_pointer);
@@ -1301,6 +1367,33 @@ int32_t rw_take_selection(rw *w, const char **mimes) {
 void rw_receive_selection(rw *w, const char *mime, int32_t fd) {
   if (w->source_text) { write_source(w, fd); return; }
   if (w->selection && !w->source) { wl_data_offer_receive(w->selection, mime, fd); wl_display_flush(w->display); }
+  close(fd);
+}
+int32_t rw_primary_set_text(rw *w, const char *bytes, size_t len) {
+  if (!w->primary_device || !w->serial) return 1;
+  if (!len || len > 512 * 1024) return 1;
+  char *owned = malloc(len);
+  if (!owned) return 4;
+  memcpy(owned, bytes, len);
+  if (w->primary_source) zwp_primary_selection_source_v1_destroy(w->primary_source);
+  free(w->primary_text);
+  w->primary_text = owned;
+  w->primary_len = len;
+  w->primary_source = zwp_primary_selection_device_manager_v1_create_source(w->primary_manager);
+  zwp_primary_selection_source_v1_add_listener(w->primary_source, &primary_source_listener, w);
+  for (int i = 0; i < TEXT_MIMES; ++i) zwp_primary_selection_source_v1_offer(w->primary_source, text_mimes[i]);
+  zwp_primary_selection_device_v1_set_selection(w->primary_device, w->primary_source, w->serial);
+  wl_display_flush(w->display);
+  return 0;
+}
+void rw_receive_primary_text(rw *w, int32_t fd) {
+  if (w->primary_source) { queue_write(w, w->primary_text, w->primary_len, fd); return; }
+  for (int i = 0; w->primary_offer && i < TEXT_MIMES; ++i) {
+    if (!(w->primary_types & (1U << i))) continue;
+    zwp_primary_selection_offer_v1_receive(w->primary_offer, text_mimes[i], fd);
+    wl_display_flush(w->display);
+    break;
+  }
   close(fd);
 }
 int32_t rw_clipboard_has_text(rw *w) {

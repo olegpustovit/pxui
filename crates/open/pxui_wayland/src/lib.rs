@@ -212,6 +212,8 @@ unsafe extern "C" {
     fn rw_take_request(window: *mut c_void, mime: *mut *mut c_char) -> i32;
     fn rw_take_selection(window: *mut c_void, mimes: *mut *const c_char) -> i32;
     fn rw_receive_selection(window: *mut c_void, mime: *const c_char, fd: i32);
+    fn rw_primary_set_text(window: *mut c_void, bytes: *const c_char, len: usize) -> i32;
+    fn rw_receive_primary_text(window: *mut c_void, fd: i32);
     fn rw_clipboard_has_text(window: *mut c_void) -> i32;
     fn rw_request_paste(window: *mut c_void, media: i32) -> i32;
     fn rw_clipboard_get(window: *mut c_void, timeout_ms: i32) -> *mut c_char;
@@ -867,6 +869,26 @@ impl Window {
         let copied = unsafe { CStr::from_ptr(mime) }.to_string_lossy().into_owned();
         unsafe { rw_event_free(mime) };
         Some((copied, unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Claims the seat's primary selection with selected text and the latest input serial.
+    /// Fails without the primary-selection protocol or for empty or oversized text. This leaves the clipboard unchanged.
+    pub fn set_primary_selection(&mut self, text: &str) -> Result<(), Error> {
+        let raw = self.live()?;
+        // SAFETY: the live shim copies the bounded byte slice before this call returns.
+        match unsafe { rw_primary_set_text(raw, text.as_ptr().cast(), text.len()) } {
+            0 => Ok(()),
+            4 => Err("out of memory".to_owned()),
+            _ => Err("cannot set the primary selection".to_owned()),
+        }
+    }
+
+    /// Asks the primary selection's owner to write text into the descriptor, which closes on completion.
+    /// Call in response to a paste action. No data is written if there is no primary text offer.
+    pub fn receive_primary_selection(&mut self, fd: OwnedFd) {
+        let Ok(raw) = self.live() else { return };
+        // SAFETY: the live shim takes the descriptor and closes it after use.
+        unsafe { rw_receive_primary_text(raw, fd.into_raw_fd()) }
     }
 
     /// The clipboard's text read synchronously through this window's seat, waiting at most a second for the
