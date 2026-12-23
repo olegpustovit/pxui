@@ -12,10 +12,10 @@ Measured on macOS 27 with CoreText itself: Source Sans 3 at 12 to 64 points in t
 - Each side of a stem grows by `0.0062 × ppem` pixels, at most 0.33. Upright edges grow to both sides. Level
   edges grow upwards only, so a baseline keeps its pixel edge. The mask in the atlas has this growth
   (`raster.rs`); an entry is at most one pixel wider and one higher.
-- The ink's own luminance adds up to four steps, `round(4 × linear luminance)`; the ground behind it does not
+- The ink's own luminance adds more, in CoreText in four steps, `round(4 × linear luminance)`; the ground behind it does not
   matter. CoreText grows the outline by a further `0.0025 × ppem` pixels per step, within the same 0.33. One
   mask serves all colours, and retained glyphs are recoloured in place, so the painters bend the coverage
-  instead: `c + k·c·(1 − c)`, with `k = 0.015 × ppem` per step, at most `6 × (0.33 − 0.0062 × ppem)` and 1.
+  instead: `c + k·c·(1 − c)`, with `k = 0.06 × ppem × linear luminance`, at most `6 × (0.33 − 0.0062 × ppem)` and 1.
   `Instance::light_extra` packs both numbers; ui.vert, ui.metal and cpu.rs do the same sum.
 
 Over 168 lines the mean difference from CoreText's coverage falls from 0.151 to 0.042 for dark ink (as small as

@@ -60,12 +60,11 @@ struct Prim<'a> {
     texels: Texels<'a>,
 }
 
-/// How much the ink's luminance bends its coverage. CoreText thickens light text in these four steps.
+/// How much the ink's luminance bends its coverage: in proportion, so text does not jump while its colour fades.
 pub fn light_extra(ink: [u8; 3], extra: u32) -> f32 {
-    let ([step, most], rgb) = (halves(extra), ink.map(|v| f32::from(v) / 255.0));
+    let ([white, most], rgb) = (halves(extra), ink.map(|v| f32::from(v) / 255.0));
     let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-    let level = (4.0 * (0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])) + 0.5).floor();
-    (step * level).min(most)
+    (white * (0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]))).min(most)
 }
 
 impl<'a> Prim<'a> {

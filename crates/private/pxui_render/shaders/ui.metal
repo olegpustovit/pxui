@@ -23,8 +23,7 @@ struct VOut {
 constant uint LIGHT = 16u;
 float light_extra(float3 srgb, float2 extra) {
   float3 lin = select(pow((srgb + 0.055) / 1.055, float3(2.4)), srgb / 12.92, srgb <= 0.04045);
-  float level = floor(4.0 * dot(lin, float3(0.2126, 0.7152, 0.0722)) + 0.5);
-  return min(extra.x * level, extra.y);
+  return min(extra.x * dot(lin, float3(0.2126, 0.7152, 0.0722)), extra.y);
 }
 constant uint INSTANCE_CLIP = 256u, VIEW_CLIP = 512u, OPAQUE_INTERIOR = 1024u;
 constant uint RECT = 0u, MASK = 1u, IMAGE = 2u, SHADOW = 3u, LINE = 4u, ARC = 5u, CURVE = 6u, GRID = 7u, BORDER = 8u, TRIANGLE = 9u;

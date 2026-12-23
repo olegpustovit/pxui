@@ -18,14 +18,13 @@ layout(location = 10) flat out uvec2 v_kf;
 layout(location = 11) out vec2 v_tp;
 
 // Light text (flags bit 4 on a MASK): the mask holds the stem weight CoreText gives dark ink, and light ink
-// gets more by its luminance, in CoreText's own steps: round(4 * linear Rec.709 luminance). extra.x is what
-// one step bends the coverage by, extra.y the most (halves; Instance::light_extra). The fragment stage
-// adds v_misc.w * c * (1 - c) to a coverage of c.
+// gets more in proportion to its linear Rec.709 luminance, without CoreText's four steps, so that text does not
+// jump while its colour fades. extra.x is what white bends the coverage by, extra.y the most (halves;
+// Instance::light_extra). The fragment stage adds v_misc.w * c * (1 - c) to a coverage of c.
 const uint LIGHT = 16u;
 float light_extra(vec3 srgb, vec2 extra) {
   vec3 lin = mix(pow((srgb + 0.055) / 1.055, vec3(2.4)), srgb / 12.92, lessThanEqual(srgb, vec3(0.04045)));
-  float level = floor(4.0 * dot(lin, vec3(0.2126, 0.7152, 0.0722)) + 0.5);
-  return min(extra.x * level, extra.y);
+  return min(extra.x * dot(lin, vec3(0.2126, 0.7152, 0.0722)), extra.y);
 }
 const uint INSTANCE_CLIP = 256u, VIEW_CLIP = 512u, OPAQUE_INTERIOR = 1024u;
 const uint RECT = 0u, MASK = 1u, IMAGE = 2u, SHADOW = 3u, LINE = 4u, ARC = 5u, CURVE = 6u, GRID = 7u, BORDER = 8u, TRIANGLE = 9u;

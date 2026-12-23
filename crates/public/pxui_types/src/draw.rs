@@ -370,7 +370,7 @@ impl Instance {
         Instance { rect, color, kind: kind::MASK, aux: [unorms(uv[0], uv[1]), unorms(uv[2], uv[3])], ..Self::DEFAULT }
     }
     /// The `extra` words that give light ink the stem weight it has in CoreText, for a glyph `ppem` device
-    /// pixels large (as halves: what one step of luminance bends the coverage by, and the most). `weight`
+    /// pixels large (as halves: what white bends the coverage by, and the most; other inks bend it by their linear luminance). `weight`
     /// is 1 for all of it, 0 for none, as in `Ui::set_text_weight`. Pack once per size, not per glyph.
     ///
     /// Allocates: never.
@@ -384,7 +384,7 @@ impl Instance {
         // Six times CoreText's further growth in pixels gives its ink on the design's faces (docs/text-weight.md).
         let most = 6.0 * (0.33 - 0.0062 * ppem).max(0.0) * weight;
         // Past 1 the curve would leave the range of a coverage.
-        [halves(0.015 * ppem * weight, most.min(1.0)), 0]
+        [halves(0.06 * ppem * weight, most.min(1.0)), 0]
     }
     /// A mask glyph whose ink gets heavier with the fill colour's luminance, as in CoreText (`flags::mask::LIGHT`, `extra` from [`Instance::light_extra`]).
     ///
