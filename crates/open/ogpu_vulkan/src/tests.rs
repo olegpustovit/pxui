@@ -82,7 +82,7 @@ fn shader_bytes(name: &str) -> Vec<u8> {
 #[test]
 fn gpu_compute_recording_replays_with_updated_uniforms() {
     use crate::vulkan as vk;
-    let device = vk::Device::create(true, true).unwrap();
+    let device = vk::Device::create(true, true, true).unwrap();
     let queue = device.queue().unwrap();
     let module = device.shader(&shader_bytes("scale2")).unwrap();
     let pipeline = vk::Pipeline::compute(&device, &module, "scale2", &[
@@ -1814,7 +1814,7 @@ fn gpu_painter_primitives() {
 
 #[test]
 fn gpu_out_of_device_memory_is_capacity() {
-    let raw = match crate::vulkan::Device::create(true,true) {
+    let raw = match crate::vulkan::Device::create(true, true, true) {
         Err(failure) if failure.kind == crate::vulkan::ErrorKind::NoAdapter => {
             eprintln!("RAYS_TEST_SKIP: OGPU conformance (Vulkan): skipped (no device)");
             assert!(std::env::var("RAYS_ALLOW_SKIP").as_deref() == Ok("1"), "missing required GPU/display/audio support; RAYS_ALLOW_SKIP=1 explicitly permits skipping");
@@ -1864,7 +1864,7 @@ fn gpu_wayland_surface_swapchain_present() {
     use crate::vulkan as vk;
     use ogpu_core::validation::{admit_texture, TextureProfile};
     let Some(token) = wayland_probe_token("OGPU Wayland surface") else { return };
-    let device = vk::Device::create(true, true).expect("fatal-validation Vulkan device");
+    let device = vk::Device::create(true, true, true).expect("fatal-validation Vulkan device");
     let mut window = device.surface(&token, 1, 1, false).expect("VkSurfaceKHR from wl_surface");
     assert_eq!(window.acquire().unwrap(), vk::Acquire::Occluded, "no size asked yet");
     window.set_extent(64, 48);
@@ -1889,7 +1889,7 @@ fn gpu_wayland_damage_present_matches_canvas() {
     use ogpu_core::render_pass::Rect;
     use ogpu_core::validation::{admit_texture, TextureProfile};
     let Some(token) = wayland_probe_token("OGPU Wayland damage present") else { return };
-    let device = vk::Device::create(true, true).expect("fatal-validation Vulkan device");
+    let device = vk::Device::create(true, true, true).expect("fatal-validation Vulkan device");
     // Unthrottled (MAILBOX): the bare surface has no role, so the compositor sends no frame callbacks for FIFO to wait on.
     let mut window = device.surface(&token, 1, 1, true).expect("VkSurfaceKHR from wl_surface");
     window.set_full_present(false);
