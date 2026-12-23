@@ -1474,6 +1474,23 @@ int32_t rw_clipboard_has_text(rw *w) {
  * comes from: 0 the compositor's selection offer, 1 this window's own source (no offer was sent to it), 2 none. */
 int32_t rw_request_paste(rw *w, int32_t media) {
   if (w->paste_fd >= 0) return 0;
+  if (media && w->source) for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) {
+    const owned_format *format = find_format(w, media_mimes[i]);
+    const char *bytes = format ? format->bytes : NULL;
+    size_t len = format ? format->len : 0;
+    if (!format && w->source_image && !strcmp(w->source_image, media_mimes[i])) {
+      bytes = w->source_text;
+      len = w->source_len;
+    }
+    if (bytes && len <= (i == 0 ? MAX_URI_BYTES : MAX_IMAGE_BYTES)) {
+      char *owned = malloc(len + 1);
+      if (!owned) break;
+      memcpy(owned, bytes, len);
+      owned[len] = 0;
+      push(w, (rw_event){.kind = RW_PASTE_MEDIA, .a = i + 1, .b = (int32_t)len, .text = owned});
+      return 1;
+    }
+  }
   intptr_t mimes = w->source ? 0 : offer_bits(w->selection);
   int fds[2];
   if (media) for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) {
