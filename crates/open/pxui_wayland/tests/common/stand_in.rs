@@ -24,7 +24,7 @@ pub const KEYBOARD: u32 = 2;
 const LEFT: u32 = 0x110;
 
 #[derive(Default)]
-pub struct Seen { pub of: HashMap<u32, &'static str>, pub ids: HashMap<&'static str, u32>, source: u32, pub offers: Vec<String>, pub drags: Vec<u32>, pub destroyed: Vec<u32>, pub accepted: Vec<bool>, configured: bool }
+pub struct Seen { pub of: HashMap<u32, &'static str>, pub ids: HashMap<&'static str, u32>, source: u32, pub offers: Vec<String>, pub drags: Vec<u32>, pub destroyed: Vec<u32>, pub let_go: usize, pub accepted: Vec<bool>, configured: bool }
 
 #[derive(Clone)]
 pub struct Compositor { socket: Arc<UnixStream>, pub seen: Arc<Mutex<Seen>> }
@@ -111,6 +111,7 @@ impl Compositor {
             ("wl_data_source", 1) => { seen.destroyed.push(object); return; }
             ("wl_data_device", 0) => { assert_eq!((word(body, 0), word(body, 1)), (seen.source, seen.ids["wl_surface"])); seen.drags.push(word(body, 3)); return; }
             ("wl_data_offer", 0) => { seen.accepted.push(word(body, 1) != 0); return; }
+            ("wl_data_offer", 2) => { seen.let_go += 1; return; }
             _ => return,
         };
         seen.of.insert(word(body, 0), made);

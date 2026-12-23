@@ -32,15 +32,18 @@ fn a_link_is_dragged_out_of_a_window() {
     let seen = |look: &dyn Fn(&Seen) -> bool| look(&compositor.seen.lock().unwrap());
     assert!(seen(&|s| s.drags == [7] && s.offers.iter().any(|m| m == "text/uri-list") && s.offers.iter().any(|m| m == "text/plain")));
 
-    // Over the window itself, a link is no file.
-    let offer = 0xff00_0000;
-    compositor.seen.lock().unwrap().of.insert(offer, "wl_data_offer");
-    compositor.send(device, 0, &words(&[offer]));
-    compositor.send(offer, 0, &string("text/uri-list"));
-    compositor.send(device, 1, &words(&[8, surface, 0, 0, offer]));
-    compositor.send(device, 2, &[]);
-    assert_eq!(pump(&mut window), []);
-    assert!(seen(&|s| s.accepted == [false]));
+    // Over the window itself, a link is no file. Its offer stays until the drag leaves or drops: wlroots ends a drag whose offer is destroyed.
+    for (offer, end) in [(0xff00_0000, 2), (0xff00_0001, 4)] {
+        compositor.seen.lock().unwrap().of.insert(offer, "wl_data_offer");
+        compositor.send(device, 0, &words(&[offer]));
+        compositor.send(offer, 0, &string("text/uri-list"));
+        compositor.send(device, 1, &words(&[8, surface, 0, 0, offer]));
+        assert_eq!(pump(&mut window), []);
+        assert!(seen(&|s| s.accepted.len() == s.let_go + 1));
+        compositor.send(device, end, &[]);
+        assert_eq!(pump(&mut window), []);
+        assert!(seen(&|s| s.accepted.len() == s.let_go && !s.accepted.contains(&true)));
+    }
 
     // The target reads late, from a pipe that is still full, and the next press comes before it is done.
     compositor.source_event(3);

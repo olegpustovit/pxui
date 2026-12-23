@@ -174,6 +174,8 @@ typedef struct rw {
   int paste_fd;
   int paste_media; /* 0 text, otherwise one-based media_mimes index */
   struct wl_data_offer *drag; /* the offer of a drag over the window carrying files */
+  /* The offer of a drag over the window that it turned down, kept until the drag leaves: wlroots ends a drag whose offer is destroyed. */
+  struct wl_data_offer *declined;
   struct wl_data_source *uri_drag; /* the link dragged out of the window */
   char *uri_drag_text;
   size_t uri_drag_len;
@@ -866,6 +868,10 @@ static void drag_position(rw *w, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
   w->drop_y = wl_fixed_to_double(y);
   if (!w->drop_media) push_kind(w, RW_DRAG, 0, 0, time, w->drop_x, w->drop_y);
 }
+static void declined_done(rw *w) {
+  if (w->declined) offer_free(w->declined);
+  w->declined = NULL;
+}
 static void drag_done(rw *w) {
   if (!w->drag) return;
   if (w->dropping && wl_data_offer_get_version(w->drag) >= 3) wl_data_offer_finish(w->drag);
@@ -876,7 +882,8 @@ static void drag_done(rw *w) {
 static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer) {
   rw *w = data;
   (void)d; (void)s;
-  if (w->dropping) { if (offer) offer_free(offer); return; } /* the last drop is still being read */
+  declined_done(w);
+  if (w->dropping) { w->declined = offer; return; } /* the last drop is still being read */
   if (w->drag && !w->drop_media) push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0);
   drag_done(w);
   if (!offer) return;
@@ -885,7 +892,7 @@ static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, 
   while (i <= last && !(offer_bits(offer) & (URI_LIST << i))) ++i;
   /* A link of the window's own is no file to drop into it. */
   if (!i && w->uri_drag && !w->uri_drag_dropped && strncmp(w->uri_drag_text, "file:", 5)) i = last + 1;
-  if (i > last) { wl_data_offer_accept(offer, serial, NULL); offer_free(offer); return; }
+  if (i > last) { wl_data_offer_accept(offer, serial, NULL); w->declined = offer; return; }
   w->drag = offer;
   w->drop_media = i;
   wl_data_offer_accept(offer, serial, media_mimes[i]);
@@ -896,6 +903,7 @@ static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, 
 static void device_leave(void *data, struct wl_data_device *d) {
   rw *w = data;
   (void)d;
+  declined_done(w);
   if (!w->drag || w->dropping) return;
   drag_done(w);
   push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0);
@@ -909,6 +917,7 @@ static void device_drop(void *data, struct wl_data_device *d) {
   rw *w = data;
   (void)d;
   int fds[2];
+  declined_done(w); /* over with the drop as well */
   if (!w->drag || w->dropping) return;
   if (transfer_pipe(fds) != 0) {
     push_kind(w, RW_DROP, w->drop_media + 1, -1, 0, w->drop_x, w->drop_y);
@@ -1293,6 +1302,7 @@ void rw_close(rw *w) {
   if (w->drop_fd >= 0) close(w->drop_fd);
   free(w->drop_buf);
   if (w->drag) offer_free(w->drag);
+  declined_done(w);
   if (w->uri_drag) end_uri_drag(w, w->uri_drag, -1);
   free(w->paste_buf);
   if (w->source) wl_data_source_destroy(w->source);
