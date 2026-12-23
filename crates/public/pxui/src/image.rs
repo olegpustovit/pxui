@@ -168,7 +168,7 @@ impl Ui {
         if rc == 0 { Ok(alone != 0) } else { Err(Error::from_code(rc)) }
     }
 
-    /// Paints the last frame with the processor, before the GPU is ready. The rows of pixels are "stride" bytes long with four bytes a
+    /// Paints the last frame with the processor, before the GPU is ready or has shown its first frame. The rows of pixels are "stride" bytes long with four bytes a
     /// pixel, blue first, and may be write-combined memory. The frame still counts as undrawn: a renderer's first frame shows it all.
     /// Pictures that only the GPU has are left out.
     /// Allocates: working memory while it paints.

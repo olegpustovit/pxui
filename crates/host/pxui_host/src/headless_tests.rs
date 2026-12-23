@@ -123,6 +123,43 @@ pub(crate) fn gpu_processor_shows_the_same_windows() {
     assert_eq!(pixels[(60 * 160 + 80) * 4..][..4], [0x60, 0x40, 0x20, 255], "without its texels a picture is left out");
 }
 
+/// The processor goes on painting while the graphics of a screen open, and their first frame is whole and the same as without that.
+pub(crate) fn gpu_processor_paints_on_until_the_first_frame() {
+    const SIZE: (u32, u32) = (160, 120);
+    let show = |ui: &mut Ui, text: &str, x: f32| {
+        ui.frame(&FrameIn::new(160., 120.), &mut |ui| {
+            let bar = ui.node("bar", Node::stack().at(x, 60.).w_px(40.).h_px(20.));
+            ui.canvas(&bar, |paint, rect| paint.fill(rect, Fill::new(WHITE)));
+            ui.label(text, pxui::Label::DEFAULT);
+        }).unwrap();
+    };
+    let paint = |ui: &mut Ui| {
+        let mut pixels = vec![0u8; 160 * 120 * 4];
+        ui.draw_pixels(&mut pixels, 640, SIZE, 1.0).unwrap();
+        pixels
+    };
+    let mut first = Vec::new();
+    for early in [false, true] {
+        let mut ui = ui();
+        let mut before = Vec::new();
+        if early { show(&mut ui, "Starting", 0.); before = paint(&mut ui); }
+        let mut graphics = Graphics::scanout(&mut ui, SIZE, 1.0).unwrap();
+        let Some(screen) = buffer(&graphics, SIZE, dmabuf::XRGB8888) else { return };
+        if early {
+            assert!(paint(&mut ui) == before, "opening the graphics changed the picture");
+            show(&mut ui, "Graphics", 20.);
+            assert!(paint(&mut ui) != before);
+        }
+        let screen = target(&mut graphics, &screen);
+        if early { show(&mut ui, "Targets", 40.); paint(&mut ui); }
+        show(&mut ui, "Ready", 60.);
+        assert!(graphics.render_to(&ui, screen).unwrap().is_some());
+        first.push(graphics.read_canvas().unwrap().2);
+        assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+    }
+    assert!(first[0] == first[1], "the first frame differs after pictures of the processor");
+}
+
 /// A window being resized keeps its texture for many sizes, and what an earlier size left in it never shows.
 pub(crate) fn gpu_resized_pictures_reuse_their_texture() {
     let mut ui = ui();

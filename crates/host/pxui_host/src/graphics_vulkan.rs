@@ -178,7 +178,8 @@ impl Graphics {
 
     /// Graphics for a screen's scanout buffers alone: [`Graphics::render_to`] draws straight into them, so no canvas is held and
     /// nothing is copied. Targets are XRGB8888 or ARGB8888. [`Graphics::render`] has nowhere to draw and fails;
-    /// [`Graphics::read_canvas`] reads the target drawn last.
+    /// [`Graphics::read_canvas`] reads the target drawn last. Opening them and adding targets shows nothing, so the processor may go on
+    /// painting (`Ui::draw_pixels`, the screen's `present_pixels`) until the first frame drawn here is presented; that one is whole.
     pub fn scanout(ui: &mut Ui, size: (u32, u32), scale: f32) -> Result<Self, Error> {
         Self::windowless_host(ui, size, scale, false)
     }

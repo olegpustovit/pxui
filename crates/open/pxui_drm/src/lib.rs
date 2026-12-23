@@ -801,10 +801,10 @@ impl Window {
             modifier,
         })
     }
-    /// Submit back_index after rendering. The optional returned sync_file retires the previous front buffer.
     /// A whole picture painted by the processor, for the time the graphics driver takes to open. `paint` gets rows of the given number
     /// of bytes, four bytes a pixel, blue first, in memory that is slow to read; what it held before is undefined. Call it only
-    /// while `frame_ready`. The first `present` replaces the pictures and gives their memory back.
+    /// while `frame_ready`. The first `present` replaces the pictures and gives their memory back. Until then it works also beside
+    /// graphics that are open (Graphics::scanout, add_target): those do not touch the screen.
     /// False when the output cannot show one, and after that frame: go on with the GPU.
     pub fn present_pixels(&mut self, paint: &mut dyn FnMut(&mut [u8], usize)) -> Result<bool, Error> {
         unsafe extern "C" {
@@ -826,6 +826,7 @@ impl Window {
         self.frames.stats.requests += 1;
         Ok(true)
     }
+    /// Submit back_index after rendering. The optional returned sync_file retires the previous front buffer.
     pub fn present(
         &mut self,
         fence: Option<BorrowedFd<'_>>,

@@ -764,7 +764,8 @@ impl Window {
 
     /// A whole picture of the window painted by the processor, for the time the graphics driver takes to open. `paint` gets rows of
     /// the given number of bytes, four bytes a pixel, blue first, at `extent().drawable`; what they held before is undefined. Call
-    /// it only while `frame_ready`; it asks for the next frame callback itself.
+    /// it only while `frame_ready`; it asks for the next frame callback itself. Not once graphics are open on this window: a driver
+    /// that synchronises the surface explicitly has made such a picture a protocol error, which ends the connection.
     /// False when it cannot show one now, or any more; the next frame of the GPU then shows everything.
     /// Allocates: the first time, and after a resize.
     pub fn present_pixels(&mut self, paint: &mut dyn FnMut(&mut [u8], usize)) -> Result<bool, Error> {

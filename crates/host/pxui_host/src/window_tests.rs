@@ -1369,6 +1369,7 @@ pub(crate) fn main() {
         ("gpu_covered_windows_cost_no_frame", crate::headless_tests::gpu_covered_windows_cost_no_frame),
         ("gpu_resized_pictures_reuse_their_texture", crate::headless_tests::gpu_resized_pictures_reuse_their_texture),
         ("gpu_processor_shows_the_same_windows", crate::headless_tests::gpu_processor_shows_the_same_windows),
+        ("gpu_processor_paints_on_until_the_first_frame", crate::headless_tests::gpu_processor_paints_on_until_the_first_frame),
         ("gpu_device_opened_ahead_is_used", crate::headless_tests::gpu_device_opened_ahead_is_used),
         #[cfg(target_os = "linux")]
         ("gpu_the_second_device_does_not_wait_for_the_first", crate::headless_tests::gpu_the_second_device_does_not_wait_for_the_first),
