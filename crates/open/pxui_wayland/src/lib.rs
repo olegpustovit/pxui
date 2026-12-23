@@ -183,6 +183,13 @@ const DELETE: i32 = 19;
 const PASTE_MEDIA: i32 = 20;
 const MODIFIERS: i32 = 21;
 
+#[repr(C)]
+struct ClipboardFormat {
+    mime: *const c_char,
+    bytes: *const u8,
+    len: usize,
+}
+
 unsafe extern "C" {
     fn rw_open(title: *const c_char, width: i32, height: i32, error: *mut i32) -> *mut c_void;
     fn rw_close(window: *mut c_void);
@@ -207,6 +214,7 @@ unsafe extern "C" {
     fn rw_set_cursor_picture(window: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, logical_w: i32, logical_h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
+    fn rw_clipboard_set_formats(window: *mut c_void, formats: *const ClipboardFormat, count: usize) -> i32;
     fn rw_clipboard_set(window: *mut c_void, bytes: *const c_char, len: usize, mime: *const c_char) -> i32;
     fn rw_forward_selection(window: *mut c_void, mimes: *const c_char) -> i32;
     fn rw_take_request(window: *mut c_void, mime: *mut *mut c_char) -> i32;
@@ -827,6 +835,30 @@ impl Window {
     /// Offers an encoded image as the clipboard selection, of the type `mime` ("image/png").
     pub fn clipboard_set_image(&mut self, mime: &str, bytes: &[u8]) -> Result<(), Error> {
         clipboard_set(self.live()?, bytes, Some(mime))
+    }
+
+    /// Claims the seat clipboard with several MIME representations of the same item.
+    /// Copies up to eight distinct MIME types and 10 MiB in total. Needs a current input serial.
+    pub fn set_clipboard_formats(&mut self, formats: &[(&str, &[u8])]) -> Result<(), Error> {
+        if formats.is_empty() || formats.len() > 8 {
+            return Err("invalid clipboard format count".to_owned());
+        }
+        let raw = self.live()?;
+        let mut names: [Option<CString>; 8] = Default::default();
+        for (i, (mime, _)) in formats.iter().enumerate() {
+            names[i] = Some(CString::new(*mime).map_err(|_| "invalid clipboard MIME type".to_owned())?);
+        }
+        let data: [ClipboardFormat; 8] = std::array::from_fn(|i| {
+            let mime = names[i].as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+            let data = formats.get(i).map_or(&[][..], |(_, data)| *data);
+            ClipboardFormat { mime, bytes: data.as_ptr(), len: data.len() }
+        });
+        // SAFETY: the live shim copies the MIME strings and their bounded byte slices synchronously.
+        match unsafe { rw_clipboard_set_formats(raw, data.as_ptr(), formats.len()) } {
+            0 => Ok(()),
+            4 => Err("out of memory".to_owned()),
+            _ => Err("cannot set clipboard formats".to_owned()),
+        }
     }
 
     /// The clipboard's types when it changed since the last call: another client copied, or this window did. For a host of

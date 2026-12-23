@@ -50,12 +50,17 @@ typedef struct {
 #define TEXT_MIMES 3
 #define MAX_READS 8
 #define MAX_MIMES 16384
+#define MAX_FORMATS 8
+#define MAX_FORMAT_BYTES (10 * 1024 * 1024)
 static const char *text_mimes[TEXT_MIMES] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"};
 #define URI_LIST (1 << TEXT_MIMES)
 #define CLIPBOARD_IMAGES 3
 #define MAX_URI_BYTES (1024 * 1024)
 #define MAX_IMAGE_BYTES (20 * 1024 * 1024)
 static const char *media_mimes[] = {"text/uri-list", "image/png", "image/jpeg", "image/tiff"};
+
+typedef struct { const char *mime, *bytes; size_t len; } clipboard_format;
+typedef struct { char *mime, *bytes; size_t len; } owned_format;
 
 typedef struct rw {
   struct wl_display *display;
@@ -150,6 +155,8 @@ typedef struct rw {
   struct { char *mime; int fd; } reads[MAX_READS]; /* unanswered reads of a forwarded selection */
   int read_count;
   char *source_text;
+  owned_format formats[MAX_FORMATS];
+  size_t format_count;
   int paste_fd;
   int paste_media; /* 0 text, otherwise one-based media_mimes index */
   struct wl_data_offer *drag; /* the offer of a drag over the window carrying files */
@@ -773,10 +780,29 @@ static void queue_write(rw *w, const char *bytes, size_t len, int fd) {
   w->write_count++;
 }
 static void write_source(rw *w, int fd) { queue_write(w, w->source_text, w->source_len, fd); }
+static const owned_format *find_format(rw *w, const char *mime) {
+  for (size_t i = 0; i < w->format_count; ++i) if (!strcmp(w->formats[i].mime, mime)) return &w->formats[i];
+  return NULL;
+}
+static const char *own_text(rw *w) {
+  if (w->source_text && !w->source_image) return w->source_text;
+  for (int i = 0; i < TEXT_MIMES; ++i) {
+    const owned_format *format = find_format(w, text_mimes[i]);
+    if (format) return format->bytes;
+  }
+  return NULL;
+}
+static void free_formats(owned_format *formats, size_t count) {
+  for (size_t i = 0; i < count; ++i) { free(formats[i].mime); free(formats[i].bytes); }
+}
 static void source_send(void *data, struct wl_data_source *s, const char *mime, int32_t fd) {
   rw *w = data;
   if (s != w->source) { close(fd); return; }
-  if (!w->source_forwards) { write_source(w, fd); return; }
+  if (!w->source_forwards) {
+    const owned_format *format = find_format(w, mime);
+    if (format) queue_write(w, format->bytes, format->len, fd); else write_source(w, fd);
+    return;
+  }
   char *owned = w->read_count < MAX_READS ? strdup(mime) : NULL;
   if (!owned) { close(fd); return; }
   w->reads[w->read_count].mime = owned;
@@ -788,6 +814,8 @@ static void drop_source_data(rw *w) {
   w->source_text = w->source_image = NULL;
   w->source_len = 0;
   w->source_forwards = 0;
+  free_formats(w->formats, w->format_count);
+  w->format_count = 0;
 }
 static void source_cancelled(void *data, struct wl_data_source *s) {
   rw *w = data;
@@ -1322,6 +1350,45 @@ int32_t rw_clipboard_set(rw *w, const char *bytes, size_t len, const char *mime)
   wl_display_flush(w->display);
   return 0;
 }
+/* Offers several formats of one clipboard item. Ownership is copied atomically. */
+int32_t rw_clipboard_set_formats(rw *w, const clipboard_format *formats, size_t count) {
+  if (!w->data_device || !w->serial || !count || count > MAX_FORMATS) return 1;
+  owned_format owned[MAX_FORMATS] = {0};
+  size_t total = 0, used = 0;
+  char mimes[MAX_FORMATS * 256 + 1];
+  int result = 1;
+  for (size_t i = 0; i < count; ++i) {
+    const clipboard_format *format = &formats[i];
+    size_t n = strnlen(format->mime, 256);
+    if (!n || n >= 256 || strpbrk(format->mime, "\r\n") || format->len > MAX_FORMAT_BYTES - total) goto fail;
+    for (size_t j = 0; j < i; ++j) if (!strcmp(owned[j].mime, format->mime)) goto fail;
+    total += format->len;
+    owned[i].mime = strdup(format->mime);
+    owned[i].bytes = malloc(format->len + 1);
+    if (!owned[i].mime || !owned[i].bytes) { result = 4; goto fail; }
+    memcpy(owned[i].bytes, format->bytes, format->len);
+    owned[i].bytes[format->len] = 0;
+    memcpy(mimes + used, format->mime, n);
+    used += n;
+    mimes[used++] = '\n';
+  }
+  mimes[used] = 0;
+  char *names = strdup(mimes);
+  if (!names) { result = 4; goto fail; }
+  new_source(w);
+  memcpy(w->formats, owned, count * sizeof(*owned));
+  w->format_count = count;
+  free(w->selection_mimes);
+  w->selection_mimes = names;
+  w->selection_changed = 1;
+  for (size_t i = 0; i < count; ++i) wl_data_source_offer(w->source, owned[i].mime);
+  wl_data_device_set_selection(w->data_device, w->source, w->serial);
+  wl_display_flush(w->display);
+  return 0;
+fail:
+  free_formats(owned, count);
+  return result;
+}
 /* Offers another program's clipboard: newline-separated types whose reads arrive through rw_take_request. None (an empty
  * string) withdraws it. 0, or 1 without a data device. */
 int32_t rw_forward_selection(rw *w, const char *mimes) {
@@ -1365,6 +1432,8 @@ int32_t rw_take_selection(rw *w, const char **mimes) {
 }
 /* Has the clipboard written as mime into fd, which is consumed. */
 void rw_receive_selection(rw *w, const char *mime, int32_t fd) {
+  const owned_format *format = find_format(w, mime);
+  if (format) { queue_write(w, format->bytes, format->len, fd); return; }
   if (w->source_text) { write_source(w, fd); return; }
   if (w->selection && !w->source) { wl_data_offer_receive(w->selection, mime, fd); wl_display_flush(w->display); }
   close(fd);
@@ -1397,14 +1466,15 @@ void rw_receive_primary_text(rw *w, int32_t fd) {
   close(fd);
 }
 int32_t rw_clipboard_has_text(rw *w) {
-  if (!w->selection) return w->source_text != NULL && !w->source_image;
+  if (own_text(w)) return 1;
+  if (!w->selection || w->source) return 0;
   return (offer_bits(w->selection) & (URI_LIST - 1)) != 0;
 }
 /* Starts reading the selection; an RW_PASTE event follows (empty text when there is none). Returns where the text
  * comes from: 0 the compositor's selection offer, 1 this window's own source (no offer was sent to it), 2 none. */
 int32_t rw_request_paste(rw *w, int32_t media) {
   if (w->paste_fd >= 0) return 0;
-  intptr_t mimes = offer_bits(w->selection);
+  intptr_t mimes = w->source ? 0 : offer_bits(w->selection);
   int fds[2];
   if (media) for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) {
     if (!(mimes & (URI_LIST << i)) || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) continue;
@@ -1423,15 +1493,16 @@ int32_t rw_request_paste(rw *w, int32_t media) {
     wl_display_flush(w->display);
     return 0;
   }
-  int own = w->source_text && !w->source_image;
-  push(w, (rw_event){.kind = RW_PASTE, .text = own ? copy(w->source_text) : NULL});
-  return own ? 1 : 2;
+  const char *text = own_text(w);
+  push(w, (rw_event){.kind = RW_PASTE, .text = copy(text)});
+  return text ? 1 : 2;
 }
 /* Synchronous clipboard text: this window's own selection, else the offer read through a pipe until EOF or timeout_ms.
  * NULL when there is no text. The writer is another client, so nothing here needs this connection dispatched. */
 char *rw_clipboard_get(rw *w, int32_t timeout_ms) {
-  if (w->source_text && !w->source_image) return copy(w->source_text);
-  intptr_t mimes = offer_bits(w->selection);
+  const char *local = own_text(w);
+  if (local) return copy(local);
+  intptr_t mimes = w->source ? 0 : offer_bits(w->selection);
   for (int i = 0; i < TEXT_MIMES; ++i) {
     int fds[2];
     if (!(mimes & (1 << i)) || pipe2(fds, O_CLOEXEC) != 0) continue;
