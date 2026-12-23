@@ -69,6 +69,9 @@ pub mod flags {
         pub const PREMULTIPLIED: u8 = 4;
         /// The texels' alpha is ignored and counts as one (`Image::FORMAT_OPAQUE`) (bit 3).
         pub const OPAQUE: u8 = 8;
+        /// The texels are device pixels (`Paint::image_region` at the size the picture was drawn for): the quad moves to the
+        /// nearest whole pixel and samples nearest; under a scaled or turned view it samples as `SMOOTH` (bit 4).
+        pub const PIXELS: u8 = 16;
     }
     /// Flags of a `kind::SHADOW` instance.
     pub mod shadow {
@@ -642,7 +645,7 @@ mod tests {
         // a rect: the gradient kind is a 2-bit number, then AREA and the four sides
         assert!(disjoint(&[rect::CONIC, rect::AREA, rect::TOP, rect::RIGHT, rect::BOTTOM, rect::LEFT]));
         assert_eq!((rect::LINEAR, rect::RADIAL, rect::CONIC), (1, 2, 3));
-        assert!(disjoint(&[mask::GLYPH_PAGE_2, mask::LIGHT]) && disjoint(&[image::SMOOTH, image::GLYPH_PAGE_2, image::PREMULTIPLIED, image::OPAQUE]));
+        assert!(disjoint(&[mask::GLYPH_PAGE_2, mask::LIGHT]) && disjoint(&[image::SMOOTH, image::GLYPH_PAGE_2, image::PREMULTIPLIED, image::OPAQUE, image::PIXELS]));
         // shared across kinds (never meaningful together: an instance has one kind)
         assert_eq!(image::SMOOTH, rect::LINEAR);
         assert_eq!([mask::GLYPH_PAGE_2, image::GLYPH_PAGE_2], [rect::RADIAL; 2]);
