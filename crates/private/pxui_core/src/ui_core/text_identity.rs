@@ -27,7 +27,7 @@ pub(super) fn lay_out_node(t:&mut Text,memo:&std::cell::Cell<Option<(u64,u64)>>,
         let natural=pxui_text::layout_key(style,0.0,fingerprint,&[]);
         let last=previous.map(|(key,_)|key).filter(|key|!keep && *key!=natural);
         // a node that never laid this text out: the widths it was last shaped at, e.g. by a measure (`Text::recent_widths`)
-        let recent=t.recent_widths(natural).into_iter().filter(|w|*w>=width)
+        let recent=t.recent_widths(natural).into_iter().filter(|w|*w>0.0)
             .map(|w|pxui_text::layout_key(style,w,fingerprint,&[]));
         for key in Some(key).into_iter().chain(last).chain(Some(natural)).chain(recent) {
             if let Some(metrics)=t.reusable_layout(key,value,style,width) {
