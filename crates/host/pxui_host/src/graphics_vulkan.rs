@@ -410,6 +410,13 @@ impl Graphics {
     /// Draws the whole canvas again with the next frame, whatever changed.
     pub fn damage_all(&mut self) { self.held = Some(DamageList::full(Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32))); }
 
+    /// Gives back memory only frames in a row need. For a program that has drawn nothing for a while.
+    pub fn trim(&mut self) -> Result<(), Error> {
+        self.reap()?;
+        be::trim(&self.device);
+        Ok(())
+    }
+
     /// Whether a frame would draw anything.
     pub fn wants_render(&mut self, ui: &Ui) -> bool {
         self.hold(ui);

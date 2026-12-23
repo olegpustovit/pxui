@@ -439,6 +439,12 @@ fn twenty_windows(scanout: bool) {
     for round in 0..60 { frame(round, &mut graphics, &mut ui); }
     assert_eq!(mem_sys::local_alloc_count(), 0, "warm frames allocated");
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+    // Spare memory given back while idle costs the next frames nothing they can see.
+    mem_sys::local_reset();
+    graphics.trim().unwrap();
+    for round in 0..4 { frame(round, &mut graphics, &mut ui); }
+    assert_eq!(mem_sys::local_alloc_count(), 0, "frames after a trim allocated");
+    assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
 }
 
 pub(crate) fn gpu_nv12_video_shows_in_rgb() { video_shows_in_rgb(dmabuf::NV12, [dmabuf::R8, dmabuf::GR88], [dmabuf::R8, dmabuf::GR88]); }
