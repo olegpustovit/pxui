@@ -121,7 +121,10 @@ pub(crate) fn gpu_device_opened_ahead_is_used() {
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
     let another = crate::VulkanWarmup::start().expect("the graphics took the first");
-    drop((warmup, another));
+    drop(warmup);
+    assert!(crate::VulkanWarmup::start().is_none(), "the first one's end leaves the second alone");
+    drop(another);
+    drop(crate::VulkanWarmup::start().expect("the second one took its device along"));
     let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
     let image = graphics.picture(window).unwrap();
     desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
