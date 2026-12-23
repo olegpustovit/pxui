@@ -526,8 +526,11 @@ mod tests {
     /// A label of a window being resized: once whole on its line it is never shaped again while it fits, and has a fresh layout's glyphs.
     #[test]
     fn a_whole_line_serves_every_width_with_room_for_it() {
-        let mut text = Text::new(&[PRAGMASEVKA]);
-        let label = "file-0001 with spaces  ";
+        for label in ["file-0001 with spaces  ", "مرحبا بالعالم", "شارع one two"] { whole_line(label); }
+    }
+
+    fn whole_line(label: &str) {
+        let mut text = Text::new(&[PRAGMASEVKA, include_bytes!("../../../../assets/fonts/NotoSansArabic.ttf")]);
         for ellipsis in [Ellipsis::None, Ellipsis::End, Ellipsis::Middle, Ellipsis::Head] {
             for wrap in [Wrap::None, Wrap::Word, Wrap::WordSpaces] {
                 let style = Style { size: 13.0, wrap, ellipsis, max_lines: 1, ..Style::default() };
