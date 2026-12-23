@@ -145,6 +145,7 @@ impl Layout {
         let mut start = 0;
         let mut lines = self.text.split('\n').peekable();
         let mut face = 1;
+        let mut edited = false;
         while let Some(line) = lines.next() {
             let style = styles[face];
             let mut rest = line;
@@ -159,6 +160,11 @@ impl Layout {
                 }
                 let value = &rest[..end];
                 let key = content_key(&style, width, value, &[]);
+                // The first paragraph not seen before is the one being typed in: it takes over the layout it had a letter ago.
+                if !edited && !text.has_layout(key) {
+                    edited = true;
+                    text.rekey_edited(key);
+                }
                 let metrics = text.layout(key, value, &style, width);
                 let height = metrics.h.max(style.line_height);
                 let newline = end == rest.len() && lines.peek().is_some();

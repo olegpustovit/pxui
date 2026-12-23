@@ -1157,6 +1157,14 @@ impl Text {
         if slot.key == natural { slot.widths } else { [0.0; 2] }
     }
 
+    /// Whether a cached layout of plain `text` (hash `fingerprint`) is the one a node shows at `width`: its natural one or one of the
+    /// `recent_widths`. Text ahead of need is then prepared once while its list is resized, not at every width. Allocates: never.
+    pub fn serves(&mut self, text: &str, fingerprint: u64, style: &Style, width: f32) -> bool {
+        let natural = layout_key(style, 0.0, fingerprint, &[]);
+        let [a, b] = self.recent_widths(natural).map(|w| if w > 0.0 { layout_key(style, w, fingerprint, &[]) } else { natural });
+        [natural, a, b].into_iter().any(|key| self.reusable_layout(key, text, style, width).is_some())
+    }
+
     fn note_width(&mut self, natural: u64, width: f32) {
         let slot = &mut self.recent[natural as usize % RECENT_SLOTS];
         if slot.key != natural { *slot = Recent { key: natural, widths: [width, 0.0] }; }

@@ -1306,6 +1306,32 @@ pub fn window_pxui_fling_shaping_stays_under_its_ceiling() {
     check(layouts[0] < layouts[1], &format!("the prepare queue shaped {} layouts on the UI thread, no fewer than {} without it", layouts[0], layouts[1]));
 }
 
+/// The rows past the viewport of a list that is resized are prepared once: a new width that cannot change their text asks for nothing.
+pub fn window_pxui_rows_ahead_are_not_prepared_again_at_every_width() {
+    let worker = pxui_core::text::Worker::start().unwrap();
+    let mut ui = new_ui(None);
+    ui.set_text_worker(Some(&worker));
+    let (names, _) = song_names(200);
+    let width = Cell::new(400.0f32);
+    let style = pxui_text::Style { size: 13.0, line_height: 20.0, wrap: pxui_text::Wrap::None, ellipsis: pxui_text::Ellipsis::End, ..pxui_text::Style::default() };
+    let mut draw = |ui: &mut Ui| {
+        ui.list("songs", names.len(), 24.0, &mut |ui, i| {
+            let cell = ui.node("name".into(), Node::DEFAULT.w(Size::Px(width.get())).h(Size::Px(20.0)));
+            check(ui.text_line_box(&cell, &names[i], &style, &[]), "the row's text was refused");
+        });
+    };
+    let warm: Vec<_> = (0..8).map(|i| at(i as f64 * 0.1, vec![])).collect();
+    queue_frames(&mut ui, &warm, &mut draw);
+    let asked = ui.text_mut().queue_counts().0;
+    check(asked > 0, "no row past the viewport was prepared");
+    for step in 0..30 {
+        width.set(401.0 + step as f32 * 9.5);
+        queue_frames(&mut ui, &[at(1.0 + step as f64 * 0.1, vec![])], &mut draw);
+    }
+    check(ui.text_mut().queue_counts().0 == asked, "rows past the viewport were prepared again at another width");
+    ui.destroy();
+}
+
 /// A label drawn at a width of at least its natural one (a numeric cell wider than its column's measure) shows the layout
 /// `prewarm_text(text, style, 0)` prepared: no layout on the UI thread, no allocation; at a narrower width it lays out its own.
 pub fn window_pxui_prewarmed_natural_text_is_the_layout_drawn_at_a_wider_width() {
@@ -1809,6 +1835,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("window_pxui_list_text_survives_idle", window_pxui_list_text_survives_idle),
     ("window_pxui_prepare_queue_scrolls_unseen_rows_without_shaping", window_pxui_prepare_queue_scrolls_unseen_rows_without_shaping),
     ("window_pxui_fling_shaping_stays_under_its_ceiling", window_pxui_fling_shaping_stays_under_its_ceiling),
+    ("window_pxui_rows_ahead_are_not_prepared_again_at_every_width", window_pxui_rows_ahead_are_not_prepared_again_at_every_width),
     ("window_pxui_prewarmed_natural_text_is_the_layout_drawn_at_a_wider_width", window_pxui_prewarmed_natural_text_is_the_layout_drawn_at_a_wider_width),
     ("window_pxui_kept_view_text_survives_idle", window_pxui_kept_view_text_survives_idle),
     ("window_pxui_new_view_grows_within_its_room", window_pxui_new_view_grows_within_its_room),
