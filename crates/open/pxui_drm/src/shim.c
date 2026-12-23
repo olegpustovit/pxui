@@ -41,7 +41,8 @@ static const char *names[NPROP] = {"FB_ID","CRTC_ID","SRC_X","SRC_Y","SRC_W","SR
 struct plane { uint32_t id, prop[NPROP]; uint64_t old[NPROP]; };
 struct output {
     uint32_t conn, route, crtc, active, mode, out, vrr;
-    bool capable; uint64_t old_vrr;
+    uint32_t mm_w,mm_h;
+    bool capable,internal; uint64_t old_vrr;
     drmModeModeInfo timing;
     struct plane primary, cursor, overlay;
     uint64_t mods[128]; unsigned count;
@@ -136,7 +137,10 @@ static bool discover(int fd, struct output *o, bool probe) {
             for (int j=0;j<r->count_crtcs && j<32 && !ok;j++) {
                 uint32_t id=r->crtcs[j];
                 if (!(mask&(1u<<j)) || (current && current!=id)) continue;
-                *o=(struct output){.conn=c->connector_id,.route=route,.crtc=id,.timing=c->modes[mode],.capable=cap};
+                *o=(struct output){.conn=c->connector_id,.route=route,.crtc=id,.timing=c->modes[mode],.capable=cap,
+                    .mm_w=c->mmWidth,.mm_h=c->mmHeight,
+                    .internal=c->connector_type==DRM_MODE_CONNECTOR_eDP || c->connector_type==DRM_MODE_CONNECTOR_LVDS ||
+                        c->connector_type==DRM_MODE_CONNECTOR_DSI};
                 uint64_t busy=0;
                 o->active=property(fd,id,DRM_MODE_OBJECT_CRTC,"ACTIVE",&busy);
                 if (busy && !current) continue;
@@ -270,7 +274,9 @@ struct host {
     drmModeCrtcPtr saved;
     struct gbm_device *gbm;
     uint32_t mode,generation;
-    struct buffer frames[2], cursors[SHAPES];
+    struct buffer frames[2];
+    struct picture cursors[SHAPES];
+    unsigned cursor_side,scale120;
     struct picture pictures[3];
     uint32_t *image; // the scaled picture, side x side, kept for a new output
     int side,last_side,slot,scanned[2],hot_x,hot_y;
@@ -281,7 +287,7 @@ struct host {
     unsigned shape;
     int x,y;
     uint64_t tag,flips,stamp,flip_deadline;
-    bool repump, basic;
+    bool repump, basic, blanked;
 };
 
 uint64_t pxui_drm_now(void);
@@ -322,21 +328,35 @@ static bool glyph(unsigned shape,int x,int y) {
     if (shape==2) { int t=a; a=b; b=t; }
     return (a<=11 && b<=1) || (a>=6 && a+b<=11);
 }
-static bool make_cursor(int fd,struct buffer *f,unsigned shape) {
-    struct drm_mode_create_dumb d={.width=64,.height=64,.bpp=32};
-    if (drmIoctl(fd,DRM_IOCTL_MODE_CREATE_DUMB,&d)) return false;
-    f->dumb=d.handle;
-    struct drm_mode_map_dumb m={.handle=d.handle};
-    if (drmIoctl(fd,DRM_IOCTL_MODE_MAP_DUMB,&m)) return false;
-    char *ptr=mmap(NULL,d.size,PROT_WRITE,MAP_SHARED,fd,m.offset);
-    if (ptr==MAP_FAILED) return false;
-    for (int y=0;y<64;y++) for (int x=0;x<64;x++) {
-        bool edge=glyph(shape,x-1,y)||glyph(shape,x+1,y)||glyph(shape,x,y-1)||glyph(shape,x,y+1);
-        ((uint32_t *)(ptr+y*d.pitch))[x]=glyph(shape,x,y)?0xffffffff:edge?0xff000000:0;
+// A monitor's identity is queried only on acquisition. The desktop owns scale preferences.
+unsigned pxui_drm_monitor(struct host *s,uint32_t *mm,uint8_t *edid,unsigned capacity) {
+    mm[0]=s->output.mm_w; mm[1]=s->output.mm_h;
+    if (s->card.fd<0) return 0;
+    uint64_t id=0;
+    property(s->card.fd,s->output.conn,DRM_MODE_OBJECT_CONNECTOR,"EDID",&id);
+    drmModePropertyBlobPtr blob=id?drmModeGetPropertyBlob(s->card.fd,id):NULL;
+    if (!blob) return 0;
+    unsigned n=blob->length<=capacity ? blob->length : 0;
+    if (n) memcpy(edid,blob->data,n);
+    drmModeFreePropertyBlob(blob);
+    return n;
+}
+// Only re-rasterize on acquisition, before the first modeset. Keep the hotspot inside the plane.
+void pxui_drm_scale(struct host *s,unsigned scale120) {
+    if (!s->output.cursor.id || s->started) return;
+    unsigned side=s->cursor_side;
+    s->scale120=scale120>side*5?side*5:scale120;
+    for (unsigned i=0;i<SHAPES;i++) {
+        struct picture *p=&s->cursors[i];
+        for (unsigned y=0;y<side;y++) {
+            uint32_t *row=(uint32_t *)(p->map+y*p->pitch);
+            for (unsigned x=0;x<side;x++) {
+                int a=(x*120+60)/s->scale120,b=(y*120+60)/s->scale120;
+                bool edge=glyph(i,a-1,b)||glyph(i,a+1,b)||glyph(i,a,b-1)||glyph(i,a,b+1);
+                row[x]=glyph(i,a,b)?0xffffffff:edge?0xff000000:0;
+            }
+        }
     }
-    munmap(ptr,d.size);
-    uint32_t handles[4]={d.handle},pitches[4]={d.pitch},offsets[4]={0};
-    return !drmModeAddFB2(fd,64,64,DRM_FORMAT_ARGB8888,handles,pitches,offsets,&f->fb,0);
 }
 static bool make_picture(int fd,struct picture *p,unsigned side) {
     struct drm_mode_create_dumb d={.width=side,.height=side,.bpp=32};
@@ -401,13 +421,13 @@ static void cursor(struct host *s,struct batch *b) {
         place(b,&o->cursor,0,0,0,0,0,0);
         return;
     }
-    int hot=s->shape?12:0;
-    place(b,&o->cursor,o->crtc,s->cursors[s->shape].fb,s->x-hot,s->y-hot,64,64);
+    int hot=s->shape?(12*s->scale120+60)/120:0;
+    place(b,&o->cursor,o->crtc,s->cursors[s->shape].buffer.fb,s->x-hot,s->y-hot,s->cursor_side,s->cursor_side);
 }
 int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
     if (shape>PICTURE || !s->output.cursor.id) return -1;
     s->x=x; s->y=y; s->shape=shape; s->dirty=true;
-    if (!s->started || s->pending) return 0;
+    if (!s->started || s->pending || s->blanked) return 0;
     struct batch b={0};
     cursor(s,&b);
     if (submit(s->card.fd,&b,0,0)) return -1;
@@ -544,6 +564,26 @@ static int check_seat(struct host *s) {
     s->repump=true;
     return 1;
 }
+// Only toggle ACTIVE. Retain the mode, planes, input and the front buffer across idle.
+int pxui_drm_internal(struct host *s) { return s->output.internal; }
+int pxui_drm_power(struct host *s,int on) {
+    if (!s->started || s->pending || s->suspended) return 1;
+    struct batch b={0};
+    add(&b,s->output.crtc,s->output.active,on);
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) {
+        if (b.used!=1 || b.objects[0]!=3 || b.keys[0]!=5 || b.values[0]!=(unsigned)on) return -1;
+    } else
+#endif
+    {
+        int status=check_seat(s);
+        if (status) return status;
+        if (submit(s->card.fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) return check_seat(s)>0 ? 1 : -1;
+    }
+    s->blanked=!on;
+    if (on && s->dirty) pxui_drm_cursor(s,s->shape,s->x,s->y);
+    return 0;
+}
 int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
     if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
 #ifdef PXUI_DRM_TEST_DEVICE
@@ -615,11 +655,15 @@ static void disconnect(struct host *s) {
     int fd=s->card.fd;
     if (fd<0) return;
     if (s->enabled) restore(s);
-    s->pending=s->started=false;
+    s->pending=s->started=s->blanked=false;
     if (s->saved) drmModeFreeCrtc(s->saved);
     s->saved=NULL;
     for (unsigned i=0;i<2;i++) release(fd,&s->frames[i]);
-    for (unsigned i=0;i<COUNT(s->cursors);i++) release(fd,&s->cursors[i]);
+    for (unsigned i=0;i<SHAPES;i++) {
+        if (s->cursors[i].map) munmap(s->cursors[i].map,s->cursors[i].size);
+        release(fd,&s->cursors[i].buffer);
+        s->cursors[i]=(struct picture){0};
+    }
     for (unsigned i=0;i<COUNT(s->pictures);i++) {
         if (s->pictures[i].map) munmap(s->pictures[i].map,s->pictures[i].size);
         release(fd,&s->pictures[i].buffer);
@@ -642,14 +686,16 @@ static bool setup(struct host *s) {
     s->gbm=gbm_create_device(fd);
     if (!s->saved || !s->gbm || drmModeCreatePropertyBlob(fd,&o->timing,sizeof(o->timing),&s->mode)) return false;
     for (unsigned i=0;i<2;i++) if (!make_frame(s,&s->frames[i])) return false;
-    if (o->cursor.id) for (unsigned i=0;i<COUNT(s->cursors);i++) if (!make_cursor(fd,&s->cursors[i],i)) {
-        o->cursor.id=0; break;
-    }
     if (o->cursor.id) {
         uint64_t cw=64,ch=64;
         drmGetCap(fd,DRM_CAP_CURSOR_WIDTH,&cw); drmGetCap(fd,DRM_CAP_CURSOR_HEIGHT,&ch);
         int side=cw<ch?cw:ch;
         side=side>SIDE?SIDE:side<64?64:side;
+        s->cursor_side=side>=128?128:64;
+        for (unsigned i=0;i<SHAPES;i++) if (!make_picture(fd,&s->cursors[i],s->cursor_side)) {
+            o->cursor.id=0; break;
+        }
+        pxui_drm_scale(s,120);
         bool ok=s->image || (s->image=calloc(SIDE*SIDE,4));
         for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=make_picture(fd,&s->pictures[i],side);
         s->scanned[0]=s->scanned[1]=-1;
@@ -723,6 +769,7 @@ static void disable(struct libseat *seat,void *data) {
 void pxui_drm_suspend(struct host *s,int suspend) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat && s->suspended && !suspend) s->generation++;
+    if (!s->seat && suspend) s->pending=s->started=s->blanked=false;
 #endif
     s->suspended=suspend;
     if (!suspend) return;
@@ -842,7 +889,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
 void pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
-        if (s->pending || s->suspended) return;
+        if (s->pending) return;
         struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0}};
         struct timespec limit={ns/1000000000,ns%1000000000};
         ppoll(pollers,COUNT(pollers),ns<0?NULL:&limit,NULL);
@@ -1007,6 +1054,17 @@ int pxui_drm_test_picture(void) {
     s.output.crtc=3; s.output.cursor.id=9;
     for (int i=0;i<=H;i++) s.output.cursor.prop[i]=i+1;
     for (unsigned i=0;i<3;i++) s.pictures[i]=(struct picture){.buffer.fb=20+i,.map=(uint8_t *)maps[i],.pitch=256};
+    static uint32_t shapes[SHAPES][64*64];
+    s.cursor_side=64; s.shape=3; s.started=false;
+    for (unsigned i=0;i<SHAPES;i++) s.cursors[i]=(struct picture){.buffer.fb=10+i,.map=(uint8_t *)shapes[i],.pitch=256};
+    for (int scale=180;scale<=240;scale+=60) {
+        pxui_drm_scale(&s,scale);
+        int hot=scale/10;
+        struct batch b={0};
+        cursor(&s,&b);
+        if ((int)b.values[X]!=100-hot || (int)b.values[Y]!=50-hot || shapes[3][hot*64+hot]!=0xffffffff) return 0;
+    }
+    s.shape=PICTURE; s.started=true;
     uint32_t two[4]={0xff000000,0xffffffff,0xff000000,0xffffffff};
     for (int i=0;i<8;i++) {
         if (pxui_drm_picture(&s,(uint8_t *)two,8,2,2,2,2,1,2) || !s.dirty) return 0;

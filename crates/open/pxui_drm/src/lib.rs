@@ -278,6 +278,7 @@ struct Frames {
     back: u32,
     requested: bool,
     pending: bool,
+    blanked: bool,
     pacing: Pacing,
     vrr: bool,
 }
@@ -287,6 +288,7 @@ impl Frames {
             self.stats.discarded += u64::from(self.pending);
             self.pending = false;
             self.requested = false;
+            self.blanked = false;
             self.back = 0;
             self.pacing = Pacing::default();
             self.vrr = false;
@@ -306,7 +308,7 @@ impl Frames {
         self.state = next;
     }
     fn ready(&self) -> bool {
-        self.state.active != 0 && !self.requested && !self.pending
+        self.state.active != 0 && !self.blanked && !self.requested && !self.pending
     }
 }
 
@@ -333,7 +335,13 @@ struct Client {
     overlay: u32,
 }
 
+/// Called on connector acquisition with the mode in pixels, physical dimensions in mm
+/// (zero if unavailable) and the raw EDID, or an empty slice when unknown.
+pub type ScaleSelector = fn((u32, u32), (u32, u32), &[u8]) -> f64;
+
 pub struct Window {
+    scale120: u32,
+    select_scale: Option<ScaleSelector>,
     host: *mut c_void,
     started: Instant,
     wake: Waker,
@@ -343,6 +351,7 @@ pub struct Window {
     frames: Frames,
     pointer: Seat,
     cursor: CursorShape,
+    lost_focus: bool,
     cursor_picture: bool,
 }
 impl Drop for Window {
@@ -386,6 +395,8 @@ impl Window {
         let mut window = Self {
             host,
             started: Instant::now(),
+            scale120: 120,
+            select_scale: None,
             wake: Waker(Arc::new(sender)),
             receiver,
             extra: -1,
@@ -393,6 +404,7 @@ impl Window {
             frames: Frames::default(),
             pointer: Seat::default(),
             cursor: CursorShape::Default,
+            lost_focus: false,
             cursor_picture: false,
         };
         window.refresh()?;
@@ -418,7 +430,11 @@ impl Window {
         if unsafe { pxui_drm_pump(self.live()?, &mut next) } != 0 {
             return Err("seat dispatch");
         }
+        let acquired = next.active != 0 && next.generation != self.frames.state.generation;
         self.frames.update(next);
+        if acquired && let Some(select) = self.select_scale {
+            self.apply_scale(select);
+        }
         Ok(())
     }
     pub fn pump(&mut self, events: &mut Vec<Event>) -> bool {
@@ -448,14 +464,15 @@ impl Window {
             return false;
         }
         let next = self.frames.state;
-        if old.active != next.active || old.generation != next.generation {
-            if old.active != 0 {
+        let lost = std::mem::take(&mut self.lost_focus);
+        if lost || old.active != next.active || old.generation != next.generation {
+            if lost || old.active != 0 {
                 events.push(Event::FocusLost);
             }
             if next.active != 0 {
                 events.push(Event::FocusGained);
                 events.push(Event::Resized(self.size()));
-                events.push(Event::PixelSizeChanged(self.size()));
+                events.push(Event::PixelSizeChanged(self.extent().drawable));
             }
             self.pointer.touching = false;
             self.pointer.modifiers = [0; 4];
@@ -468,7 +485,7 @@ impl Window {
             if unsafe { pxui_drm_next(self.host, &mut r) } == 0 {
                 break;
             }
-            self.pointer.dispatch(r, self.size(), events, raw);
+            self.pointer.dispatch(self.logical_input(r), self.size(), events, raw);
         }
         if pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
@@ -495,10 +512,40 @@ impl Window {
         }
         Ok(())
     }
+    /// True for an internal laptop or tablet panel, independent of lid position.
+    pub fn internal_panel(&self) -> bool {
+        unsafe extern "C" {
+            fn pxui_drm_internal(host: *mut c_void) -> i32;
+        }
+        !self.host.is_null() && unsafe { pxui_drm_internal(self.host) != 0 }
+    }
+    /// Keep receiving input while blanked. A false result defers the change until a
+    /// modeset or pending flip completes. Pump and retry on the next ready frame.
+    pub fn set_monitor_power(&mut self, on: bool) -> Result<bool, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_power(host: *mut c_void, on: i32) -> i32;
+        }
+        let host = self.live()?;
+        if self.frames.blanked != on {
+            return Ok(true);
+        }
+        if self.frames.requested || self.frames.pending || self.frames.state.active == 0 {
+            return Ok(false);
+        }
+        match unsafe { pxui_drm_power(host, i32::from(on)) } {
+            0 => {
+                self.frames.blanked = !on;
+                Ok(true)
+            }
+            1 => Ok(false),
+            _ => Err("atomic monitor power change failed"),
+        }
+    }
     /// Forward PrepareForSleep notifications. Pump after waking and reimport on generation change.
     pub fn set_suspended(&mut self, suspended: bool) -> Result<(), Error> {
         unsafe { pxui_drm_suspend(self.live()?, i32::from(suspended)) };
         if suspended {
+            self.lost_focus |= self.frames.state.active != 0;
             self.frames.update(Snapshot {
                 generation: self.generation(),
                 ..Default::default()
@@ -517,9 +564,9 @@ impl Window {
     }
     pub fn set_cursor(&mut self, shape: CursorShape) -> Result<(), Error> {
         self.cursor = shape;
-        let (x, y) = self.pointer.pos;
+        let (x, y) = self.cursor_pixels();
         let shown = if shape == CursorShape::Picture && !self.cursor_picture { CursorShape::Default } else { shape };
-        if unsafe { pxui_drm_cursor(self.live()?, shown as u32, x as i32, y as i32) } != 0 {
+        if unsafe { pxui_drm_cursor(self.live()?, shown as u32, x, y) } != 0 {
             return Err("cursor plane unavailable");
         }
         Ok(())
@@ -607,18 +654,56 @@ impl Window {
     pub fn back_index(&self) -> u32 {
         self.frames.back
     }
+    /// Select logical density before presenting. Re-evaluated on hotplug and resume.
+    pub fn set_scale_selector(&mut self, select: ScaleSelector) -> Result<(), Error> {
+        self.live()?;
+        if self.frames.stats.requests != 0 {
+            return Err("select output scale before the first frame");
+        }
+        self.select_scale = Some(select);
+        self.apply_scale(select);
+        Ok(())
+    }
+    fn apply_scale(&mut self, select: ScaleSelector) {
+        unsafe extern "C" {
+            fn pxui_drm_monitor(host: *mut c_void, mm: *mut u32, edid: *mut u8, capacity: u32) -> u32;
+            fn pxui_drm_scale(host: *mut c_void, scale120: u32);
+        }
+        let mut mm = [0; 2];
+        let mut edid = [0; 4096];
+        let n = unsafe { pxui_drm_monitor(self.host, mm.as_mut_ptr(), edid.as_mut_ptr(), edid.len() as u32) };
+        let s = self.frames.state;
+        let scale = select((s.width, s.height), (mm[0], mm[1]), &edid[..n as usize]);
+        self.scale120 = ((scale * 120.).round() as u32).clamp(120, 480);
+        unsafe { pxui_drm_scale(self.host, self.scale120) };
+        let (w, h) = self.size();
+        self.pointer.pos.0 = self.pointer.pos.0.min((w - 1).max(0) as f64);
+        self.pointer.pos.1 = self.pointer.pos.1.min((h - 1).max(0) as f64);
+    }
+    fn logical_input(&self, mut r: Raw) -> Raw {
+        // libinput accelerated deltas are in logical units. Absolute devices report mode
+        // pixels. Never rescale unaccelerated deltas sent to a relative-pointer client.
+        if r.kind == 3 {
+            r.x /= self.scale();
+            r.y /= self.scale();
+        }
+        r
+    }
+    fn cursor_pixels(&self) -> (i32, i32) {
+        let (x, y) = self.pointer.pos;
+        ((x * self.scale()).round() as i32, (y * self.scale()).round() as i32)
+    }
     pub fn size(&self) -> (i64, i64) {
         let s = self.frames.state;
-        (s.width.into(), s.height.into())
+        let points = |px| (f64::from(px) / self.scale()).round() as i64;
+        (points(s.width), points(s.height))
     }
     pub fn extent(&self) -> Extent {
-        Extent {
-            logical: self.size(),
-            drawable: self.size(),
-        }
+        let s = self.frames.state;
+        Extent { logical: self.size(), drawable: (s.width.into(), s.height.into()) }
     }
     pub fn scale(&self) -> f64 {
-        1.
+        f64::from(self.scale120) / 120.
     }
     pub fn unit(&self) -> f64 {
         1.
@@ -635,7 +720,7 @@ impl Window {
     }
     pub fn visible(&mut self) -> Result<bool, Error> {
         self.live()?;
-        Ok(self.frames.state.active != 0)
+        Ok(self.frames.state.active != 0 && !self.frames.blanked)
     }
     pub fn export(&self, index: u32) -> Result<Dmabuf, Error> {
         let (mut stride, mut offset, mut modifier) = (0, 0, 0);
@@ -740,7 +825,7 @@ impl Window {
         let mut clips = [DrmClip::default(); damage::MAX_RECTS];
         let count = damage::drm_clips(
             damage.filter(|d| d.len() <= damage::MAX_RECTS),
-            self.size(),
+            self.extent().drawable,
             &mut clips,
         );
         let mut out = -1;
@@ -782,6 +867,73 @@ mod tests {
         type Pump = fn(&mut pxui_wayland::Window, &mut Vec<Event>) -> bool;
         std::hint::black_box(pxui_wayland::Window::pump as Pump);
         std::hint::black_box(Window::pump as fn(&mut Window, &mut Vec<Event>) -> bool);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn scaled_output_input_and_hotplug() {
+        for (select, size) in [
+            ((|_, _, _| 1.5) as ScaleSelector, (2560, 1440)),
+            ((|_, _, _| 2.) as ScaleSelector, (1920, 1080)),
+        ] {
+            let mut screen = Window::test_device().unwrap();
+            screen.set_scale_selector(select).unwrap();
+            let mut events = Vec::with_capacity(16);
+            mem_sys::local_reset();
+            assert_eq!(screen.extent(), Extent { logical: size, drawable: (3840, 2160) });
+            let raw = screen.logical_input(Raw { kind: 3, x: 1920., y: 1080., ..Default::default() });
+            screen.pointer.event(raw, screen.size(), &mut events);
+            assert_eq!(screen.pointer.pos, (size.0 as f64 / 2., size.1 as f64 / 2.));
+            assert_eq!(screen.cursor_pixels(), (1920, 1080));
+            let raw = screen.logical_input(Raw { kind: 2, x: 20., y: 20., dx: 9., dy: 8., ..Default::default() });
+            let event = screen.pointer.event(raw, screen.size(), &mut events);
+            assert!(matches!(event, Input::Motion { unaccelerated: (9., 8.), .. }));
+            assert_eq!(screen.cursor_pixels().0, 1920 + (20. * screen.scale()) as i32);
+            screen.set_suspended(true).unwrap();
+            screen.set_suspended(false).unwrap();
+            assert!(screen.pump(&mut events));
+            assert_eq!(screen.size(), size);
+            assert!(events.iter().any(|e| matches!(e, Event::PixelSizeChanged((3840, 2160)))));
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+        }
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn idle_power_preserves_scanout_and_suspend_releases_focus() {
+        unsafe extern "C" {
+            fn pxui_drm_allocations() -> u64;
+        }
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        let generation = screen.generation();
+        assert!(!screen.set_monitor_power(false).unwrap());
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        assert!(!screen.set_monitor_power(false).unwrap());
+        assert!(screen.pump(&mut events));
+        let back = screen.back_index();
+        let before = unsafe { pxui_drm_allocations() };
+        mem_sys::local_reset();
+        for _ in 0..1000 {
+            assert!(screen.set_monitor_power(false).unwrap());
+            assert!(screen.pump(&mut events));
+            assert!(!screen.visible().unwrap() && !screen.frame_ready());
+            assert!(screen.present(None, None).is_err());
+            assert!(screen.set_monitor_power(true).unwrap());
+            assert!(screen.visible().unwrap() && screen.frame_ready());
+            assert_eq!(screen.back_index(), back);
+        }
+        assert!(events.is_empty());
+        assert_eq!(screen.frame_stats().presented, 1);
+        assert_eq!(screen.generation(), generation);
+        assert_eq!(unsafe { pxui_drm_allocations() }, before);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        screen.set_suspended(true).unwrap();
+        assert!(screen.pump(&mut events));
+        assert!(matches!(events.as_slice(), [Event::FocusLost]));
+        screen.set_suspended(false).unwrap();
+        assert!(screen.pump(&mut events));
+        assert!(matches!(events[1], Event::FocusGained));
+        assert_ne!(screen.generation(), generation);
     }
     #[cfg(feature = "test-device")]
     #[test]
