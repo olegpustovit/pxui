@@ -1458,7 +1458,7 @@ int pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
 static uint32_t board(struct libinput_device *dev) {
     const char *name=libinput_device_get_name(dev);
     unsigned vendor=libinput_device_get_id_vendor(dev);
-    if (!strncmp(name,"XWayKeyz (virtual)",18)) return 2;
+    if (!strncmp(name,"XWayKeyz (virtual)",18) || !strcmp(name,"Keyszer (virtual) Keyboard")) return 2;
     return vendor==0x05ac || vendor==0x004c || !strncmp(name,"Apple",5);
 }
 static void modifiers(struct host *s,uint32_t *mods) {
