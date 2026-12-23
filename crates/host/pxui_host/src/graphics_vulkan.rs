@@ -25,7 +25,7 @@ pub struct TargetId(u32);
 
 #[path = "capture.rs"]
 mod capture;
-pub use capture::{CaptureLayer, CaptureId};
+pub use capture::{CaptureLayer, CaptureReader, CaptureId};
 
 struct Target {
     texture: be::Texture,

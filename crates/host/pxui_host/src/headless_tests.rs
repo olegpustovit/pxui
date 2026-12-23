@@ -614,6 +614,18 @@ fn private_capture(scanout: bool) {
     };
     assert_eq!(check(screen,&output,None),[[0,0,255,255];2]);
     assert_eq!(check(chosen,&window,Some(&layers)),[[0,255,0,255],[255,0,0,255]]);
+    let mut reader = crate::CaptureReader::new(&Dmabuf { width:32, height:32, fourcc:window.fourcc, modifier:window.modifier,
+        planes:&[Plane{fd:window.fd.as_fd(),offset:window.offset,stride:window.stride}] }).unwrap();
+    let mut pixels = [0; 32*32*4];
+    assert!(reader.read(&mut pixels[..20]).is_err());
+    reader.read(&mut pixels).unwrap();
+    mem_sys::local_reset();
+    for _ in 0..50 {
+        reader.read(&mut pixels).unwrap();
+        assert_eq!(&pixels[..3], &[0,255,0]);
+        assert_eq!(&pixels[24*128..24*128+3], &[0,0,255]);
+    }
+    assert_eq!(mem_sys::local_alloc_count(),0);
     host.remove_capture(screen);
     host.remove_capture(chosen);
 }
