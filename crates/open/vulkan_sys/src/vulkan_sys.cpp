@@ -458,7 +458,14 @@ Drivers needed_drivers(const Machine &m) {
         char *path = strstr(text, "\"library_path\""); path = path ? strchr(path + 14, ':') : nullptr; path = path ? strchr(path, '"') : nullptr;
         char *end = path ? strchr(++path, '"') : nullptr; if (!end) continue;
         *end = 0; if (strchr(path, '\\') || (strchr(path, '/') && *path != '/')) continue;
-        auto entry = m.open(path); if (!entry) continue;
+        // NVIDIA's file names the variant for X11. Without an X display that one also loads the one for EGL, and through it Mesa's
+        // driver and LLVM: 9 MB and 20 ms. With a display it does not, and is the one that opens sooner, by 25 ms. Both are the same
+        // Vulkan driver with the same GPUs and extensions, but each has its own kept shaders.
+        const char *display = m.env("DISPLAY"); const bool x11 = display && *display;
+        std::string lean = path; size_t at = lean.rfind("libGLX_nvidia.so");
+        PFN_vkGetInstanceProcAddrLUNARG entry = x11 || at == std::string::npos ? nullptr : m.open(lean.replace(at, 6, "libEGL").c_str());
+        if (!entry) entry = m.open(path);
+        if (!entry) continue;
         have = true;
         // Two kernel drivers can share one: i915 and xe.
         bool listed = false; for (auto &d : drivers.list) listed |= d.pfnGetInstanceProcAddr == entry;
@@ -1005,7 +1012,7 @@ struct rv_facts { uint64_t max_buffer, max_texture_1d, max_texture_2d, max_textu
 int32_t rv_device_create(bool validation, bool fatal, bool rays, const char *cache, const char *other, uint64_t shaders, void **out, void **second) { return create_device(validation, fatal, rays, cache, other, shaders, reinterpret_cast<Device **>(out), reinterpret_cast<Device **>(second)); }
 #ifdef __linux__
 // For tests: the driver files needed_drivers opens on the machine below the folder root, one a line in out. env has lines of
-// NAME=value. A file with "wrong" in its path does not open.
+// NAME=value. A file with "wrong" in its path does not open, and the folder /old has no driver of NVIDIA's for EGL.
 uint32_t rv_driver_choice(const char *root, const char *env, char *out, size_t size) {
   thread_local std::string variables, answer; thread_local std::vector<std::string> opened;
   variables = std::string("\n") + env + "\n"; opened.clear();
@@ -1013,7 +1020,7 @@ uint32_t rv_driver_choice(const char *root, const char *env, char *out, size_t s
     size_t at = variables.find("\n" + std::string(name) + "="); if (at == std::string::npos) return nullptr;
     at += strlen(name) + 2; answer = variables.substr(at, variables.find('\n', at) - at); return answer.c_str();
   }, [](const char *path) -> PFN_vkGetInstanceProcAddrLUNARG {
-    if (strstr(path, "wrong")) return nullptr;
+    if (strstr(path, "wrong") || strstr(path, "/old/libEGL")) return nullptr;
     size_t at = 0; while (at < opened.size() && opened[at] != path) ++at;
     if (at == opened.size()) opened.push_back(path);
     return reinterpret_cast<PFN_vkGetInstanceProcAddrLUNARG>(at + 1);

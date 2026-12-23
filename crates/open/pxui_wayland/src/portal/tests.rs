@@ -125,11 +125,6 @@ fn a_bus_that_says_nothing_has_a_time_limit_and_holds_up_no_other() {
 
 #[test]
 fn settings_portal_wakes_only_for_changes() {
-    use crate::{WakeInner, Waker};
-    use std::os::unix::net::UnixDatagram;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
     let Some((_daemon, address)) = private_bus() else {
         println!("RAYS_TEST_SKIP: pxui_wayland settings: no dbus-daemon to run a fake portal on");
         return;
@@ -139,11 +134,8 @@ fn settings_portal_wakes_only_for_changes() {
     request.s(DESKTOP).u(4);
     assert_eq!(fake.call(request, 1000).unwrap().read_u32(), Some(1));
 
-    let (sender, receiver) = UnixDatagram::pair().unwrap();
-    sender.set_nonblocking(true).unwrap();
-    receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let waker = Waker { inner: Arc::new(WakeInner { sender, pending: AtomicBool::new(false), alive: AtomicBool::new(true) }) };
-    let preferences = super::settings::Preferences::start(address, waker.clone()).unwrap();
+    let (sender, woken) = std::sync::mpsc::channel();
+    let preferences = super::settings::Preferences::start(address, Box::new(move || { let _ = sender.send(()); })).unwrap();
     assert_eq!(preferences.snapshot(), (0, false));
 
     let mut call = next_call(&fake);
@@ -159,8 +151,7 @@ fn settings_portal_wakes_only_for_changes() {
     reply.close().close().close();
     fake.send(reply).expect("initial settings sent");
     let wake = |appearance| {
-        assert_eq!(receiver.recv(&mut [0]).unwrap(), 1);
-        waker.inner.pending.store(false, Ordering::Release);
+        woken.recv_timeout(Duration::from_secs(2)).expect("a wake for a change");
         assert_eq!(preferences.snapshot(), appearance);
     };
     wake((2, true));
@@ -171,11 +162,9 @@ fn settings_portal_wakes_only_for_changes() {
 
     settings_changed(&fake, namespace, "color-scheme", 2);
     settings_changed(&fake, "org.freedesktop.unrelated", "color-scheme", 1);
-    receiver.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-    assert_eq!(receiver.recv(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(woken.recv_timeout(Duration::from_millis(100)).is_err(), "a wake without a change");
     assert_eq!(preferences.snapshot(), (1, false));
 
-    receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     drop(fake);
     wake((0, false));
 }

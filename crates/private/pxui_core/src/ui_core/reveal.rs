@@ -122,45 +122,72 @@ impl Ui {
 
     pub(super) fn finish_descendant_reveals(&mut self) {
         let mut pending = std::mem::take(&mut self.descendant_reveals);
-        for (index, child) in pending.drain(..) {
-            let record = &self.boxes[index];
-            let slot = record.slot;
-            let scroll = Handle { index, box_key: record.key, box_slot: slot, generation: self.slots[slot].generation, ui: self.ui_serial };
-            let (flags, pad) = (self.nd(index).flags, self.nd(index).padding);
-            let (bake_x, bake_y) = self.baked(index);
-            let (x, y, w, h) = (self.l_x[index] + bake_x, self.l_y[index] + bake_y, self.l_w[index], self.l_h[index]);
-            let (max_x, max_y) = ((self.l_content_w[index] - w).max(0.0), (self.l_content[index] - h).max(0.0));
-            let mut changed = false;
-            if flags.any(Flags::SCROLL_X) {
-                let gutter = if flags.any(Flags::SCROLL) && max_y > 0.0 && !flags.any(Flags::OVER_THUMB)
-                    && self.environment.scrollers != pxui_types::Environment::OVERLAY_SCROLLERS { 10.0 } else { 0.0 };
-                let right_to_left = self.dir == Direction::Rtl;
-                let (left, right) = if right_to_left { (pad.r + gutter, pad.l) } else { (pad.l, pad.r + gutter) };
-                let shift = reveal_shift(x + left, x + w - right, self.l_x[child], self.l_w[child]);
-                let offset = self.scroll_xs[slot];
-                let delta = if right_to_left { -shift } else { shift };
-                let target = (offset + self.glides[1][slot].visual as f32 + delta).clamp(0.0, max_x);
-                if shift != 0.0 && target.is_finite() && target != offset {
-                    self.set_scroll_offset_x(&scroll, target);
-                    changed = true;
-                }
-            }
-            if flags.any(Flags::SCROLL) {
-                let shift = reveal_shift(y + pad.t, y + h - pad.b, self.l_y[child], self.l_h[child]);
-                let offset = self.scroll_y[slot];
-                let target = (self.scroll_position(&scroll) + shift).clamp(0.0, max_y);
-                if shift != 0.0 && target.is_finite() && target != offset {
-                    self.set_scroll_offset(&scroll, target);
-                    changed = true;
-                }
-            }
-            if changed {
-                self.mark_key(scroll.box_key);
-                self.settle = true;
-                self.frame_requested = true;
+        for (index, child) in pending.drain(..) { self.show_in(index, child); }
+        self.descendant_reveals = pending;
+    }
+
+    /// Shows the box Tab moved the focus to in each scroll box around it, from the inside out: one is moved a build, as its content is
+    /// laid out again before the next one can tell what is missing.
+    pub(super) fn reveal_focus(&mut self) {
+        let (key, left) = self.focus_reveal;
+        if left == 0 { return; }
+        self.focus_reveal.1 = if key == self.focus { left - 1 } else { 0 };
+        if self.focus_reveal.1 == 0 { return; }
+        let Some(child) = (0..self.count).find(|index| self.boxes[*index].key == key) else {
+            self.mark_key(key);
+            self.settle = true;
+            self.frame_requested = true;
+            return;
+        };
+        let mut branch = child;
+        while self.boxes[branch].parent != NONE {
+            let parent = self.boxes[branch].parent;
+            // Positioned overlays do not move with their parent's scroll.
+            if self.nd(parent).flags.any(Flags::SCROLL | Flags::SCROLL_X) && self.flow(branch) && self.show_in(parent, child) { return; }
+            branch = parent;
+        }
+        self.focus_reveal.1 = 0;
+    }
+
+    /// Scrolls box `index` as little as shows box `child` in it; whether it moved.
+    fn show_in(&mut self, index: usize, child: usize) -> bool {
+        let record = &self.boxes[index];
+        let slot = record.slot;
+        let scroll = Handle { index, box_key: record.key, box_slot: slot, generation: self.slots[slot].generation, ui: self.ui_serial };
+        let (flags, pad) = (self.nd(index).flags, self.nd(index).padding);
+        let (bake_x, bake_y) = self.baked(index);
+        let (x, y, w, h) = (self.l_x[index] + bake_x, self.l_y[index] + bake_y, self.l_w[index], self.l_h[index]);
+        let (max_x, max_y) = ((self.l_content_w[index] - w).max(0.0), (self.l_content[index] - h).max(0.0));
+        let mut changed = false;
+        if flags.any(Flags::SCROLL_X) {
+            let gutter = if flags.any(Flags::SCROLL) && max_y > 0.0 && !flags.any(Flags::OVER_THUMB)
+                && self.environment.scrollers != pxui_types::Environment::OVERLAY_SCROLLERS { 10.0 } else { 0.0 };
+            let right_to_left = self.dir == Direction::Rtl;
+            let (left, right) = if right_to_left { (pad.r + gutter, pad.l) } else { (pad.l, pad.r + gutter) };
+            let shift = reveal_shift(x + left, x + w - right, self.l_x[child], self.l_w[child]);
+            let offset = self.scroll_xs[slot];
+            let delta = if right_to_left { -shift } else { shift };
+            let target = (offset + self.glides[1][slot].visual as f32 + delta).clamp(0.0, max_x);
+            if shift != 0.0 && target.is_finite() && target != offset {
+                self.set_scroll_offset_x(&scroll, target);
+                changed = true;
             }
         }
-        self.descendant_reveals = pending;
+        if flags.any(Flags::SCROLL) {
+            let shift = reveal_shift(y + pad.t, y + h - pad.b, self.l_y[child], self.l_h[child]);
+            let offset = self.scroll_y[slot];
+            let target = (self.scroll_position(&scroll) + shift).clamp(0.0, max_y);
+            if shift != 0.0 && target.is_finite() && target != offset {
+                self.set_scroll_offset(&scroll, target);
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_key(scroll.box_key);
+            self.settle = true;
+            self.frame_requested = true;
+        }
+        changed
     }
 
     /// Keep a measured list's visible row and the point inside it when its next build prepends rows.
