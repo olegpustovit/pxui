@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <memory>
 #include <mutex>
 #include <new>
 #include "tlas_instances_spv.h"
@@ -134,6 +135,12 @@ struct Queue {
   uint32_t timestamp_bits{};
   std::vector<DispatchTiming> dispatch_timings;
 };
+// The lock around a VkQueue, which the two users of create_device's "second" share.
+struct QueueLock {
+  std::shared_ptr<std::recursive_mutex> mutex = std::make_shared<std::recursive_mutex>();
+  void lock() { mutex->lock(); }
+  void unlock() { mutex->unlock(); }
+};
 struct Device {
   Device *next_live{};
   VkInstance instance{};
@@ -146,7 +153,7 @@ struct Device {
   VkPhysicalDeviceProperties properties{};
   bool budget{}, swapchain{}, ray_tracing{}, incremental{};
   bool borrowed_device{}, owns_pipeline_cache{true};
-  // How many `Device`s use this VkDevice, each with queues of its own; null when it has only this one. The last destroys it.
+  // How many `Device`s use this VkDevice, both on one queue; null when it has only this one. The last destroys it.
   std::atomic<int> *users{};
   // Borrowed devices retire by the app's frame serials instead of `ticks`: work recorded into the app's
   // command buffer of frame `adopted_serial` is free once the app reports `retired` >= that serial.
@@ -180,7 +187,7 @@ struct Device {
   Garbage *garbage{}, *spare_garbage{};
   Command *spare_adopted{};
   Chunk *free_chunks{};
-  std::recursive_mutex qlock;
+  QueueLock qlock;
   Queue *upload_queue{};
   Command *upload{};
   uint64_t upload_bytes{};
@@ -297,10 +304,10 @@ int family_with(Device *d, VkQueueFlags want, VkQueueFlags refuse) {
     if ((families[i].queueFlags & want) == want && !(families[i].queueFlags & refuse)) return static_cast<int>(i);
   return -1;
 }
-// vkDeviceWaitIdle takes every queue of the VkDevice, also the one another thread submits to. Each user waits for its own.
+// vkDeviceWaitIdle needs every queue for itself, also the one that another thread may be submitting to.
 void wait_idle(Device *d) {
   if (!d->users) { vkDeviceWaitIdle(d->device); return; }
-  std::lock_guard<std::recursive_mutex> main(d->qlock); std::lock_guard<std::mutex> transfer(d->xlock);
+  std::lock_guard<QueueLock> main(d->qlock); std::lock_guard<std::mutex> transfer(d->xlock);
   vkQueueWaitIdle(d->main_queue);
   if (d->transfer_queue != d->main_queue) vkQueueWaitIdle(d->transfer_queue);
 }
@@ -479,8 +486,8 @@ VkResult open_device(Device *d, const char *cache) {
   VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; vkCreateFence(d->device, &fence, nullptr, &d->transfer_fence);
   return VK_SUCCESS;
 }
-// Another user of `first`'s VkDevice, with the queue `index` of its main family for everything it submits. Null if it cannot start.
-Device *second_device(Device *first, uint32_t index) {
+// Another user of `first`'s VkDevice and of its queue. Null if it cannot start.
+Device *second_device(Device *first) {
   auto *d = new (std::nothrow) Device();
   if (!d) return nullptr;
   d->instance = first->instance; d->physical = first->physical; d->device = first->device; d->properties = first->properties;
@@ -489,15 +496,15 @@ Device *second_device(Device *first, uint32_t index) {
   d->ray_tracing = first->ray_tracing; d->accel_properties = first->accel_properties; d->accel_properties.pNext = nullptr;
   d->dmabuf = first->dmabuf; d->modifiers = first->modifiers; d->foreign = first->foreign; d->dmabuf_sync = first->dmabuf_sync;
   d->sync_export = first->sync_export; d->sync_import = first->sync_import;
-  vkGetDeviceQueue(d->device, d->main_family, index, &d->main_queue); d->transfer_queue = d->main_queue;
+  d->main_queue = d->transfer_queue = first->main_queue; d->qlock = first->qlock;
   if (open_device(d, nullptr) != VK_SUCCESS) { delete d; return nullptr; }
   d->users = first->users; d->users->fetch_add(1);
   return d;
 }
 // `rays`: enable ray tracing where the GPU has it. NVIDIA's driver then loads its ray tracing and CUDA libraries, tens of megabytes.
 // `cache`: a file that keeps compiled pipelines for the next process, or null.
-// `second`: where to put a second `Device` for another thread, or null to make one. It shares the VkDevice and submits to a queue of
-// its own; it stays null when the family has no queue left for it.
+// `second`: where to put a second `Device` for another thread, or null to make one. It shares the VkDevice, which
+// then has a single queue: each more takes NVIDIA's driver 45 ms, and another process that opens the driver waits meanwhile.
 int create_device(bool validation, bool fatal, bool rays, const char *cache, Device **out, Device **second) {
   std::lock_guard<std::mutex> global(process_mutex);
   validation_fatal = fatal;
@@ -628,19 +635,17 @@ int create_device(bool validation, bool fatal, bool rays, const char *cache, Dev
   int main_family = family_with(d, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 0);
   int transfer_family = family_with(d, VK_QUEUE_TRANSFER_BIT, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
       VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR);
-  bool shared = transfer_family < 0;
+  bool shared = second || transfer_family < 0;
   if (shared) transfer_family = main_family;
   d->main_family = static_cast<uint32_t>(main_family); d->transfer_family = static_cast<uint32_t>(transfer_family);
   // A family with a single queue (lavapipe) cannot give the transfer path its own: both then share one VkQueue.
   VkQueueFamilyProperties families[16]; uint32_t family_count = 16;
   vkGetPhysicalDeviceQueueFamilyProperties(d->physical, &family_count, families);
-  bool one_queue = shared && families[main_family].queueCount < 2;
-  float priorities[3] = {1.f, 1.f, 1.f};
+  bool one_queue = second || (shared && families[main_family].queueCount < 2);
+  float priorities[2] = {1.f, 1.f};
   VkDeviceQueueCreateInfo queues[2]{};
   queues[0] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; queues[0].queueFamilyIndex = d->main_family;
-  uint32_t own_queues = shared && !one_queue ? 2 : 1;
-  bool spare = second && families[main_family].queueCount > own_queues;
-  queues[0].queueCount = own_queues + (spare ? 1 : 0); queues[0].pQueuePriorities = priorities;
+  queues[0].queueCount = shared && !one_queue ? 2 : 1; queues[0].pQueuePriorities = priorities;
   queues[1] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; queues[1].queueFamilyIndex = d->transfer_family;
   queues[1].queueCount = 1; queues[1].pQueuePriorities = priorities;
   VkPhysicalDeviceRobustness2FeaturesEXT robustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT}; robustness.nullDescriptor = VK_TRUE;
@@ -681,13 +686,13 @@ int create_device(bool validation, bool fatal, bool rays, const char *cache, Dev
   d->features = RV_DYNAMIC_RENDERING | RV_SYNCHRONIZATION2 | RV_TIMELINE_SEMAPHORE | RV_PUSH_DESCRIPTOR | RV_BUFFER_DEVICE_ADDRESS |
       RV_NULL_DESCRIPTOR | (d->budget ? RV_MEMORY_BUDGET : 0);
   r = open_device(d, cache); if (r != VK_SUCCESS) { vkDestroyDevice(d->device, nullptr); delete d; return r; }
-  if (spare) if (auto *users = new (std::nothrow) std::atomic<int>(1)) { d->users = users; *second = second_device(d, own_queues); }
+  if (second) if (auto *users = new (std::nothrow) std::atomic<int>(1)) { d->users = users; *second = second_device(d); }
   if (validation) { static bool registered = false; if (!registered) { atexit(leave_device); registered = true; } d->next_live = exit_devices; exit_devices = d;
-    if (spare && *second) { (*second)->next_live = exit_devices; exit_devices = *second; } }
+    if (second && *second) { (*second)->next_live = exit_devices; exit_devices = *second; } }
   *out = d; return VK_SUCCESS;
 }
 void defer(Device *d, void (*destroy)(Device *, void *), void *payload) {
-  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  std::lock_guard<QueueLock> lock(d->qlock);
   Garbage *g = d->spare_garbage;
   if (g) d->spare_garbage = g->next; else g = new (std::nothrow) Garbage;
   if (!g) {
@@ -705,17 +710,17 @@ void drain_garbage(Device *d) {
   uint64_t done = d->retired; if (!d->borrowed_device) vkGetSemaphoreCounterValue(d->device, d->ticks, &done);
   Garbage *ready = nullptr;
   {
-    std::lock_guard<std::recursive_mutex> lock(d->qlock);
+    std::lock_guard<QueueLock> lock(d->qlock);
     Garbage **at = &d->garbage;
     while (*at) { Garbage *g = *at; if (g->tick <= done) { *at = g->next; g->next = ready; ready = g; } else at = &g->next; }
   }
   while (ready) {
     Garbage *g = ready; ready = g->next; g->destroy(d, g->payload);
-    std::lock_guard<std::recursive_mutex> lock(d->qlock); g->next = d->spare_garbage; d->spare_garbage = g;
+    std::lock_guard<QueueLock> lock(d->qlock); g->next = d->spare_garbage; d->spare_garbage = g;
   }
   // A large upload no frame repeats (a window's first picture) must not keep its memory: one large chunk goes per submit,
   // once SPARE_TICKS of them did without it.
-  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  std::lock_guard<QueueLock> lock(d->qlock);
   for (Chunk **k = &d->free_chunks; *k; k = &(*k)->next) if ((*k)->size > CHUNK_BYTES && (*k)->tick + SPARE_TICKS < d->next_tick) {
     Chunk *c = *k; *k = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c; break;
   }
@@ -724,7 +729,7 @@ void drain_garbage(Device *d) {
 VkBufferUsageFlags ray_input(Device *d) { return d->ray_tracing ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0; }
 Chunk *chunk_new(Device *d, VkDeviceSize size) {
   {
-    std::lock_guard<std::recursive_mutex> lock(d->qlock);
+    std::lock_guard<QueueLock> lock(d->qlock);
     // The smallest that fits: a few glyphs must not take the chunk the next whole-window upload needs.
     Chunk **at = nullptr;
     for (Chunk **k = &d->free_chunks; *k; k = &(*k)->next) if ((*k)->size >= size && (!at || (*k)->size < (*at)->size)) at = k;
@@ -742,7 +747,7 @@ Chunk *chunk_new(Device *d, VkDeviceSize size) {
   c->map = static_cast<char *>(out.pMappedData); return c;
 }
 void chunks_release(Device *d, Chunk *c) {
-  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  std::lock_guard<QueueLock> lock(d->qlock);
   while (c) { Chunk *next = c->next; c->tick = d->next_tick; c->next = d->free_chunks; d->free_chunks = c; c = next; }
 }
 char *arena(Command *c, VkDeviceSize size, VkDeviceSize align, VkBuffer *buffer, VkDeviceSize *offset) {
@@ -772,7 +777,7 @@ VkImageMemoryBarrier2 external_barrier(Device *d, VkImage image, bool acquire, V
 }
 void external_barriers(Command *c, bool acquire) {
   Device *d = c->queue->device; if (!d->externals) return;
-  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  std::lock_guard<QueueLock> lock(d->qlock);
   VkImageMemoryBarrier2 batch[16]{}; uint32_t n = 0;
   auto flush = [&] { VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.imageMemoryBarrierCount = n; info.pImageMemoryBarriers = batch; if (n) vkCmdPipelineBarrier2(c->cb, &info); n = 0; };
   if (c->only_listed_externals) {
@@ -824,7 +829,7 @@ Command *cmd_take(Queue *q, bool reusable = false, bool only_listed = false) {
     // All recordings using the shared scratch arena run on this queue.
     full_barrier(c->cb);
   } else if (!only_listed) {
-    { std::lock_guard<std::recursive_mutex> lock(d->qlock); c->external_mark = d->external_serial; }
+    { std::lock_guard<QueueLock> lock(d->qlock); c->external_mark = d->external_serial; }
     external_barriers(c, true);
   }
   return c;
@@ -888,12 +893,12 @@ void queue_free(Queue *q) {
 void reap_uploads(Device *d) {
   if (!d->upload_queue || d->borrowed_device) return;  // a borrowed device's uploads retire through its garbage
   uint64_t done = 0; vkGetSemaphoreCounterValue(d->device, d->ticks, &done);
-  std::lock_guard<std::recursive_mutex> lock(d->qlock); Command **at = &d->upload_queue->flight_head;
+  std::lock_guard<QueueLock> lock(d->qlock); Command **at = &d->upload_queue->flight_head;
   while (*at) { Command *c = *at; if (c->tick <= done) { *at = c->next; cmd_recycle(c); } else at = &c->next; }
 }
 VkResult flush_uploads_wait(Device *d) {
   uint64_t tick = 0; bool had; VkResult r = VK_SUCCESS;
-  { std::lock_guard<std::recursive_mutex> lock(d->qlock); had = d->upload != nullptr; if (had) r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); }
+  { std::lock_guard<QueueLock> lock(d->qlock); had = d->upload != nullptr; if (had) r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); }
   if (r != VK_SUCCESS || !had) return r;
   VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO}; wi.semaphoreCount = 1; wi.pSemaphores = &d->ticks; wi.pValues = &tick; return vkWaitSemaphores(d->device, &wi, UINT64_MAX);
 }
@@ -944,14 +949,14 @@ int64_t commit_cmd(Command *c, VkSemaphore wait, VkSemaphore signal) {
     c->sealed = true;
   }
   uint64_t epoch = q->next_epoch;
-  { std::lock_guard<std::recursive_mutex> lock(d->qlock); r = submit_locked(d, q, c, epoch, wait, signal, &c->tick); }
+  { std::lock_guard<QueueLock> lock(d->qlock); r = submit_locked(d, q, c, epoch, wait, signal, &c->tick); }
   if (r != VK_SUCCESS) return r; q->next_epoch = epoch + 1; c->epoch = epoch; c->next = nullptr; c->pending = true;
   if (q->flight_tail) q->flight_tail->next = c; else q->flight_head = c; q->flight_tail = c; return static_cast<int64_t>(epoch);
 }
 VkResult transfer_copy(Device *d, VkBuffer src, VkDeviceSize so, VkBuffer dst, VkDeviceSize doff, VkDeviceSize size) {
   if (d->borrowed_device) return static_cast<VkResult>(RV_BORROWED);
   // Sharing the main queue: take its lock first (same order as everyone else), held across the wait.
-  std::unique_lock<std::recursive_mutex> shared_queue(d->qlock, std::defer_lock); if (d->transfer_queue == d->main_queue) shared_queue.lock();
+  std::unique_lock<QueueLock> shared_queue(d->qlock, std::defer_lock); if (d->transfer_queue == d->main_queue) shared_queue.lock();
   std::lock_guard<std::mutex> lock(d->xlock); VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   VkResult r = vkBeginCommandBuffer(d->transfer_cb, &bi);
   if (r == VK_SUCCESS) { VkBufferCopy region{so, doff, size}; vkCmdCopyBuffer(d->transfer_cb, src, dst, 1, &region);
@@ -979,7 +984,7 @@ void transfer_barrier(VkCommandBuffer cb) {
   VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.memoryBarrierCount = 1; info.pMemoryBarriers = &b; vkCmdPipelineBarrier2(cb, &info);
 }
 VkResult staged_write(Buffer *b, VkDeviceSize offset, const void *src, VkDeviceSize length) {
-  if (!length) return VK_SUCCESS; Device *d = b->device; std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  if (!length) return VK_SUCCESS; Device *d = b->device; std::lock_guard<QueueLock> lock(d->qlock);
   Command *u = upload_cmd(d); VkBuffer chunk{}; VkDeviceSize at{}; char *room = u ? arena(u, length, 16, &chunk, &at) : nullptr;
   if (!room) return VK_ERROR_OUT_OF_DEVICE_MEMORY; memcpy(room, src, length); VkBufferCopy r{at, offset, length}; transfer_barrier(u->cb); vkCmdCopyBuffer(u->cb, chunk, b->buffer, 1, &r); return VK_SUCCESS;
 }
@@ -1052,7 +1057,7 @@ int32_t rv_device_adopt(const rv_native_handles *native, void **out) {
 // The app finished every frame through `completed`: free what those frames could still read.
 int32_t rv_device_retire(void *handle, uint64_t completed) {
   auto *d = static_cast<Device *>(handle); if (!d->borrowed_device) { drain_garbage(d); return VK_SUCCESS; }  // our own submits tell
-  { std::lock_guard<std::recursive_mutex> lock(d->qlock); if (completed > d->retired) d->retired = completed; }
+  { std::lock_guard<QueueLock> lock(d->qlock); if (completed > d->retired) d->retired = completed; }
   drain_garbage(d); return VK_SUCCESS;
 }
 // A borrowed device is destroyed only when no app command buffer it recorded into can still run.
@@ -1071,7 +1076,7 @@ void rv_trim(void *device) {
 #ifdef __linux__
   cache_write(d);
 #endif
-  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  std::lock_guard<QueueLock> lock(d->qlock);
   int kept = 0;
   for (Chunk **k = &d->free_chunks; *k;) {
     Chunk *c = *k;
@@ -1128,7 +1133,7 @@ bool rv_queue_pop_dispatch_timing(void *queue, uint64_t *tag, uint64_t *epoch, d
   return true;
 }
 double rv_queue_total_seconds(void *queue) { return static_cast<Queue *>(queue)->total_seconds; }
-void rv_queue_destroy(void *queue) { auto *q = static_cast<Queue *>(queue); if (!q->device->borrowed_device) vkQueueWaitIdle(q->device->main_queue); reap(q); queue_free(q); }
+void rv_queue_destroy(void *queue) { auto *q = static_cast<Queue *>(queue); if (!q->device->borrowed_device) { std::lock_guard<QueueLock> lock(q->device->qlock); vkQueueWaitIdle(q->device->main_queue); } reap(q); queue_free(q); }
 int32_t rv_commands_begin(void *queue, bool reusable, void **out) {
   auto *q = static_cast<Queue *>(queue); drain_garbage(q->device); reap_uploads(q->device);
   if (reusable && q->device->borrowed_device) return RV_BORROWED;
@@ -1165,7 +1170,7 @@ int32_t rv_commands_adopt(void *queue, void *command_buffer, uint64_t serial, bo
   if (!queue || !command_buffer || !out) return VK_ERROR_INITIALIZATION_FAILED;
   auto *q = static_cast<Queue *>(queue); Device *d = q->device; if (!d->borrowed_device) return RV_BORROWED;
   if (serial == 0 || serial < d->adopted_serial) return VK_ERROR_INITIALIZATION_FAILED;
-  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  std::lock_guard<QueueLock> lock(d->qlock);
   Command *c = d->spare_adopted;
   if (c) { d->spare_adopted = c->next; *c = Command{}; } else c = new (std::nothrow) Command{};
   if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1190,7 +1195,7 @@ void rv_commands_abandon(void *commands) {
   // The app's buffer is the app's to end; staging this copy wrote for it lives until the frame retires.
   // Staged writes recorded outside a pass end with one barrier before the app's next commands read them.
   if (c->borrowed) {
-    Device *d = c->queue->device; std::lock_guard<std::recursive_mutex> lock(d->qlock);
+    Device *d = c->queue->device; std::lock_guard<QueueLock> lock(d->qlock);
     if (d->adopted_open == c) d->adopted_open = nullptr;
     if (c->chunks) { if (!c->rendering) full_barrier(c->cb); defer(d, release_chunks_now, c->chunks); }
     c->next = d->spare_adopted; d->spare_adopted = c; return;
@@ -1230,7 +1235,7 @@ void destroy_buffer_now(Device *d, void *payload) { auto *b = static_cast<Buffer
 void rv_buffer_destroy(void *buffer) { auto *b = static_cast<Buffer *>(buffer); b->device->held.fetch_sub(static_cast<int64_t>(b->size), std::memory_order_relaxed); defer(b->device, destroy_buffer_now, b); }
 void rv_buffer_destroy_immediate(void *buffer) { auto *b = static_cast<Buffer *>(buffer); b->device->held.fetch_sub(static_cast<int64_t>(b->size), std::memory_order_relaxed); destroy_buffer_now(b->device, b); }
 int32_t rv_buffer_zero(void *buffer) {
-  auto *b = static_cast<Buffer *>(buffer); Device *d = b->device; std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  auto *b = static_cast<Buffer *>(buffer); Device *d = b->device; std::lock_guard<QueueLock> lock(d->qlock);
   Command *u = upload_cmd(d); if (!u) return VK_ERROR_OUT_OF_HOST_MEMORY; transfer_barrier(u->cb); vkCmdFillBuffer(u->cb, b->buffer, 0, VK_WHOLE_SIZE, 0); return VK_SUCCESS;
 }
 int32_t rv_buffer_write(void *buffer, uint64_t offset, const void *data, uint64_t length) {
@@ -1323,7 +1328,7 @@ static void push_descriptors(Command *c) {
 }
 static void before_dispatch(Command *c) { if (c->dispatched) full_barrier(c->cb); c->dispatched = true; push_descriptors(c); }
 static VkResult image_to_general(Device *d, Texture *t) {
-  std::lock_guard<std::recursive_mutex> lock(d->qlock); Command *u = d->adopted_open ? d->adopted_open : upload_cmd(d); if (!u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  std::lock_guard<QueueLock> lock(d->qlock); Command *u = d->adopted_open ? d->adopted_open : upload_cmd(d); if (!u) return VK_ERROR_OUT_OF_HOST_MEMORY;
   VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2}; b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
   b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT; b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   b.newLayout = VK_IMAGE_LAYOUT_GENERAL; b.image = t->image; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1526,7 +1531,7 @@ void destroy_texture_now(Device *d, void *payload) {
 }
 void rv_texture_destroy(void *texture) {
   auto *t = static_cast<Texture *>(texture); Device *d = t->device; d->held.fetch_sub(static_cast<int64_t>(t->info.size), std::memory_order_relaxed);
-  if (t->memory_count) { std::lock_guard<std::recursive_mutex> lock(d->qlock); for (Texture **at = &d->externals; *at; at = &(*at)->next_external) if (*at == t) { *at = t->next_external; break; } }
+  if (t->memory_count) { std::lock_guard<QueueLock> lock(d->qlock); for (Texture **at = &d->externals; *at; at = &(*at)->next_external) if (*at == t) { *at = t->next_external; break; } }
   defer(d,destroy_texture_now,t);
 }
 int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel) {
@@ -1534,7 +1539,7 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
   VkResult r = flush_uploads_wait(d); if (r != VK_SUCCESS) return r;
   VkDeviceSize total = row * t->height; VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = total; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VmaAllocationCreateInfo ai{}; ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; ai.usage = VMA_MEMORY_USAGE_AUTO; ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  std::lock_guard<QueueLock> lock(d->qlock);
   reap_uploads(d);
   const bool cache = t->memory_count && total <= (128ULL << 20);
   VkBuffer staging{}; VmaAllocation allocation{}; void *source{};
@@ -1578,7 +1583,7 @@ static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, c
   vkCmdCopyBufferToImage(u->cb,chunk,t->image,VK_IMAGE_LAYOUT_GENERAL,1,&r); return VK_SUCCESS;
 }
 int32_t rv_texture_write(void *texture, const void *bytes, const rv_blit_desc *a) {
-  auto *t = static_cast<Texture *>(texture); Device *d = t->device; std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  auto *t = static_cast<Texture *>(texture); Device *d = t->device; std::lock_guard<QueueLock> lock(d->qlock);
   // Keep the initialization after the layout transition in the adopted buffer. A clear
   // queued for the next frame would overwrite the atlas data uploaded in this frame.
   if (d->adopted_open) return record_texture_write(d->adopted_open, t, bytes, a);
@@ -1744,7 +1749,7 @@ int32_t rv_render_draw_indexed_indirect(void *commands, void *buffer, void *argu
 }
 static VkResult rv_swapchain_build(Surface *s) {
   Device *d = s->device; VkSurfaceCapabilitiesKHR caps{}; VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d->physical,s->surface,&caps); if (r != VK_SUCCESS) return r;
-  { std::lock_guard<std::recursive_mutex> lock(d->qlock); r = vkQueueWaitIdle(d->main_queue); } if (r != VK_SUCCESS) return r;
+  { std::lock_guard<QueueLock> lock(d->qlock); r = vkQueueWaitIdle(d->main_queue); } if (r != VK_SUCCESS) return r;
   VkSwapchainKHR old = s->swapchain; s->swapchain = VK_NULL_HANDLE; s->held_image = s->current_image = -1; s->stale = false;
   VkExtent2D extent = caps.currentExtent;
   if (extent.width == UINT32_MAX) extent = {std::clamp(s->wanted.width, caps.minImageExtent.width, caps.maxImageExtent.width), std::clamp(s->wanted.height, caps.minImageExtent.height, caps.maxImageExtent.height)};
@@ -1859,7 +1864,7 @@ int32_t rv_commit_present(void *commands, void *surface, void *source, const rv_
     for(uint32_t i=0;i<region_count;++i)layers[i]={{regions[i].x,regions[i].y},{static_cast<uint32_t>(regions[i].width),static_cast<uint32_t>(regions[i].height)},0};
     region.rectangleCount=region_count;region.pRectangles=layers;present_regions.swapchainCount=1;present_regions.pRegions=&region;pi.pNext=&present_regions;++s->stats[3];
   }
-  VkResult r;{std::lock_guard<std::recursive_mutex> lock(d->qlock);r=vkQueuePresentKHR(d->main_queue,&pi);}s->current_image=-1;
+  VkResult r;{std::lock_guard<QueueLock> lock(d->qlock);r=vkQueuePresentKHR(d->main_queue,&pi);}s->current_image=-1;
   if(r==VK_ERROR_OUT_OF_DATE_KHR||r==VK_SUBOPTIMAL_KHR)s->stale=true;else if(r!=VK_SUCCESS)return r;*epoch=static_cast<uint64_t>(e);return VK_SUCCESS;
 }
 // The swapchain generation (bumped by every rebuild), its image count and extent, and whether presents carry regions.
@@ -1874,7 +1879,7 @@ static void capture_release(Surface *s) {
 // Test capture of `bytes` per present (0: off). Needs images that allow TRANSFER_SRC.
 int32_t rv_surface_capture(void *surface, uint64_t bytes) {
   auto *s=static_cast<Surface *>(surface);Device *d=s->device;
-  {std::lock_guard<std::recursive_mutex> lock(d->qlock);vkQueueWaitIdle(d->main_queue);}capture_release(s);
+  {std::lock_guard<QueueLock> lock(d->qlock);vkQueueWaitIdle(d->main_queue);}capture_release(s);
   if(!bytes)return VK_SUCCESS;
   VkSurfaceCapabilitiesKHR caps{};vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d->physical,s->surface,&caps);  // the next build's usage
   if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_SRC_BIT))return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -1889,7 +1894,7 @@ int32_t rv_surface_captured(void *surface, void *out, uint64_t bytes) {
   vmaInvalidateAllocation(s->device->allocator,s->capture_allocation,0,bytes);memcpy(out,s->capture_bytes,bytes);return VK_SUCCESS;
 }
 void rv_surface_destroy(void *surface) {
-  auto *s=static_cast<Surface *>(surface);Device *d=s->device;{std::lock_guard<std::recursive_mutex> lock(d->qlock);vkQueueWaitIdle(d->main_queue);}
+  auto *s=static_cast<Surface *>(surface);Device *d=s->device;{std::lock_guard<QueueLock> lock(d->qlock);vkQueueWaitIdle(d->main_queue);}
   capture_release(s);
   for(auto sem:s->rendered)if(sem)vkDestroySemaphore(d->device,sem,nullptr);for(auto sem:s->acquired)if(sem)vkDestroySemaphore(d->device,sem,nullptr);
   if(s->swapchain)vkDestroySwapchainKHR(d->device,s->swapchain,nullptr);vkDestroySurfaceKHR(d->instance,s->surface,nullptr);delete s;
@@ -2024,7 +2029,7 @@ int32_t rv_dmabuf_import(void *device, const rv_dmabuf *a, bool render, void **o
   // contents may be discarded here (wlroots transitions it from UNDEFINED); a client texture's must survive.
   // ponytail: a client texture with a compressed (non-linear) modifier keeps GENERAL, which the validation
   // layer reports as a layout mismatch; VK_EXT_external_memory_acquire_unmodified is the clean fix.
-  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  std::lock_guard<QueueLock> lock(d->qlock);
   Command *u = upload_cmd(d); if (!u) { vkDestroyImageView(d->device, t->view, nullptr); return fail(VK_ERROR_OUT_OF_HOST_MEMORY); }
   VkImageLayout old = render || a->modifier == 0 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
   VkImageMemoryBarrier2 first[2] = {external_barrier(d, t->image, true, old), external_barrier(d, t->image, false, VK_IMAGE_LAYOUT_GENERAL)};
@@ -2041,17 +2046,17 @@ static VkResult rv_fence_semaphore(Device *d) {
   VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; si.pNext = &ei; return vkCreateSemaphore(d->device, &si, nullptr, &d->fence);
 }
 int32_t rv_sync_file_export(void *device, int32_t *fd) {
-  auto *d = static_cast<Device *>(device); std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  auto *d = static_cast<Device *>(device); std::lock_guard<QueueLock> lock(d->qlock);
   VkResult r = rv_fence_semaphore(d); uint64_t tick = 0;
   if (r == VK_SUCCESS) r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, d->fence, &tick);
   return r == VK_SUCCESS ? fence_fd(d, d->fence, fd) : r;
 }
 // The next commit also signals a sync_file, taken with rv_fence_take after it: no submit of its own.
 int32_t rv_fence_request(void *device) {
-  auto *d = static_cast<Device *>(device); std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  auto *d = static_cast<Device *>(device); std::lock_guard<QueueLock> lock(d->qlock);
   VkResult r = rv_fence_semaphore(d); d->fence_wanted = r == VK_SUCCESS; return r;
 }
-int32_t rv_fence_take(void *device) { auto *d = static_cast<Device *>(device); std::lock_guard<std::recursive_mutex> lock(d->qlock); int fd = d->fence_fd; d->fence_fd = -1; return fd; }
+int32_t rv_fence_take(void *device) { auto *d = static_cast<Device *>(device); std::lock_guard<QueueLock> lock(d->qlock); int fd = d->fence_fd; d->fence_fd = -1; return fd; }
 int32_t rv_sync_file_wait(int32_t fd, int32_t timeout_ms, uint8_t *ready) {
   // a signal restarts the wait for what is left of the timeout
   auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
@@ -2069,7 +2074,7 @@ int32_t rv_sync_file_wait(int32_t fd, int32_t timeout_ms, uint8_t *ready) {
 int32_t rv_sync_file_import(void *device, int32_t fd) {
   auto *d = static_cast<Device *>(device);
   if (!d->sync_import) { uint8_t ready = 0; int32_t r = rv_sync_file_wait(fd, -1, &ready); close(fd); return r; }
-  std::lock_guard<std::recursive_mutex> lock(d->qlock); uint64_t tick = 0, done = 0; VkResult r = VK_SUCCESS;
+  std::lock_guard<QueueLock> lock(d->qlock); uint64_t tick = 0, done = 0; VkResult r = VK_SUCCESS;
   if (d->wait_count == MAX_WAITS) { r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); if (r != VK_SUCCESS) { close(fd); return r; } }
   vkGetSemaphoreCounterValue(d->device, d->ticks, &done);
   // A pending wait carries the tick of the submit it will be part of, so it is never handed out twice.

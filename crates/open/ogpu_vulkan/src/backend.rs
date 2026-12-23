@@ -2206,8 +2206,8 @@ impl Warmup {
     /// Whether [`Warmup::take_second`] has its answer: the driver is open, or that failed. The UI's device may still be prepared.
     pub fn opened(&self) -> bool { self.opened.state().opened.come }
 
-    /// The device for another thread, once `opened` is true. It shares the UI's driver device and has a queue, memory and objects of
-    /// its own (see [`vk::Device::create_two`]). None without [`Warmup::start_for_two`], or if the GPU has no second queue: open one
+    /// The device for another thread, once `opened` is true. It shares the UI's driver device and queue and has memory and objects of
+    /// its own (see [`vk::Device::create_two`]). None without [`Warmup::start_for_two`], or if it could not be made: open one
     /// with [`vk::Device::create`] then. Drop it on the other thread and join that before the UI's device closes: a debug build
     /// panics if the thread still runs then, and a release build gives it a moment to end.
     pub fn take_second(&self) -> Option<vk::Device> { self.opened.state().second.take() }

@@ -282,7 +282,7 @@ pub(crate) fn gpu_device_opened_ahead_for_two_threads() {
     let (send, opened) = std::sync::mpsc::channel();
     warmup.when_ready(Box::new(move || send.send(()).unwrap()));
     opened.recv().unwrap();
-    let Some(second) = warmup.take_second() else { eprintln!("skip: one queue"); return };
+    let second = warmup.take_second().unwrap();
     assert!(warmup.take_second().is_none());
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
@@ -380,7 +380,7 @@ pub(crate) fn gpu_images_of_closed_graphics_show_nothing_with_two_devices() {
     let (send, opened) = std::sync::mpsc::channel();
     warmup.when_ready(Box::new(move || send.send(()).unwrap()));
     opened.recv().unwrap();
-    let Some(second) = warmup.take_second() else { eprintln!("skip: one queue"); return };
+    let second = warmup.take_second().unwrap();
     images_of_closed_graphics_show_nothing();
     let buffer = second.buffer(4, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
     buffer.read(0, &mut [0; 4]).unwrap();

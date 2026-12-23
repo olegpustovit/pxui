@@ -356,10 +356,10 @@ impl Device {
         Self::created(raw, None)
     }
     /// The same, and a second device for another thread, which takes far less time and memory than opening the driver twice. The
-    /// two share the driver's device and nothing else: each has a queue, memory and objects of its own, and objects of one do not
-    /// work with the other. What makes the GPU give up on one (`VK_ERROR_DEVICE_LOST`) ends both. The driver's device closes with the
-    /// last of them. If that is the first, join the thread that used the second before: a debug build panics if it still runs. None
-    /// if the GPU has only one such queue, as Intel's and AMD's do: open another device then.
+    /// two share the driver's device and its queue, with a lock around it, and nothing else: each has memory and objects of its own,
+    /// and objects of one do not work with the other. What makes the GPU give up on one (`VK_ERROR_DEVICE_LOST`) ends both. The
+    /// driver's device closes with the last of them. If that is the first, join the thread that used the second before: a debug build
+    /// panics if it still runs. None if memory ran out for the second.
     pub fn create_two(validation: bool, fatal: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<(Self, Option<Self>), Error> {
         let (mut raw, mut second) = (std::ptr::null_mut(), std::ptr::null_mut());
         Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw, &mut second) })?;
