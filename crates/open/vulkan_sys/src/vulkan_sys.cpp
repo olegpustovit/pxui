@@ -300,7 +300,7 @@ VkResult create_allocator(Device *d) {
   VmaAllocatorCreateInfo ai{}; ai.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT | (d->budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
   ai.physicalDevice = d->physical; ai.device = d->device; ai.pVulkanFunctions = &functions; ai.instance = d->instance; ai.vulkanApiVersion = VK_API_VERSION_1_3;
   // VMA opens with an eighth of this and doubles. Its default, 256 MB, keeps 32 MB resident for the 1 MB a UI stages.
-  ai.preferredLargeHeapBlockSize = VkDeviceSize{64} << 20;
+  ai.preferredLargeHeapBlockSize = VkDeviceSize{16} << 20;
   VkPhysicalDeviceMemoryProperties m{}; vkGetPhysicalDeviceMemoryProperties(d->physical, &m);
   for (uint32_t i = 0; i < m.memoryHeapCount; ++i) if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) d->local_bytes += m.memoryHeaps[i].size;
   return vmaCreateAllocator(&ai, &d->allocator);
@@ -1208,6 +1208,8 @@ int32_t rv_texture_create(void *device, const rv_texture_desc *desc, void **out)
   ii.extent = {t->width,t->height,t->depth}; ii.mipLevels = t->mips; ii.arrayLayers = 1; ii.samples = static_cast<VkSampleCountFlagBits>(t->samples);
   ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.usage = usage; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   VmaAllocationCreateInfo ai{}; ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+  // Windows, canvases and atlases take exactly their own memory and give it all back; blocks shared by a few would stand half empty.
+  if (static_cast<uint64_t>(t->width) * t->height * t->depth * t->samples >= (1u << 18)) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
   VkResult r = vmaCreateImage(d->allocator, &ii, &ai, &t->image, &t->allocation, &t->info); if (r != VK_SUCCESS) { delete t; return r; }
   d->held.fetch_add(static_cast<int64_t>(t->info.size), std::memory_order_relaxed);
   VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = t->image; vi.viewType = desc->volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
