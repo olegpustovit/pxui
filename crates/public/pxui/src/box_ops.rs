@@ -571,7 +571,7 @@ impl Ui {
     #[inline] #[track_caller] pub fn set_scroll_offset(&mut self, b: &Handle, value: f32) { check(self, unsafe { lib::pxui_ui_set_scroll_offset(self.0.as_ptr(), b, value) }) }
     /// The horizontal scroll offset of `b` in points: where it has settled and where it is painted now.
     ///
-    /// Zero for a box that does not scroll sideways (`scroll_view` does, a list does not).
+    /// Zero for a box that does not scroll sideways (a section list can with `SectionList::content_w_px`).
     /// Allocates: never.
     /// Panics: when the library refuses the call (a null `Ui` or a stale handle).
     ///

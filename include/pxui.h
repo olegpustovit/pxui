@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 43u)
+#define PXUI_ABI_BUILT ((2u << 16) | 44u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -513,13 +513,14 @@ typedef struct { const PxuiPickItem *ptr; size_t len; } PxuiPickItemSpan;
 enum { PXUI_PICK_ART_NONE = 0, PXUI_PICK_ART_GLYPH = 1, PXUI_PICK_ART_IMAGE = 2, PXUI_PICK_ART_DRAW = 3 };
 typedef struct { uint32_t size; uint8_t art_kind, reserved[3]; uint64_t art; PxuiStr label, detail, heading; } PxuiPickRow;
 typedef struct { const PxuiPickRow *ptr; size_t len; } PxuiPickRowSpan;
-/* how pxui_ui_modal presents a modal: present PXUI_PRESENT_CENTERED 0, _BOTTOM 1 (on the content area's bottom edge), _FULL 2 (filling it) or _TOP 3 (centred across, its top edge top points below the content area's top); width read when has_width is 1 (finite, not negative); a bottom or full sheet takes a downward drag-to-dismiss committing past dismiss_fraction of its height or dismiss_velocity points/s (finite, not negative; 0: a quarter, 600). reserved zero. */
+/* how pxui_ui_modal presents a modal: present PXUI_PRESENT_CENTERED 0, _BOTTOM 1 (on the content area's bottom edge), _FULL 2 (filling it) or _TOP 3 (centred across, its top edge top points below the content area's top); width read when has_width is 1 (finite, not negative); a bottom or full sheet takes a downward drag-to-dismiss committing past dismiss_fraction of its height or dismiss_velocity points/s (finite, not negative; 0: a quarter, 600). */
 enum { PXUI_PRESENT_CENTERED = 0, PXUI_PRESENT_BOTTOM = 1, PXUI_PRESENT_FULL = 2, PXUI_PRESENT_TOP = 3 };
+/* 2.44: reserved[0] = 1 to ignore outside presses, 0 to dismiss. Other byte zero. */
 typedef struct { uint32_t size; uint8_t has_width, present, reserved[2]; float width, dismiss_fraction, dismiss_velocity, top, max_h /* bottom/top height cap, 0 none */; } PxuiSheetDesc;
 typedef struct { uint32_t size; uint8_t enabled,grow,reserved[2]; float h; const PxuiLookDesc *states; PxuiStr key,name; size_t selected; float w, padding, min_segment; uint16_t variant, reserved2; PxuiStrSpan names;
  uint8_t has_selected, reserved3[7];
-                 /* (a shorter record reads 0): 1 for a press on an option to focus it (it is then the Tab stop), 0 for a press that chooses without focusing; reserved4 zero. */
-                 uint8_t focus_on_click, reserved4[7]; } PxuiSegmentedDesc;
+                 /* (a shorter record reads 0): 1 for a press on an option to focus it (it is then the Tab stop), 0 for a press that chooses without focusing. */
+                 uint8_t focus_on_click, reserved4[7]; /* 2.44: reserved4[0] = 1 to skip keyboard focus, 0 by default. Other bytes zero. */ } PxuiSegmentedDesc;
 typedef struct { uint32_t size; uint8_t active,usable,reserved[2]; PxuiStr caption,keycap; } PxuiHeadActionDesc;
 typedef struct { const PxuiHeadActionDesc *ptr; size_t len; } PxuiHeadActionSpan;
 typedef struct { uint32_t size; uint8_t has_kind,has_badge,has_index,has_reset,reset_enabled,reserved[3]; PxuiStr key,kind,badge,index,reset,title,detail; PxuiHeadActionSpan actions; } PxuiHeaderDesc;
@@ -569,7 +570,7 @@ typedef struct { uint32_t size,reserved; PxuiStr label; size_t count; float cell
 typedef int64_t (*PxuiRowKey)(void *user, size_t index);
 /*: selection lists, tables and headings, and the section list with its trailer. One export a widget; every record is
    checked in one pass before any effect; results are library-written records (the caller sets size). Indices are SIZE_MAX for none. */
-/* written by the library and lent for the callback; size-prefixed (sizeof(PxuiCellState), a later library may lend a longer record), flags 0 or 1 (read as != 0), reserved 0. */
+/* written by the library and lent for the callback; size-prefixed (sizeof(PxuiCellState), a later library may lend a longer record), flags 0 or 1 (read as != 0), reserved 0 except in pxui_ui_selection_list_options. */
 typedef struct { uint32_t size; uint8_t selected, enabled, focused, held; PxuiBox handle; float y; uint32_t reserved; } PxuiCellState;
 /* A section or selection list part builder: index SIZE_MAX the lead-in, SIZE_MAX-1 the heading, SIZE_MAX-2 the trailer, else a row;
    cell describes the part (library-written; a section list's row: its box and y, enabled, the rest 0). */
@@ -685,8 +686,12 @@ const PxuiThemeSnapshot *pxui_ui_theme(PxuiUi *ui);
 int32_t pxui_ui_grid_list(PxuiUi *ui, const PxuiGridListDesc *desc, PxuiBox *out);
 /* one scroll region of a scrolling lead-in (index SIZE_MAX), a sticky heading (SIZE_MAX-1), fixed or measured rows and a trailer (SIZE_MAX-2, when trailing_height > 0); build gets each part's cell (its box and logical content Y, the PxuiListCell of a selection list). */
 int32_t pxui_ui_section_list(PxuiUi *ui, const PxuiKeyedDesc *keyed, const PxuiSectionListDesc *desc, PxuiRowKey key, PxuiListCell build, void *user, PxuiListResult *out);
+/* ABI 2.44. content_w finite minimum width in points, zero vertical only. */
+int32_t pxui_ui_section_list_width(PxuiUi *ui, const PxuiKeyedDesc *keyed, const PxuiSectionListDesc *desc, float content_w, PxuiRowKey key, PxuiListCell build, void *user, PxuiListResult *out);
 /* a selectable list over the section geometry (selection semantics in the list; rows and anchor updated in place); replaces the 1.x list views. */
 int32_t pxui_ui_selection_list(PxuiUi *ui, const PxuiKeyedDesc *keyed, const PxuiSelectionListDesc *desc, PxuiRowKey key, PxuiListCell cell, void *user, PxuiListResult *out);
+/* ABI 2.44. states null for theme or six looks as for segmented. tab_stop 0 or 1. PxuiCellState.reserved bit 0 is hover within an enabled row on this call only. */
+int32_t pxui_ui_selection_list_options(PxuiUi *ui, const PxuiKeyedDesc *keyed, const PxuiSelectionListDesc *desc, const PxuiLookDesc *states, uint8_t tab_stop, PxuiRowKey key, PxuiListCell cell, void *user, PxuiListResult *out);
 /* a heading of columns (tri-state sort, weighted and gripped widths). */
 int32_t pxui_ui_table_head(PxuiUi *ui, const PxuiKeyedDesc *keyed, const PxuiTableHeadDesc *desc, PxuiHeadResult *out);
 /* a table: a heading over selectable rows of cells (replaces the text table and the 1.x table views). */
@@ -777,6 +782,11 @@ int32_t pxui_ui_resolve_label(PxuiUi *ui, const PxuiLabelStyle *style, PxuiTextS
    names the box to a screen reader. A refused text input call (outside a frame among them) writes none of its outputs. */
 /* ABI 2.18: reserved_variant[0] requests focus (1) or focus and select all (2). Zero keeps normal focus routing. */
 int32_t pxui_ui_text_field(PxuiUi *ui, const PxuiTextFieldDesc *desc, PxuiStr *changed, uint8_t *out_changed, PxuiResponse *response);
+/* 2.44: A borderless, full-width, single-line editor. Uses style's font, size, weight, tracking,
+   features, color and line height (zero means 1.2 times size). The placeholder uses the
+   same typography and a separate color token while value and composition are empty.
+   Ignores body variants and label layout. Outputs as for pxui_ui_text_field. */
+int32_t pxui_ui_text_field_styled(PxuiUi *ui, const PxuiTextFieldDesc *desc, const PxuiLabelStyle *style, PxuiStr placeholder, uint16_t placeholder_color, PxuiStr *changed, uint8_t *out_changed, PxuiResponse *response);
 /* action : the on-screen keyboard's return key, 0 Return, 1 Done, 2 Search (no autocorrection or capitalization). */
 int32_t pxui_ui_search_field(PxuiUi *ui, PxuiStr label, PxuiStr icon, PxuiStr value, PxuiStr placeholder, PxuiStr name, uint8_t action, uint16_t variant, uint8_t *changed, PxuiStr *out, PxuiResponse *response);
 int32_t pxui_ui_line_field(PxuiUi *ui, float x, float y, float w, float h, uint8_t grab, PxuiStr placeholder, PxuiStr label, PxuiStr value, PxuiStr name, PxuiStr *text, uint32_t *step, PxuiResponse *response);
@@ -985,6 +995,8 @@ typedef struct {
     uint8_t changed, submitted, reserved[6];
 } PxuiProseAreaResult;
 int32_t pxui_ui_text_area_prose(PxuiUi *ui, const PxuiProseAreaDesc *desc, const PxuiNode *node, PxuiProseAreaResult *out);
+/* 2.44: Like pxui_ui_text_area_prose, then replace the focused selection as one undo step. An empty replacement deletes it. Pass command = 0. */
+int32_t pxui_ui_text_area_prose_replace(PxuiUi *ui, const PxuiProseAreaDesc *desc, const PxuiNode *node, PxuiStr replacement, PxuiProseAreaResult *out);
 int32_t pxui_ui_load_text_edit(PxuiUi *ui, int64_t key, PxuiStr text, PxuiStr *out_text, uint64_t *caret, uint64_t *anchor);
 /* pxui_ui_remember into the history of the field keyed `key` (a box key); the active editor never changes. */
 int32_t pxui_ui_remember(PxuiUi *ui, int64_t key, PxuiStr text, uint64_t caret, uint64_t anchor, uint8_t typing);
@@ -1178,7 +1190,7 @@ int32_t pxui_ui_request_paste(PxuiUi *ui); /* during build, request a paste even
 int32_t pxui_ui_request_media_paste(PxuiUi *ui); /* prefer files or an image; output reserved[0] is 1 */
 /* Native text input for a focused custom node. area is in node-local logical points. */
 int32_t pxui_ui_request_text_input(PxuiUi *ui, const PxuiBox *box, const PxuiRect *area, float caret);
-int32_t pxui_ui_request_cursor(PxuiUi *ui, uint32_t shape); /* 1 horizontal resize, 2 vertical resize, 3 text, 4 pointing hand */
+int32_t pxui_ui_request_cursor(PxuiUi *ui, uint32_t shape); /* 1 horizontal resize, 2 vertical resize, 3 text, 4 pointing hand (since 2.44, earlier libraries return PXUI_ERR_ARGUMENT for 4) */
 int32_t pxui_ui_repaint_after(PxuiUi *ui, double seconds);
 int32_t pxui_ui_verify_views(PxuiUi *ui, uint8_t on);
 int32_t pxui_ui_bytes(PxuiUi *ui, int64_t *out, size_t len); /* atlas, glyph lists, text undo; len must be 3 */
@@ -1309,6 +1321,9 @@ int32_t pxui_ui_pick(PxuiUi *ui, const PxuiKeyedDesc *keyed, uint32_t kind, Pxui
 /* a tab bar of pick-one items (an item's detail beside its text, its id keying it), named keyed->name; selected is the tab in use when has_selected is 1 (0: none is); focus_on_click 1 makes a press on a tab focus the bar. result: the tab in use and the tab a secondary press began on. */
 int32_t pxui_ui_tabs(PxuiUi *ui, const PxuiKeyedDesc *keyed, PxuiPickItemSpan items, uint8_t has_selected, size_t selected, uint8_t focus_on_click, PxuiResponse *out, PxuiSegmentedResult *result);
 int32_t pxui_ui_slider(PxuiUi *ui, const PxuiKeyedDesc *keyed, float value, float min, float max, PxuiResponse *out, PxuiScrubOut *result);
+/* ABI 2.44. Slider step 0 for continuous motion or finite positive for snapping from min. flags bit 0 hides the caption, bit 1 disables keyboard focus. Other bits zero. tab_stop 0 or 1. */
+int32_t pxui_ui_slider_options(PxuiUi *ui, const PxuiKeyedDesc *keyed, float value, float min, float max, float step, uint8_t flags, PxuiResponse *out, PxuiScrubOut *result);
+int32_t pxui_ui_scrub_options(PxuiUi *ui, PxuiStr label, float value, float min, float max, float step, uint8_t tab_stop, PxuiResponse *response, PxuiScrubOut *out);
 int32_t pxui_ui_scrub(PxuiUi *ui, PxuiStr label, float value, float min, float max, float step, PxuiResponse *response, PxuiScrubOut *out);
 int32_t pxui_ui_panel(PxuiUi *ui, const PxuiKeyedDesc *keyed, const PxuiPanel *panel, PxuiBuild build, void *user, PxuiBox *root);
 int32_t pxui_ui_popup(PxuiUi *ui, const PxuiKeyedDesc *keyed, const PxuiPopupDesc *desc, PxuiBuild build, void *user, uint8_t *out, PxuiBox *root);

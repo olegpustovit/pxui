@@ -431,7 +431,7 @@ impl Ui {
     pub fn slider_result(&mut self, key: &str, text: &str, value: f32, range: RangeInclusive<f32>, slider: &Slider) -> (Response, f32, Option<f32>, Option<f32>) {
         let variant = slider.variant;
         if variant != 0 { self.set_variant(BodyKind::slider as u32, variant); }
-        let result = slider_body(self, key, text, value, range);
+        let result = slider_body(self, key, text, value, range, slider);
         if variant != 0 { self.set_variant(BodyKind::slider as u32, 0); }
         result
     }
@@ -439,11 +439,16 @@ impl Ui {
     /// A behavior-only scrubber. Size it with the normal node layout API and paint into `node`.
     /// A collapsed range is read-only. Arrows step once, Page keys ten times; Home/End select ends.
     pub fn scrub(&mut self, label: &str, value: f32, range: RangeInclusive<f32>, step: f32) -> Scrub {
+        self.scrub_focus(label, value, range, step, true)
+    }
+
+    /// Scrub with an optional Tab stop. Pointer and accessibility adjustments stay enabled.
+    pub fn scrub_focus(&mut self, label: &str, value: f32, range: RangeInclusive<f32>, step: f32, tab_stop: bool) -> Scrub {
         let (lo, hi) = (*range.start(), *range.end());
         let enabled = hi > lo;
         let node = self.node_ref(label, &Node {
             // like the kit controls, Tab focuses it and a mouse scrub leaves Space and the arrows with the host's shortcuts
-            flags: Flags::CLIP | if enabled { Flags::CLICKABLE | Flags::TAB_STOP_MARKED } else { Flags::NONE },
+            flags: Flags::CLIP | if !enabled { Flags::NONE } else if tab_stop { Flags::CLICKABLE | Flags::TAB_STOP_MARKED } else { Flags::CLICKABLE },
             w: Size::Grow, h: Size::Px(self.control_h()),
             role: if enabled { Role::Slider } else { Role::Progress },
             ..Node::DEFAULT
@@ -451,9 +456,9 @@ impl Ui {
         self.a11y_name(&node, shown(label));
         let value = value.clamp(lo, hi);
         let mut result = Scrub { node, preview: None, commit: None, held: false };
+        if (!enabled || !tab_stop) && self.focused(&node) { self.unfocus(); }
         if !enabled {
             self.cancel_press(&node);
-            if self.focused(&node) { self.unfocus(); }
         } else {
             let signal = self.signal(&node);
             let rect = self.rect(&node);
@@ -726,6 +731,12 @@ impl Ui {
     /// apply the choice; the focus follows only a change of the `selected` the caller passes.
     #[allow(clippy::too_many_arguments)]
     pub fn segmented_options<'a>(&mut self, key: &str, name: &str, count: usize, option: &dyn Fn(usize) -> Segment<'a>, selected: Option<usize>, opts: &SegmentedOpts) -> (Response, Option<usize>, Option<usize>) {
+        self.segmented_focus(key, name, count, option, selected, opts, true)
+    }
+
+    /// The strip with optional keyboard focus, including its roving Tab stop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn segmented_focus<'a>(&mut self, key: &str, name: &str, count: usize, option: &dyn Fn(usize) -> Segment<'a>, selected: Option<usize>, opts: &SegmentedOpts, tab_stop: bool) -> (Response, Option<usize>, Option<usize>) {
         let enabled = opts.enabled && !self.scope_disabled();
         self.require_building();
         let unique = self.unique_key_repeated(key_of(self.current_seed(), key));
@@ -748,6 +759,8 @@ impl Ui {
         let focus = self.focus_key();
         // no focus (key 0) is held by none: the options are read only to find one that holds it
         let held = if focus == 0 { None } else { (0..count).find(|i| item_key(strip.box_key, option(*i).id, *i) == focus) };
+        if !tab_stop && held.is_some() { self.unfocus(); }
+        let held = held.filter(|_| tab_stop);
         let mut at = held;
         if let (true, Some(from)) = (enabled, held) {
             for (event, _) in self.key_events_of(focus) {
@@ -762,7 +775,7 @@ impl Ui {
         // stays) leaves the focus on the option it moved to
         let code = stored.map_or(-1, |i| i as i64);
         let moved = held.is_some() && self.state(&line, code) != code;
-        let lost = held.is_none() && focus != 0 && self.state(&strip, 0) == focus;
+        let lost = tab_stop && held.is_none() && focus != 0 && self.state(&strip, 0) == focus;
         let follow = enabled && (moved || lost);
         let states = opts.states;
         let (mut clicked, mut by_key, mut secondary, mut tab) = (false, false, None, None);
@@ -777,15 +790,15 @@ impl Ui {
                 (sel, clicked, by_key) = (Some(i), true, !ns.released);
             }
             if enabled && ns.pressed && ns.button == Some(input::MouseButton::RightButton) { secondary = Some(i); }
-            let focused = enabled && (if follow { i == sel.unwrap_or(0) } else { at == Some(i) } || (opts.focus_on_click && ns.pressed && ns.button != Some(input::MouseButton::RightButton)));
+            let focused = enabled && (if follow { i == sel.unwrap_or(0) } else { at == Some(i) } || (tab_stop && opts.focus_on_click && ns.pressed && ns.button != Some(input::MouseButton::RightButton)));
             let state = State { hovered: enabled && ns.hovered, pressed: enabled && ns.held, checked: sel == Some(i), disabled: !enabled, focused };
             let config = SegmentConfig { state, index: i, selected: sel, stored, group: strip.box_key, node: n, grow, padding: opts.padding, min_segment: opts.min_segment, line, strip };
-            let at_focusable = if enabled { st::FOCUSABLE } else { 0 };
+            let at_focusable = if enabled && tab_stop { st::FOCUSABLE } else { 0 };
             self.set_role(&n, Role::Radio, st::CHECKABLE | at_focusable | if sel == Some(i) { st::CHECKED } else { 0 });
             self.a11y_name(&n, option.name.unwrap_or(option.text));
             in_item!(flat; self, body, n.box_key, n, default_segment(&config, states.as_ref(), option.text));
             if !enabled { self.node_new(&n).state.disabled = true; }
-            if enabled && i == sel.unwrap_or(0) { tab = Some(n); }
+            if tab_stop && enabled && i == sel.unwrap_or(0) { tab = Some(n); }
             if focused && !self.focused(&n) { self.focus_box(&n); }
         }
         // the one Tab stop: the chosen option (the first with none)
@@ -1721,7 +1734,7 @@ pub(crate) fn default_slider(this: &mut Ui, c: &SliderConfig, _label: &str) {
 
 /// Reports the track's response, the value, the held preview and the commit (a release, a key or an assistive SetValue; the
 /// preview equals it on that frame).
-fn slider_body(this: &mut Ui, key: &str, text: &str, value: f32, range: RangeInclusive<f32>) -> (Response, f32, Option<f32>, Option<f32>) {
+fn slider_body(this: &mut Ui, key: &str, text: &str, value: f32, range: RangeInclusive<f32>, slider: &Slider) -> (Response, f32, Option<f32>, Option<f32>) {
     let (lo, hi) = (*range.start(), *range.end());
     let span = (hi - lo).max(f32::MIN_POSITIVE);
     let key = key_of(this.current_seed(), key);
@@ -1730,27 +1743,63 @@ fn slider_body(this: &mut Ui, key: &str, text: &str, value: f32, range: RangeInc
     let ch = this.control_h();
     let label_look = this.theme().row.idle;
     let saved = this.enter(&row);
-    this.text_leaf(int_key(key, 0), rh, label_look, text);
-    let track = this.node_keyed(int_key(key, 1), Node { flags: Flags::CLICKABLE | Flags::FOCUSABLE | Flags::BLOCKING, h: Size::Px(ch), axis: Axis::Stack, align: Align::Center, role: Role::Slider, ..Node::DEFAULT });
-    let s = this.signal_owned(&track);
+    if slider.caption {
+        this.text_leaf(int_key(key, 0), rh, label_look, text);
+    }
+    let flags = if slider.tab_stop { ROW_FLAGS | Flags::FOCUSABLE } else { ROW_FLAGS };
+    let track = this.node_keyed(int_key(key, 1), Node { flags, h: Size::Px(ch), axis: Axis::Stack, align: Align::Center, role: Role::Slider, ..Node::DEFAULT });
+    if !slider.tab_stop && this.focused(&track) {
+        this.unfocus();
+    }
+    let s = this.signal(&track);
     let mut v = value.clamp(lo.min(hi), hi.max(lo));
-    let step = span / 100.0;
+    let step = slider.step_bits.map(f32::from_bits).unwrap_or(span / 100.0);
+    let snap = |value: f32| {
+        if slider.step_bits.is_none() || value <= lo || value >= hi {
+            return value;
+        }
+        let (start, unit) = (f64::from(lo), f64::from(step));
+        let ticks = ((f64::from(value) - start) / unit).round();
+        let nearest = (start + ticks * unit) as f32;
+        if hi - value < (nearest - value).abs() {
+            hi
+        } else {
+            nearest
+        }
+    };
+    v = snap(v);
     let mut keyed = false;
-    pressed(this, &s.keys, &mut |k| {
-        let handled = matches!(k, Key::ArrowRight | Key::ArrowLeft | Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown | Key::Home | Key::End);
-        keyed |= handled;
-        v += match k {
-            Key::ArrowRight | Key::ArrowLeft => this.along(k) as f32 * step,
-            Key::ArrowUp => step,
-            Key::ArrowDown => -step,
-            Key::PageUp => 10.0 * step,
-            Key::PageDown => -10.0 * step,
-            Key::Home => lo - v,
-            Key::End => hi - v,
-            _ => 0.0,
-        };
-        handled
-    });
+    if slider.tab_stop {
+        for (event, _) in this.key_events_ref(&track) {
+            let Event::KeyPressed(k) = event else { continue };
+            let units = match k {
+                Key::ArrowRight | Key::ArrowLeft => this.along(*k) as f32,
+                Key::ArrowUp => 1.0,
+                Key::ArrowDown => -1.0,
+                Key::PageUp => 10.0,
+                Key::PageDown => -10.0,
+                Key::Home | Key::End => 0.0,
+                _ => continue,
+            };
+            this.take_key(*k);
+            keyed = true;
+            // A partial last step still has its own stop. Moving back starts at the last full tick.
+            if slider.step_bits.is_some() && v == hi && units < 0.0 {
+                let (start, unit) = (f64::from(lo), f64::from(step));
+                let last = ((f64::from(hi) - start) / unit).floor();
+                let tick = (start + last * unit) as f32;
+                if tick < hi {
+                    v = tick + (units + 1.0) * step;
+                    continue;
+                }
+            }
+            v = match k {
+                Key::Home => lo,
+                Key::End => hi,
+                _ => v + units * step,
+            };
+        }
+    }
     if s.held || s.released {
         // across the rail, a half thumb in from each end: from the parts' rectangles of the last frame
         let r = this.part_rect(key, Part::RAIL).unwrap_or_else(|| this.rect(&track));
@@ -1761,7 +1810,7 @@ fn slider_body(this: &mut Ui, key: &str, text: &str, value: f32, range: RangeInc
     if let Some(a) = s.a11y_value {
         v = a as f32;
     }
-    let v = v.clamp(lo.min(hi), hi.max(lo));
+    let v = snap(v.clamp(lo.min(hi), hi.max(lo)));
     let commit = (keyed || (s.released && !s.held) || s.a11y_value.is_some()).then_some(v);
     let preview = if commit.is_some() || s.held { Some(v) } else { None };
     let f = ((v - lo) / span).clamp(0.0, 1.0);

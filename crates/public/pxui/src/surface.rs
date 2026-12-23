@@ -2528,6 +2528,72 @@ fn short_startup_input_keeps_capacity_for_the_first_background_resume_batch() {
 }
 
 #[test]
+fn text_field_styled_keeps_label_geometry_for_prompt_focus_hits_and_ime() {
+    use crate::{Event, Label, TextField, theme::ColorToken};
+    use std::cell::Cell;
+    mem_sys::set_peer(crate::library_counter);
+    let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+    ui.set_a11y(true);
+    let glyphs = |ui: &Ui| ui.layers().flat_map(|layer| layer.instances.iter())
+        .filter(|quad| quad.kind == crate::draw::kind::MASK).map(|quad| (quad.rect, quad.aux)).collect::<Vec<_>>();
+    let title = Label::BODY.size(64.0).weight(700).tracking(-0.035).line_height(76.0);
+    let small = title.size(44.0).line_height(56.0);
+    let text = "café";
+    let reference = |ui: &mut Ui, style, height| {
+        ui.frame(&input(), &mut |ui| { ui.label_at("title".into(), Rect::new(0.0, 0.0, 320.0, height), text, style).unwrap(); }).unwrap();
+        glyphs(ui)
+    };
+    let large = reference(&mut ui, title, 76.0);
+    let compact = reference(&mut ui, small, 56.0);
+    assert!(!large.is_empty() && large != compact);
+    let style = Cell::new(title);
+    let value = Cell::new("");
+    let mut build = |ui: &mut Ui| {
+        let field = ui.text_field_styled("find", value.get(), &TextField::SEARCH.name("Find"), style.get(), text, ColorToken::ACCENT);
+        assert!(field.changed.is_none());
+    };
+    ui.frame(&input(), &mut build).unwrap();
+    assert_eq!(glyphs(&ui), large);
+    let tab = Event::key(Event::KEY_PRESSED, crate::KeyCode::Tab.wire());
+    ui.frame(&input().time(0.1).events(&[tab]), &mut build).unwrap();
+    assert_eq!(glyphs(&ui), large, "the empty focused field keeps its prompt");
+    let ime = ui.ime().unwrap();
+    assert_eq!(ime.rect, Rect::new(0.0, 0.0, 320.0, 76.0));
+    assert_eq!(ime.caret, 0.0);
+    value.set(text);
+    ui.frame(&input().time(0.2), &mut build).unwrap();
+    assert_eq!(glyphs(&ui), large);
+    let x = ui.text_service().width("caf", title, None).unwrap();
+    style.set(small);
+    let press = Event::pointer(Event::POINTER_PRESSED, 0, x as f64, 10.0);
+    ui.frame(&input().time(0.3).events(&[press]), &mut build).unwrap();
+    assert_eq!(glyphs(&ui), compact);
+    let selected = ui.a11y_nodes().iter().find(|node| node.is_role(crate::Role::TextField)).unwrap();
+    assert_eq!(selected.selection, [3, 3], "hit the prior line before resizing");
+    assert_eq!(ui.ime().unwrap().rect.h, 56.0);
+    assert_eq!(ui.ime().unwrap().caret, ui.text_service().width("caf", small, None).unwrap().round());
+    let release = Event::pointer(Event::POINTER_RELEASED, 0, x as f64, 10.0);
+    ui.frame(&input().time(0.4).events(&[release]), &mut build).unwrap();
+    value.set("");
+    let mut marked = Event::new(Event::TEXT_EDITING);
+    marked.text = crate::as_text("é");
+    marked.y = 1.0;
+    ui.frame(&input().time(0.5).events(&[marked]), &mut build).unwrap();
+    assert_eq!(glyphs(&ui).len(), 1, "marked input replaces the prompt");
+    for tick in 0..12 {
+        mem_sys::local_reset();
+        ui.frame(&input().time(0.6 + tick as f64 / 60.0), &mut build).unwrap();
+        if tick >= 8 { assert_eq!(mem_sys::local_alloc_count(), 0); }
+    }
+    let mut commit = Event::new(Event::TEXT_INPUT);
+    commit.text = crate::as_text("é");
+    ui.frame(&input().time(1.0).events(&[commit]), &mut |ui| {
+        let field = ui.text_field_styled("find", "", &TextField::SEARCH.name("Find"), small, text, ColorToken::ACCENT);
+        assert_eq!(field.changed, Some("é"));
+    }).unwrap();
+}
+
+#[test]
 fn focused_text_field_keeps_selection_and_ime_without_warm_allocations() {
     use pxui_types::{Event, Str};
     mem_sys::set_peer(crate::library_counter);

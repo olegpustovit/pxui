@@ -388,10 +388,11 @@ impl Ui {
     /// The value is clamped to the finite, ordered range. Dragging previews it. Release, the arrows (a hundredth of the range; Page
     /// keys a tenth; Home and End the ends) and an assistive technology's SetValue commit it, and on that frame `preview` equals
     /// `commit` (see [crate::SliderResponse] for which frames supply each).
-    /// The track's accessible name is text.
+    /// `Slider::step` snaps the value and changes the arrow step. `Slider::tab_stop(false)` leaves the keyboard
+    /// to the app. The text always names the track, including with `Slider::caption(false)`.
     /// Allocates: never on a warm frame.
     /// Identity: The key identifies this control among siblings. An item's id is independent of its display text.
-    /// Panics: an invalid build, a nonfinite value or bound, a reversed range, or an overlong key.
+    /// Panics: an invalid build, a nonfinite value or bound, a reversed range, a nonpositive or nonfinite step, or an overlong key.
     ///
     /// ```
     /// let mut volume = 0.5;

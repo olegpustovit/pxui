@@ -5484,6 +5484,11 @@ impl Ui {
         self.slots[area.box_slot].prose.get_or_insert_with(Box::default)
     }
 
+    /// Single-line pointer hits follow the typography of the last displayed editor.
+    pub(crate) fn editor_line_style(&self, part: &UiBox) -> Option<Style> {
+        self.slots[part.box_slot].rich.as_ref().filter(|text| text.line_box).map(|text| text.style)
+    }
+
     pub(crate) fn stage_edit_paint(&mut self, text: &str) -> std::ops::Range<usize> {
         let start = self.edit_paint_text.len();
         self.edit_paint_text.push_str(text);
@@ -9692,6 +9697,26 @@ impl Ui {
         fallback
     }
 
+    fn section_viewport(&mut self, label: &str, section: &pxui_types::ui::SectionList) -> Handle {
+        let mut flags = Flags::SCROLL | Flags::CLIP;
+        if section.overlay_scrollbar {
+            flags |= Flags::OVER_THUMB;
+        }
+        let mut node = Node {
+            flags,
+            w: Size::Grow,
+            h: Size::Grow,
+            scroll_step: section.row_height,
+            role: Role::List,
+            ..Node::DEFAULT
+        };
+        if section.content_w > 0.0 {
+            node.flags |= Flags::SCROLL_X;
+            node.bar = Some(self.thumb()).into();
+        }
+        self.node_ref(label, &node)
+    }
+
     fn section_rows_fixed(&mut self,label:&str,section:&pxui_types::ui::SectionList,row_key:Option<&dyn Fn(usize)->i64>,trailer:bool,f:&mut dyn FnMut(&mut Ui,usize))->Handle {
         let padding = self.list_padding(key_of(self.current_seed(), label));
         let rows_h=section.count as f32*section.row_height;
@@ -9699,8 +9724,7 @@ impl Ui {
         let total=before+rows_h+section.trailing_height;
         assert!(section.row_height>0.0 && section.row_height.is_finite() && total.is_finite()
             && [section.leading_height,section.header_height,section.trailing_height].iter().all(|v|v.is_finite() && *v>=0.0),"Ui.section_list: invalid section geometry");
-        let flags=Flags::SCROLL|Flags::CLIP|if section.overlay_scrollbar {Flags::OVER_THUMB} else {Flags::NONE};
-        let body=self.node_ref(label, &Node {flags,w:Size::Grow,h:Size::Grow,scroll_step:section.row_height,role:Role::List,..Node::DEFAULT});
+        let body = self.section_viewport(label, section);
         let height = self.section_height(&body);
         // rows that all fit at rest keep fitting while the room still holds them (the grid's exemption, one column wide)
         let grid=(height-padding.t-padding.b>=total).then_some(GridFit{extent:total,across:f32::INFINITY,per:1,padding,sideways:false});
@@ -9716,11 +9740,11 @@ impl Ui {
         let saved=self.enter(&body);
         for (key,h,flags,index) in [("leading",section.leading_height,Flags::NONE,usize::MAX),("header",section.header_height,Flags::STICKY|Flags::BLOCKING,usize::MAX-1)] {
             if h>0.0 {
-                let part=self.node_ref(key, &Node {flags,w:Size::Grow,h:Size::Px(h),..Node::DEFAULT});
+                let part=self.node_ref(key, &Node {flags,w:Size::Grow,min_w:section.content_w,h:Size::Px(h),..Node::DEFAULT});
                 let inner=self.enter(&part); f(self,index); self.leave(inner);
             }
         }
-        let extent=self.node("rows".into(),Node {w:Size::Grow,h:Size::Px(rows_h),..Node::DEFAULT});
+        let extent=self.node("rows".into(),Node {w:Size::Grow,min_w:section.content_w,h:Size::Px(rows_h),..Node::DEFAULT});
         let inner=self.enter(&extent);
         self.slots[extent.box_slot].holds_rows = true;
         self.text_mut().list_window(body.box_key as u64,first,last);
@@ -9743,7 +9767,7 @@ impl Ui {
         if let Some(m)=moves.as_mut() { self.rows_move_end(m,&body); self.list_moved=m.moved; }
         self.leave(inner);
         if section.trailing_height>0.0 {
-            let t=self.node("trailing".into(),Node {w:Size::Grow,h:Size::Px(section.trailing_height),..Node::DEFAULT});
+            let t=self.node("trailing".into(),Node {w:Size::Grow,min_w:section.content_w,h:Size::Px(section.trailing_height),..Node::DEFAULT});
             if trailer {let inner=self.enter(&t); f(self,usize::MAX-2); self.leave(inner);}
         }
         self.leave(saved);
@@ -9836,8 +9860,7 @@ impl Ui {
         let total=before+rows_h+section.trailing_height;
         assert!(section.row_height>0.0 && section.row_height.is_finite() && total.is_finite()
             && [section.leading_height,section.header_height,section.trailing_height].iter().all(|v|v.is_finite() && *v>=0.0),"Ui.section_list: invalid section geometry");
-        let flags=Flags::SCROLL|Flags::CLIP|if section.overlay_scrollbar {Flags::OVER_THUMB} else {Flags::NONE};
-        let body=self.node_ref(label, &Node {flags,w:Size::Grow,h:Size::Grow,scroll_step:section.row_height,role:Role::List,..Node::DEFAULT});
+        let body = self.section_viewport(label, section);
         let height = self.section_height(&body).min(max_height);
         self.set_l_h(&body,height);
         self.set_l_content(&body,total+padding.t+padding.b);
@@ -9864,11 +9887,11 @@ impl Ui {
         let saved=self.enter(&body);
         for (key,h,flags,index) in [("leading",section.leading_height,Flags::NONE,usize::MAX),("header",section.header_height,Flags::STICKY|Flags::BLOCKING,usize::MAX-1)] {
             if h>0.0 {
-                let part=self.node_ref(key, &Node {flags,w:Size::Grow,h:Size::Px(h),..Node::DEFAULT});
+                let part=self.node_ref(key, &Node {flags,w:Size::Grow,min_w:section.content_w,h:Size::Px(h),..Node::DEFAULT});
                 let inner=self.enter(&part); f(self,index,if index==usize::MAX {0.0} else {section.leading_height}); self.leave(inner);
             }
         }
-        let extent=self.node("rows".into(),if follow { Node::column() } else { Node {w:Size::Grow,h:Size::Px(rows_h),..Node::DEFAULT} });
+        let extent=self.node("rows".into(),if follow { Node::column().min_w(section.content_w) } else { Node {w:Size::Grow,min_w:section.content_w,h:Size::Px(rows_h),..Node::DEFAULT} });
         let inner=self.enter(&extent);
         self.slots[extent.box_slot].holds_rows = true;
         if follow && first != 0 {
@@ -9894,7 +9917,7 @@ impl Ui {
         if let Some(m)=moves.as_mut() { self.rows_move_end(m,&body); self.list_moved=m.moved; }
         self.leave(inner);
         if section.trailing_height>0.0 {
-            let t=self.node("trailing".into(),Node {w:Size::Grow,h:Size::Px(section.trailing_height),..Node::DEFAULT});
+            let t=self.node("trailing".into(),Node {w:Size::Grow,min_w:section.content_w,h:Size::Px(section.trailing_height),..Node::DEFAULT});
             if trailer {let inner=self.enter(&t); f(self,usize::MAX-2,before+rows_h); self.leave(inner);}
         }
         self.leave(saved);
