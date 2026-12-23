@@ -249,7 +249,7 @@ struct client {
     uint32_t width,height,stride,offset,format,overlay;
 };
 // Cursor pictures: three buffers, so one is always neither on screen nor in the commit before it.
-enum { SHAPES=8, HIDDEN=SHAPES, PICTURE, SIDE=256 };
+enum { SHAPES=8, HIDDEN=SHAPES, PICTURE, THEMED, SIDE=256 }; // THEMED: a picture of the theme's, not of a program's
 struct picture { struct buffer buffer; uint8_t *map; size_t size; uint32_t pitch; };
 struct cached {
     struct buffer buffer;
@@ -287,6 +287,9 @@ struct host {
     bool replaced;
     uint32_t *image; // the scaled picture, side x side, kept for a new output
     int side,last_side,slot,scanned[2],hot_x,hot_y;
+    uint32_t *themed; // the theme's picture, SIDE to a row
+    int themed_x,themed_y; // its hotspot
+    bool slot_themed; // which of the two the slot holds
     struct cached imports[4];
     unsigned victim;
     uint32_t front;
@@ -298,8 +301,10 @@ struct host {
 #ifdef PXUI_DRM_TEST_DEVICE
     uint64_t pace, vblank; // ns between simulated refreshes, 0 for a flip that completes at the next pump, and the one a flip waits for
     int script; // a FIFO of input lines, or -1
+    unsigned board; // the kind of keyboard its keys come from
     bool log;
     int refuse;
+    uint32_t dumped;
 #endif
 };
 
@@ -405,14 +410,18 @@ static void upload_picture(struct host *s) {
     int slot=0;
     while (slot==s->scanned[0] || slot==s->scanned[1]) slot++;
     struct picture *p=&s->pictures[slot];
-    for (int y=0;y<s->side;y++) memcpy(p->map+(size_t)y*p->pitch,s->image+y*s->side,(size_t)s->side*4);
+    bool themed=s->shape==THEMED;
+    const uint32_t *from=themed?s->themed:s->image;
+    size_t row=themed?SIDE:(size_t)s->side;
+    for (int y=0;y<s->side;y++) memcpy(p->map+(size_t)y*p->pitch,from+y*row,(size_t)s->side*4);
     s->slot=slot;
+    s->slot_themed=themed;
     s->dirty=true;
 }
 // A commit with the cursor in it succeeded.
 static void cursor_shown(struct host *s) {
     s->dirty=false;
-    if (s->shape!=PICTURE || s->slot==s->scanned[0]) return;
+    if (s->shape<PICTURE || s->slot==s->scanned[0]) return;
     s->scanned[1]=s->scanned[0]; s->scanned[0]=s->slot;
 }
 static void release(int fd,struct buffer *f) {
@@ -436,10 +445,38 @@ static void drop_early(struct host *s) {
     for (unsigned i=0;i<2;i++) drop_picture(s->card.fd,&s->early[i]);
     s->painted=0; s->replaced=false;
 }
+#ifdef PXUI_DRM_TEST_DEVICE
+// With PXUI_DRM_TEST_LOG, where the simulated cursor plane is put and when. With PXUI_DRM_TEST_CURSOR_DUMP, the
+// picture on it in that file: "side hotspot_x hotspot_y", then its ARGB rows.
+static void simulated_show(struct host *s) {
+    uint32_t fb=0; int hot_x=0,hot_y=0; unsigned side=0; const struct picture *p=NULL;
+    if (s->shape>=PICTURE && s->side) {
+        p=&s->pictures[s->slot]; side=s->side;
+        hot_x=s->shape==THEMED?s->themed_x:s->hot_x; hot_y=s->shape==THEMED?s->themed_y:s->hot_y;
+    } else if (s->shape<HIDDEN) {
+        p=&s->cursors[s->shape]; side=s->cursor_side;
+        hot_x=hot_y=s->shape?(12*s->scale120+60)/120:0;
+    }
+    if (p) fb=p->buffer.fb;
+    if (s->log) fprintf(stderr,"cursor %u %u %d %d %llu\n",s->shape,fb,s->x-hot_x,s->y-hot_y,(unsigned long long)pxui_drm_now());
+    const char *path=getenv("PXUI_DRM_TEST_CURSOR_DUMP");
+    if (!path || !p || fb==s->dumped) return;
+    FILE *out=fopen(path,"wb");
+    if (!out) return;
+    fprintf(out,"%u %d %d\n",side,hot_x,hot_y);
+    fwrite(p->map,4,(size_t)side*side,out);
+    fclose(out);
+    s->dumped=fb;
+}
+#endif
 static void cursor(struct host *s,struct batch *b) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat && s->card.fd<0 && s->output.cursor.id) simulated_show(s);
+#endif
     struct output *o=&s->output;
-    if (s->shape==PICTURE && s->side) {
-        place(b,&o->cursor,o->crtc,s->pictures[s->slot].buffer.fb,s->x-s->hot_x,s->y-s->hot_y,s->side,s->side);
+    if (s->shape>=PICTURE && s->side) {
+        bool themed=s->shape==THEMED;
+        place(b,&o->cursor,o->crtc,s->pictures[s->slot].buffer.fb,s->x-(themed?s->themed_x:s->hot_x),s->y-(themed?s->themed_y:s->hot_y),s->side,s->side);
         return;
     }
     if (s->shape>=HIDDEN) {
@@ -450,12 +487,17 @@ static void cursor(struct host *s,struct batch *b) {
     place(b,&o->cursor,o->crtc,s->cursors[s->shape].buffer.fb,s->x-hot,s->y-hot,s->cursor_side,s->cursor_side);
 }
 int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
-    if (shape>PICTURE || !s->output.cursor.id) return -1;
+    if (shape>THEMED || !s->output.cursor.id) return -1;
     s->x=x; s->y=y; s->shape=shape; s->dirty=true;
+    if (shape>=PICTURE && s->side && s->slot_themed!=(shape==THEMED)) upload_picture(s);
     if (!s->started || s->pending || s->blanked) return 0;
     struct batch b={0};
     cursor(s,&b);
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (s->seat && submit(s->card.fd,&b,0,0)) return -1;
+#else
     if (submit(s->card.fd,&b,0,0)) return -1;
+#endif
     cursor_shown(s);
     return 0;
 }
@@ -469,6 +511,16 @@ int pxui_drm_rescale(struct host *s,unsigned scale120) {
         if (rc) return -1;
     }
     pxui_drm_scale(s,scale120);
+    return 0;
+}
+int pxui_drm_cursor_side(const struct host *s) { return s->output.cursor.id?s->side:0; }
+// The picture shape THEMED shows, w x h rows of the plane's own pixels. On screen at once if the theme's shape is.
+int pxui_drm_themed(struct host *s,const uint32_t *from,int w,int h,int hot_x,int hot_y) {
+    if (!s->side || w>s->side || h>s->side) return -1;
+    memset(s->themed,0,(size_t)SIDE*SIDE*4);
+    for (int y=0;y<h;y++) memcpy(s->themed+(size_t)y*SIDE,from+(size_t)y*w,(size_t)w*4);
+    s->themed_x=hot_x; s->themed_y=hot_y;
+    if (s->shape==THEMED) upload_picture(s); else s->slot_themed=false;
     return 0;
 }
 // The picture shape PICTURE shows, w x h device pixels scaled from sw x sh. The next cursor call puts it on screen.
@@ -576,9 +628,33 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
 // No seat or card. Export real render-node buffers and acknowledge each commit on the next pump, or
 // at the next refresh when PXUI_DRM_TEST_HZ gives a rate.
 // PXUI_DRM_TEST_INPUT names a FIFO of input lines: "k CODE DOWN", "b BUTTON DOWN", "m X Y" in pixels,
-// "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them), and
+// "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them),
+// "d KIND 0" for the keyboard the next keys are from (0 a PC's, 1 Apple's, 2 a remapper's), and
 // "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0".
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
+static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
+    void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (map==MAP_FAILED) return false;
+    *p=(struct picture){.buffer.fb=fb,.map=map,.size=(size_t)side*side*4,.pitch=side*4};
+    return true;
+}
+// A cursor plane `side` pixels each way on plain memory.
+static bool simulated_cursor(struct host *s,int side) {
+    side=side>SIDE?SIDE:side<64?64:side;
+    s->output.cursor.id=9;
+    for (int i=0;i<=H;i++) s->output.cursor.prop[i]=i+1;
+    s->image=calloc(SIDE*SIDE,4); s->themed=calloc(SIDE*SIDE,4);
+    s->cursor_side=side>=128?128:64;
+    bool ok=s->image && s->themed;
+    for (unsigned i=0;ok && i<SHAPES;i++) ok=simulated_picture(&s->cursors[i],s->cursor_side,10+i);
+    for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=simulated_picture(&s->pictures[i],side,20+i);
+    if (!ok) return false;
+    s->side=s->last_side=side;
+    s->scanned[0]=s->scanned[1]=-1;
+    pxui_drm_scale(s,120);
+    return true;
+}
+void pxui_drm_close(struct host *s);
 struct host *pxui_drm_test_device(void) {
     struct host *s=calloc(1,sizeof(*s));
     if (s) {
@@ -596,6 +672,10 @@ struct host *pxui_drm_test_device(void) {
         s->output=(struct output){.conn=1,.route=2,.crtc=3,.mode=4,.active=5,.primary.id=7,
             .timing={.hdisplay=3840,.vdisplay=2160}};
         for (int i=0;i<=H;i++) s->output.primary.prop[i]=i+1;
+        if (getenv("PXUI_DRM_TEST_CURSOR") && !simulated_cursor(s,atoi(getenv("PXUI_DRM_TEST_CURSOR")))) {
+            pxui_drm_close(s);
+            return NULL;
+        }
     }
     return s;
 }
@@ -810,7 +890,7 @@ static bool setup(struct host *s) {
             o->cursor.id=0; break;
         }
         pxui_drm_scale(s,120);
-        bool ok=s->image || (s->image=calloc(SIDE*SIDE,4));
+        bool ok=(s->image || (s->image=calloc(SIDE*SIDE,4))) && (s->themed || (s->themed=calloc(SIDE*SIDE,4)));
         for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=make_picture(fd,&s->pictures[i],side,side,DRM_FORMAT_ARGB8888);
         s->scanned[0]=s->scanned[1]=-1;
         // Another card may want another size: the client's next picture fills it.
@@ -913,8 +993,13 @@ void pxui_drm_close(struct host *s) {
     if (s->keys) xkb_state_unref(s->keys);
     free(s->keymap_text);
     free(s->image);
+    free(s->themed);
 #ifdef PXUI_DRM_TEST_DEVICE
-    if (!s->seat && s->script>=0) close(s->script);
+    if (!s->seat) {
+        if (s->script>=0) close(s->script);
+        for (unsigned i=0;i<SHAPES;i++) drop_picture(-1,&s->cursors[i]);
+        for (unsigned i=0;i<COUNT(s->pictures);i++) drop_picture(-1,&s->pictures[i]);
+    }
 #endif
     if (s->map) xkb_keymap_unref(s->map);
     if (s->ctx) xkb_context_unref(s->ctx);
@@ -1046,7 +1131,15 @@ struct raw {
     uint32_t kind,code,down,sym,utf32,mods[4];
     int32_t steps[2];
     uint32_t text;
+    uint32_t board; // input::seat::Keyboard, of a key
 };
+/* Which kind of keyboard a key comes from. A remapper such as Toshy types on a virtual keyboard of its own. */
+static uint32_t board(struct libinput_device *dev) {
+    const char *name=libinput_device_get_name(dev);
+    unsigned vendor=libinput_device_get_id_vendor(dev);
+    if (!strncmp(name,"XWayKeyz (virtual)",18)) return 2;
+    return vendor==0x05ac || vendor==0x004c || !strncmp(name,"Apple",5);
+}
 static void modifiers(struct host *s,uint32_t *mods) {
     mods[0]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_DEPRESSED);
     mods[1]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LATCHED);
@@ -1183,6 +1276,7 @@ static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
         r->code=libinput_event_keyboard_get_key(k);
         r->down=libinput_event_keyboard_get_key_state(k)==LIBINPUT_KEY_STATE_PRESSED;
         if (libinput_event_keyboard_get_seat_key_count(k)!=r->down) return false;
+        r->board=board(libinput_event_get_device(e));
         keyboard(s,r);
         return true;
     }
@@ -1225,12 +1319,13 @@ int pxui_drm_next(struct host *s,struct raw *r) {
         line[n]=0;
         if (!n || sscanf(line,"%c %lf %lf",&kind,&a,&b)!=3) return 0;
         if (kind=='r') { s->refuse=(int)a; return pxui_drm_next(s,r); }
+        if (kind=='d') { s->board=(unsigned)a; return pxui_drm_next(s,r); }
         *r=(struct raw){.us=pxui_drm_now()/1000};
         if (kind=='m') { r->kind=3; r->x=a; r->y=b; return 1; }
         if (kind=='w') { r->kind=5; r->steps[0]=(int)a; r->steps[1]=(int)b; r->x=a/8; r->y=b/8; return 1; }
         if (kind=='s') { r->kind=6; r->x=a; r->y=b; return 1; }
         r->kind=kind=='k'?1:4; r->code=a; r->down=b!=0;
-        if (r->kind==1) keyboard(s,r);
+        if (r->kind==1) { r->board=s->board; keyboard(s,r); }
         return 1;
     }
 #endif
