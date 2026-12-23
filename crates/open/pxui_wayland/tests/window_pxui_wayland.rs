@@ -100,6 +100,33 @@ fn window_wayland_present() {
             window.pump(&mut events);
         }
         assert_eq!(other.clipboard_get_text().unwrap(), "second window");
+        // The second window forwards a program's clipboard; the first reads it through the compositor.
+        while window.take_selection().is_some() {}
+        other.forward_selection(&["text/plain;charset=utf-8".to_owned(), "x-test/any".to_owned()]).unwrap();
+        for _ in 0..3 {
+            other.wait(Some(other.time() + 0.05));
+            other.pump(&mut events);
+            window.pump(&mut events);
+        }
+        assert!(other.take_selection().is_none(), "its own forwarded selection is no news");
+        if let Some(mimes) = window.take_selection().filter(|mimes| !mimes.is_empty()) {
+            assert!(mimes.iter().any(|mime| mime == "x-test/any"), "{mimes:?}");
+            let (mut reader, writer) = std::io::pipe().unwrap();
+            window.receive_selection("x-test/any", writer.into());
+            let deadline = other.time() + 3.0;
+            let (mime, fd) = loop {
+                other.wait(Some(other.time() + 0.05));
+                other.pump(&mut events);
+                if let Some(request) = other.take_selection_request() { break request; }
+                assert!(other.time() < deadline, "no read of the forwarded selection arrived");
+            };
+            assert_eq!(mime, "x-test/any");
+            std::io::Write::write_all(&mut std::fs::File::from(fd), b"a\0b").unwrap();
+            let mut read = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut read).unwrap();
+            assert_eq!(read, b"a\0b");
+            println!("pxui_wayland: forwarded selection read");
+        }
         other.destroy().unwrap();
         assert!(other.clipboard_get_text().is_err(), "a destroyed window has no clipboard");
         events.clear();

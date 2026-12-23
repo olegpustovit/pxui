@@ -7,6 +7,8 @@ pub struct Platform {
     applied: Option<(usize, u64)>,
     #[cfg(target_os = "linux")]
     cursor: Option<crate::CursorShape>,
+    #[cfg(target_os = "linux")]
+    text_area: Option<((i64, i64, i64, i64), i64)>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     menu_hash: Option<u64>,
     pending: Vec<input::Event>,
@@ -429,6 +431,17 @@ impl Platform {
     #[cfg(target_os = "linux")]
     pub fn set_cursor(&mut self, cursor: Option<crate::CursorShape>) { self.cursor = cursor; }
 
+    /// Where the host itself takes typed text while no field of the UI does: a region and the caret's x offset in it,
+    /// as in the frame's own IME output. For content PXUI does not edit, such as a terminal. `None` ends it.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// pxui_host::Platform::default().set_text_area(Some(((0, 0, 640, 480), 0)));
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub fn set_text_area(&mut self, area: Option<((i64, i64, i64, i64), i64)>) { self.text_area = area; }
+
     /// Applies the UI text input, cursor, background and clipboard output to its window.
     ///
     /// Call after every frame, including frames with unchanged draw output. Native
@@ -450,7 +463,7 @@ impl Platform {
             }).map_err(|_| Error::Host("could not set native text input"))?;
         }
         #[cfg(target_os = "linux")] {
-            window.set_text_input_with_privacy(ime, ime.is_some() && ui.secure_text_input()).map_err(|_| Error::Host("could not set native text input"))?;
+            window.set_text_input_with_privacy(ime.or(self.text_area), ime.is_some() && ui.secure_text_input()).map_err(|_| Error::Host("could not set native text input"))?;
             // shortcut: pxui has no host-facing surrounding-text API yet; clear stale IME context when unfocused.
             window.set_surrounding_text(None).map_err(|_| Error::Host("could not clear surrounding text"))?;
             use pxui_wayland::CursorShape;
