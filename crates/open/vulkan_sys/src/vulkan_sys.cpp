@@ -113,6 +113,9 @@ struct Command {
   bool reusable{}, sealed{}, pending{};
   uint32_t target_width{}, target_height{};
   uint64_t external_mark{};
+  VkImage external_images[2]{};
+  uint32_t external_image_count{};
+  bool only_listed_externals{};
 };
 struct Queue {
   Device *device{};
@@ -574,14 +577,32 @@ void external_barriers(Command *c, bool acquire) {
   std::lock_guard<std::recursive_mutex> lock(d->qlock);
   VkImageMemoryBarrier2 batch[16]{}; uint32_t n = 0;
   auto flush = [&] { VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.imageMemoryBarrierCount = n; info.pImageMemoryBarriers = batch; if (n) vkCmdPipelineBarrier2(c->cb, &info); n = 0; };
-  for (Texture *t = d->externals; t; t = t->next_external) {
-    if (t->serial > c->external_mark) continue;
-    batch[n++] = external_barrier(d, t->image, acquire, VK_IMAGE_LAYOUT_GENERAL);
-    if (n == 16) flush();
+  if (c->only_listed_externals) {
+    for (uint32_t i = 0; i < c->external_image_count; ++i)
+      batch[n++] = external_barrier(d, c->external_images[i], acquire, VK_IMAGE_LAYOUT_GENERAL);
+  } else {
+    for (Texture *t = d->externals; t; t = t->next_external) {
+      if (t->serial > c->external_mark) continue;
+      batch[n++] = external_barrier(d, t->image, acquire, VK_IMAGE_LAYOUT_GENERAL);
+      if (n == 16) flush();
+    }
   }
   flush();
 }
-Command *cmd_take(Queue *q, bool reusable = false) {
+// Copy and upload commands know their imported images before their first use.
+bool use_external_image(Command *c, Texture *texture) {
+  if (!texture->memory_count || !c->only_listed_externals) return true;
+  for (uint32_t i = 0; i < c->external_image_count; ++i)
+    if (c->external_images[i] == texture->image) return true;
+  if (c->external_image_count == std::size(c->external_images)) return false;
+  c->external_images[c->external_image_count++] = texture->image;
+  VkImageMemoryBarrier2 barrier = external_barrier(c->queue->device, texture->image, true, VK_IMAGE_LAYOUT_GENERAL);
+  VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  info.imageMemoryBarrierCount = 1; info.pImageMemoryBarriers = &barrier;
+  vkCmdPipelineBarrier2(c->cb, &info);
+  return true;
+}
+Command *cmd_take(Queue *q, bool reusable = false, bool only_listed = false) {
   Device *d = q->device; Command *c = q->free_list;
   if (c) { q->free_list = c->next; c->next = nullptr; vkResetCommandBuffer(c->cb, 0); }
   else {
@@ -594,6 +615,7 @@ Command *cmd_take(Queue *q, bool reusable = false) {
   }
   c->dispatch_tags.clear(); c->pending_tag = 0;
   c->reusable = reusable; c->sealed = c->pending = false;
+  c->only_listed_externals = only_listed; c->external_image_count = 0;
   memset(c->slots, 0, sizeof c->slots); c->pipeline = nullptr; c->dirty = c->dispatched = false; c->rendering = false; c->index_buffer = VK_NULL_HANDLE;
   VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = reusable ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -603,7 +625,7 @@ Command *cmd_take(Queue *q, bool reusable = false) {
   if (reusable) {
     // All recordings using the shared scratch arena run on this queue.
     full_barrier(c->cb);
-  } else {
+  } else if (!only_listed) {
     { std::lock_guard<std::recursive_mutex> lock(d->qlock); c->external_mark = d->external_serial; }
     external_barriers(c, true);
   }
@@ -625,7 +647,7 @@ Queue *queue_new(Device *d, VkResult *error) {
 }
 Command *upload_cmd(Device *d) {
   if (!d->upload) { if (!d->upload_queue) { VkResult e{}; d->upload_queue = queue_new(d, &e); if (!d->upload_queue) return nullptr; d->upload_queue->secondary = d->borrowed_device; }
-    d->upload = cmd_take(d->upload_queue); if (d->upload) full_barrier(d->upload->cb); }
+    d->upload = cmd_take(d->upload_queue, false, true); if (d->upload) full_barrier(d->upload->cb); }
   return d->upload;
 }
 // The sync_file of a semaphore whose signal is submitted; the export leaves the semaphore unsignalled for its next use.
@@ -889,6 +911,26 @@ int32_t rv_commands_begin(void *queue, bool reusable, void **out) {
   Command *c = cmd_take(q, reusable);
   if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
   *out = c;
+  return VK_SUCCESS;
+}
+// A copy knows both images before it records any commands. Limit ownership transfers to them.
+int32_t rv_queue_copy_texture(void *queue, void *source, void *target, uint64_t *epoch) {
+  auto *q = static_cast<Queue *>(queue);
+  auto *s = static_cast<Texture *>(source), *t = static_cast<Texture *>(target);
+  if (q->device->borrowed_device || !s->image || !t->image) return RV_BORROWED;
+  drain_garbage(q->device); reap_uploads(q->device);
+  Command *c = cmd_take(q, false, true);
+  if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  use_external_image(c, s);
+  use_external_image(c, t);
+  full_barrier(c->cb);
+  VkImageCopy region{};
+  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.extent = {s->width, s->height, 1};
+  vkCmdCopyImage(c->cb, s->image, VK_IMAGE_LAYOUT_GENERAL, t->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+  int64_t result = commit_cmd(c, VK_NULL_HANDLE, VK_NULL_HANDLE);
+  if (result < 0) { cmd_recycle(c); return static_cast<int32_t>(result); }
+  *epoch = static_cast<uint64_t>(result);
   return VK_SUCCESS;
 }
 void recycle_upload_now(Device *, void *payload) { cmd_recycle(static_cast<Command *>(payload)); }
@@ -1285,7 +1327,7 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
   }
   uint64_t tick = 0;
   { Command *u = upload_cmd(d);
-    if (u) { VkBufferImageCopy region{}; region.bufferRowLength = static_cast<uint32_t>(row / texel); region.imageSubresource = {t->aspect,0,0,1}; region.imageExtent = {t->width,t->height,1};
+    if (u && use_external_image(u, t)) { VkBufferImageCopy region{}; region.bufferRowLength = static_cast<uint32_t>(row / texel); region.imageSubresource = {t->aspect,0,0,1}; region.imageExtent = {t->width,t->height,1};
       full_barrier(u->cb); vkCmdCopyImageToBuffer(u->cb,t->image,VK_IMAGE_LAYOUT_GENERAL,staging,1,&region); r = submit_locked(d,nullptr,nullptr,0,VK_NULL_HANDLE,VK_NULL_HANDLE,&tick); }
     else r = VK_ERROR_OUT_OF_HOST_MEMORY; }
   if (r == VK_SUCCESS) { VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO}; wi.semaphoreCount = 1; wi.pSemaphores = &d->ticks; wi.pValues = &tick; r = vkWaitSemaphores(d->device,&wi,UINT64_MAX); }
@@ -1300,6 +1342,7 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
 // `bytes` holds the rows at a->bytes_per_row; a->offset is ignored.
 static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, const rv_blit_desc *a) {
   if (!t->image) return RV_BORROWED;  // a wrapped app image view: its image belongs to the app
+  if (u && !use_external_image(u, t)) return VK_ERROR_TOO_MANY_OBJECTS;
   // Rows are staged tight: a narrow damaged column of a wide buffer costs its own texels, not whole rows.
   const VkDeviceSize row = static_cast<VkDeviceSize>(a->width) * a->texel, rows = static_cast<VkDeviceSize>(a->height) * a->depth, total = row * rows;
   VkBuffer chunk{}; VkDeviceSize at{}; char *room = u ? arena(u, total, 16, &chunk, &at) : nullptr;
@@ -1312,7 +1355,15 @@ static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, c
 }
 int32_t rv_texture_write(void *texture, const void *bytes, const rv_blit_desc *a) {
   auto *t = static_cast<Texture *>(texture); Device *d = t->device; std::lock_guard<std::recursive_mutex> lock(d->qlock);
-  int32_t r = record_texture_write(upload_cmd(d), t, bytes, a);
+  Command *upload = upload_cmd(d);
+  if (upload && t->memory_count && upload->external_image_count == std::size(upload->external_images)
+      && std::find(std::begin(upload->external_images), std::end(upload->external_images), t->image) == std::end(upload->external_images)) {
+    uint64_t tick{};
+    VkResult submitted = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick);
+    if (submitted != VK_SUCCESS) return submitted;
+    upload = upload_cmd(d);
+  }
+  int32_t r = record_texture_write(upload, t, bytes, a);
   // Uploads ride along with the next frame; without one (a covered video window) their memory must not pile up.
   d->upload_bytes += static_cast<uint64_t>(a->width) * a->height * a->texel;
   if (r == VK_SUCCESS && d->upload_bytes > (64u << 20) && !d->borrowed_device) { uint64_t tick{}; r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); }

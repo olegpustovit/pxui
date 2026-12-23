@@ -227,6 +227,7 @@ unsafe extern "C" {
     fn rv_queue_duration(queue: *mut c_void, epoch: u64) -> f64;
     fn rv_queue_total_seconds(queue: *mut c_void) -> f64;
     fn rv_queue_destroy(queue: *mut c_void);
+    fn rv_queue_copy_texture(queue: *mut c_void, source: *mut c_void, target: *mut c_void, epoch: *mut u64) -> i32;
     fn rv_commands_begin(queue: *mut c_void, reusable: bool, out: *mut *mut c_void) -> i32;
     fn rv_commands_adopt(queue: *mut c_void, command_buffer: *mut c_void, serial: u64, inside_pass: bool, out: *mut *mut c_void) -> i32;
     fn rv_cmd_invalidate(commands: *mut c_void);
@@ -447,6 +448,20 @@ struct QueueInner { raw:NonNull<c_void>,device:Arc<DeviceInner>,_not_sync:Phanto
 impl Drop for QueueInner{fn drop(&mut self){unsafe{rv_queue_destroy(self.raw.as_ptr())}}}
 pub struct Queue{inner:Arc<QueueInner>}
 impl Queue{
+    /// Submit a full same-format 2D copy, with ownership barriers only for the two named images.
+    pub fn copy_texture(&self, source: &Texture, target: &Texture) -> Result<u64, Error> {
+        same(&self.inner.device, &source.device)?;
+        same(&self.inner.device, &target.device)?;
+        let a = source.descriptor;
+        let b = target.descriptor;
+        if source.raw == target.raw || a.format != b.format || a.width != b.width || a.height != b.height
+            || a.depth != 1 || b.depth != 1 || a.samples != 1 || b.samples != 1 {
+            return Err(Error::InvalidInput("copy requires distinct, matching 2D images"));
+        }
+        let mut epoch = 0;
+        Error::status(unsafe { rv_queue_copy_texture(self.inner.raw.as_ptr(), source.raw.as_ptr(), target.raw.as_ptr(), &mut epoch) })?;
+        Ok(epoch)
+    }
     pub fn begin(&self) -> Result<Commands, Error> {
         self.begin_native(false)
     }

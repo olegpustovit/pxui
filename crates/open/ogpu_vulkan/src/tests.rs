@@ -2166,3 +2166,48 @@ fn gpu_sync_file_fences() {
     be::destroy_queue(&queue).unwrap_or_else(|failure| die(failure));
     finish(&device);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_dmabuf_copy_only_transfers_named_images() {
+    use crate::vulkan as vk;
+    use ogpu_core::{dmabuf::{self, Dmabuf, Plane}, types::StorageMode, validation::{TextureProfile, admit_texture}};
+    use std::os::fd::AsFd;
+
+    let Some((device, _)) = dmabuf_device() else { return };
+    let layouts: Vec<_> = be::dmabuf_formats(&device).iter()
+        .filter(|f| f.fourcc == dmabuf::ABGR8888)
+        .flat_map(|f| &f.modifiers)
+        .filter(|m| m.texture && m.render && m.planes == 1)
+        .map(|m| m.modifier).collect();
+    let Some(buffer) = gbm::allocate(64, 64, dmabuf::ABGR8888, &layouts) else {
+        eprintln!("RAYS_TEST_SKIP: no GBM render device for real dma-buf test");
+        assert_eq!(std::env::var("RAYS_ALLOW_SKIP").as_deref(), Ok("1"));
+        finish(&device);
+        return;
+    };
+    let unused = gbm::allocate(64, 64, dmabuf::ABGR8888, &layouts).expect("second dma-buf");
+    finish(&device);
+    let device = vk::Device::create(true, true, true).unwrap();
+    let caps = device.facts().unwrap().capabilities();
+    let admit = |usage| admit_texture(&caps, TextureProfile::descriptor_2d(TextureFormat::Rgba8Unorm, 64, 64, StorageMode::Private, usage, None)).unwrap();
+    let import = |buffer: &gbm::Buffer| {
+        let planes = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+        device.import_dmabuf(&admit(vec![TextureUsage::RenderAttachment, TextureUsage::TextureCopySrc]), &Dmabuf { width: 64, height: 64, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &planes }, true).unwrap()
+    };
+    let target = import(&buffer);
+    let untouched = import(&unused);
+    let source = device.texture(&admit(vec![TextureUsage::TextureCopyDst, TextureUsage::TextureCopySrc])).unwrap();
+    let source_pixels = [31u8, 63, 127, 255].repeat(64 * 64);
+    source.write(&source_pixels, vk::BlitDescriptor { buffer_offset: 0, bytes_per_row: 256, texel_bytes: 4, mip_level: 0, x: 0, y: 0, z: 0, width: 64, height: 64, depth: 1 }).unwrap();
+    let queue = device.queue().unwrap();
+    for _ in 0..3 {
+        let epoch = queue.copy_texture(&source, &target).unwrap();
+        queue.wait(epoch).unwrap();
+    }
+    let mut actual = vec![0; source_pixels.len()];
+    target.read(&mut actual, 256, 4).unwrap();
+    assert_eq!(actual, source_pixels);
+    drop(untouched);
+    assert_eq!(vk::Device::validation_messages(), 0);
+}
