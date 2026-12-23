@@ -167,9 +167,11 @@ int64_t mem_sys_physical_ram(void) {
 void mem_sys_pressure_relief(void) { _heapmin(); }
 
 #elif defined(__linux__)
+#include <linux/perf_event.h>
 #include <malloc.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <time.h>
@@ -219,7 +221,46 @@ int mem_sys_pressure_poll(void) {
 }
 int mem_sys_phys_footprint(int64_t *out) { return proc_bytes("/proc/self/status", "RssAnon:", out); }
 int mem_sys_peak_footprint(int64_t *out) { return proc_bytes("/proc/self/status", "VmHWM:", out); }
-int mem_sys_instructions(int64_t *out) { (void)out; return 0; }
+
+static int open_instructions(uint64_t pmu) {
+  struct perf_event_attr attr;
+  memset(&attr, 0, sizeof attr);
+  attr.size = sizeof attr;
+  attr.type = PERF_TYPE_HARDWARE;
+  attr.config = pmu << 32 | PERF_COUNT_HW_INSTRUCTIONS;
+  attr.exclude_kernel = attr.exclude_hv = 1;
+  return (int)syscall(SYS_perf_event_open, &attr, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+}
+
+/* User-space instructions of the calling thread (macOS counts the process). A CPU with two kinds of core counts each kind apart; the
+ * sum does not depend on where the scheduler put the thread. 0 where the kernel or a virtual machine has no counter to give. For
+ * tests and benchmarks: the counters stay open for the life of the process. */
+int mem_sys_instructions(int64_t *out) {
+  static _Thread_local int fds[2] = {-2, -1};
+  if (fds[0] == -2) {
+    static const char *const kinds[2] = {"/sys/bus/event_source/devices/cpu_core/type", "/sys/bus/event_source/devices/cpu_atom/type"};
+    fds[0] = -1;
+    for (int i = 0; i < 2; i++) {
+      unsigned pmu = 0;
+      FILE *file = fopen(kinds[i], "r");
+      if (file == NULL) continue;
+      if (fscanf(file, "%u", &pmu) == 1) fds[i] = open_instructions(pmu);
+      fclose(file);
+    }
+    if (fds[0] < 0 && fds[1] < 0) fds[0] = open_instructions(0);
+  }
+  int64_t sum = 0;
+  int counted = 0;
+  for (int i = 0; i < 2; i++) {
+    int64_t value;
+    if (fds[i] < 0) continue;
+    if (read(fds[i], &value, sizeof value) != (ssize_t)sizeof value) return 0;
+    sum += value;
+    counted = 1;
+  }
+  *out = sum;
+  return counted;
+}
 int64_t mem_sys_physical_ram(void) {
   long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGE_SIZE);
   return pages > 0 && size > 0 ? (int64_t)pages * size : 0;
