@@ -905,6 +905,44 @@ fn a_tab_is_four_spaces_wide() {
     assert_eq!(t.layout(1, "\tx", &style, 0.0).w, t.layout(2, "    x", &style, 0.0).w);
 }
 
+/// Arithmetic must not push a straight edge a hair over a pixel's: the mask would get an empty row or column, and flat feet would
+/// stand below their baseline.
+#[test]
+fn straight_edges_end_on_their_pixels() {
+    let inter: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+    let more = std::env::var("PXUI_EDGE_FONT").ok().and_then(|path| std::fs::read(path).ok());
+    let (mut feet, mut empty, mut seen) = (0, 0, 0);
+    for font in [Some(&pragma()[..]), Some(inter), more.as_deref()].into_iter().flatten() {
+        let mut text = Text::new(&[font]);
+        for half in 16..=160 {
+            let size = half as f32 * 0.5;
+            for (i, letter) in "AEFHIKLMNTXZhiklmnrxz1247".chars().enumerate() {
+                let key = i as u64 + 1;
+                text.layout(key, letter.encode_utf8(&mut [0; 4]), &Style { size, ..Style::default() }, 0.0);
+                for phase in [0.0, 0.25, 0.5, 0.75] {
+                    let mut quad = None;
+                    let baseline = 100.0 + text.layout(key, letter.encode_utf8(&mut [0; 4]), &Style { size, ..Style::default() }, 0.0).baseline;
+                    text.glyphs(key, (8.0 + phase, 100.0), 1.0, &mut |g| quad = Some(g));
+                    let Some(g) = quad.filter(|g| g.atlas.is_mask()) else { continue };
+                    let (w, h) = text.atlas_size(g.atlas);
+                    let (x, y) = ((g.uv.x * w as f32).round() as usize, (g.uv.y * h as f32).round() as usize);
+                    let (_, px) = text.atlas_rows(g.atlas);
+                    let (gw, gh) = (g.rect.w as usize, g.rect.h as usize);
+                    let row = |n: usize| px[(y + n) * w as usize + x..][..gw].iter().all(|v| *v == 0);
+                    let column = |n: usize| (0..gh).all(|r| px[(y + r) * w as usize + x + n] == 0);
+                    seen += 1;
+                    feet += usize::from(g.rect.y + g.rect.h != baseline.round());
+                    // The rest can end in ink too thin to show: a corner, or an arm that covers part of a row.
+                    if "EFHILT".contains(letter) { empty += usize::from(row(0)) + usize::from(row(gh - 1)); }
+                    if "HI".contains(letter) { empty += usize::from(column(0)) + usize::from(column(gw - 1)); }
+                }
+            }
+            text.end_frame();
+        }
+    }
+    assert_eq!((feet, empty), (0, 0), "of {seen} letters: feet off the baseline, empty edges");
+}
+
 /// The dot of an i, the hole of an o and joined contours must not turn the growth round: such a letter would get thinner.
 #[test]
 fn every_glyph_gets_heavier_and_keeps_its_baseline() {

@@ -44,7 +44,15 @@ fn grow(outline: &mut Outline, by: f32) {
     let by = if (sum > 0.0) == (area(points) > 0.0) { by } else { -by };
     outline.embolden(by, by);
     let (x, y) = (-by, by.abs() - by);
-    for point in outline.points_mut() { (point.x, point.y) = (point.x + x, point.y + y); }
+    for point in outline.points_mut() { (point.x, point.y) = (settle(point.x + x), settle(point.y + y)); }
+}
+
+/// Moving an edge out and back leaves a float's last bits, and an edge that just misses its pixel adds an empty row or column to the
+/// mask. Pixels start at quarters of a pixel here, one for each phase. Ink thinner than 1/255 of a pixel is under one step of coverage and
+/// shows nothing, so none is lost.
+fn settle(at: f32) -> f32 {
+    let edge = (at * 4.0).round() * 0.25;
+    if (at - edge).abs() < 1.0 / 255.0 { edge } else { at }
 }
 
 pub(super) fn render(fonts: &mut FontSystem, raster: &mut Raster, key: CacheKey, weight: f32) -> bool {
