@@ -1,11 +1,8 @@
 //! The desktop's side of `org.freedesktop.Notifications`: what programs ask to show, kept small and clean, and what the
 //! person did with it. All bus I/O stays on one thread asleep in poll; it needs a session bus and no window.
-use super::{Conn, DBUS, ERROR, METHOD_RETURN, Msg, RawConn, RawMsg, cstr, session_address, text};
-use std::ffi::{c_char, c_int};
-use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
+use super::{Conn, DBUS, ERROR, METHOD_RETURN, Msg, clean, session_address, sleep};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const NAME: &str = "org.freedesktop.Notifications";
@@ -30,18 +27,6 @@ const EXPIRED: u32 = 1;
 const DISMISSED: u32 = 2;
 const WITHDRAWN: u32 = 3;
 const CROWDED_OUT: u32 = 4;
-
-unsafe extern "C" {
-    fn pd_interface(m: *mut RawMsg) -> *const c_char;
-    fn pd_sender(m: *mut RawMsg) -> *const c_char;
-    fn pd_new_reply(call: *mut RawMsg) -> *mut RawMsg;
-    fn pd_new_error(call: *mut RawMsg, name: *const c_char, text: *const c_char) -> *mut RawMsg;
-    fn pd_new_signal(path: *const c_char, iface: *const c_char, member: *const c_char) -> *mut RawMsg;
-    fn pd_address_to(m: *mut RawMsg, name: *const c_char);
-    fn pd_no_reply(m: *mut RawMsg) -> c_int;
-    fn pd_limit(c: *mut RawConn, bytes: i64);
-    fn pd_wait_either(bus: c_int, wake: c_int) -> c_int;
-}
 
 /// One notification, ready to show: plain text without control characters, within fixed lengths.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -150,8 +135,7 @@ impl Notifications {
 fn run(address: Option<String>, server: &[String; 2], listen: UnixStream, shared: &Mutex<Shared>, wake: &Wake) -> Result<(), String> {
     let address = address.or_else(session_address).ok_or("no session bus")?;
     let conn = Conn::open(&address)?;
-    // SAFETY: a live connection.
-    unsafe { pd_limit(conn.0.as_ptr(), BACKLOG) };
+    conn.limit(BACKLOG);
     let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
     request.s(NAME).u(4); // Fail rather than queue behind another owner.
     if conn.call(request, 5000)?.read_u32() != Some(1) { return Err("another program already shows them".to_owned()); }
@@ -165,22 +149,14 @@ fn run(address: Option<String>, server: &[String; 2], listen: UnixStream, shared
             Ok(None) => {}
             Err(()) => return Err("the session bus closed".to_owned()),
         }
-        // SAFETY: both descriptors stay open while this waits.
-        if unsafe { pd_wait_either(conn.fd(), listen.as_raw_fd()) } == 0 { continue; }
-        match (&listen).read(&mut [0; 64]) {
-            Ok(0) => return Ok(()),
-            Err(error) if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => return Err(error.to_string()),
-            _ => {}
-        }
+        if !sleep(&conn, &listen)? { return Ok(()); }
     }
 }
 
 /// A signal only the program behind `entry` receives.
 fn signal(entry: &Entry, member: &str) -> Msg {
-    let (path, iface, member, to) = (cstr(PATH), cstr(NAME), cstr(member), cstr(&entry.sender));
-    // SAFETY: NUL-terminated valid names; NULL only when libdbus is out of memory, as for Msg::call.
-    let signal = Msg(NonNull::new(unsafe { pd_new_signal(path.as_ptr(), iface.as_ptr(), member.as_ptr()) }).expect("libdbus: out of memory"));
-    unsafe { pd_address_to(signal.0.as_ptr(), to.as_ptr()) };
+    let mut signal = Msg::signal(PATH, NAME, member);
+    signal.address_to(&entry.sender);
     signal
 }
 
@@ -205,22 +181,15 @@ fn report(conn: &Conn, entry: &Entry, end: NotificationEnd) {
 }
 
 fn serve(conn: &Conn, call: &mut Msg, server: &[String; 2], shared: &Mutex<Shared>, wake: &Wake) {
-    let raw = call.0.as_ptr();
-    // SAFETY: a live message, here and for the reply below.
-    let iface = text(unsafe { pd_interface(raw) });
+    let iface = call.interface();
     let member = if iface.is_empty() || iface == NAME { call.member().to_owned() } else { String::new() };
-    let reply = || Msg(NonNull::new(unsafe { pd_new_reply(raw) }).expect("libdbus: out of memory"));
-    let refuse = |name: &str, why: &str| {
-        let (name, why) = (cstr(name), cstr(why));
-        Msg(NonNull::new(unsafe { pd_new_error(raw, name.as_ptr(), why.as_ptr()) }).expect("libdbus: out of memory"))
-    };
     const INVALID: &str = "org.freedesktop.DBus.Error.InvalidArgs";
     let answer = match member.as_str() {
         "Notify" => match read(call) {
             Some((entry, replaces)) => {
                 let (id, gone, notify) = lock(shared).admit(entry, replaces);
                 if notify { wake(); }
-                let mut answer = reply();
+                let mut answer = call.reply();
                 answer.u(id);
                 if let Some(gone) = gone {
                     // The program knows the id before it hears that it ended.
@@ -229,37 +198,35 @@ fn serve(conn: &Conn, call: &mut Msg, server: &[String; 2], shared: &Mutex<Share
                 }
                 answer
             }
-            None => refuse(INVALID, "expected susssasa{sv}i"),
+            None => call.refuse(INVALID, "expected susssasa{sv}i"),
         },
         "CloseNotification" => match call.read_u32() {
             Some(id) => {
                 let (gone, notify) = lock(shared).withdraw(id);
                 if notify { wake(); }
                 if let Some(gone) = gone { closed(conn, &gone, WITHDRAWN); }
-                reply()
+                call.reply()
             }
-            None => refuse(INVALID, "expected u"),
+            None => call.refuse(INVALID, "expected u"),
         },
         "GetCapabilities" => {
-            let mut answer = reply();
+            let mut answer = call.reply();
             answer.open(b'a', "s").s("actions").s("body").close();
             answer
         }
         "GetServerInformation" => {
-            let mut answer = reply();
+            let mut answer = call.reply();
             answer.s(&server[0]).s(&server[0]).s(&server[1]).s("1.2");
             answer
         }
-        _ => refuse("org.freedesktop.DBus.Error.UnknownMethod", "no such method"),
+        _ => call.refuse("org.freedesktop.DBus.Error.UnknownMethod", "no such method"),
     };
-    // SAFETY: a live message.
-    if unsafe { pd_no_reply(raw) } == 0 { conn.send(answer); }
+    if call.wants_reply() { conn.send(answer); }
 }
 
 /// Notify's arguments, cleaned and cut, and the id it replaces.
 fn read(call: &mut Msg) -> Option<(Entry, u32)> {
-    // SAFETY: a live message.
-    let sender = text(unsafe { pd_sender(call.0.as_ptr()) }).to_owned();
+    let sender = call.sender().to_owned();
     let mut shown = Notification { app: clean(call.read_str()?, APP, false), ..Notification::default() };
     let replaces = call.read_u32()?;
     let _icon = call.read_str()?;
@@ -293,25 +260,6 @@ fn read(call: &mut Msg) -> Option<(Entry, u32)> {
     let timeout = i32::from_ne_bytes(call.get(b'i')?[..4].try_into().ok()?);
     shown.timeout = u32::try_from(timeout).ok();
     Some((Entry { shown, sender, keys }, replaces))
-}
-
-/// `text` without control characters or ones that reorder the text around them, in at most `limit` bytes. White space
-/// becomes single spaces, or single line breaks with `lines`.
-fn clean(text: &str, limit: usize, lines: bool) -> String {
-    let mut out = String::new();
-    let mut gap = None;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            if lines && ch == '\n' { gap = Some('\n'); } else { gap = gap.or(Some(' ')); }
-            continue;
-        }
-        if ch.is_control() || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}') { continue; }
-        let space = gap.take().filter(|_| !out.is_empty());
-        if out.len() + space.map_or(0, char::len_utf8) + ch.len_utf8() > limit { break; }
-        out.extend(space);
-        out.push(ch);
-    }
-    out
 }
 
 impl Shared {
