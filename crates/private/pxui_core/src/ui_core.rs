@@ -675,6 +675,11 @@ impl ViewRec {
         Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
+    /// The part of the window that view rectangle `r` can show in.
+    fn window_cover(&self, r: Rect) -> Rect {
+        self.cover(Rect::new(r.x + self.shift.0, r.y + self.shift.1, r.w, r.h)).intersect(self.outer)
+    }
+
     /// The painter's entry: its own transform, or inside a transformed view the composed affine
     /// about the origin, the offset carrying its translation (`a * (p + o) = a * p + b`).
     fn entry(&self) -> ViewEntry {
@@ -9320,9 +9325,9 @@ fn bounds(i: &Instance) -> Option<Rect> {
     (r.w > 0.0 && r.h > 0.0 && r.x.is_finite() && r.y.is_finite()).then_some(r)
 }
 
-fn shared_mask_clip(old: &Instance, new: &Instance) -> Option<[i16; 4]> {
-    (old.view == 0 && new.view == 0 && old.kind == crate::draw::kind::MASK
-        && new.kind == old.kind && old.clip == new.clip).then_some(new.clip)
+fn shared_mask_clip(old: &Instance, new: &Instance) -> Option<(u16, [i16; 4])> {
+    (old.view == new.view && old.kind == crate::draw::kind::MASK
+        && new.kind == old.kind && old.clip == new.clip).then_some((new.view, new.clip))
 }
 
 fn join_fill_damage(a: Rect, b: Rect) -> Option<Rect> {
@@ -10431,20 +10436,17 @@ impl Ui {
         let v = &self.views[self.index_owner[i.view as usize] as usize];
         // Every instance is clipped to this window-space rectangle after its view transform.
         if self.damage.covers(v.outer) { return; }
-        if let Some(r) = bounds(i) {
-            let r = Rect::new(r.x + v.shift.0, r.y + v.shift.1, r.w, r.h);
-            let r = v.cover(r).intersect(v.outer);
-            self.add_damage(r);
-        }
+        if let Some(r) = bounds(i) { self.add_damage(v.window_cover(r)); }
     }
 
-    /// Accumulate consecutive dense root fills or glyph masks before inserting them into the damage list.
+    /// Accumulate consecutive dense root fills or one view's glyph masks before inserting them into the damage list.
     fn damage_dense_fill(&mut self, pending: &mut Option<Rect>, old: &Instance, new: &Instance) {
         if self.damage.is_full() { return; }
-        if let Some(clip) = shared_mask_clip(old, new) {
+        if let Some((view, clip)) = shared_mask_clip(old, new) {
             // Dense text changes share a clip, so damage it once instead of merging every mask.
             let [x, y, right, bottom] = clip.map(f32::from);
-            let clip = Rect::new(x, y, right - x, bottom - y);
+            let mut clip = Rect::new(x, y, right - x, bottom - y);
+            if view != 0 { clip = self.views[self.index_owner[view as usize] as usize].window_cover(clip); }
             if *pending != Some(clip) {
                 if let Some(r) = pending.replace(clip) { self.add_damage(r); }
             }

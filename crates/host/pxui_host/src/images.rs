@@ -9,7 +9,7 @@ use ogpu_core::{
     backend as be,
     types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage},
 };
-use pxui::images::{BYTE_LIMIT, CAPACITY, Images, Want};
+use pxui::images::{BYTE_LIMIT, CAPACITY, Images, MAX_SIDE, Want};
 use pxui::Error;
 
 const RETIRED_LIMIT: usize = CAPACITY * 3;
@@ -185,8 +185,8 @@ impl ImageCache {
         if let Some((width, height, pixels)) = pixels {
             if width == 0
                 || height == 0
-                || width > 1024
-                || height > 1024
+                || width > MAX_SIDE
+                || height > MAX_SIDE
                 || pixels.len() != width as usize * height as usize * 4
             {
                 return Err(Error::InvalidInput);

@@ -18,6 +18,8 @@ use std::collections::HashMap;
 
 /// Number of image slots in `Images`, and of wanted images it remembers at once.
 pub const CAPACITY: usize = 1024;
+/// The longest side, in pixels, an image can be wanted and uploaded at: a full-size picture on a double-density screen.
+pub const MAX_SIDE: u32 = 2048;
 /// Byte budget for decoded pixels the host keeps resident for these images (the host enforces it; `Images` only holds descriptors).
 pub const BYTE_LIMIT: usize = 128 * 1024 * 1024;
 /// Number of images one `Request` packet can name.
@@ -39,7 +41,7 @@ pub struct Want {
 }
 impl Want {
     const NONE: Want = Want { id: 0, max_pixels: 0 };
-    /// The want of image `id` decoded to at most `max_pixels` on its longest side; `None` for `id` 0 or `max_pixels` outside 1 to 1024.
+    /// The want of image `id` decoded to at most `max_pixels` on its longest side; `None` for `id` 0 or `max_pixels` outside 1 to 2048.
     ///
     /// Allocates: never.
     /// Panics: never.
@@ -48,10 +50,10 @@ impl Want {
     /// use pxui::images::Want;
     /// let want = Want::new(7, 256).unwrap();
     /// assert_eq!((want.id(), want.max_pixels()), (7, 256));
-    /// assert!(Want::new(0, 256).is_none() && Want::new(7, 0).is_none() && Want::new(7, 2048).is_none());
+    /// assert!(Want::new(0, 256).is_none() && Want::new(7, 0).is_none() && Want::new(7, 4096).is_none());
     /// ```
     pub fn new(id: usize, max_pixels: u32) -> Option<Want> {
-        (id != 0 && (1..=1024).contains(&max_pixels)).then_some(Want { id, max_pixels })
+        (id != 0 && (1..=MAX_SIDE).contains(&max_pixels)).then_some(Want { id, max_pixels })
     }
     /// The app's image id (never 0); one cached image per id.
     ///
@@ -64,7 +66,7 @@ impl Want {
     pub fn id(&self) -> usize {
         self.id
     }
-    /// The longest side, in pixels, the worker should decode to: 1 to 1024, a multiple of 32 when `Images` asked for it.
+    /// The longest side, in pixels, the worker should decode to: 1 to 2048, a multiple of 32 when `Images` asked for it.
     ///
     /// Allocates: never.
     /// Panics: never.
@@ -281,7 +283,7 @@ impl Default for Images {
 impl Images {
     /// Sets the screen density and the largest decode size `get` will ask for; true when either value changed.
     ///
-    /// `density` (device pixels per point) is clamped to 1 to 4, a non-finite one becomes 1; `max_pixels` is clamped to 32 to 1024.
+    /// `density` (device pixels per point) is clamped to 1 to 4, a non-finite one becomes 1; `max_pixels` is clamped to 32 to 2048.
     /// A change bumps the revision without ejecting cached descriptors. When `get` finds a successful decode below its updated
     /// size target, it queues another request and returns the existing descriptor while the upgrade is pending. A cached failure
     /// stays cached until removed.
@@ -300,7 +302,7 @@ impl Images {
         } else {
             1.0
         };
-        let max_pixels = max_pixels.clamp(32, 1024);
+        let max_pixels = max_pixels.clamp(32, MAX_SIDE);
         if self.density != density || self.max_pixels != max_pixels {
             self.density = density;
             self.max_pixels = max_pixels;
