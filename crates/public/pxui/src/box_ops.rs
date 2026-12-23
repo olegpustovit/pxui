@@ -87,6 +87,47 @@ pub struct PayloadRef<'a> {
     /// Which one it is, as the carrier named it (an id).
     pub value: &'a str,
 }
+impl PayloadRef<'_> {
+    /// A system file drag. The window learns the paths only on delivery.
+    pub const FILES: &'static str = "files";
+
+    /// Copies a completed system file drop into paths in delivery order.
+    ///
+    /// Hover, another kind and malformed batches return `None`. On Unix all path bytes
+    /// survive, including newlines and invalid UTF-8. Other systems require UTF-8.
+    /// Allocates: the returned vector and paths on delivery.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui::PayloadRef;
+    /// let batch = PayloadRef { kind: PayloadRef::FILES, value: "/a b\0/c\nd" };
+    /// assert_eq!(batch.files().unwrap().len(), 2);
+    /// ```
+    pub fn files(self) -> Option<Vec<std::path::PathBuf>> {
+        if self.kind != Self::FILES || self.value.is_empty() { return None; }
+        let hex = self.value.starts_with('\0');
+        let paths = self.value.strip_prefix('\0').unwrap_or(self.value);
+        paths.split('\0').map(|path| {
+            if path.is_empty() { return None; }
+            if !hex { return Some(std::path::PathBuf::from(path)); }
+            if !path.len().is_multiple_of(2) { return None; }
+            let mut bytes = Vec::with_capacity(path.len() / 2);
+            for pair in path.as_bytes().chunks_exact(2) {
+                if !pair.iter().all(u8::is_ascii_hexdigit) { return None; }
+                let byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+                if byte == 0 { return None; }
+                bytes.push(byte);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                Some(std::ffi::OsString::from_vec(bytes).into())
+            }
+            #[cfg(not(unix))]
+            Some(String::from_utf8(bytes).ok()?.into())
+        }).collect()
+    }
+}
 /// What a drag looks like to a drop target, with the payload borrowed as for `PayloadRef`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropRef<'a> {
@@ -755,7 +796,9 @@ impl Ui {
     /// ```
     #[inline] #[track_caller] pub fn cancel_carry(&mut self) { check(self, unsafe { lib::pxui_ui_cancel_carry(self.0.as_ptr()) }) }
     /// What a drag looks like to the drop target `b`: `Hover` while a payload is held over it or one of its descendants, `Dropped` in the frame the payload was released there, `None` otherwise.
-    /// Any node can be a target, whether it takes input or not: asking while a payload is carried makes `b` a drop zone, which takes the pointer's hit over it from the next frame (a plain node behaves as a blocking area while the carry lasts).
+    /// Ask on every build, including before a drag. A plain node takes file drops without taking mouse presses.
+    /// For system files, match `PayloadRef::FILES`, then read `payload.files()` on delivery. A claimed drop
+    /// is omitted from `routed_input`. A cancelled drag or failed transfer delivers nothing.
     /// A drop stays readable by the target and its ancestors for the whole frame it happened in; the payload is borrowed from the library until the next mutable call on the `Ui`, so no string is copied.
     /// Allocates: never.
     /// Panics: when the library refuses the call (a null `Ui`).
@@ -768,9 +811,6 @@ impl Ui {
     /// ```
     #[track_caller]
     pub fn drop_target(&mut self, b: &Handle) -> Option<DropRef<'_>> {
-        // linked statically, the common answer (nothing carried, no target) without the export's box checks and payload lending
-        #[cfg(feature = "static")]
-        if !unsafe { pxui_abi_link::trusted::drop_pending(self.0.as_ptr(), b) } { return None; }
         let (mut tag, mut kind, mut value) = (0, Str::default(), Str::default());
         check(self, unsafe { lib::pxui_ui_drop_target(self.0.as_ptr(), b, &mut tag, &mut kind, &mut value) });
         let payload = || PayloadRef { kind: crate::lent_str(kind), value: crate::lent_str(value) };

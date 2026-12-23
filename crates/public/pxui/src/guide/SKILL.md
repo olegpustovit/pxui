@@ -49,7 +49,7 @@ column); its style value (`Split`, `Tabs`, `Overlay`, ...) has a `DEFAULT` and c
 | A tooltip | `tooltip(&handle, text)` after declaring the node | `overlays.rs` |
 | Passing notices | `toasts(key, &[Toast], seconds)` | `author/overlay.rs` |
 | A picture | `image(key, name, &Image, &ImageStyle)`; decoding and textures are `pxui::images` and `pxui_host::Graphics` | `author/layout.rs`, `images.rs` |
-| Drag something onto something | `carry`, `carrying`, `drop_target`; files from the system arrive at `drop_target` too | `box_ops.rs` |
+| Drag something onto something | `carry`, `carrying`, `drop_target`; declare `drop_target` every build for system files, match `PayloadRef::FILES` and read `payload.files()` on `DropRef::Dropped` (claimed drops leave routed input) | `box_ops.rs` |
 | Swipe actions, pull to refresh, long press | `gesture(&handle, &GestureOpts)` | `box_ops.rs` |
 | Shapes, curves and text you place yourself | `canvas(&handle, paint)`: see "Custom drawing" | `paint.rs` |
 

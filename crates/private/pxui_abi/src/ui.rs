@@ -81,7 +81,8 @@ unsafe fn create_ui(desc: *const PxuiUiDesc, fonts: *const Str, count: usize, st
     { text.reporter = Some(mem_sys::report); }
     let platform = match desc.platform { 0 => platform(), 1 => Platform::Apple, _ => Platform::Other };
     let font_size = (desc.font_size != 0).then_some(desc.font_size as f32);
-    let ui = Ui::create(platform, font_size, text);
+    let mut ui = Ui::create(platform, font_size, text);
+    ui.file_targets = desc.abi_built >= (2 << 16 | 45);
     let engine = Box::into_raw(Box::new(ui));
     let shared = Box::into_raw(Box::new(Shared::new()));
     let owner = Box::into_raw(Box::new(PxuiUi { theme: core::ptr::null(), engine, shared, owner: true }));
@@ -457,10 +458,11 @@ pub(crate) const MAX_SURFACE: f64 = (1 << 16) as f64;
 /// finite whatever its kind; its text (any kind's, read only past these checks) is at most `MAX_TEXT_BYTES` and is taken from `budget`
 /// (`MAX_TOTAL_TEXT_BYTES` a frame, or a `wants_frame` call); a touch's payload is a whole valid `Touch`; a text editing range is not
 /// negative; a resize is within `0..=MAX_SURFACE`; the kind and its code are known; the record is whole (`size`) and names `surface`. Anything else is refused (`None`), never cut.
-pub(crate) fn translate_event(e: &pxui_types::Event, surface: u64, budget: &mut usize) -> Option<Event> {
+pub(crate) fn translate_event(e: &pxui_types::Event, surface: u64, budget: &mut usize, file_targets: bool) -> Option<Event> {
     // a whole record, for the surface of the call that carries it (the frame's, or the Ui's for `wants_frame`)
     if (e.size as usize) < core::mem::size_of::<pxui_types::Event>() || e.surface != surface { return None; }
     if !(e.x.is_finite() && e.y.is_finite() && e.value.is_finite()) { return None; }
+    if !file_targets && e.kind == pxui_types::Event::FILES_DROPPED && e.code == 2 { return None; }
     if e.kind==pxui_types::Event::TOUCH {return touch_event(e).map(Event::Touch);}
     // the commonest event of a frame carries no text or code: no wire record to build and decode
     if e.kind==pxui_types::Event::POINTER_MOVED {return Some(Event::PointerMoved((e.x,e.y)));}
@@ -489,14 +491,14 @@ fn pointer_motion(raw: &pxui_types::Event, surface: u64) -> Option<(f64, f64)> {
 
 /// Decode the whole batch before any edge changes retained input.
 #[inline(always)]
-fn decode_events(out: &mut Vec<Event>, events: &Strided<pxui_types::Event>, surface: u64) -> bool {
+fn decode_events(out: &mut Vec<Event>, events: &Strided<pxui_types::Event>, surface: u64, file_targets: bool) -> bool {
     let mut budget = crate::state::MAX_TOTAL_TEXT_BYTES;
     // the span was checked by the caller (`is_valid`: a stride that holds an event, a pointer); each event's own size is checked by `translate_event`
     for i in 0..events.len {
         let raw = unsafe { events.at(i) };
         // the commonest event of a frame, decoded in line (`translate_event` decodes it the same)
         if let Some(point) = pointer_motion(raw, surface) { out.push(Event::PointerMoved(point)); continue; }
-        let Some(event) = translate_event(raw, surface, &mut budget) else { return false };
+        let Some(event) = translate_event(raw, surface, &mut budget, file_targets) else { return false };
         out.push(event);
     }
     true
@@ -701,7 +703,7 @@ unsafe fn frame_body_impl(ui: *mut PxuiUi, input: &FrameIn, snapshot: Option<&Px
     } else { None };
     if let Some(point) = motion {
         base.input.events.push(Event::PointerMoved(point));
-    } else if !decode_events(&mut base.input.events, events, registered) {
+    } else if !decode_events(&mut base.input.events, events, registered, engine.file_targets) {
         let message=if valid_touches(events) { "invalid event kind, code, or UTF-8 payload" } else { "invalid touch payload" };
         base.input.events.clear();
         unsafe { restore_input(ui, base); }
@@ -1153,8 +1155,26 @@ mod tests {
             let event = C::pointer(C::POINTER_MOVED, 0, x, y);
             let general = input::Event::from_raw(&input::wire::Raw { kind: event.kind, code: event.code, x, y, value: event.value, text: unsafe { super::text(event.text) }, touch: None })
                 .filter(|_| x.is_finite() && y.is_finite());
-            let got = super::translate_event(&event, event.surface, &mut 0);
+            let got = super::translate_event(&event, event.surface, &mut 0, true);
             assert_eq!(format!("{got:?}"), format!("{general:?}"));
+        }
+    }
+
+    #[test]
+    fn file_drop_code_two_is_refused_to_older_consumers() {
+        use super::*;
+        use pxui_types::Event as Wire;
+        let event = Wire { text: crate::state::pair("2fff"), ..Wire::pointer(Wire::FILES_DROPPED, 2, 2., 4.) };
+        let events = [event];
+        let frame = FrameIn { events: Strided::of(&events), ..FrameIn::new(100., 100.) };
+        for minor in [13, 44, 45] {
+            let desc = PxuiUiDesc { abi_built: 2 << 16 | minor, ..PxuiUiDesc::default() };
+            let ui = unsafe { pxui_ui_create(&desc, core::ptr::null(), 0, core::ptr::null_mut()) };
+            assert_eq!(unsafe { pxui_ui_add_surface(ui, FrameIn::MAIN) }, 0);
+            let expected = if minor < 45 { PXUI_ERR_ARGUMENT } else { 0 };
+            assert_eq!(unsafe { crate::kit::pxui_ui_wants_frame(ui, frame.events, 0., &mut 0) }, expected);
+            assert_eq!(unsafe { pxui_frame(ui, &frame, None, core::ptr::null_mut(), &mut FrameOut::default()) }, expected);
+            assert_eq!(unsafe { pxui_ui_destroy(ui) }, 0);
         }
     }
 
@@ -1167,7 +1187,7 @@ mod tests {
         }
         let ui = unsafe { crate::ui::create_test_ui() };
         let mut out = FrameOut::default();
-        for (code, payload) in [(0, "/Music/名前.flac\0/Music/Björk.m4a"), (1, "transport limit exceeded"), (0, "")] {
+        for (code, payload) in [(0, "/Music/名前.flac\0/Music/Björk.m4a"), (1, "transport limit exceeded"), (0, ""), (2, "2f61\x002fff")] {
             let backing = payload.to_owned();
             let event = { let mut record = Wire::default(); record.kind = Wire::FILES_DROPPED; record.code = code; record.x = -12.5; record.y = 31.25; record.text = crate::state::pair(&backing); record };
             let frame = { let mut record = FrameIn::new(320.0, 240.0); record.events = pxui_types::ffi::Strided { ptr: &event, len: 1, stride: core::mem::size_of::<pxui_types::Event>() }; record };

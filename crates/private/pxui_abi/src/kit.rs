@@ -131,7 +131,7 @@ export!(pub unsafe fn pxui_ui_wants_frame(ui: *mut PxuiUi, events: pxui_types::f
     let mut budget = MAX_TOTAL_TEXT_BYTES;
     for i in 0..events.len {
         let event = unsafe { events.at(i) };
-        let Some(event) = translate_event(event, state.shared().surface, &mut budget) else { translated.clear(); state.shared().wants = translated; return unsafe { fail(ui, "invalid wants frame event") }; };
+        let Some(event) = translate_event(event, state.shared().surface, &mut budget, unsafe { (*state.engine).file_targets }) else { translated.clear(); state.shared().wants = translated; return unsafe { fail(ui, "invalid wants frame event") }; };
         translated.push(event);
     }
     unsafe { *out = (&*state.engine).wants_frame(&translated, now) as u8; }

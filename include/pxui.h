@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 44u)
+#define PXUI_ABI_BUILT ((2u << 16) | 45u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -359,7 +359,9 @@ enum PxuiEventKind {
     PXUI_KEY_PRESSED=1, PXUI_KEY_RELEASED=2, PXUI_POINTER_MOVED=3,
     PXUI_POINTER_PRESSED=4, PXUI_POINTER_RELEASED=5, PXUI_POINTER_CANCELLED=6,
     PXUI_SCROLLED=7, PXUI_TEXT_INPUT=8, PXUI_PASTE=9, PXUI_TEXT_EDITING=10,
-    /* FILES_DROPPED : x/y position; code 0 NUL-separated paths, code 1 error text. */
+    /* FILES_DROPPED : x/y position; code 0 NUL-separated UTF-8 paths, code 1 error text.
+       Since 2.45, code 2 NUL-separated nonempty hex paths, two digits per nonzero byte.
+       Consumers built before 2.45 still reject code 2 and receive file events through pxui_ui_input only. */
     /* 11 (FILE_DROPPED, one path) is reserved and never reused. */
     PXUI_FILE_DRAG_MOVED=12, PXUI_FILE_DRAG_ENDED=13,
     PXUI_PINCHED=14, PXUI_FILE_DIALOG=15, PXUI_DIALOG_OPENED=16, PXUI_RESIZED=17,
@@ -1247,6 +1249,9 @@ int32_t pxui_ui_carry(PxuiUi *ui, uint8_t has_from, const PxuiBox *from, PxuiStr
 int32_t pxui_ui_transfer_carry(PxuiUi *ui, const PxuiBox *to, uint8_t *out);
 /* a cancelled carry spends the frame's Escape press (pxui_ui_key_pressed no longer reports it). */
 int32_t pxui_ui_cancel_carry(PxuiUi *ui);
+/* 2.45: declare the target every build, even before a system file drag. Kind "files" has
+   empty value on hover. On delivery the value is NUL-separated UTF-8 paths (code 0), or
+   an initial NUL followed by the code 2 text. A delivered batch is omitted from pxui_ui_input. */
 int32_t pxui_ui_drop_target(PxuiUi *ui, const PxuiBox *box, uint32_t *tag, PxuiStr *kind, PxuiStr *value); /* 0 none, 1 hover, 2 dropped */
 int32_t pxui_ui_context_at(PxuiUi *ui, const PxuiBox *box, uint8_t *present, PxuiPoint *out);
 int32_t pxui_ui_hovered(PxuiUi *ui, const PxuiBox *box, uint8_t within, uint8_t *out);
