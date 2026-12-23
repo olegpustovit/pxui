@@ -173,10 +173,10 @@ typedef struct rw {
   int paste_fd;
   int paste_media; /* 0 text, otherwise one-based media_mimes index */
   struct wl_data_offer *drag; /* the offer of a drag over the window carrying files */
-  struct wl_data_source *uri_drag;
+  struct wl_data_source *uri_drag; /* the link dragged out of the window */
   char *uri_drag_text;
   size_t uri_drag_len;
-  int uri_drag_result;
+  int uri_drag_dropped, uri_drag_result; /* dropped: its target may still read it */
   int dropping; /* the drop is being read: the drag ends when it is */
   int drop_fd; /* the dropped data being read, or -1 */
   int image_drops, drop_media; /* zero-based media_mimes index, URI list first */
@@ -559,11 +559,22 @@ static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_f
   (void)p;
   push_kind(data, RW_MOTION, 0, 0, time, wl_fixed_to_double(x), wl_fixed_to_double(y));
 }
+static void end_uri_drag(rw *w, struct wl_data_source *source, int result) {
+  if (source != w->uri_drag) return;
+  wl_data_source_destroy(source);
+  w->uri_drag = NULL;
+  free(w->uri_drag_text);
+  w->uri_drag_text = NULL;
+  w->uri_drag_dropped = 0;
+  w->uri_drag_result = result;
+}
 static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
   rw *w = data;
   (void)p;
   w->serial = serial;
   if (button == BTN_LEFT) {
+    /* A drag takes the pointer away until it is dropped: a compositor that still tells of the button refused it, silently. */
+    if (w->uri_drag && !w->uri_drag_dropped) end_uri_drag(w, w->uri_drag, -1);
     w->left_press_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ? serial : 0;
   }
   push_kind(w, RW_BUTTON, (int32_t)button, state == WL_POINTER_BUTTON_STATE_PRESSED, time, 0, 0);
@@ -871,6 +882,8 @@ static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, 
   int last = w->image_drops ? CLIPBOARD_IMAGES : 0;
   int i = 0;
   while (i <= last && !(offer_bits(offer) & (URI_LIST << i))) ++i;
+  /* A link of the window's own is no file to drop into it. */
+  if (!i && w->uri_drag && !w->uri_drag_dropped && strncmp(w->uri_drag_text, "file:", 5)) i = last + 1;
   if (i > last) { wl_data_offer_accept(offer, serial, NULL); offer_free(offer); return; }
   w->drag = offer;
   w->drop_media = i;
@@ -994,22 +1007,16 @@ static void uri_drag_send(void *data, struct wl_data_source *source, const char 
   rw *w = data;
   if (source != w->uri_drag) { close(fd); return; }
   if (!strcmp(mime, "text/uri-list")) queue_write(w, w->uri_drag_text, w->uri_drag_len, fd);
-  else if (!strcmp(mime, text_mimes[0])) queue_write(w, w->uri_drag_text, w->uri_drag_len - 2, fd);
-  else close(fd);
+  else queue_write(w, w->uri_drag_text, w->uri_drag_len - 2, fd);
 }
-static void end_uri_drag(rw *w, struct wl_data_source *source, int result) {
-  if (source != w->uri_drag) return;
-  wl_data_source_destroy(source);
-  w->uri_drag = NULL;
-  free(w->uri_drag_text);
-  w->uri_drag_text = NULL;
-  w->left_press_serial = 0;
-  w->uri_drag_result = result;
+static void drop_uri_drag(void *data, struct wl_data_source *source) {
+  rw *w = data;
+  if (source == w->uri_drag) w->uri_drag_dropped = 1;
 }
 static void cancel_uri_drag(void *data, struct wl_data_source *source) { end_uri_drag(data, source, -1); }
 static void finish_uri_drag(void *data, struct wl_data_source *source) { end_uri_drag(data, source, 1); }
 static const struct wl_data_source_listener uri_drag_listener = {
-  .target = source_target, .send = uri_drag_send, .cancelled = cancel_uri_drag, .dnd_drop_performed = source_unused,
+  .target = source_target, .send = uri_drag_send, .cancelled = cancel_uri_drag, .dnd_drop_performed = drop_uri_drag,
   .dnd_finished = finish_uri_drag, .action = source_action};
 
 static void primary_type(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime) {
@@ -1530,9 +1537,10 @@ int32_t rw_set_text_input(rw *w, int32_t enabled, int32_t x, int32_t y, int32_t 
   text_sync(w);
   return w->text_input ? 0 : 1;
 }
-/* A drag uses the implicit grab for the actual left press, not the selection serial. */
+/* A drag uses the implicit grab for the actual left press, not the selection serial. That grab ends here, so the press is
+ * cancelled: its release goes to the compositor. */
 int32_t rw_start_uri_drag(rw *w, const char *uri, size_t len) {
-  if (!w->data_device || !w->surface || !w->left_press_serial || w->uri_drag || !len || len > 8192
+  if (!w->data_device || !w->surface || !w->left_press_serial || (w->uri_drag && !w->uri_drag_dropped) || !len || len > 8192
       || wl_proxy_get_version((struct wl_proxy *)w->data_device) < 3
       || memchr(uri, '\0', len) || memchr(uri, '\r', len) || memchr(uri, '\n', len)) return 0;
   char *owned = malloc(len + 2);
@@ -1541,16 +1549,18 @@ int32_t rw_start_uri_drag(rw *w, const char *uri, size_t len) {
   memcpy(owned + len, "\r\n", 2);
   struct wl_data_source *source = wl_data_device_manager_create_data_source(w->data_manager);
   if (!source) { free(owned); return 0; }
+  if (w->uri_drag) end_uri_drag(w, w->uri_drag, 1); /* the last one's target never said that it was done */
   w->uri_drag = source;
   w->uri_drag_text = owned;
   w->uri_drag_len = len + 2;
   w->uri_drag_result = 0;
   wl_data_source_add_listener(source, &uri_drag_listener, w);
   wl_data_source_offer(source, "text/uri-list");
-  wl_data_source_offer(source, text_mimes[0]);
+  for (int i = 0; i < TEXT_MIMES; ++i) wl_data_source_offer(source, text_mimes[i]);
   wl_data_source_set_actions(source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
   wl_data_device_start_drag(w->data_device, source, w->surface, NULL, w->left_press_serial);
   w->left_press_serial = 0;
+  push_kind(w, RW_BUTTON, BTN_LEFT, -1, 0, 0, 0);
   wl_display_flush(w->display);
   return 1;
 }

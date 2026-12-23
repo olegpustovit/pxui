@@ -553,7 +553,11 @@ impl Window {
             }
             BUTTON => {
                 if let Some(button) = translate::button(raw.a) {
-                    events.push(if raw.b != 0 { Event::PointerPressed(button, self.pointer) } else { Event::PointerReleased(button, self.pointer) });
+                    events.push(match raw.b {
+                        0 => Event::PointerReleased(button, self.pointer),
+                        1 => Event::PointerPressed(button, self.pointer),
+                        _ => Event::PointerCancelled(button),
+                    });
                 }
             }
             PINCH => translate::pinch(&mut self.pinch_scale, raw.a != 0, raw.x, events),
@@ -1045,7 +1049,12 @@ impl Window {
         clipboard_set(self.live()?, text.as_bytes(), None)
     }
 
-    /// Offers a copy of the URI under the current left-button grab.
+    /// Drags a link out of the window: `uri` goes to other programs as a URI list and as text, for them to copy. Call while the left
+    /// button is held and the pointer has moved far enough. The drag takes the pointer, so the press ends with a
+    /// `PointerCancelled` in the next `pump` and never as a click.
+    ///
+    /// False when no drag began: no button is held, a drag is under way, or `uri` is empty, over 8 KiB or has a line break.
+    /// Allocates: a copy of `uri`.
     pub fn start_uri_drag(&mut self, uri: &str) -> bool {
         self.live().is_ok_and(|window| {
             // SAFETY: the live window copies these bytes before returning.
@@ -1053,7 +1062,9 @@ impl Window {
         })
     }
 
-    /// Reports whether the outgoing drag was accepted. Poll after processing window events.
+    /// Whether the last link dragged out was taken, once: true when a program took it, false when it was dropped where nothing takes
+    /// it, was called off, or the system refused the drag. None until then. Ask after each `pump`.
+    /// Allocates: never.
     pub fn take_uri_drag_result(&mut self) -> Option<bool> {
         let window = self.live().ok()?;
         // SAFETY: the window is live and confined to this event thread.

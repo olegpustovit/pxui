@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #include <math.h>
 #include <stdbool.h>
+#include <string.h>
 #include "chrome.h"
 
 // SDL's Cocoa responder does not apply its password text input property.
@@ -52,8 +53,11 @@ static NSView *windowView(void *raw) {
 
 extern bool pxui_sdl3_wake(void);
 
+// Keeps itself until AppKit ends the session, which a window closed meanwhile does not do.
 @interface PXUIURIDragSource : NSObject <NSDraggingSource>
 @property(nonatomic) int result;
+@property(nonatomic, weak) NSWindow *window;
+@property(nonatomic, strong) PXUIURIDragSource *running;
 @end
 
 @implementation PXUIURIDragSource
@@ -62,8 +66,16 @@ extern bool pxui_sdl3_wake(void);
     return NSDragOperationCopy;
 }
 - (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point operation:(NSDragOperation)operation {
-    (void)session; (void)point;
-    self.result = operation == NSDragOperationNone ? -1 : 1;
+    (void)session;
+    PXUIURIDragSource *source = self;
+    source.running = nil;
+    source.result = operation == NSDragOperationNone ? -1 : 1;
+    // The session took the button's release. SDL ignores the next press of a button it holds for pressed.
+    NSWindow *window = source.window;
+    NSEvent *up = window ? [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:[window convertPointFromScreen:point]
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+        context:nil eventNumber:0 clickCount:1 pressure:0] : nil;
+    if (up) [NSApp postEvent:up atStart:NO];
     pxui_sdl3_wake();
 }
 @end
@@ -75,7 +87,8 @@ int pxui_sdl3_start_uri_drag(void *raw, const char *bytes, size_t length) {
         NSView *view = windowView(raw);
         NSWindow *window = view.window;
         if (!window || !(NSEvent.pressedMouseButtons & 1) || length == 0 || length > 8192
-            || objc_getAssociatedObject(view, &uriDragKey)) return 0;
+            || memchr(bytes, '\r', length) || memchr(bytes, '\n', length)
+            || ((PXUIURIDragSource *)objc_getAssociatedObject(view, &uriDragKey)).running) return 0;
         NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
         NSURL *url = text ? [NSURL URLWithString:text] : nil;
         if (!url.scheme.length) return 0;
@@ -92,8 +105,11 @@ int pxui_sdl3_start_uri_drag(void *raw, const char *bytes, size_t length) {
         [item setDraggingFrame:NSMakeRect(point.x - 12, point.y - 12, 24, 24)
                       contents:[NSImage imageNamed:NSImageNameNetwork]];
         PXUIURIDragSource *source = [PXUIURIDragSource new];
+        source.window = window;
+        source.running = source;
         objc_setAssociatedObject(view, &uriDragKey, source, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if ([view beginDraggingSessionWithItems:@[item] event:event source:source]) return 1;
+        source.running = nil;
         objc_setAssociatedObject(view, &uriDragKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return 0;
     }
