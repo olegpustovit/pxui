@@ -131,14 +131,17 @@ fn picker_body(this: &mut Ui, o: &PickerOpts, (mark, off_fn, image_fn): crate::o
     let shift = this.press_shift(&search);
     // a body's `Part::EDITOR` as last laid out is where a press places the caret, in its font (U2b.4.15)
     let laid = this.part_box(search.box_key, crate::theme::Part::EDITOR).map(|b| (this.rect(&b), this.kept_font(&b))).filter(|(r, _)| r.w > 0.0);
-    match laid {
-        Some((r, font)) => {
-            let size = (font.size != 0).then(|| crate::ui_core::font_px(&font, this.font_px()));
-            this.point_text_caret(size, &mut edit, &search_signal, shift, r.x + 2.0, r.x + r.w - 2.0)
-        }
-        None => this.point_text_caret(None, &mut edit, &search_signal, shift, (sx + 4 + prefix) as f32 + inset, (sx + sw - 4 - 2) as f32),
-    }
-    this.with_key_events(&search, &mut |this, keys| for (event, modifiers) in keys {
+    this.edit_in_order(&search, &mut |this, key| {
+        let Some((event, modifiers)) = key else {
+            match &laid {
+                Some((r, font)) => {
+                    let size = (font.size != 0).then(|| crate::ui_core::font_px(font, this.font_px()));
+                    this.point_text_caret(size, &mut edit, &search_signal, shift, r.x + 2.0, r.x + r.w - 2.0)
+                }
+                None => this.point_text_caret(None, &mut edit, &search_signal, shift, (sx + 4 + prefix) as f32 + inset, (sx + sw - 4 - 2) as f32),
+            }
+            return;
+        };
         let count = rows.len() as i64;
         if result == Pick::None {
             match event {
@@ -397,7 +400,7 @@ fn value_field_body(this: &mut Ui, at: (f32, f32), w: f32, h: f32, o: &ValueFiel
     let drag = if slider && o.kept_drag { Flags::DRAG_FREE } else { Flags::NONE };
     let bx = this.box_(
         label,
-        BoxOpts::default().flags(Flags::CLICKABLE | Flags::TAB_STOP | Flags::BLOCKING | Flags::CLIP | drag).at(at).w(Size::Px(w)).h(Size::Px(h)),
+        BoxOpts::default().flags(Flags::CLICKABLE | Flags::TAB_STOP | Flags::BLOCKING | Flags::CLIP | drag | if slider { EDITS } else { EDITS_ON_CLICK }).at(at).w(Size::Px(w)).h(Size::Px(h)),
     );
     this.input_box = Some(bx);
     let signal = this.signal_owned(&bx);
@@ -1035,29 +1038,26 @@ impl Ui {
         }
         let signal = self.signal_owned(&field);
         let focused = self.focused(&field);
-        let mut edit = if focused {
+        let editing = self.editing(&field);
+        let mut edit = if editing {
             self.load_text_edit(field.box_key, value)
         } else {
             TextEdit { text: value.to_owned(), caret: value.len(), anchor: value.len() }
         };
         let mut step = LineStep::None;
-        if focused {
+        if editing {
             let (fx, _, fw, _) = ints(self.rect(&field));
             let shift = self.press_shift(&field);
-            self.point_text_caret(None, &mut edit, &signal, shift, (fx + 2) as f32, (fx + fw - 2) as f32);
-            for (event, modifiers) in self.key_events(&field) {
-                match &event {
-                    Event::KeyPressed(Key::Enter) if !self.command_modifiers(&modifiers) => {
-                        step = if modifiers.contains(&Key::Shift) { LineStep::Previous } else { LineStep::Next };
-                    }
-                    Event::KeyPressed(Key::ArrowDown) => step = LineStep::Next,
-                    Event::KeyPressed(Key::ArrowUp) => step = LineStep::Previous,
-                    Event::KeyPressed(Key::Escape) => step = LineStep::Close,
-                    event => {
-                        self.edit_text_event(false, &mut edit, &|_| true, &modifiers, event);
-                    }
+            self.edit_in_order(&field, &mut |ui, key| match key {
+                None => ui.point_text_caret(None, &mut edit, &signal, shift, (fx + 2) as f32, (fx + fw - 2) as f32),
+                Some((Event::KeyPressed(Key::Enter), modifiers)) if !ui.command_modifiers(modifiers) => {
+                    step = if modifiers.contains(&Key::Shift) { LineStep::Previous } else { LineStep::Next };
                 }
-            }
+                Some((Event::KeyPressed(Key::ArrowDown), _)) => step = LineStep::Next,
+                Some((Event::KeyPressed(Key::ArrowUp), _)) => step = LineStep::Previous,
+                Some((Event::KeyPressed(Key::Escape), _)) => step = LineStep::Close,
+                Some((event, modifiers)) => { ui.edit_text_event(false, &mut edit, &|_| true, modifiers, event); }
+            });
             self.save_text_edit(&edit);
         }
         if signal.hovered {

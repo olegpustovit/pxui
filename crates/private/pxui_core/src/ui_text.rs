@@ -419,9 +419,10 @@ impl Ui {
     /// Start a fresh edit, with the requested selection and empty local history.
     pub(crate) fn reset_edit(&mut self, key: i64, text: &str, anchor: usize) {
         if self.edit_owner != key {
+            if self.edit_secure && self.focus_key() == self.edit_owner { self.secure_selection = (self.edit_owner, self.edit_caret, self.edit_anchor); }
             self.shelve_text_edit();
         }
-        self.edit_focus = key;
+        if self.focus_key() == key { self.edit_focus = key; }
         self.edit_owner = key;
         self.edit_secure = false;
         self.edit_value.clear();
@@ -487,7 +488,7 @@ impl Ui {
             }
             self.enforce_text_undo();
         }
-        self.edit_focus = key;
+        if self.focus_key() == key { self.edit_focus = key; }
         // A screen reader's Select lands in whichever field loads its edit.
         if let Some((anchor, caret)) = self.a11y_select_of(key) {
             let byte = |chars: u32| text.char_indices().nth(chars as usize).map_or(text.len(), |(b, _)| b);
@@ -505,10 +506,13 @@ impl Ui {
             self.edit_shelf.retain(|entry| entry.key != key);
             self.enforce_text_undo();
             self.edit_secure = true;
-            (self.edit_caret, self.edit_anchor) = (text.len(), text.len());
+            let (owner, caret, anchor) = std::mem::take(&mut self.secure_selection);
+            (self.edit_caret, self.edit_anchor) = if owner == key { (caret.min(text.len()), anchor.min(text.len())) } else { (text.len(), text.len()) };
         }
-        self.edit_focus = key;
-        self.clear_composition();
+        if self.focus_key() == key {
+            self.edit_focus = key;
+            self.clear_composition();
+        }
         buffer.clear();
         buffer.push_str(text);
         TextEdit {
@@ -741,6 +745,11 @@ impl Ui {
         let scroll = self.edit_scroll_x;
         let at = |ui: &mut Ui, px: f32, text: &str| ui.styled_caret_at(style, text, 0.0f32.max(right.min(px) - x + scroll));
         let line_of = |e: &TextEdit, _: usize| (0, e.text.len());
+        if let Some(press) = self.earlier_press {
+            let a = at(self, press.point.0, &edit.text);
+            self.press_select(edit, press.shift, press.clicks, &line_of, a);
+            return;
+        }
         if signal.pressed {
             let a = at(self, signal.press_point.0, &edit.text);
             self.press_select(edit, shift, signal.clicks, &line_of, a);
@@ -1455,6 +1464,8 @@ impl Ui {
     fn handle_keys(
         &mut self,
         body: &UiBox,
+        keys: &[(Event, Vec<Key>)],
+        pressed: bool,
         cfg: Wrap,
         page: i64,
         language: &Option<Language>,
@@ -1465,7 +1476,7 @@ impl Ui {
         st: &mut AreaState,
         edit: &mut TextEdit,
     ) {
-        handle_keys_body(self, body, cfg, page, language, suggest, open, items, shown, st, edit)
+        handle_keys_body(self, body, keys, pressed, cfg, page, language, suggest, open, items, shown, st, edit)
     }
 
     fn change(&mut self, edit: &TextEdit, st: &mut AreaState) {
@@ -1916,7 +1927,8 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
         let y = py - by + scroll_pos - pad;
         y - row * (y / row).floor() >= row - 9.0
     };
-    let mut edit = if focused {
+    let editing = this.editing(&body);
+    let mut edit = if editing {
         let buffer = std::mem::take(&mut this.edit_work);
         this.load_text_edit_into(body.box_key, text, buffer)
     } else {
@@ -2020,18 +2032,38 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
         }
         Some((container, boxes, width, height))
     };
-    if focused {
+    if editing {
         let caret0 = edit.caret;
+        let keys = this.key_events(&body);
+        let mut after = &keys[..];
+        let page = 1.max((bh / row) as i64 - 1);
+        let mut typed = None;
         // a triple click takes the logical line with its break
         let line_of = |e: &TextEdit, at: usize| {
             let s = line_start(&e.text, at);
             let en = line_end(&e.text, at);
             (s, if en < e.text.len() { en + 1 } else { en })
         };
+        // The keys that came before a press edit the text it lands in.
+        let (presses, count) = this.edit_presses(&body);
+        let mut done = 0;
+        for (i, press) in presses[..count].iter().enumerate() {
+            let (before, rest) = after.split_at((press.keys - done).min(after.len()));
+            if !before.is_empty() {
+                this.handle_keys(&body, before, true, cfg, page, &language, &suggest, open, &items, shown, &mut st, &mut edit);
+                typed = Some(this.area_rows(cfg, &edit.text));
+            }
+            (done, after) = (press.keys, rest);
+            if i + 1 < count {
+                let at = point_in(this, false, &edit.text, typed.as_ref().unwrap_or(&rows), press.point).unwrap();
+                this.press_select(&mut edit, press.shift, press.clicks, &line_of, at);
+            }
+        }
+        let rows = typed.as_ref().unwrap_or(&rows);
         if signal.pressed && signal.button == Some(MouseButton::LeftButton) {
             this.edit_column = -1.0;
             let shift = this.press_shift(&body);
-            let at = point_in(this, false, text, &rows, signal.press_point).unwrap();
+            let at = point_in(this, false, &edit.text, rows, signal.press_point).unwrap();
             this.press_select(&mut edit, shift, signal.clicks, &line_of, at);
             // a double click on true / false flips it, as dragging flips a number
             if signal.clicks == 2 && language.is_some() {
@@ -2049,7 +2081,7 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
                 }
             }
         } else if scrubbing.is_none() && scrub_state == 0 && (signal.dragging || (signal.held && signal.pointer != signal.press_point)) {
-            let at = point_in(this, false, text, &rows, signal.pointer).unwrap();
+            let at = point_in(this, false, &edit.text, rows, signal.pointer).unwrap();
             this.drag_select(&mut edit, &line_of, at);
         }
         // the host's replacements (one undo step, last first so the offsets hold), then its selection
@@ -2073,8 +2105,7 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
         edit.anchor = edit.text.floor_char_boundary(edit.anchor);
         this.end_group_on_move(&edit);
         this.finish_text_change(&edit);
-        let page = 1.max((bh / row) as i64 - 1);
-        this.handle_keys(&body, cfg, page, &language, &suggest, open, &items, shown, &mut st, &mut edit);
+        this.handle_keys(&body, after, false, cfg, page, &language, &suggest, open, &items, shown, &mut st, &mut edit);
         // a dragged number: the literal at the press follows the pointer (the caret sits after it)
         this.apply_scrub(&scrubbing, &o.on_scrub, &suggest, &o.on_scrub_edit, &mut edit);
         // typing opens the popup on the token at the caret (the selection starts over); a popup
@@ -2345,25 +2376,27 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
         // The returned buffer becomes the edit scratch on the next frame.
         edit.text.reserve(this.returned.len().saturating_add(64).saturating_sub(edit.text.len()));
     }
-    if focused {
+    if editing {
         this.edit_work = edit.text;
     }
     (changed, st.submitted)
 }
 
-fn handle_keys_body(this: &mut Ui, body: &UiBox, cfg: Wrap, page: i64, language: &Option<Language>, suggest: &UiBox, open: i64, items: &[Completion], shown: usize, st: &mut AreaState, edit: &mut TextEdit) {
-    for (event, modifiers) in this.key_events(body) {
-        let command = this.command_modifiers(&modifiers);
+/// Edits by `keys`; with `pressed`, a press on the area follows them, which keeps the focus Escape gives up.
+#[allow(clippy::too_many_arguments)]
+fn handle_keys_body(this: &mut Ui, body: &UiBox, keys: &[(Event, Vec<Key>)], pressed: bool, cfg: Wrap, page: i64, language: &Option<Language>, suggest: &UiBox, open: i64, items: &[Completion], shown: usize, st: &mut AreaState, edit: &mut TextEdit) {
+    for (event, modifiers) in keys {
+        let command = this.command_modifiers(modifiers);
         let shift = modifiers.contains(&Key::Shift);
         st.pasted |= matches!(event, Event::Paste(_));
         // Up and Down keep the column they started from across shorter rows
-        match &event {
+        match event {
             Event::KeyPressed(Key::ArrowUp) | Event::KeyPressed(Key::ArrowDown) if !command => {}
             Event::KeyPressed(Key::PageUp | Key::PageDown | Key::Shift | Key::Ctrl | Key::Alt | Key::Meta) => {}
             _ => this.edit_column = -1.0,
         }
         let listing = shown > 0 && !st.closed;
-        match &event {
+        match event {
             Event::KeyPressed(Key::Enter) if command => st.submitted = true,
             // the completion popup takes Up, Down, Tab, Enter and Escape while it is open
             Event::KeyPressed(key @ (Key::ArrowUp | Key::ArrowDown)) if listing => {
@@ -2383,7 +2416,11 @@ fn handle_keys_body(this: &mut Ui, body: &UiBox, cfg: Wrap, page: i64, language:
                 this.set_state(suggest, 0);
                 st.closed = true;
             }
-            Event::KeyPressed(Key::Escape) => this.unfocus(),
+            Event::KeyPressed(Key::Escape) => {
+                if !pressed && this.focused(body) { this.unfocus(); }
+                // The keys after it are not the area's.
+                return;
+            }
             Event::KeyPressed(Key::Enter) => {
                 let indent = match language {
                     Some(l) => (l.indent)(&edit.text, text_selection(edit).0 as i64),
@@ -2435,7 +2472,7 @@ fn handle_keys_body(this: &mut Ui, body: &UiBox, cfg: Wrap, page: i64, language:
                         edit.anchor = edit.caret;
                     }
                     _ => {
-                        let changed = this.edit_text_event(true, edit, &|_| true, &modifiers, &event);
+                        let changed = this.edit_text_event(true, edit, &|_| true, modifiers, event);
                         st.changed = changed || st.changed;
                     }
                 }
@@ -2590,7 +2627,7 @@ fn handle_keys_body(this: &mut Ui, body: &UiBox, cfg: Wrap, page: i64, language:
                 this.vertical(edit, &rows, rows.len(), row_at(&rows, edit.caret), step, shift);
             }
             Event::KeyPressed(key @ (Key::Home | Key::End | Key::ArrowLeft | Key::ArrowRight))
-                if this.line_modifiers(&modifiers) || matches!(key, Key::Home | Key::End) =>
+                if this.line_modifiers(modifiers) || matches!(key, Key::Home | Key::End) =>
             {
                 let rows = this.area_rows(cfg, &edit.text);
                 let line = row_at(&rows, edit.caret);
@@ -2598,7 +2635,7 @@ fn handle_keys_body(this: &mut Ui, body: &UiBox, cfg: Wrap, page: i64, language:
                 move_caret(edit, target, shift);
             }
             event => {
-                if this.edit_text_event(true, edit, &|_| true, &modifiers, event) {
+                if this.edit_text_event(true, edit, &|_| true, modifiers, event) {
                     st.changed = !matches!(clipboard_command(command, event), Some('z' | 'y'));
                     if matches!(event, Event::TextInput(_) | Event::KeyPressed(Key::Backspace | Key::Delete)) {
                         st.typed = true;
@@ -2642,8 +2679,11 @@ fn numeric_editor_body(this: &mut Ui, p: &NumParams, accept: &dyn Fn(&str) -> bo
                 (cx + 2) as f32
             };
             let shift = this.press_shift(row);
-            this.point_text_caret(p.size, &mut edit, signal, shift, left, (cx + cw - 2) as f32);
-            for (event, modifiers) in keys {
+            let press = this.edit_presses(row);
+            let press = if press.1 == 0 { 0 } else { press.0[press.1 - 1].keys.min(keys.len()) };
+            for at in 0..=keys.len() {
+                if at == press { this.point_text_caret(p.size, &mut edit, signal, shift, left, (cx + cw - 2) as f32); }
+                let Some((event, modifiers)) = keys.get(at) else { break };
                 match event {
                     Event::KeyPressed(Key::Enter) if !this.command_modifiers(modifiers) => match parse(&edit.text) {
                         Some(value) => committed = Some(value),
@@ -2656,6 +2696,8 @@ fn numeric_editor_body(this: &mut Ui, p: &NumParams, accept: &dyn Fn(&str) -> bo
                         }
                     }
                 }
+                // The editor is closed: later keys are not its own.
+                if cancelled || committed.is_some() { break; }
             }
             if losing_focus && !cancelled && committed.is_none() {
                 committed = parse(&edit.text);
@@ -2694,10 +2736,13 @@ fn numeric_editor_body(this: &mut Ui, p: &NumParams, accept: &dyn Fn(&str) -> bo
                 matches!(event, Event::KeyPressed(Key::Enter)) && !input::command_held(platform, modifiers)
             };
             let enter_pressed = keys.iter().position(enter);
-            let tabbed = this.focused_by_tab(row);
+            // Its editor also opens for the keys that came after Tab or a click, when the focus has moved on since.
+            let left = this.edit_opened(row) && !this.focused(row);
+            let opened = this.edit_opened(row) && !keys.is_empty();
+            let tabbed = this.focused_by_tab(row) || opened;
             if p.edit_request
                 || (p.alt_to_edit && signal.clicked && this.press_keys(row).contains(&Key::Alt))
-                || click
+                || (click && !left)
                 || (signal.double_clicked && !inside_control(signal.press_point))
                 || tabbed
                 || (this.focused(row) && enter_pressed.is_some())
@@ -2705,7 +2750,7 @@ fn numeric_editor_body(this: &mut Ui, p: &NumParams, accept: &dyn Fn(&str) -> bo
                 let text = current();
                 this.set_text_state(row, Some(text.clone()));
                 this.set_state(row, 1);
-                this.focus_box(row);
+                if !left { this.focus_box(row); }
                 this.reset_edit(row.box_key, &text, 0);
                 let keys = if signal.double_clicked || signal.clicked || tabbed {
                     keys
@@ -2853,35 +2898,36 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
         || kit_style(body_size, 0.0), |part| style_for(this.node_mut(&part).look.font)));
     let mut mask = secure.then(|| std::mem::take(&mut this.edit_mask));
     // an unfocused field paints the displayed value from its slot; only editing copies the input
-    let edit = if focused {
+    let edit = if this.editing(&row) {
         let buffer = std::mem::take(&mut this.edit_work);
         let mut edit = if secure { this.load_secure_edit(row.box_key, value, buffer) } else { this.load_text_edit_into(row.box_key, value, buffer) };
         let (cx, _, cw, _) = control_at(this);
         let shift = this.press_shift(&row);
-        if focus == 2 {
-            edit.anchor = 0;
-            edit.caret = edit.text.len();
-            this.edit_group = None;
-        } else if let Some(mask) = &mut mask {
-            if signal.pressed || signal.held || signal.dragging {
-                mask_into(mask, &edit.text);
-                let offset = |byte| edit.text[..byte].chars().count() * MASK.len_utf8();
-                let mut masked = TextEdit { caret: offset(edit.caret), anchor: offset(edit.anchor), text: std::mem::take(mask) };
-                this.point_styled_caret(&pointer_style, &mut masked, &signal, shift, (cx + inset) as f32, (cx + cw - inset) as f32);
-                let byte = |at| edit.text.char_indices().nth(at / MASK.len_utf8()).map_or(edit.text.len(), |(byte, _)| byte);
-                (edit.caret, edit.anchor) = (byte(masked.caret), byte(masked.anchor));
-                *mask = masked.text;
-            }
-        } else {
-            this.point_styled_caret(&pointer_style, &mut edit, &signal, shift, (cx + inset) as f32, (cx + cw - inset) as f32);
-        }
-        this.with_key_events(&row, &mut |ui, keys| {
-            for (event, modifiers) in keys {
-                ui.edit_text_event(false, &mut edit, &|_| true, modifiers, event);
-                if options.return_key() == pxui_types::ReturnKey::Done && matches!(event, Event::KeyPressed(Key::Enter))
-                    && !ui.command_modifiers(modifiers) && ui.composition().is_empty() {
-                    ui.unfocus();
+        this.edit_in_order(&row, &mut |ui, key| {
+            let Some((event, modifiers)) = key else {
+                if focus == 2 {
+                    edit.anchor = 0;
+                    edit.caret = edit.text.len();
+                    ui.edit_group = None;
+                } else if let Some(mask) = &mut mask {
+                    if signal.pressed || signal.held || signal.dragging {
+                        mask_into(mask, &edit.text);
+                        let offset = |byte| edit.text[..byte].chars().count() * MASK.len_utf8();
+                        let mut masked = TextEdit { caret: offset(edit.caret), anchor: offset(edit.anchor), text: std::mem::take(mask) };
+                        ui.point_styled_caret(&pointer_style, &mut masked, &signal, shift, (cx + inset) as f32, (cx + cw - inset) as f32);
+                        let byte = |at| edit.text.char_indices().nth(at / MASK.len_utf8()).map_or(edit.text.len(), |(byte, _)| byte);
+                        (edit.caret, edit.anchor) = (byte(masked.caret), byte(masked.anchor));
+                        *mask = masked.text;
+                    }
+                } else {
+                    ui.point_styled_caret(&pointer_style, &mut edit, &signal, shift, (cx + inset) as f32, (cx + cw - inset) as f32);
                 }
+                return;
+            };
+            ui.edit_text_event(false, &mut edit, &|_| true, modifiers, event);
+            if options.return_key() == pxui_types::ReturnKey::Done && matches!(event, Event::KeyPressed(Key::Enter))
+                && !ui.command_modifiers(modifiers) && ui.composition().is_empty() {
+                ui.unfocus();
             }
         });
         focused = this.focused(&row);

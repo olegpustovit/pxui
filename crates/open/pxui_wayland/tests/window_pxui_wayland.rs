@@ -56,6 +56,25 @@ fn window_wayland_present() {
     assert_eq!(presented, 3, "three frames presented");
     assert!(resized, "the next pump announced the programmatic resize");
 
+    let mut full = Window::open_fullscreen("pxui_wayland full screen", 320, 200).unwrap();
+    let screen = full.size();
+    assert!(full.fullscreen().unwrap() && screen.0 > 400 && screen.1 > 260, "the first configure has the screen's size: {screen:?}");
+    // the compositor takes only a window that shows something out of full screen
+    let mut picture = gpu::Gpu::open(&mut full, || ogpu_vulkan::backend::create_with_validation((true, true)));
+    let (mut shown, deadline) = (false, full.time() + 3.0);
+    while full.size() != (320, 200) {
+        assert!(full.time() < deadline, "its own size after full screen: {:?}, shown {shown}", full.size());
+        if picture.frame(&mut full, &[Instance::rect([8.0, 8.0, 40.0, 40.0], [220, 40, 40, 255])]) && !shown {
+            shown = true;
+            full.set_fullscreen(false).unwrap();
+        }
+        full.wait(Some(full.time() + 0.05));
+        full.pump(&mut events);
+    }
+    assert!(!full.fullscreen().unwrap());
+    events.clear();
+    drop((picture, full));
+
     window.set_cursor(CursorShape::Text).unwrap();
     window.set_cursor(CursorShape::HorizontalResize).unwrap();
     // without cursor-shape-v1 (WSLg) the cursor comes from the XCursor theme when one is installed
