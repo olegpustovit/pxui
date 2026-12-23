@@ -985,7 +985,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
         uint64_t now=pxui_drm_now();
         if (s->pending && now>=s->vblank) { s->flips++; s->stamp=s->pace?s->vblank:now; s->pending=false; }
         if (s->replaced && !s->pending) drop_early(s);
-        *state=(struct snapshot){s->flips,s->stamp,16666667,s->generation,3840,2160,!s->suspended};
+        *state=(struct snapshot){s->flips,s->stamp,s->pace?s->pace:16666667,s->generation,3840,2160,!s->suspended};
         return 0;
     }
 #endif
