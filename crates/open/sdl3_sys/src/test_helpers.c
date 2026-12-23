@@ -7,6 +7,7 @@
 static char input_text[] = "\xC5\xBE" "irafa";
 static char editing_text[] = "\xC4\x8D";
 static char drop_path[] = "/tmp/\xC5\xBE" "aba.png";
+static char drop_bytes[] = "/tmp/\xFF.png";
 static char drop_other[] = "dropped text";
 
 static bool push(SDL_Event *event)
@@ -154,6 +155,7 @@ bool pxui_sdl3_test_push_event_trace(void)
   ok = push_drop(SDL_EVENT_DROP_BEGIN, NULL, 0.f, 0.f) && ok;
   ok = push_drop(SDL_EVENT_DROP_POSITION, NULL, 5.5f, 6.5f) && ok;
   ok = push_drop(SDL_EVENT_DROP_FILE, drop_path, 30.f, 40.f) && ok;
+  ok = push_drop(SDL_EVENT_DROP_FILE, drop_bytes, 30.f, 40.f) && ok;
   ok = push_drop(SDL_EVENT_DROP_COMPLETE, NULL, 0.f, 0.f) && ok;
   SDL_zero(event);
   event.quit.type = SDL_EVENT_QUIT;
@@ -170,6 +172,12 @@ bool pxui_sdl3_test_push_drop(int phase)
     return push_window(SDL_EVENT_WINDOW_FOCUS_LOST, 0, 0) &&
            push_drop(SDL_EVENT_DROP_FILE, "/Music/second.m4a", 64.f, 32.f) &&
            push_drop(SDL_EVENT_DROP_COMPLETE, NULL, 64.f, 32.f);
+  if (phase == 3)
+    return push_drop(SDL_EVENT_DROP_BEGIN, NULL, 32.f, 16.f) &&
+           push_drop(SDL_EVENT_DROP_FILE, "/a b", 32.f, 16.f) &&
+           push_drop(SDL_EVENT_DROP_FILE, "/c\n%ff", 32.f, 16.f) &&
+           push_drop(SDL_EVENT_DROP_FILE, "/\xff", 32.f, 16.f) &&
+           push_drop(SDL_EVENT_DROP_COMPLETE, NULL, 32.f, 16.f);
   if (phase == 2)
     return push_drop(SDL_EVENT_DROP_BEGIN, NULL, 32.f, 16.f) &&
            push_drop(SDL_EVENT_DROP_POSITION, NULL, 32.f, 16.f) &&
@@ -182,6 +190,7 @@ void pxui_sdl3_test_mutate_event_sources(void)
   input_text[0] = 'x';
   editing_text[0] = 'x';
   drop_path[0] = 'x';
+  drop_bytes[0] = 'x';
 }
 
 bool pxui_sdl3_test_push_resize_burst(void)

@@ -237,6 +237,8 @@ unsafe extern "C" {
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
     fn rw_clipboard_set_formats(window: *mut c_void, formats: *const ClipboardFormat, count: usize) -> i32;
     fn rw_clipboard_set(window: *mut c_void, bytes: *const c_char, len: usize, mime: *const c_char) -> i32;
+    fn rw_start_uri_drag(window: *mut c_void, bytes: *const c_char, len: usize) -> i32;
+    fn rw_take_uri_drag_result(window: *mut c_void) -> i32;
     fn rw_forward_selection(window: *mut c_void, mimes: *const c_char) -> i32;
     fn rw_take_request(window: *mut c_void, mime: *mut *mut c_char) -> i32;
     fn rw_take_selection(window: *mut c_void, mimes: *mut *const c_char) -> i32;
@@ -551,7 +553,11 @@ impl Window {
             }
             BUTTON => {
                 if let Some(button) = translate::button(raw.a) {
-                    events.push(if raw.b != 0 { Event::PointerPressed(button, self.pointer) } else { Event::PointerReleased(button, self.pointer) });
+                    events.push(match raw.b {
+                        0 => Event::PointerReleased(button, self.pointer),
+                        1 => Event::PointerPressed(button, self.pointer),
+                        _ => Event::PointerCancelled(button),
+                    });
                 }
             }
             PINCH => translate::pinch(&mut self.pinch_scale, raw.a != 0, raw.x, events),
@@ -1041,6 +1047,29 @@ impl Window {
     /// Offers `text` as the clipboard selection. Fails without a data device.
     pub fn clipboard_set_text(&mut self, text: &str) -> Result<(), Error> {
         clipboard_set(self.live()?, text.as_bytes(), None)
+    }
+
+    /// Drags a link out of the window: `uri` goes to other programs as a URI list and as text, for them to copy. Call while the left
+    /// button is held and the pointer has moved far enough. The drag takes the pointer, so the press ends with a
+    /// `PointerCancelled` in the next `pump` and never as a click.
+    ///
+    /// False when no drag began: no button is held, a drag is under way, or `uri` is empty, over 8 KiB or has a line break.
+    /// Allocates: a copy of `uri`.
+    pub fn start_uri_drag(&mut self, uri: &str) -> bool {
+        self.live().is_ok_and(|window| {
+            // SAFETY: the live window copies these bytes before returning.
+            unsafe { rw_start_uri_drag(window, uri.as_ptr().cast(), uri.len()) != 0 }
+        })
+    }
+
+    /// Whether the last link dragged out was taken, once: true when a program took it, false when it was dropped where nothing takes
+    /// it, was called off, or the system refused the drag. None until then. Ask after each `pump`.
+    /// Allocates: never.
+    pub fn take_uri_drag_result(&mut self) -> Option<bool> {
+        let window = self.live().ok()?;
+        // SAFETY: the window is live and confined to this event thread.
+        let result = unsafe { rw_take_uri_drag_result(window) };
+        (result != 0).then_some(result > 0)
     }
 
     /// Offers an encoded image as the clipboard selection, of the type `mime` ("image/png").

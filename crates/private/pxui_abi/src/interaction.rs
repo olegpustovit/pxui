@@ -73,6 +73,7 @@ export!(pub unsafe fn pxui_ui_set_state(ui: *mut PxuiUi, box_: *const PxuiBox, v
 fn text_len(event: &Event) -> usize {
     match event {
         Event::TextInput(s) | Event::Paste(s) | Event::OpenUrl(s) | Event::RemoteNotificationError(s) | Event::TextEditing { text: s, .. } | Event::FileDialog { result: Err(s), .. } | Event::FilesDropped { paths: Err(s), .. } => s.len(),
+        Event::FilesDroppedBytes { paths, .. } => paths.iter().map(Vec::len).sum::<usize>() * 2 + paths.len().saturating_sub(1),
         Event::RemoteNotificationToken(bytes) => bytes.len() * 2,
         Event::FileDialog { result: Ok(paths), .. } | Event::FilesDropped { paths: Ok(paths), .. } => paths.iter().map(String::len).sum::<usize>() + paths.len().saturating_sub(1),
         _ => 0,
@@ -104,6 +105,12 @@ fn encode(value: &Event, text: &mut String, touches:&mut Vec<pxui_types::Touch>)
                 Ok(paths)=>for (i,p) in paths.iter().enumerate() {if i!=0 {text.push('\0');} text.push_str(p);},
                 Err(error)=>{out.code=1;text.push_str(error);}
             }
+        }
+        Event::FilesDroppedBytes { position, paths } => {
+            out.kind = FfiEvent::FILES_DROPPED;
+            out.code = 2;
+            (out.x, out.y) = *position;
+            input::wire::append_file_bytes(text, paths);
         }
         Event::FileDragMoved(p) => { out.kind = FfiEvent::FILE_DRAG_MOVED; (out.x, out.y) = *p; }
         Event::FileDragEnded => out.kind = FfiEvent::FILE_DRAG_ENDED,

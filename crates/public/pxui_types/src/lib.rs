@@ -588,7 +588,8 @@ impl Event {
     pub const ENVIRONMENT_CHANGED: u32 = 24;
     /// Borrowed sized `Touch` record in `text`.
     pub const TOUCH: u32 = 25;
-    /// External drop carrying one or more file paths.
+    /// External file drop at x/y. Code 0 carries NUL-separated paths, 1 an error,
+    /// 2 (since 2.46) NUL-separated hex paths, two digits per nonzero byte.
     pub const FILES_DROPPED: u32 = 26;
     /// URL-scheme open or notification link carrying its UTF-8 URL in `text`.
     pub const OPEN_URL: u32 = 27;
@@ -963,7 +964,8 @@ pub struct Image {
     pub size: u32,
     /// Vulkan image view sampled by the renderer.
     pub vk_image_view: *mut core::ffi::c_void,
-    /// Metal texture sampled by the renderer.
+    /// Metal texture sampled by the renderer. With Vulkan it is null, or the number of the device that made the view, when both come
+    /// from OGPU's `native_texture` and the renderer's `Gpu` from `native_leased`: images of another device then show nothing.
     pub mtl_texture: *mut core::ffi::c_void,
     /// Native texture width in pixels.
     pub width: u32,

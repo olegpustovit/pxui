@@ -432,6 +432,28 @@ mod tests {
         assert!(mem_sys::take_reports().is_empty());
     }
 
+    /// A press on a popup attached to another one picks in it and closes neither; a press beside both closes them.
+    #[test]
+    fn a_press_on_an_attached_popup_keeps_its_owner_open() {
+        use crate::ui::Flags;
+        use std::cell::Cell;
+        let (picked, open) = (Cell::new(0), Cell::new(true));
+        let mut draw = |ui: &mut Ui| {
+            open.set(ui.popup("effort", &Overlay::DEFAULT.at(crate::Point::new(0.0, 200.0)).w_px(200.0).h_px(40.0), |ui| { ui.node("word", Node::DEFAULT.h_px(40.0)); }).open);
+            if open.get() {
+                ui.popup("models", &Overlay::DEFAULT.at(crate::Point::new(0.0, 0.0)).w_px(200.0).h_px(100.0).attached(), |ui| {
+                    let row = ui.node("row", Node::DEFAULT.flags(Flags::CLICKABLE).w(Size::Grow).h_px(40.0));
+                    picked.set(picked.get() + i32::from(ui.signal(&row).clicked));
+                });
+            }
+        };
+        let mut ui = crate::doc::frames(2, &mut draw);
+        crate::testing::click(&mut ui, 40.0, 20.0, &mut draw);
+        assert_eq!((picked.get(), open.get()), (1, true));
+        crate::testing::frame(&mut ui, &[crate::Event::pointer(crate::Event::POINTER_PRESSED, 0, 300.0, 150.0)], &mut draw);
+        assert!(!open.get(), "a press beside both closes them");
+    }
+
     /// A downward drag on a bottom sheet past its fraction dismisses it (the response closes) and a short one springs back; warm bottom
     /// and full sheet frames, dragged or at rest, allocate nothing.
     #[test]

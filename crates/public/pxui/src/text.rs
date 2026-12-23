@@ -516,14 +516,15 @@ impl Ui {
         crate::check(self,unsafe { lib::pxui_ui_resolve_label(self.0.as_ptr(),&pxui_types::ffi::PxuiLabelStyle::from(style),&mut out) });
         TextStyle(out, style.fields().color)
     }
-    /// Sets a frame's node text in `style` with up to eight inline spans, preserving the complete accessibility label; the style
-    /// resolves as `resolve` resolves it. Plain `text`/`patch_text` clears the spans.
+    /// Sets a frame's node text in `style` with inline spans, preserving the complete accessibility label.
+    /// A Fit height follows the lines as in `label`. An explicit style colour sets the node's text colour;
+    /// otherwise the node's look supplies it. Plain `text`/`patch_text` clears the spans.
     ///
     /// Allocates: never when warm; text it has not shaped before is shaped once.
     /// Panics: never (refusals are errors).
     ///
     /// ```
-    /// const NAME: pxui::Label = pxui::Label::BODY.line_height(20.0);
+    /// const NAME: pxui::Label = pxui::Label::BODY.line_height(20.0).color(pxui::theme::ColorToken::ACCENT);
     /// pxui::doc::frames(1, &mut |ui| {
     ///     let node = ui.node("name", pxui::Node::DEFAULT);
     ///     let bold = { let mut record = pxui::TextSpan::new(0, 4); record.weight = 700; record };

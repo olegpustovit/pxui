@@ -46,6 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use pxui_types::ffi::PxuiFrameReasons;
 mod string_pool;
 mod touch;
+mod files;
 pub mod gesture;
 mod reorder;
 mod promotion;
@@ -884,8 +885,7 @@ struct Slot {
     row_of: (i64, u32),
     /// whether this node's children are a virtual list's rows (`row_of`): only its paint scopes the text cache per child
     holds_rows: bool,
-    /// the frame in which the app asked this node about a carried payload (`Ui::drop_target_ref`): the node takes the pointer's hit
-    /// that frame whatever its flags, so a drop reaches any node
+    /// The frame the app made this node a drop target, even on a node without input flags.
     drop_zone: i64,
     /// a reorderable list's row: assistive technology is offered Move up and Move down on it
     movable: bool,
@@ -984,6 +984,7 @@ impl Slot {
 /// A hit rectangle in the coordinates of view `view`'s instances: its entry moves and clips it.
 #[derive(Clone, Copy)]
 struct HitRec {
+    file_target: bool,
     key: i64,
     parent: i64,
     flags: Flags,
@@ -1487,7 +1488,7 @@ pub struct Ui {
     swap_frame: i64,
     frame_number: i64,
     first_build: i64,
-    /// the last frame that made any node a drop zone (`drop_target_ref` while a payload is carried): the hit pass reads a node's
+    /// the last frame that made any node a drop zone (`drop_target_ref`): the hit pass reads a node's
     /// slot for its zone only in such a frame
     drop_zones: i64,
     density: i64,
@@ -1581,6 +1582,9 @@ pub struct Ui {
     pub(crate) scrub_origin: Option<(i64, String)>,
     payload: Option<(Payload, Origin)>,
     dropped: Option<(Payload, i64)>,
+    files: files::FileDrag,
+    /// The minor this client was built for. Older callers retain their input and layout rules.
+    pub client_minor: u16,
     spare_payload: Option<Payload>,
     carry_fraction: [f64; 2],
     carry_latch: Option<i64>,
@@ -1598,6 +1602,8 @@ pub struct Ui {
     modal_in_frame: bool,
     /// The modal this frame's input was routed to (the last frame's top one): a popup under it keeps its signals.
     routed_modal: Option<i64>,
+    /// The popups attached to `routed_modal`.
+    routed_extra: Vec<i64>,
     view_w: f32,
     view_h: f32,
     height_changed: bool,
@@ -1922,6 +1928,8 @@ impl Ui {
             scrub_origin: None,
             payload: None,
             dropped: None,
+            files: files::FileDrag::default(),
+            client_minor: pxui_types::ABI_BUILT as u16,
             spare_payload: None,
             carry_fraction: [0.0; 2],
             carry_latch: None,
@@ -1937,6 +1945,7 @@ impl Ui {
             dismissed_popups: Vec::new(),
             modal_in_frame: false,
             routed_modal: None,
+            routed_extra: Vec::new(),
             view_w: 0.0,
             view_h: 0.0,
             height_changed: false,
@@ -3878,6 +3887,9 @@ impl Ui {
                 }
             }
         }
+        if self.client_minor >= 46 {
+            self.route_files(routing != FrameRouting::Settle);
+        }
         self.gesture_tick(frame.input.t);
         let (mouse_x, mouse_y) = p32(frame.input.pointer);
         self.route_keys = modifiers;
@@ -4087,7 +4099,8 @@ impl Ui {
         events.clear();
         let (mut dx, mut dy) = (0.0, 0.0);
         let mut complete = true;
-        for (target, event, (mx, my)) in &self.routed_events {
+        for (index, (target, event, (mx, my))) in self.routed_events.iter().enumerate() {
+            if self.files.claimed == Some(index) { continue; }
             match event {
                 Event::FocusLost | Event::PointerCancelled(_) => events.push(event.clone()),
                 _ => {
@@ -4167,7 +4180,7 @@ impl Ui {
                 }
                 Event::FocusLost if self.frame_number != 0 && self.ambient_hz == 0 => {
                     self.hot != 0 || self.focus != 0 || self.keyboard_focus || self.active.is_some()
-                        || self.modal_key.is_some() || self.hover_rest.is_some() || self.payload.is_some()
+                        || self.modal_key.is_some() || self.hover_rest.is_some() || self.payload.is_some() || self.files.position.is_some()
                         || self.gesture_key != 0 || self.touches.needs_focus_reset()
                         || self.edit_focus != 0 || !self.composition.is_empty() || self.read_rows.dragging()
                         || self.input_frame.as_ref().is_some_and(|frame| {
@@ -4827,7 +4840,11 @@ impl Ui {
     fn write_styled_text(&mut self, b: &Handle, text: &str, style: &Style, spans: &[TextSpan], line_box: bool) -> bool {
         if !self.live(b) || !pxui_text::valid_spans(text,spans) { return false; }
         let slot = b.box_slot;
-        self.store_styled_text(slot, text, style, spans, line_box);
+        // A Fit leaf gets its height from line boxes, just as it does in build_label.
+        let line_box = line_box || (self.client_minor >= 46 && matches!(self.slots[slot].node.h, Size::Fit));
+        let mut style = *style;
+        if line_box && style.line_height <= 0.0 { style.line_height = style.size * 1.2; }
+        self.store_styled_text(slot, text, &style, spans, line_box);
         true
     }
 
@@ -5305,7 +5322,9 @@ impl Ui {
 
     pub fn carrying(&self) -> Option<Payload> { self.carrying_ref().cloned() }
 
-    pub fn carrying_ref(&self) -> Option<&Payload> { self.payload.as_ref().map(|(p, _)| p) }
+    pub fn carrying_ref(&self) -> Option<&Payload> {
+        if self.files.position.is_some() { Some(&self.files.payload) } else { self.payload.as_ref().map(|(p, _)| p) }
+    }
 
     fn retire_payload(&mut self) {
         if let Some((payload, _)) = self.payload.take() { self.spare_payload = Some(payload); }
@@ -5366,6 +5385,7 @@ impl Ui {
     /// Forget the payload: the host cancelled (Escape) or finished a carry it started.
     /// Retires the carried payload; the frame's Escape press that cancels it is spent (`key_pressed` no longer reports it).
     pub fn cancel_carry(&mut self) {
+        if self.files.position.take().is_some() { self.files.hot = 0; }
         if self.payload.is_some() {
             self.carry_latch = self.active;
             self.take_key(Key::Escape);
@@ -5377,16 +5397,21 @@ impl Ui {
         self.drop_target_ref(b).map(|(dropped, payload)| if dropped { Drop::Dropped(payload.clone()) } else { Drop::Hover(payload.clone()) })
     }
 
-    /// Whether a payload is carried or was dropped this frame: without one no box is a drop target (`drop_target_ref` answers `None`
-    /// before it looks at the box).
+    /// Whether a payload is carried or was dropped this frame.
     #[inline]
-    pub fn drop_pending(&self) -> bool { self.dropped.is_some() || self.payload.is_some() }
+    pub fn drop_pending(&self) -> bool { self.dropped.is_some() || self.payload.is_some() || self.files.hot != 0 }
 
     /// A drop remains readable by the target and its ancestors throughout this frame.
     /// Asking makes `b` a drop zone for this frame's hit tree, so a plain node (no input flags) takes the drop too.
     pub fn drop_target_ref(&mut self, b: &UiBox) -> Option<(bool, &Payload)> {
-        if !self.drop_pending() { return None; }
+        if self.client_minor < 46 && !self.drop_pending() { return None; }
         if self.live(b) { (self.slots[b.box_slot].drop_zone, self.drop_zones) = (self.frame_number, self.frame_number); }
+        if self.files.hot != 0 {
+            if !self.hit_within(self.files.hot, b.box_key) { return None; }
+            self.files.claimed = self.files.drop_index;
+            return Some((self.files.drop_index.is_some(), &self.files.payload));
+        }
+        if self.dropped.is_none() && self.payload.is_none() { return None; }
         let hot = self.dropped.as_ref().map_or(self.hot, |(_, hot)| *hot);
         self.read_extra_hover(b.box_key, true);
         if hot == 0 || !self.hit_within(hot, b.box_key) { return None; }
@@ -7704,8 +7729,9 @@ impl Ui {
         let Rect { x, y, w, h } = rect;
         // a drop zone that is no input node holds the pointer's hit as a plain blocking area, so a drop reaches it
         let flags = self.nd(index).flags;
-        let zone = self.drop_zones == self.frame_number && self.slots[self.boxes[index].slot].drop_zone == self.frame_number && !flags.any(HIT_FLAGS);
-        let rec = HitRec { key: self.boxes[index].key, parent, flags: if zone { flags.or(Flags::BLOCKING) } else { flags }, x, y, w, h, view: self.paint_xf };
+        let file_target = self.drop_zones == self.frame_number && self.slots[self.boxes[index].slot].drop_zone == self.frame_number;
+        let zone = file_target && (self.payload.is_some() || self.dropped.is_some()) && !flags.any(HIT_FLAGS);
+        let rec = HitRec { file_target, key: self.boxes[index].key, parent, flags: if zone { flags.or(Flags::BLOCKING) } else { flags }, x, y, w, h, view: self.paint_xf };
         self.push_hit(rec);
     }
 
@@ -8714,6 +8740,7 @@ impl Ui {
         }
         self.views[0].built = self.frame_number;
         self.modal_key = None;
+        std::mem::swap(&mut self.modal_extra, &mut self.routed_extra);
         self.modal_extra.clear();
         self.count = 0;
         self.rebuilt = 0;
@@ -9814,6 +9841,8 @@ impl Ui {
     /// A payload carried over the list row `row` (index `index`): whether it would land after the row (the pointer in its lower half)
     /// and whether it was dropped; the insertion index goes to `list_drop`.
     pub(crate) fn drop_side(&mut self, row: &Handle, index: usize) -> Option<(bool, bool)> {
+        // An external file drag has no row to move and no list insertion point.
+        if self.files.hot != 0 || !self.drop_pending() { return None; }
         let dropped = self.drop_target_ref(row)?.0;
         let r = self.rect(row);
         let after = self.pointer.1 >= r.y + r.h / 2.0;
@@ -10603,6 +10632,7 @@ impl Ui {
         self.paint_xf = xf;
         let child_clip = if table != 0 { UNBOUNDED } else { clip };
         paint.cut();
+        let misses = paint.text.misses();
         let outer = paint.text.marks();
         paint.text.set_marks([0; 8]);
         let (first, hit_start) = (paint.layers[paint.layer].pieces.len() - 1, self.hit_count);
@@ -10623,6 +10653,10 @@ impl Ui {
         r.hits.clear();
         r.hits.extend_from_slice(&self.hits[hit_start..self.hit_count]);
         (paint.view, self.paint_xf) = saved;
+        if paint.text.misses() != misses {
+            // Repainting the frame alone would replay this view with glyphs still missing.
+            self.mark_view(v);
+        }
     }
 
     /// Children of a view box with no table index are laid out at its offset.
@@ -11431,6 +11465,15 @@ impl Ui {
         self.routed_modal.is_some_and(|top| top != key) && self.slot_for(key).is_some()
     }
 
+    /// The popups that were attached to the popup `key` when this frame's input was routed; handed back with `keep_attached`.
+    pub(crate) fn take_attached(&mut self, key: i64) -> Vec<i64> {
+        if self.routed_modal == Some(key) { std::mem::take(&mut self.routed_extra) } else { Vec::new() }
+    }
+
+    pub(crate) fn keep_attached(&mut self, attached: Vec<i64>) {
+        if attached.capacity() != 0 { self.routed_extra = attached; }
+    }
+
     pub(crate) fn set_modal_key(&mut self, key: Option<i64>) {
         self.escape();
         self.modal_key = key;
@@ -11455,6 +11498,7 @@ impl Ui {
     /// A popup keeps only the signals, capture and focus that belong to it.
     pub(crate) fn retain_popup_state(&mut self, key: i64, related: &[i64]) {
         self.cancel_touch_for_popup(Some(key), related);
+        if self.files.hot != 0 && !self.belongs(self.files.hot, key, related) { self.files.hot = 0; }
         let mut signals = std::mem::take(&mut self.signals);
         let mut spare_signals = std::mem::take(&mut self.spare_signals);
         let mut spare_modifiers = std::mem::take(&mut self.spare_modifiers);

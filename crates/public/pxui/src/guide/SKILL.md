@@ -49,7 +49,7 @@ column); its style value (`Split`, `Tabs`, `Overlay`, ...) has a `DEFAULT` and c
 | A tooltip | `tooltip(&handle, text)` after declaring the node | `overlays.rs` |
 | Passing notices | `toasts(key, &[Toast], seconds)` | `author/overlay.rs` |
 | A picture | `image(key, name, &Image, &ImageStyle)`; decoding and textures are `pxui::images` and `pxui_host::Graphics` | `author/layout.rs`, `images.rs` |
-| Drag something onto something | `carry`, `carrying`, `drop_target`; files from the system arrive at `drop_target` too | `box_ops.rs` |
+| Drag something onto something | `carry`, `carrying`, `drop_target`; declare `drop_target` every build for system files, match `PayloadRef::FILES` and read `payload.files()` on `DropRef::Dropped` (claimed drops leave routed input) | `box_ops.rs` |
 | Swipe actions, pull to refresh, long press | `gesture(&handle, &GestureOpts)` | `box_ops.rs` |
 | Shapes, curves and text you place yourself | `canvas(&handle, paint)`: see "Custom drawing" | `paint.rs` |
 
@@ -534,6 +534,10 @@ ui.register_button_body("pill", pill).expect("registered");
 const WIDE: Button = Button::DEFAULT.variant(1);
 let _ = WIDE;
 ```
+
+A body, a cell and an accessory run in the frame, so they keep its rules: no `String`, no new `Vec`, `label_fmt` for text that
+changes, nothing built for rows out of view. A customized widget costs what the stock one costs: a warm frame allocates
+nothing. If a body cannot reach a state or a slot it needs, extend PXUI; do not replace the widget with a `pressable`.
 
 ## Checklist
 

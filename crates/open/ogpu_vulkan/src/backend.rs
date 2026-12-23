@@ -190,6 +190,8 @@ struct Dev {
     next: Cell<i64>,
     queues: Cell<i64>,
     max_invocations: i64,
+    /// What `NativeTexture::mtl_texture` says on this device; null if the app that opened it gave none.
+    number: *mut c_void,
 }
 
 impl Dev {
@@ -345,6 +347,7 @@ fn create_mapped_buffer(dev: &Rc<Dev>, descriptor: &BufferDescriptor) -> Result<
 const TEXTURE_OP: &str = "Ogpu_vulkan.create_texture";
 
 struct TextureResource {
+    number: *mut c_void,
     id: Token,
     profile: AdmittedTexture,
     entry: Rc<TextureEntry>,
@@ -365,7 +368,7 @@ impl DriverResource for TextureResource {
         };
         Ok(NativeTexture { size: std::mem::size_of::<NativeTexture>() as u32,
             vk_image_view: self.entry.texture.native_view(), width: self.profile.descriptor.width as u32,
-            height: self.profile.descriptor.height as u32, format, ..Default::default() })
+            height: self.profile.descriptor.height as u32, format, mtl_texture: self.number })
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -424,7 +427,7 @@ fn register_texture(dev: &Rc<Dev>, descriptor: &AdmittedTexture) -> Result<Box<d
     })?;
     live_add(1);
     let id = dev.token();
-    Ok(Box::new(TextureResource { id, profile: descriptor.clone(), entry: Rc::new(TextureEntry { texture: native, descriptor: descriptor.clone() }) }))
+    Ok(Box::new(TextureResource { id, number: dev.number, profile: descriptor.clone(), entry: Rc::new(TextureEntry { texture: native, descriptor: descriptor.clone() }) }))
 }
 
 struct OwnedPipeline {
@@ -1904,7 +1907,8 @@ impl DriverDevice for VulkanDevice {
         Ok(NativeDevice { size: std::mem::size_of::<NativeDevice>() as u32, backend: NATIVE_VULKAN,
             instance: native.instance, physical_device: native.physical_device, device: native.device, queue: native.queue,
             queue_family: native.queue_family, api_version: native.api_version, features: native.features,
-            get_instance_proc_addr: native.get_instance_proc_addr, pipeline_cache: native.pipeline_cache, ..Default::default() })
+            get_instance_proc_addr: native.get_instance_proc_addr, pipeline_cache: native.pipeline_cache,
+            mtl_device: self.dev.number, ..Default::default() })
     }
     fn wrap_texture(&self, native: NativeTexture) -> Result<Box<dyn DriverResource>, Error> {
         const OP: &str = "Ogpu_vulkan.wrap_texture";
@@ -1917,6 +1921,10 @@ impl DriverDevice for VulkanDevice {
         if native.vk_image_view.is_null() || native.width == 0 || native.height == 0 {
             return Err(fail(OP, ErrorKind::InvalidArgument, "shared image view or dimensions are invalid"));
         }
+        let (from, own) = (native.mtl_texture, self.dev.number);
+        if from == ogpu_core::backend::NO_DEVICE || !from.is_null() && !own.is_null() && from != own {
+            return Err(fail(OP, ErrorKind::CrossDevice, "shared image view belongs to another device"));
+        }
         let descriptor = types::TextureDescriptor { label: None, width: native.width as i64, height: native.height as i64,
             depth: 1, mip_levels: 1, sample_count: 1, format, usage: vec![types::TextureUsage::TextureBinding] };
         let profile = ogpu_core::validation::admit_texture(&self.capabilities, TextureProfile { descriptor, kind: types::TextureKind::Texture2d,
@@ -1927,7 +1935,7 @@ impl DriverDevice for VulkanDevice {
             format: native.format as i32, storage: false, attachment: false };
         let texture = self.dev.device(OP)?.wrap_texture_view(native.vk_image_view, native_desc).map_err(|failure| of_vk(OP, failure))?;
         live_add(1);
-        Ok(Box::new(TextureResource { id: self.dev.token(), profile: profile.clone(), entry: Rc::new(TextureEntry { texture, descriptor: profile }) }))
+        Ok(Box::new(TextureResource { id: self.dev.token(), number: self.dev.number, profile: profile.clone(), entry: Rc::new(TextureEntry { texture, descriptor: profile }) }))
     }
     fn allocated_size(&self) -> i64 {
         let memory = self.dev.device("Ogpu_vulkan.memory").ok().and_then(|device| device.memory().ok());
@@ -2010,7 +2018,7 @@ impl DriverDevice for VulkanDevice {
         }
         let texture = self.dev.device(OP)?.import_dmabuf(descriptor, dmabuf, render).map_err(|failure| of_vk(OP, failure))?;
         live_add(1);
-        Ok(Box::new(TextureResource { id: self.dev.token(), profile: descriptor.clone(), entry: Rc::new(TextureEntry { texture, descriptor: descriptor.clone() }) }))
+        Ok(Box::new(TextureResource { id: self.dev.token(), number: self.dev.number, profile: descriptor.clone(), entry: Rc::new(TextureEntry { texture, descriptor: descriptor.clone() }) }))
     }
     fn destroy_device(&self) -> Result<(), Error> {
         if self.dev.queues.get() != 0 {
@@ -2047,13 +2055,14 @@ fn create_device(device_live: &Rc<Cell<bool>>, validation: (bool, bool), rays: b
             return Err(failure);
         }
     };
+    let handle = handle::create_device();
     let dev = Rc::new(Dev {
+        number: std::ptr::without_provenance_mut(handle::device_id(&handle) as usize),
         device: RefCell::new(Some(Rc::new(device))),
         next: Cell::new(1),
         queues: Cell::new(0),
         max_invocations: facts.max_invocations as i64,
     });
-    let handle = handle::create_device();
     let capabilities = facts.capabilities();
     Ok(Box::new(VulkanDevice { dev, handle, capabilities, device_live: device_live.clone(), owner_lease: RefCell::new(None) }))
 }
@@ -2065,7 +2074,7 @@ fn adopt_device(native: &NativeDevice, lease: (*mut c_void, extern "C" fn(*mut c
         get_instance_proc_addr: native.get_instance_proc_addr, pipeline_cache: native.pipeline_cache };
     let device = vk::Device::adopt(handles).map_err(|failure| of_vk(OP, failure))?;
     let facts = device.facts().map_err(|failure| of_vk(OP, failure))?;
-    let dev = Rc::new(Dev { device: RefCell::new(Some(Rc::new(device))), next: Cell::new(1), queues: Cell::new(0), max_invocations: facts.max_invocations as i64 });
+    let dev = Rc::new(Dev { number: native.mtl_device, device: RefCell::new(Some(Rc::new(device))), next: Cell::new(1), queues: Cell::new(0), max_invocations: facts.max_invocations as i64 });
     Ok(Box::new(VulkanDevice { dev, handle: handle::create_device(), capabilities: facts.capabilities(), device_live: Rc::new(Cell::new(true)), owner_lease: RefCell::new(Some(lease)) }))
 }
 
@@ -2111,9 +2120,11 @@ fn take_warm(of: Option<std::thread::ThreadId>) -> Option<vk::Device> {
 /// nobody took, so the process never ends inside the driver.
 pub struct Warmup { thread: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>, opened: std::sync::Arc<Opened> }
 
-/// Whether the opening ended, and who waits for it.
 #[derive(Default)]
-struct Opened(std::sync::Mutex<(bool, Option<Box<dyn FnOnce() + Send>>)>);
+struct Opened(std::sync::Mutex<OpenedState>);
+#[derive(Default)]
+struct OpenedState { ended: bool, waiting: Option<Box<dyn FnOnce() + Send>>, /* the device for another thread */ second: Option<vk::Device>, pair: Option<vk::Pair> }
+impl Opened { fn state(&self) -> std::sync::MutexGuard<'_, OpenedState> { self.0.lock().unwrap_or_else(|e| e.into_inner()) } }
 
 impl Warmup {
     /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
@@ -2121,7 +2132,13 @@ impl Warmup {
 
     /// The same with a file that keeps the compiled pipelines for the next process, on Linux; its folder must exist.
     /// `Graphics::trim` writes it when it lacks some.
-    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> {
+    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, false) }
+
+    /// The same with a second device for another thread, which [`Warmup::take_second`] gives. Opening it here costs next to nothing;
+    /// NVIDIA's driver would take 100 ms for one of its own, and hold up the UI's thread meanwhile.
+    pub fn start_for_two(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, true) }
+
+    fn open(cache: Option<std::ffi::CString>, two: bool) -> Option<Self> {
         let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
         if warm.is_some() { return None; }
         let (validation, fatal) = validation_mode();
@@ -2130,8 +2147,14 @@ impl Warmup {
         let ready = std::sync::Arc::new(Opened::default());
         let tell = ready.clone();
         let thread = std::thread::Builder::new().name("vulkan-open".into()).spawn(move || {
-            let _ = opened.send(vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()));
-            let waiting = { let mut state = tell.0.lock().unwrap_or_else(|e| e.into_inner()); state.0 = true; state.1.take() };
+            let (first, second) = if two {
+                match vk::Device::create_two(validation, fatal, false, cache.as_deref()) { Ok((first, second)) => (Ok(first), second), Err(error) => (Err(error), None) }
+            } else {
+                (vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()), None)
+            };
+            { let mut state = tell.state(); state.pair = second.as_ref().and_then(vk::Device::pair); state.second = second; }
+            let _ = opened.send(first);
+            let waiting = { let mut state = tell.state(); state.ended = true; state.waiting.take() };
             if let Some(wake) = waiting { wake(); }
             let _ = ended.recv();
         }).ok()?;
@@ -2140,12 +2163,18 @@ impl Warmup {
     }
 
     /// Whether the next UI device can be had without waiting for the driver, or the opening failed.
-    pub fn ready(&self) -> bool { self.opened.0.lock().unwrap_or_else(|e| e.into_inner()).0 }
+    pub fn ready(&self) -> bool { self.opened.state().ended }
+
+    /// The device for another thread, once `ready` is true. It shares the UI's driver device and has a queue, memory and objects of
+    /// its own (see [`vk::Device::create_two`]). None without [`Warmup::start_for_two`], or if the GPU has no second queue: open one
+    /// with [`vk::Device::create`] then. Drop it on the other thread and join that before the UI's device closes: a debug build
+    /// panics if the thread still runs then, and a release build gives it a moment to end.
+    pub fn take_second(&self) -> Option<vk::Device> { self.opened.state().second.take() }
 
     /// Calls `wake` once, on the opening thread, when `ready` turns true; at once if it is.
     pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) {
-        let mut state = self.opened.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.0 { state.1 = Some(wake); return; }
+        let mut state = self.opened.state();
+        if !state.ended { state.waiting = Some(wake); return; }
         drop(state);
         wake();
     }
@@ -2155,6 +2184,9 @@ impl Drop for Warmup {
     fn drop(&mut self) {
         let Some((end, thread)) = self.thread.take() else { return };
         drop(take_warm(Some(thread.thread().id())));
+        drop(self.take_second());
+        // The other thread closes the driver's device when it likes, and no thread that used that may end meanwhile: this one stays.
+        if self.opened.state().pair.as_ref().is_some_and(|pair| !pair.closed()) { std::mem::forget(end); return; }
         drop(end);
         let _ = thread.join();
     }
