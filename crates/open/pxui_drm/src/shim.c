@@ -41,7 +41,7 @@ static const char *names[NPROP] = {"FB_ID","CRTC_ID","SRC_X","SRC_Y","SRC_W","SR
 struct plane { uint32_t id, prop[NPROP]; uint64_t old[NPROP]; };
 struct output {
     uint32_t conn, route, crtc, active, mode, out, vrr;
-    bool capable; uint64_t old_vrr;
+    bool capable,internal; uint64_t old_vrr;
     drmModeModeInfo timing;
     struct plane primary, cursor, overlay;
     uint64_t mods[128]; unsigned count;
@@ -136,7 +136,9 @@ static bool discover(int fd, struct output *o, bool probe) {
             for (int j=0;j<r->count_crtcs && j<32 && !ok;j++) {
                 uint32_t id=r->crtcs[j];
                 if (!(mask&(1u<<j)) || (current && current!=id)) continue;
-                *o=(struct output){.conn=c->connector_id,.route=route,.crtc=id,.timing=c->modes[mode],.capable=cap};
+                *o=(struct output){.conn=c->connector_id,.route=route,.crtc=id,.timing=c->modes[mode],.capable=cap,
+                    .internal=c->connector_type==DRM_MODE_CONNECTOR_eDP || c->connector_type==DRM_MODE_CONNECTOR_LVDS ||
+                        c->connector_type==DRM_MODE_CONNECTOR_DSI};
                 uint64_t busy=0;
                 o->active=property(fd,id,DRM_MODE_OBJECT_CRTC,"ACTIVE",&busy);
                 if (busy && !current) continue;
@@ -275,7 +277,7 @@ struct host {
     unsigned shape;
     int x,y;
     uint64_t tag,flips,stamp,flip_deadline;
-    bool repump, basic;
+    bool repump, basic, blanked;
 };
 
 uint64_t pxui_drm_now(void);
@@ -353,7 +355,7 @@ static void cursor(struct host *s,struct batch *b) {
 int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
     if (shape>COUNT(s->cursors) || !s->output.cursor.id) return -1;
     s->x=x; s->y=y; s->shape=shape; s->dirty=true;
-    if (!s->started || s->pending) return 0;
+    if (!s->started || s->pending || s->blanked) return 0;
     struct batch b={0};
     cursor(s,&b);
     if (submit(s->card.fd,&b,0,0)) return -1;
@@ -481,6 +483,26 @@ static int check_seat(struct host *s) {
     s->repump=true;
     return 1;
 }
+// Only toggle ACTIVE. Retain the mode, planes, input and the front buffer across idle.
+int pxui_drm_internal(struct host *s) { return s->output.internal; }
+int pxui_drm_power(struct host *s,int on) {
+    if (!s->started || s->pending || s->suspended) return 1;
+    struct batch b={0};
+    add(&b,s->output.crtc,s->output.active,on);
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) {
+        if (b.used!=1 || b.objects[0]!=3 || b.keys[0]!=5 || b.values[0]!=(unsigned)on) return -1;
+    } else
+#endif
+    {
+        int status=check_seat(s);
+        if (status) return status;
+        if (submit(s->card.fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) return check_seat(s)>0 ? 1 : -1;
+    }
+    s->blanked=!on;
+    if (on && s->dirty) pxui_drm_cursor(s,s->shape,s->x,s->y);
+    return 0;
+}
 int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
     if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
 #ifdef PXUI_DRM_TEST_DEVICE
@@ -552,7 +574,7 @@ static void disconnect(struct host *s) {
     int fd=s->card.fd;
     if (fd<0) return;
     if (s->enabled) restore(s);
-    s->pending=s->started=false;
+    s->pending=s->started=s->blanked=false;
     if (s->saved) drmModeFreeCrtc(s->saved);
     s->saved=NULL;
     for (unsigned i=0;i<2;i++) release(fd,&s->frames[i]);
@@ -642,6 +664,7 @@ static void disable(struct libseat *seat,void *data) {
 void pxui_drm_suspend(struct host *s,int suspend) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat && s->suspended && !suspend) s->generation++;
+    if (!s->seat && suspend) s->pending=s->started=s->blanked=false;
 #endif
     s->suspended=suspend;
     if (!suspend) return;
@@ -760,7 +783,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
 void pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
-        if (s->pending || s->suspended) return;
+        if (s->pending) return;
         struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0}};
         struct timespec limit={ns/1000000000,ns%1000000000};
         ppoll(pollers,COUNT(pollers),ns<0?NULL:&limit,NULL);
