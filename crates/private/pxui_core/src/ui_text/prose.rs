@@ -84,7 +84,7 @@ struct Paragraph {
 }
 
 #[derive(Default)]
-struct Layout {
+pub(crate) struct Layout {
     text: String,
     inset: InsetText,
     paragraphs: Vec<Paragraph>,
@@ -132,6 +132,7 @@ impl Layout {
         width: f32,
         styles: [Style; 2],
         text: &mut Text,
+        caret: Option<usize>,
     ) {
         self.inset = inset;
         self.width = width;
@@ -159,6 +160,9 @@ impl Layout {
                 }
                 let value = &rest[..end];
                 let key = content_key(&style, width, value, &[]);
+                if caret.is_some_and(|at| (start..=start + end).contains(&at)) {
+                    text.rekey_edited(key);
+                }
                 let metrics = text.layout(key, value, &style, width);
                 let height = metrics.h.max(style.line_height);
                 let newline = end == rest.len() && lines.peek().is_some();
@@ -208,12 +212,13 @@ impl Layout {
         self.text.floor_char_boundary(start + hit)
     }
 
+    fn paragraph(&self, position: usize) -> &Paragraph {
+        let after = self.paragraphs.partition_point(|p| p.start <= position);
+        &self.paragraphs[after.saturating_sub(1)]
+    }
+
     fn caret(&self, text: &mut Text, position: usize, row: Option<f32>) -> Rect {
-        let index = self
-            .paragraphs
-            .partition_point(|p| p.start <= position)
-            .saturating_sub(1);
-        let line = &self.paragraphs[index];
+        let line = self.paragraph(position);
         self.shape(text, line);
         let position = position.min(line.end) - line.start;
         let r = row
@@ -223,6 +228,7 @@ impl Layout {
     }
 }
 
+/// `caret` is where the focused area's caret is: the next letter reshapes that paragraph in place.
 fn reflow(
     ui: &mut Ui,
     layout: &mut Rc<Layout>,
@@ -231,15 +237,23 @@ fn reflow(
     additional: &str,
     width: f32,
     styles: [Style; 2],
+    caret: Option<usize>,
 ) {
-    let text = ui.text_mut();
-    if !layout.reuse(value, inset, additional, width, styles, text) {
+    if !layout.reuse(value, inset, additional, width, styles, ui.text_mut()) {
+        // The last frame's drawing still holds its layout: the one from before it is free again.
         if Rc::get_mut(layout).is_none() {
-            *layout = Rc::default();
+            let mut spare = ui.prose_spare.take().unwrap_or_default();
+            if Rc::get_mut(&mut spare).is_none() {
+                spare = Rc::default();
+            }
+            ui.prose_spare = Some(std::mem::replace(layout, spare));
         }
         if let Some(layout) = Rc::get_mut(layout) {
-            layout.reflow(value, inset, additional, width, styles, text);
+            layout.reflow(value, inset, additional, width, styles, ui.text_mut(), caret);
         }
+    }
+    if let Some(caret) = caret {
+        ui.text_mut().rekey_edited(layout.paragraph(caret).key);
     }
 }
 
@@ -378,7 +392,7 @@ impl Ui {
             let dragging = signal.button == Some(MouseButton::LeftButton)
                 && (signal.dragging || signal.held && signal.pointer != signal.press_point);
             if !o.menu_input && (pressed || dragging) {
-                reflow(self, &mut layout, value, inset, additional, width, styles);
+                reflow(self, &mut layout, value, inset, additional, width, styles, None);
                 let (x, y) = if pressed {
                     signal.press_point
                 } else {
@@ -450,6 +464,7 @@ impl Ui {
                                 additional,
                                 width,
                                 styles,
+                                Some(inset.displayed(edit.caret)),
                             );
                             let caret = layout.caret(
                                 ui.text_mut(),
@@ -542,7 +557,7 @@ impl Ui {
                 len: composition.len(),
             };
             let composed = self.take_composition();
-            reflow(self, &mut layout, value, overlay, &composed, width, styles);
+            reflow(self, &mut layout, value, overlay, &composed, width, styles, Some(caret_byte));
             self.restore_composition(composed);
             reveal |= self
                 .frame_events()
@@ -550,11 +565,12 @@ impl Ui {
                 .any(|e| matches!(e, Event::TextEditing { .. }));
         } else if changed {
             overlay = InsetText::default();
-            reflow(self, &mut layout, value, overlay, "", width, styles);
+            reflow(self, &mut layout, value, overlay, "", width, styles, Some(caret_byte));
         } else {
             caret_byte = overlay.displayed(edit.caret);
             preview = o.preview.as_ref().map(|p| (p.background, p.strike));
-            reflow(self, &mut layout, value, inset, additional, width, styles);
+            let caret = focused.then_some(caret_byte);
+            reflow(self, &mut layout, value, inset, additional, width, styles, caret);
         }
         let row = if changed || composing {
             None

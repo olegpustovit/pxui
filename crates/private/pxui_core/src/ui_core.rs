@@ -1543,6 +1543,8 @@ pub struct Ui {
     pub(crate) edit_work: String,
     edit_paint_text: String,
     prose_strips: Vec<Rect>,
+    /// The prose layout before the one on screen, whose storage the next change uses.
+    pub(crate) prose_spare: Option<Rc<crate::ui_text::Layout>>,
     /// the text `search_field`, `value_field` and `text_area_submit` return borrowed: valid until the next call on the Ui
     pub(crate) returned: String,
     /// The box of the text input widget (text field, line field, search field, text area, value field) built last.
@@ -1906,6 +1908,7 @@ impl Ui {
             edit_work: String::new(),
             edit_paint_text: String::new(),
             prose_strips: Vec::new(),
+            prose_spare: None,
             returned: String::new(),
             input_box: None,
             area_cache: Vec::new(),
