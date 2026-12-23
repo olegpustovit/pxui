@@ -39,8 +39,8 @@ struct Target {
 /// A frame drawn into a target.
 #[derive(Debug)]
 pub struct Drawn {
-    /// Signals when the GPU has finished the frame: the plane's `IN_FENCE_FD`. `None` when the driver has no sync_file fences;
-    /// the frame is finished then.
+    /// Signals when the GPU has finished the frame: the plane's `IN_FENCE_FD`. `None` when the driver has no sync_file fences
+    /// or was done before one was asked for; the frame is finished then.
     pub fence: Option<OwnedFd>,
     /// What differs from the frame before, in pixels: the plane's `FB_DAMAGE_CLIPS`.
     pub damage: DamageList,

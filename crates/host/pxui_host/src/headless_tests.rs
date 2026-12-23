@@ -417,7 +417,7 @@ pub(crate) fn gpu_client_dmabufs_show_and_release_by_fence() {
             let node = ui.node("fill", Node::stack().w_px(32.).h_px(32.));
             ui.canvas(&node, move |paint, rect| paint.fill(rect, Fill::new(color)));
         }).unwrap();
-        client.render_to(&client_ui, target).unwrap().expect("a change").fence.expect("a sync_file")
+        client.render_to(&client_ui, target).unwrap().expect("a change").fence
     };
     let red = paint(targets[0], Rgba::rgb(255, 0, 0));
     let green = paint(targets[1], Rgba::rgb(0, 255, 0));
@@ -426,14 +426,14 @@ pub(crate) fn gpu_client_dmabufs_show_and_release_by_fence() {
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
     let buffers = [&first, &second].map(|b| import(&mut graphics, b));
     let window = graphics.add_picture(&mut ui).unwrap();
-    graphics.wait_fence(red).unwrap();
+    if let Some(red) = red { graphics.wait_fence(red).unwrap(); }
     assert!(graphics.show_buffer(&mut ui, window, buffers[0], &[]).unwrap().rebuild);
     desk(&mut ui, (64., 64.), &[(graphics.picture(window).unwrap(), Rect::new(16., 16., 32., 32.))]);
     assert!(graphics.render(&ui).unwrap());
     assert_eq!(pixel(&mut graphics, 20, 20), [255, 0, 0, 255]);
 
     // The next buffer, without building the Ui; the first one is released by the frame that read it last.
-    graphics.wait_fence(green).unwrap();
+    if let Some(green) = green { graphics.wait_fence(green).unwrap(); }
     let shown = graphics.show_buffer(&mut ui, window, buffers[1], &[[0, 0, 32, 32]]).unwrap();
     assert!(shown.visible && !shown.rebuild);
     assert!(graphics.release_fence(buffers[0]).unwrap().is_none(), "read_canvas has waited for its frame");
@@ -470,7 +470,8 @@ pub(crate) fn gpu_scanout_buffers_take_turns() {
     let mut screen = Graphics::headless(&mut screen_ui, (64, 64), 1.0).unwrap();
     let import = import(&mut screen, &first);
     let view = screen.add_picture(&mut screen_ui).unwrap();
-    screen.wait_fence(last.unwrap()).unwrap();
+    // No fence: the GPU was done before anyone asked.
+    if let Some(fence) = last { screen.wait_fence(fence).unwrap(); }
     screen.show_buffer(&mut screen_ui, view, import, &[]).unwrap();
     desk(&mut screen_ui, (64., 64.), &[(screen.picture(view).unwrap(), Rect::new(0., 0., 64., 64.))]);
     assert!(screen.render(&screen_ui).unwrap());
