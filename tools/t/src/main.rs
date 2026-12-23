@@ -191,10 +191,12 @@ fn main() {
 }
 
 /// `cargo run` puts this runner's own build directory (`target/debug`) into `LD_LIBRARY_PATH`, which Linux searches before an
-/// executable's RUNPATH: a release test would load the debug `libpxui`. The tests find theirs without it.
+/// executable's RUNPATH: a release test would load the debug `libpxui`. The tests find theirs without it. `own` has no `..` and
+/// no links in it, but a path may, as `CARGO_TARGET_DIR` had them.
 #[cfg(target_os = "linux")]
 fn without_own_build(paths: &std::ffi::OsStr, own: &Path) -> Option<OsString> {
-    env::join_paths(env::split_paths(paths).filter(|path| !path.starts_with(own))).ok()
+    let real = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
+    env::join_paths(env::split_paths(paths).filter(|path| !real(path).starts_with(own))).ok()
 }
 
 /// Rays embeds PXUI as the `pxui/` checkout, outside its workspace, so cargo cannot test those packages
@@ -2223,6 +2225,10 @@ fn main() {
     fn tests_do_not_inherit_the_runners_own_libraries() {
         let paths = std::ffi::OsStr::new("/w/target/debug/deps:/w/target/debug:/w/target/release:/rust/lib");
         assert_eq!(without_own_build(paths, Path::new("/w/target/debug")).unwrap(), "/w/target/release:/rust/lib");
+        // the same folder by another way
+        let own = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        let paths = env::join_paths([own.join("src/../src"), PathBuf::from("/rust/lib")]).unwrap();
+        assert_eq!(without_own_build(&paths, &own.join("src")).unwrap(), "/rust/lib");
     }
 
     #[test]
