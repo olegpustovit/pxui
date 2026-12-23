@@ -174,8 +174,8 @@ fn enter_after_a_click_in_the_same_frame_is_the_apps() {
 /// Each key goes to the field that has the focus when it comes, whichever has it in the end.
 #[test]
 fn keys_of_one_frame_go_to_the_field_focused_at_each() {
-    let [seen, _] = same(&[Click(A), Type("1"), Tab, Type("2"), Click(DONE), Type("3"), Click(SECRET), Type("4"), Click(SEARCH), Type("5"), Click(AREA), Type("7"), Click(A), Type("8")]);
-    assert!(seen.starts_with(r#"["one18", "two2", "three3", "four4", "five5", "6", "seven7"] focused ["a"]"#), "{seen}");
+    let [seen, _] = same(&[Click(A), Type("1"), Tab, Type("2"), Click(DONE), Type("3"), Click(SECRET), Type("4"), Click(SEARCH), Type("5"), Click(AREA), Type("7"), Click(B), Type("8")]);
+    assert!(seen.starts_with(r#"["one1", "two28", "three3", "four4", "five5", "6", "seven7"] focused ["b"]"#), "{seen}");
     // back to front, and the caret of the last one
     let [_, texts] = same(&[Click(AREA), Type("7"), Click(SECRET), Type("4"), Key(KeyCode::ArrowLeft), Click(A), Type("1"), Click(SECRET), Key(KeyCode::ArrowLeft)]);
     assert!(texts.starts_with(r#"["one1", "two", "three", "four"#) && texts.contains('8'), "{texts}");
