@@ -1,7 +1,7 @@
 //! The desktop's side of the tray: programs that register an `org.kde.StatusNotifierItem`, by name and not by picture, and
 //! their `com.canonical.dbusmenu` menus, one level at a time. All bus I/O stays on one thread asleep in poll. It hears only
 //! what may change a name, so a program that animates its icon wakes nobody.
-use super::{Conn, DBUS, ERROR, METHOD_RETURN, Msg, SIGNAL, clean, session_address, sleep, valid_path};
+use super::{CLOSED, Conn, DBUS, ERROR, METHOD_RETURN, Msg, SIGNAL, clean, session_address, sleep, stay, valid_path};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
@@ -93,8 +93,8 @@ impl Tray {
     /// one of the `take`s has something. It never takes the name from a tray that is already there.
     pub fn serve(address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> { Self::start(address, false, wake) }
 
-    /// The same, but where there is a tray already, this one follows when that ends. Not for a program inside another
-    /// desktop, which would lose its tray for good when that only starts again.
+    /// The same, but where there is a tray already, this one follows when that ends, and it has the bus when that comes, or
+    /// comes back. Not for a program inside another desktop, which would lose its tray for good when that only starts again.
     pub fn serve_next(address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> { Self::start(address, true, wake) }
 
     fn start(address: Option<&str>, next: bool, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> {
@@ -105,13 +105,20 @@ impl Tray {
         let (published, address) = (shared.clone(), address.map(str::to_owned));
         std::thread::Builder::new().name("tray".to_owned()).spawn(move || {
             let wake: Rc<dyn Fn() + Send> = Rc::from(wake);
-            if let Err(error) = run(address, next, &listen, &published, &wake) {
+            let lost = |error| {
                 let mut shared = lock(&published);
                 (shared.failure, shared.changed, shared.menu) = (Some(error), true, None);
                 shared.items.clear();
                 drop(shared);
                 wake();
-            }
+            };
+            let end = if next {
+                stay(address.as_deref(), &listen, &mut |conn| run(conn, true, &listen, &published, &wake), &mut |why| lost(why))
+            } else {
+                address.or_else(session_address).ok_or("no session bus".to_owned()).and_then(|address| Conn::open(&address))
+                    .and_then(|conn| run(conn, false, &listen, &published, &wake))
+            };
+            if let Err(error) = end { lost(error); }
         })?;
         Ok(Tray { shared, signal })
     }
@@ -176,9 +183,7 @@ fn owner_rule(bus: &str) -> String {
     format!("type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{bus}'")
 }
 
-fn run(address: Option<String>, next: bool, listen: &UnixStream, shared: &Arc<Mutex<Shared>>, wake: &Rc<dyn Fn() + Send>) -> Result<(), String> {
-    let address = address.or_else(session_address).ok_or("no session bus")?;
-    let conn = Conn::open(&address)?;
+fn run(conn: Conn, next: bool, listen: &UnixStream, shared: &Arc<Mutex<Shared>>, wake: &Rc<dyn Fn() + Send>) -> Result<(), String> {
     conn.limit(BACKLOG);
     let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
     request.s(WATCHER).u(if next { 0 } else { 4 }); // The bus keeps us in line, or we fail rather than wait there.
@@ -195,7 +200,7 @@ fn run(address: Option<String>, next: bool, listen: &UnixStream, shared: &Arc<Mu
         match service.conn.pop() {
             Ok(Some(message)) => { service.hear(message); continue; }
             Ok(None) => {}
-            Err(()) => return Err("the session bus closed".to_owned()),
+            Err(()) => return Err(CLOSED.to_owned()),
         }
         if !sleep(&service.conn, listen, None)? { return Ok(()); }
     }

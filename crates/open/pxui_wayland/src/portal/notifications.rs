@@ -1,6 +1,6 @@
 //! The desktop's side of `org.freedesktop.Notifications`: what programs ask to show, kept small and clean, and what the
 //! person did with it. All bus I/O stays on one thread asleep in poll; it needs a session bus and no window.
-use super::{Conn, DBUS, ERROR, METHOD_RETURN, Msg, clean, session_address, sleep};
+use super::{CLOSED, Conn, DBUS, ERROR, METHOD_RETURN, Msg, clean, session_address, sleep, stay};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -96,6 +96,16 @@ impl Notifications {
     /// `wake` runs on the bus thread when `take` or `take_failure` has something. It never takes the name from a
     /// service that is already there.
     pub fn serve(name: &str, version: &str, address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Notifications> {
+        Self::start(name, version, address, false, wake)
+    }
+
+    /// The same for the session's own desktop: it follows when a service that is already there ends, and has the bus when that
+    /// comes, or comes back. `take_failure` then says what it waits for.
+    pub fn serve_next(name: &str, version: &str, address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Notifications> {
+        Self::start(name, version, address, true, wake)
+    }
+
+    fn start(name: &str, version: &str, address: Option<&str>, next: bool, wake: Box<dyn Fn() + Send>) -> std::io::Result<Notifications> {
         let (signal, listen) = UnixStream::pair()?;
         signal.set_nonblocking(true)?;
         listen.set_nonblocking(true)?;
@@ -103,10 +113,21 @@ impl Notifications {
         let (published, server) = (shared.clone(), [name.to_owned(), version.to_owned()]);
         let address = address.map(str::to_owned);
         std::thread::Builder::new().name("notifications".to_owned()).spawn(move || {
-            if let Err(error) = run(address, &server, listen, &published, &wake) {
-                lock(&published).failure = Some(error);
+            let lost = |error| {
+                let mut shared = lock(&published);
+                if !std::mem::take(&mut shared.live).is_empty() { shared.changed = true; }
+                shared.ended.clear();
+                shared.failure = Some(error);
+                drop(shared);
                 wake();
-            }
+            };
+            let end = if next {
+                stay(address.as_deref(), &listen, &mut |conn| run(conn, true, &server, &listen, &published, &wake), &mut |why| lost(why))
+            } else {
+                address.or_else(session_address).ok_or("no session bus".to_owned()).and_then(|address| Conn::open(&address))
+                    .and_then(|conn| run(conn, false, &server, &listen, &published, &wake))
+            };
+            if let Err(error) = end { lost(error); }
         })?;
         Ok(Notifications { shared, signal })
     }
@@ -132,13 +153,16 @@ impl Notifications {
     }
 }
 
-fn run(address: Option<String>, server: &[String; 2], listen: UnixStream, shared: &Mutex<Shared>, wake: &Wake) -> Result<(), String> {
-    let address = address.or_else(session_address).ok_or("no session bus")?;
-    let conn = Conn::open(&address)?;
+fn run(conn: Conn, next: bool, server: &[String; 2], listen: &UnixStream, shared: &Mutex<Shared>, wake: &Wake) -> Result<(), String> {
+    const TAKEN: &str = "another program already shows them";
     conn.limit(BACKLOG);
     let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
-    request.s(NAME).u(4); // Fail rather than queue behind another owner.
-    if conn.call(request, 5000)?.read_u32() != Some(1) { return Err("another program already shows them".to_owned()); }
+    request.s(NAME).u(if next { 0 } else { 4 }); // The bus keeps us in line, or we fail rather than wait there.
+    match conn.call(request, 5000)?.read_u32() {
+        Some(1) => {}
+        Some(2) => { lock(shared).failure = Some(TAKEN.to_owned()); wake(); }
+        _ => return Err(TAKEN.to_owned()),
+    }
     loop {
         for (entry, end) in std::mem::take(&mut lock(shared).ended) { report(&conn, &entry, end); }
         match conn.pop() {
@@ -147,9 +171,9 @@ fn run(address: Option<String>, server: &[String; 2], listen: UnixStream, shared
                 continue;
             }
             Ok(None) => {}
-            Err(()) => return Err("the session bus closed".to_owned()),
+            Err(()) => return Err(CLOSED.to_owned()),
         }
-        if !sleep(&conn, &listen, None)? { return Ok(()); }
+        if !sleep(&conn, listen, None)? { return Ok(()); }
     }
 }
 

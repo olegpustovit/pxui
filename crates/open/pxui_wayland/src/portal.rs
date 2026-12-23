@@ -7,11 +7,11 @@ use input::Event;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{ErrorKind, Read as _};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) mod dialogs;
 pub(crate) mod disks;
@@ -60,6 +60,7 @@ unsafe extern "C" {
     fn pd_no_reply(m: *mut RawMsg) -> c_int;
     fn pd_limit(c: *mut RawConn, bytes: i64);
     fn pd_wait_either(bus: c_int, wake: c_int, timeout_ms: c_int) -> c_int;
+    fn pd_watch_folder(path: *const c_char) -> c_int;
 }
 
 const METHOD_RETURN: i32 = 2;
@@ -167,6 +168,51 @@ fn sleep_on(bus: i32, listen: &UnixStream, until: Option<Instant>) -> Result<boo
         Ok(0) => Ok(false),
         Err(error) if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Err(error.to_string()),
         _ => Ok(true),
+    }
+}
+
+const CLOSED: &str = "the session bus closed";
+
+/// Keeps a service of the session's own desktop on the bus: `serve` has it from when there is one until it closes, and has the
+/// next one after that. `lost` hears why there is none meanwhile. Nothing polls: the folder of the bus's socket says when it is there.
+fn stay(address: Option<&str>, listen: &UnixStream, serve: &mut dyn FnMut(Conn) -> Result<(), String>, lost: &mut dyn FnMut(String)) -> Result<(), String> {
+    // A bus that has just made its socket may not listen to it yet.
+    const SOON: Duration = Duration::from_millis(50);
+    const SOON_TIMES: u32 = 20;
+    let address = address.map(str::to_owned).or_else(|| std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|a| !a.is_empty()))
+        .or_else(|| Some(format!("unix:path={}", std::path::Path::new(&std::env::var_os("XDG_RUNTIME_DIR")?).join("bus").display())))
+        .ok_or("no session bus")?;
+    let folder = address.strip_prefix("unix:path=").and_then(|rest| rest.split([',', ';']).next())
+        .and_then(|socket| std::path::Path::new(socket).parent()).map_or(-1, |folder| {
+            let folder = cstr(folder.to_str().unwrap_or(""));
+            // SAFETY: a NUL-terminated path.
+            unsafe { pd_watch_folder(folder.as_ptr()) }
+        });
+    // SAFETY: a new descriptor that is ours alone.
+    let mut folder = (folder >= 0).then(|| unsafe { std::fs::File::from_raw_fd(folder) });
+    let (mut said, mut soon) = (false, 0u32);
+    loop {
+        let why = match Conn::open(&address) {
+            Ok(conn) => {
+                soon = 0;
+                let since = Instant::now();
+                match serve(conn) {
+                    // One that throws us out at once would do it again.
+                    Err(why) if why == CLOSED && folder.is_some() && since.elapsed() >= Duration::from_secs(1) => { lost(why); said = true; continue; }
+                    end => return end,
+                }
+            }
+            Err(why) => why,
+        };
+        let Some(folder) = &mut folder else { return Err(why) };
+        if !std::mem::replace(&mut said, true) { lost(why); }
+        let until = (soon > 0).then(|| Instant::now() + SOON);
+        match sleep_on(folder.as_raw_fd(), listen, until) {
+            Ok(false) => return Ok(()),
+            Ok(true) => if folder.read(&mut [0; 4096]).is_ok() { soon = SOON_TIMES; },
+            Err(_) if until.is_some() => soon -= 1,
+            Err(error) => return Err(error),
+        }
     }
 }
 
