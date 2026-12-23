@@ -305,7 +305,7 @@ impl<'a> Paint<'a> {
     pub fn text_service(&mut self) -> crate::UiText<'_> { crate::UiText::from_paint(self) }
 }
 
-/// How a shape's area is filled: one colour, its edges snapped to whole device pixels unless `fractional`.
+/// How a shape's area is filled: a solid colour or a rectangular gradient, its edges snapped to whole device pixels unless `fractional`.
 ///
 /// A `Copy` value made with const builders, so an app names its fills once: `const RULE: Fill = Fill::new(Rgba::token(LINE)).fractional();`.
 /// The colour may be an app colour token (`Rgba::token`): the painter resolves it for its theme each time it paints, so a const fill
@@ -314,6 +314,7 @@ impl<'a> Paint<'a> {
 pub struct Fill {
     pub(crate) color: Rgba,
     pub(crate) fractional: bool,
+    gradient: Option<(Rgba, f32)>,
 }
 
 impl Fill {
@@ -331,7 +332,27 @@ impl Fill {
     /// const RULE: Fill = Fill::new(Rgba::token(ColorToken(3)));
     /// assert_ne!(INK, RULE);
     /// ```
-    #[inline] pub const fn new(color: Rgba) -> Fill { Fill { color, fractional: false } }
+    #[inline] pub const fn new(color: Rgba) -> Fill { Fill { color, fractional: false, gradient: None } }
+
+    /// Fills a rectangle with a linear gradient from `from` to `to`.
+    ///
+    /// Like `Look::angle`, the angle is in degrees clockwise from up in the unit rectangle.
+    /// 90 runs left to right and 180 top to bottom. Other shapes and a non-finite angle use
+    /// just the first colour. Both stops may name theme tokens.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui::{Fill, geom::Rgba};
+    /// const SHADE: Fill = Fill::linear(Rgba::BLACK, Rgba::WHITE, 90.0);
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let node = ui.node("strip", pxui::Node::DEFAULT.w_px(40.0).h_px(5.0));
+    ///     ui.canvas(&node, |paint, rect| paint.fill(rect, SHADE));
+    /// });
+    /// ```
+    pub const fn linear(from: Rgba, to: Rgba, angle: f32) -> Fill {
+        Fill { gradient: Some((to, angle)), ..Self::new(from) }
+    }
     /// The same fill with unsnapped edges and analytic (pixel-area) coverage: a rectangle at fractional points keeps its exact area,
     /// its edge pixels partly covered.
     ///
@@ -427,6 +448,26 @@ impl Paint<'_> {
     #[inline]
     pub fn fill(&mut self, rect: Rect, fill: Fill) {
         let (Rect { x, y, w, h }, color) = (rect, self.ink(fill.color));
+        if let Some((stop, angle)) = fill.gradient.filter(|(_, angle)| angle.is_finite()) {
+            let mut edges = [x, y, x + w, y + h];
+            if !fill.fractional {
+                edges = edges.map(|v| self.w.snap(v));
+            }
+            if edges[2] > edges[0] && edges[3] > edges[1] && edges.iter().all(|v| v.is_finite()) {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let end = self.ink(stop);
+                let mut shape = Instance::rect(edges, [color.r, color.g, color.b, color.a]).linear(
+                    [0.5 - sin / 2.0, 0.5 + cos / 2.0],
+                    [0.5 + sin / 2.0, 0.5 - cos / 2.0],
+                    [end.r, end.g, end.b, end.a],
+                );
+                if fill.fractional {
+                    shape.flags |= pxui_types::draw::flags::rect::AREA;
+                }
+                self.w.push(shape);
+            }
+            return;
+        }
         if fill.fractional { Shapes::fill_fractional(&mut self.w, x, y, w, h, color) } else { Shapes::fill(&mut self.w, x, y, w, h, color) }
     }
     /// Strokes the edges of `rect` with a band `stroke.width` wide centred on them (half outside the rectangle), snapped to device pixels.

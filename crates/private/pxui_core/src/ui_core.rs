@@ -721,6 +721,20 @@ struct PaletteShape {
     stroke: Rgba,
 }
 
+// A canvas rectangle keeps the second ink of a gradient in aux. Other shapes
+// (a filled and stroked disc, for instance) keep their second ink in color2.
+fn canvas_gradient(i: &Instance) -> bool {
+    i.kind == crate::draw::kind::RECT && i.flags & 3 != 0
+}
+
+fn set_canvas_second(i: &mut Instance, color: [u8; 4]) {
+    if canvas_gradient(i) {
+        i.aux[0] = u32::from_le_bytes(color);
+    } else {
+        i.color2 = color;
+    }
+}
+
 // Large canvases rebuild. Small views can recycle between kinds without growing storage in a warm frame.
 const PALETTE_SHAPES: usize = 16;
 
@@ -2166,7 +2180,7 @@ impl Ui {
                 let stroke = shape.stroke.as_token().map(|_| rgba(resolve(shape.stroke)));
                 for instance in &mut layer.instances[start..end] {
                     if let Some(color) = fill { instance.color = color; }
-                    if let Some(color) = stroke { instance.color2 = color; }
+                    if let Some(color) = stroke { set_canvas_second(instance, color); }
                 }
                 dirty = true;
             }
@@ -7692,11 +7706,11 @@ impl Ui {
         for (at, instance) in instances.iter_mut().enumerate().skip(start) {
             let [r, g, b, a] = instance.color;
             let fill = Rgba { r, g, b, a };
-            let [r, g, b, a] = instance.color2;
+            let [r, g, b, a] = if canvas_gradient(instance) { instance.aux[0].to_le_bytes() } else { instance.color2 };
             let stroke = Rgba { r, g, b, a };
             if fill.as_token().is_some() || stroke.as_token().is_some() {
                 instance.color = rgba(palette_color(&paint.colors, paint.theme.accent, fill));
-                instance.color2 = rgba(palette_color(&paint.colors, paint.theme.accent, stroke));
+                set_canvas_second(instance, rgba(palette_color(&paint.colors, paint.theme.accent, stroke)));
                 let v = &mut self.views[view];
                 if !v.palette_paint { continue; }
                 let at = at as u32;

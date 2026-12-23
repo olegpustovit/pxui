@@ -3900,6 +3900,10 @@ fn instant_palette_replays_token_shapes_and_labels_in_both_directions() {
             let surface = ui.node("rule", Node::column().w_px(180.0).h_px(60.0));
             ui.canvas(&surface, |paint, _| {
                 paint.fill(Rect::new(1.25, 3.0, 40.0, 4.0), Fill::new(Rgba::token(STROKE)).fractional());
+                paint.fill(
+                    Rect::new(1.25, 50.0, 40.0, 4.0),
+                    Fill::linear(Rgba::token(FILL), Rgba::token(STROKE).alpha(128), 90.0).fractional(),
+                );
             });
             ui.within(&surface, &mut |ui| {
                 let label = Label::BODY.line_height(18.0).color(FILL);
