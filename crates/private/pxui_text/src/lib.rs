@@ -766,6 +766,8 @@ fn append_plain(buffer: &mut Buffer, previous: &str, text: &str, attrs: &Attrs, 
 }
 
 struct Entry {
+    // An active label may predate a font addition. Only its storage survives expiry in that case.
+    font_generation: Option<Arc<()>>,
     buf: Buffer,
     text: String,
     style: Style,
@@ -797,6 +799,10 @@ struct Entry {
 }
 
 impl Entry {
+    fn shaped_with(&self, generation: &Arc<()>) -> bool {
+        self.font_generation.as_ref().is_some_and(|fonts| Arc::ptr_eq(fonts, generation))
+    }
+
     /// An evicted entry made ready to be laid out again; its storage is kept.
     fn recycle(&mut self, frame: u32, same_layout: bool) {
         if !same_layout {
@@ -820,6 +826,7 @@ impl Entry {
         let mut buf = Buffer::new_empty(CMetrics::new(style.size, lh));
         buf.set_tab_width(TAB_WIDTH);
         Self {
+            font_generation: None,
             buf,
             text: String::new(), style: *style, rich: Vec::new(), is_rich: false, width: 0, frame, list: 0, row: 0, view: 0,
             m: Metrics::default(), raw_baseline: 0.0, glyphs: Vec::new(), cached: false, cacheable: true,
@@ -974,7 +981,7 @@ impl Text {
 
     /// Loads a font (copies the bytes); returns its index for `Style::font`, or `None` when it is refused: empty, larger than
     /// `MAX_FONT_BYTES`, not a parseable font, or past `MAX_FONTS` fonts or `MAX_FONT_TOTAL_BYTES` in all (nothing is kept then).
-    /// Existing layouts keep their old shaping until their text, width or style changes.
+    /// Existing layouts keep their old shaping until they expire or their text, width or style changes.
     pub fn add_font(&mut self, bytes: &[u8]) -> Option<usize> {
         if std::ptr::eq(bytes, PRAGMASEVKA) { return self.add_static_font(PRAGMASEVKA); }
         self.load_font(bytes, &|| fontdb::Source::Binary(Arc::new(bytes.to_vec())))
@@ -1010,7 +1017,6 @@ impl Text {
         self.names.push(name);
         self.font_metrics.push(metrics);
         self.font_bytes += bytes.len();
-        self.spare.clear();
         self.font_generation=Arc::new(());
         Some(self.names.len() - 1)
     }
@@ -1019,6 +1025,7 @@ impl Text {
         if self.g.fs.db().query(&fontdb::Query { families: &[Family::Name(CODE_FAMILY)], ..Default::default() }).is_none() {
             // Use one database face without changing the app's font indices.
             self.g.fs.db_mut().load_font_source(fontdb::Source::Binary(Arc::new(PRAGMASEVKA)));
+            self.font_generation = Arc::new(());
         }
     }
 
@@ -1199,7 +1206,8 @@ impl Text {
             // A muted speaker or a keyboard layout may return long after the age sweep.
             // Look for its exact shaping in the existing bounded pool before reusing storage.
             let same = if spans.is_empty() && text.len() <= LABEL_BYTES {
-                spare.iter().rposition(|e| !e.is_rich && e.width == width.to_bits() && e.text == text && e.style == *style)
+                spare.iter().rposition(|e| !e.is_rich && e.width == width.to_bits() && e.text == text
+                    && e.style == *style && e.shaped_with(&self.font_generation))
             } else { None };
             restored = same.is_some();
             let fit = same.or_else(|| spare.iter().rposition(|e| e.text.capacity() >= text.len())).or(spare.len().checked_sub(1));
@@ -1230,7 +1238,7 @@ impl Text {
         e.cached = false;
         e.cacheable = true;
         let appended = if e.width == width.to_bits() && e.style == *style && e.rich.is_empty() && spans.is_empty()
-            && !e.text.is_empty() {
+            && !e.text.is_empty() && e.shaped_with(&self.font_generation) {
             text.strip_prefix(e.text.as_str())
         } else {
             None
@@ -1331,7 +1339,7 @@ impl Text {
             }
         }
         if let Some(system)=&mut self.system {
-            if system::shape(b,&mut self.g.fs,system) { spare.clear(); self.font_generation=Arc::new(()); }
+            if system::shape(b,&mut self.g.fs,system) { self.font_generation=Arc::new(()); }
         }
         let mut m = Metrics::default();
         let mut raw = 0.0;
@@ -1373,6 +1381,7 @@ impl Text {
             e.rich.clear();
             e.rich.extend_from_slice(spans);
         }
+        if !e.shaped_with(&self.font_generation) { e.font_generation = Some(self.font_generation.clone()); }
         e.m = m;
         e.raw_baseline = raw;
         self.layout_bytes = self.layout_bytes - before + layout_cost(text.len());
@@ -2186,6 +2195,39 @@ mod layout_cache_tests {
         assert!(text.entries.is_empty());
         assert!(text.keys.is_empty());
         assert_eq!(text.cache_bytes, 0);
+    }
+
+    #[test]
+    fn expired_label_uses_a_font_added_after_it_was_drawn() {
+        let style = Style::default();
+        let draw = |text: &mut Text| {
+            text.layout(1, "سلام", &style, 100.0);
+            text.glyphs(1, (0.0, 0.0), 1.0, &mut |_| {});
+            let run = text.entries[&1].buf.layout_runs().next().unwrap();
+            assert!(!run.glyphs.is_empty());
+            run.glyphs.iter().filter(|glyph| glyph.glyph_id == 0).count()
+        };
+        let expire = |text: &mut Text| {
+            for _ in 0..KEEP_FRAMES + 2 * SWEEP_FRAMES { text.end_frame(); }
+            assert!(text.entries.is_empty());
+        };
+        for already_expired in [false, true] {
+            let mut text = Text::new(&[PRAGMASEVKA]);
+            assert!(draw(&mut text) > 0);
+            if already_expired { expire(&mut text); }
+            assert_eq!(text.add_font(include_bytes!("../../../../assets/fonts/NotoSansArabic.ttf")), Some(1));
+            if !already_expired {
+                assert!(draw(&mut text) > 0, "an active label keeps its shaping");
+                expire(&mut text);
+            }
+            assert_eq!(draw(&mut text), 0, "the expired label must use the new fallback");
+            assert_eq!(text.layout_count(), 2);
+            expire(&mut text);
+            mem_sys::local_reset();
+            assert_eq!(draw(&mut text), 0);
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+            assert_eq!(text.layout_count(), 2);
+        }
     }
 
     #[test]
