@@ -1203,6 +1203,7 @@ pub(crate) fn main() {
         ("gpu_fractional_scales_copy_every_pixel", crate::headless_tests::gpu_fractional_scales_copy_every_pixel),
         ("gpu_client_dmabufs_show_and_release_by_fence", crate::headless_tests::gpu_client_dmabufs_show_and_release_by_fence),
         ("gpu_scanout_buffers_take_turns", crate::headless_tests::gpu_scanout_buffers_take_turns),
+        ("gpu_scanout_draws_what_a_canvas_would", crate::headless_tests::gpu_scanout_draws_what_a_canvas_would),
         ("gpu_nv12_video_shows_in_rgb", crate::headless_tests::gpu_nv12_video_shows_in_rgb),
         ("gpu_fractional_scales_draw_whole_pixels", crate::headless_tests::gpu_fractional_scales_draw_whole_pixels),
         ("gpu_p010_video_shows_in_rgb", crate::headless_tests::gpu_p010_video_shows_in_rgb),

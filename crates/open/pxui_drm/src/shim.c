@@ -288,6 +288,9 @@ struct host {
     int x,y;
     uint64_t tag,flips,stamp,flip_deadline;
     bool repump, basic, blanked;
+#ifdef PXUI_DRM_TEST_DEVICE
+    uint64_t pace, vblank; // ns between simulated refreshes, 0 for a flip that completes at the next pump, and the one a flip waits for
+#endif
 };
 
 uint64_t pxui_drm_now(void);
@@ -536,13 +539,16 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     return rc;
 }
 #ifdef PXUI_DRM_TEST_DEVICE
-// No seat or card. Export real render-node buffers and acknowledge each commit on the next pump.
+// No seat or card. Export real render-node buffers and acknowledge each commit on the next pump, or
+// at the next refresh when PXUI_DRM_TEST_HZ gives a rate.
 struct host *pxui_drm_test_device(void) {
     struct host *s=calloc(1,sizeof(*s));
     if (s) {
         s->card.fd=-1;
         s->enabled=true;
         s->generation=1;
+        const char *hz=getenv("PXUI_DRM_TEST_HZ");
+        if (hz && atoi(hz)>0) s->pace=1000000000/atoi(hz);
         s->ctx=xkb_context_new(0);
         if (s->ctx) s->map=xkb_keymap_new_from_names(s->ctx,NULL,0);
         s->frames[0].fb=1; s->frames[1].fb=2;
@@ -588,7 +594,15 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
     if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat && s->suspended) return 1;
-    if (!s->seat) return client ? -1 : commit(s,s->frames[index].fb,fence,damage,count,out,NULL,simulated_flip);
+    if (!s->seat) {
+        // A client buffer gets the size and format checks of a real card, but no import.
+        if (client) {
+            if (client->overlay || !eligible(&s->output,client) || (client->fence>=0 && !readable(client->fence,1000))) return -1;
+            s->front=3; s->started=s->pending=true;
+        } else if (commit(s,s->frames[index].fb,fence,damage,count,out,NULL,simulated_flip)) return -1;
+        if (s->pace) s->vblank=(pxui_drm_now()/s->pace+1)*s->pace;
+        return 0;
+    }
 #endif
     int status=check_seat(s);
     if (status) return status;
@@ -860,7 +874,8 @@ struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,
 int pxui_drm_pump(struct host *s,struct snapshot *state) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
-        if (s->pending) { s->flips++; s->stamp=pxui_drm_now(); s->pending=false; }
+        uint64_t now=pxui_drm_now();
+        if (s->pending && now>=s->vblank) { s->flips++; s->stamp=s->pace?s->vblank:now; s->pending=false; }
         *state=(struct snapshot){s->flips,s->stamp,16666667,s->generation,3840,2160,!s->suspended};
         return 0;
     }
@@ -895,7 +910,12 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
 void pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
-        if (s->pending) return;
+        if (s->pending) {
+            if (!s->pace) return;
+            int64_t left=(int64_t)(s->vblank-pxui_drm_now());
+            if (left<=0) return;
+            if (ns<0 || ns>left) ns=left;
+        }
         struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0}};
         struct timespec limit={ns/1000000000,ns%1000000000};
         ppoll(pollers,COUNT(pollers),ns<0?NULL:&limit,NULL);

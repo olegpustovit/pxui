@@ -382,11 +382,46 @@ pub(crate) fn gpu_scanout_buffers_take_turns() {
     assert!(graphics.render_to(&desk_ui, screens[0]).is_err());
 }
 
-pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() {
+/// Drawn straight into the scanout buffers, with no canvas, every buffer is the picture a canvas would hold.
+pub(crate) fn gpu_scanout_draws_what_a_canvas_would() {
+    let (mut uis, mut hosts) = ([ui(), ui()], Vec::new());
+    hosts.push(Graphics::headless(&mut uis[0], (64, 64), 1.0).unwrap());
+    hosts.push(Graphics::scanout(&mut uis[1], (64, 64), 1.0).unwrap());
+    let buffers: Vec<gbm::Buffer> = (0..2).filter_map(|_| buffer(&hosts[1], (64, 64), dmabuf::XRGB8888)).collect();
+    if buffers.len() < 2 { return; }
+    assert!(hosts[1].render(&uis[1]).is_err(), "nowhere to draw");
+    let screens: Vec<TargetId> = buffers.iter().map(|b| target(&mut hosts[1], b)).collect();
+    let windows: Vec<PictureId> = hosts.iter_mut().zip(&mut uis).map(|(host, ui)| picture(host, ui, 32, dmabuf::ARGB8888, [0, 0, 128, 128])).collect();
+    for step in 0..12usize {
+        for ((host, ui), window) in hosts.iter_mut().zip(&mut uis).zip(&windows) {
+            let color = [step as u8 * 20, 0, 90, 255];
+            host.show_pixels(ui, *window, &pixels(32, dmabuf::ARGB8888, &solid(32, color)), &[[step as i32, step as i32, 6, 6]]).unwrap();
+            if step % 4 == 0 {
+                let image = host.picture(*window).unwrap();
+                ui.frame(&FrameIn::new(64., 64.), &mut |ui| {
+                    let node = ui.node("window", Node::stack().at(16., 16.).w_px(32.).h_px(32.));
+                    ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., 32., 32.), [0.; 4], WHITE).unwrap());
+                }).unwrap();
+            }
+        }
+        assert!(hosts[0].render(&uis[0]).unwrap());
+        let drawn = hosts[1].render_to(&uis[1], screens[step % 2]).unwrap().unwrap();
+        assert!(step % 4 == 0 || !drawn.damage.is_full(), "a small change stays small, step {step}");
+        let (canvas, straight) = (hosts[0].read_canvas().unwrap(), hosts[1].read_canvas().unwrap());
+        let off = canvas.2.iter().zip(&straight.2).position(|(a, b)| a.abs_diff(*b) > 1);
+        assert_eq!(off, None, "step {step}");
+        assert!(hosts[1].verify_canvas(&uis[1], 1.0).unwrap(), "step {step}");
+    }
+}
+
+pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() { for scanout in [false, true] { twenty_windows(scanout); } }
+
+fn twenty_windows(scanout: bool) {
     let mut ui = ui();
     const SIZE: (u32, u32) = (640, 360);
-    let mut graphics = Graphics::headless(&mut ui, SIZE, 1.0).unwrap();
+    let mut graphics = if scanout { Graphics::scanout(&mut ui, SIZE, 1.0) } else { Graphics::headless(&mut ui, SIZE, 1.0) }.unwrap();
     let screens: Vec<gbm::Buffer> = (0..2).filter_map(|_| buffer(&graphics, SIZE, dmabuf::XRGB8888)).collect();
+    if scanout && screens.is_empty() { return; }
     let screens: Vec<TargetId> = screens.iter().map(|b| target(&mut graphics, b)).collect();
     let ids: Vec<PictureId> = (0..20).map(|i| picture(&mut graphics, &mut ui, 100, dmabuf::ARGB8888, [i * 10, 0, 128, 128])).collect();
     let windows: Vec<(Image, Rect)> = ids.iter().enumerate()
