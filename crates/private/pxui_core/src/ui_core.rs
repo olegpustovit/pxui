@@ -7388,7 +7388,12 @@ impl Paint {
             };
             let layer = &mut self.layers[self.layer];
             if let Some(metrics) = self.text.draw_canvas_line(
-                at, scale, style, text, spans, paint, &mut layer.instances, &mut layer.breaks,
+                at,
+                scale,
+                style,
+                (text, spans),
+                paint,
+                (&mut layer.instances, &mut layer.breaks),
             ) {
                 return Some(metrics);
             }

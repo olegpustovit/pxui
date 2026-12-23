@@ -11,11 +11,9 @@ impl Text {
         at: (f32, f32),
         scale: f32,
         style: &Style,
-        text: &str,
-        spans: &[TextSpan],
+        (text, spans): (&str, &[TextSpan]),
         paint: GlyphPaint,
-        out: &mut Vec<Instance>,
-        breaks: &mut Vec<Break>,
+        (out, breaks): (&mut Vec<Instance>, &mut Vec<Break>),
     ) -> Option<Metrics> {
         if style.wrap != Wrap::None
             || style.ellipsis != Ellipsis::None
@@ -199,11 +197,9 @@ fn canvas_slots_refresh_after_shelf_reuse() {
             (0., 0.),
             1.,
             &style,
-            line,
-            &[],
+            (line, &[]),
             paint,
-            &mut out,
-            &mut Vec::new(),
+            (&mut out, &mut Vec::new()),
         )
         .unwrap();
         assert_eq!(out.len(), line.len());

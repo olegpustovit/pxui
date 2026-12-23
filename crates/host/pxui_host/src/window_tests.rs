@@ -1009,9 +1009,49 @@ fn worker_waker_wakes_idle_window_with_zero_warm_allocations() {
     waker.wake();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn window_canvas_span_alpha_reaches_the_frame() {
+    use crate::{Graphics, Window};
+    use pxui::{Fill, FrameIn, Node, Rgba, Ui};
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    let mut window = Window::open_with("PXUI ink", 96, 64, false, true, false).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    // Two draws of the same shaped line, with and without a fade, on black.
+    ui.frame(&FrameIn::new(96., 64.), &mut |ui| {
+        let node = ui.node("ink", Node::DEFAULT.w_px(96.).h_px(64.));
+        ui.canvas(&node, |paint, rect| {
+            paint.fill(rect, Fill::new(Rgba::BLACK));
+            for (x, alpha) in [(0., 255), (48., 96)] {
+                let span = pxui::TextSpan::new(0, 1).color(Rgba::rgba(255, 255, 255, alpha));
+                paint
+                    .text_spans(pxui::Point::new(x, 0.), pxui::Label::MONO.size(28.5), 0., "H", &[span])
+                    .unwrap();
+            }
+        });
+    })
+    .unwrap();
+    let (_, _, rgba) = graphics.screenshot(&mut window, &ui).unwrap();
+    let brightest = |start| {
+        rgba.chunks_exact(96 * 4)
+            .flat_map(|row| row[start..start + 48 * 4].iter().step_by(4).copied())
+            .max()
+            .unwrap()
+    };
+    assert_eq!(brightest(0), 255);
+    assert_eq!(brightest(48 * 4), 96);
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn main() {
     harness::run(&[
+        ("window_canvas_span_alpha_reaches_the_frame", window_canvas_span_alpha_reaches_the_frame),
         ("clipboard_media_is_taken_only_by_its_token", crate::platform::clipboard_media_is_taken_only_by_its_token),
         ("preferences_wake_frames_without_warm_allocations", crate::platform::preferences_wake_frames_without_warm_allocations),
         ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage",crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
@@ -1231,6 +1271,7 @@ fn linux_worker_waker_wakes_idle_window_with_zero_warm_allocations() {
 #[cfg(target_os = "linux")]
 pub(crate) fn main() {
     harness::run(&[
+        ("window_canvas_span_alpha_reaches_the_frame", window_canvas_span_alpha_reaches_the_frame),
         ("clipboard_media_is_taken_only_by_its_token", crate::platform::clipboard_media_is_taken_only_by_its_token),
         ("preferences_wake_frames_without_warm_allocations", crate::platform::preferences_wake_frames_without_warm_allocations),
         ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage", crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
