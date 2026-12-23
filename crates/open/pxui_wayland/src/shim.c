@@ -1034,6 +1034,7 @@ rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
   w->wake_fd = -1;
   w->watch_fd = -1;
   w->portal_fd = -1;
+  w->resizable = 1;
   windowed_size(w, width, height);
   w->cursor_shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
   w->repeat_rate = 25;
@@ -1058,7 +1059,6 @@ rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
   xdg_surface_add_listener(w->xdg_surface, &xdg_surface_listener, w);
   w->toplevel = xdg_surface_get_toplevel(w->xdg_surface);
   xdg_toplevel_add_listener(w->toplevel, &toplevel_listener, w);
-  size_hints(w);
   xdg_toplevel_set_title(w->toplevel, title);
   xdg_toplevel_set_app_id(w->toplevel, title);
   if (w->decoration_manager) {

@@ -111,9 +111,9 @@ window, GPU and system integration are `pxui_host` (`Window`, `Graphics`, `Platf
    the next frame (an animation, a caret blink). No timer, no polling. Give another thread a `window.waker()` and call `wake()` on it.
    The app asks for a frame after changing its model with `ui.request_frame()`.
 
-The window: `Window::open(title, w, h)` opens a visible window of a **fixed size** (the green button is dead); call
-`window.set_resizable(true)` for a document window, which is also what makes the system offer zoom and full screen, and
-`window.set_min_size(w, h)` so its layout never has to survive a sliver. `window.set_fullscreen(bool)` enters and leaves
+`Window::open(title, w, h)` opens a window with a fixed size on macOS and a resizable one on Wayland.
+Call `window.set_resizable(true)` for a document window on either host. This also enables zoom and full screen on macOS.
+Call `window.set_min_size(w, h)` to keep its layout usable. `window.set_fullscreen(bool)` enters and leaves
 full screen. Read the state back with `window.min_size()`, `window.resizable()` and `window.fullscreen()`. Change the
 window title with `window.set_title(title)` and read the last title supplied by the app with `window.title()`.
 `window.size()` is in logical points and `window.scale()` the pixels per point; pass both every frame and a resize needs no
@@ -296,6 +296,10 @@ assert!(details && saved);
 ```
 
 ## Lists, views and layout
+
+Keep a `TextWorker` alive and attach it with `ui.set_text_worker(Some(&worker))` between frames. Virtual lists
+then prepare unseen rows ahead of the viewport, including the spans of a `text_line_box`. For a scroll view, ask for
+upcoming plain text with `prewarm_text` using the same label and inner width as the eventual line box.
 
 Use `SectionList::content_w_px(width)` when long rows should scroll sideways while the list virtualizes vertically.
 A selection list takes `.tab_stop(false)` to leave Tab to the app and `.look(&ROWS)` to style the rows. A row can

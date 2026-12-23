@@ -323,7 +323,7 @@ pub struct Window {
 }
 
 impl Window {
-    /// A fixed-size, vsynced, high-density window. Use `set_resizable(true)` to allow resizing.
+    /// A resizable, vsynced, high-density window. Use `set_resizable(false)` to fix its size.
     pub fn open(title: &str, width: i64, height: i64) -> Result<Window, Error> {
         Window::open_with(title, width, height, true, false, true)
     }

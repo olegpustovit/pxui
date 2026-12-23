@@ -174,6 +174,8 @@ fn damage_pacing_child() {
     use pxui_wayland::{CursorShape, Window};
     let mut window = Window::open("pxui_wayland pacing", 320, 200).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(window.scale(), 1.0, "weston --backend=headless runs at scale 1");
+    assert!(window.resizable().unwrap());
+    window.set_resizable(false).unwrap();
     assert!(!window.resizable().unwrap());
     assert!(!window.fullscreen().unwrap());
     assert_eq!(window.title().unwrap(), "pxui_wayland pacing");
