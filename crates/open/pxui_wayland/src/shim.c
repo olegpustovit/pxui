@@ -26,6 +26,8 @@
 #include "../protocol/xdg-foreign-unstable-v2.h"
 #include "../protocol/keyboard-shortcuts-inhibit-unstable-v1.h"
 
+enum { CURSOR_PICTURE = -1, PICTURE_SIDE = 256, PICTURE_SLOTS = 4, PICTURE_BYTES = PICTURE_SIDE * PICTURE_SIDE * 4 };
+
 /* Mirrors translate::Raw on the Rust side. */
 enum { RW_KEY = 1, RW_MOTION, RW_BUTTON, RW_AXIS, RW_AXIS_DISCRETE, RW_AXIS_SOURCE, RW_AXIS_STOP, RW_FRAME,
        RW_FOCUS, RW_CLOSE, RW_PREEDIT, RW_COMMIT, RW_PASTE, RW_VISIBLE, RW_RELATIVE, RW_DRAG, RW_DRAG_END, RW_DROP,
@@ -73,6 +75,12 @@ typedef struct rw {
   struct wl_cursor_theme *cursor_theme; /* without cursor-shape-v1: the XCursor theme, at theme_scale */
   struct wl_surface *cursor_surface;
   int32_t theme_scale;
+  /* CURSOR_PICTURE: a picture of the client's own, in buffers made once on the first */
+  struct wl_surface *picture_surface;
+  struct wp_viewport *picture_viewport;
+  uint8_t *picture_memory;
+  struct { struct wl_buffer *buffer; int busy; } pictures[PICTURE_SLOTS];
+  int32_t picture_last, picture_hot_x, picture_hot_y;
   struct zxdg_decoration_manager_v1 *decoration_manager;
   struct zwp_text_input_manager_v3 *text_manager;
   struct zwp_relative_pointer_manager_v1 *relative_manager;
@@ -349,7 +357,7 @@ static const struct wl_output_listener output_listener = {
 /* The XCursor theme's cursor for the current shape (XCURSOR_THEME/XCURSOR_SIZE, at the outputs' integer scale), or
  * NULL: no wl_shm, no theme, or none of the shape's names in it. */
 static struct wl_cursor *theme_cursor(rw *w) {
-  if (!w->shm || !w->cursor_shape) return NULL;
+  if (!w->shm || w->cursor_shape <= 0) return NULL;
   int32_t scale = integer_scale(w);
   if (!w->cursor_theme || w->theme_scale != scale) {
     if (w->cursor_theme) wl_cursor_theme_destroy(w->cursor_theme);
@@ -378,6 +386,10 @@ static struct wl_cursor *theme_cursor(rw *w) {
 static void set_cursor_now(rw *w) {
   if ((w->relative || !w->cursor_shape) && w->pointer && w->pointer_serial) { wl_pointer_set_cursor(w->pointer, w->pointer_serial, NULL, 0, 0); return; }
   if (!w->pointer || !w->pointer_serial) return;
+  if (w->cursor_shape == CURSOR_PICTURE) {
+    wl_pointer_set_cursor(w->pointer, w->pointer_serial, w->picture_surface, w->picture_hot_x, w->picture_hot_y);
+    return;
+  }
   if (w->cursor_manager) {
     if (!w->cursor_device) w->cursor_device = wp_cursor_shape_manager_v1_get_pointer(w->cursor_manager, w->pointer);
     wp_cursor_shape_device_v1_set_shape(w->cursor_device, w->pointer_serial, (uint32_t)w->cursor_shape);
@@ -396,6 +408,28 @@ static void set_cursor_now(rw *w) {
   wl_surface_damage(w->cursor_surface, 0, 0, INT32_MAX, INT32_MAX);
   wl_surface_commit(w->cursor_surface);
   wl_pointer_set_cursor(w->pointer, w->pointer_serial, w->cursor_surface, (int32_t)image->hotspot_x / scale, (int32_t)image->hotspot_y / scale);
+}
+static void picture_release(void *data, struct wl_buffer *buffer) { (void)buffer; *(int *)data = 0; }
+static const struct wl_buffer_listener picture_listener = {.release = picture_release};
+static int make_pictures(rw *w) {
+  if (w->picture_surface) return 1;
+  if (!w->shm) return 0;
+  int fd = memfd_create("pxui-cursor", MFD_CLOEXEC);
+  if (fd < 0) return 0;
+  void *memory = ftruncate(fd, PICTURE_BYTES * PICTURE_SLOTS) ? MAP_FAILED
+    : mmap(NULL, PICTURE_BYTES * PICTURE_SLOTS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (memory == MAP_FAILED) { close(fd); return 0; }
+  w->picture_memory = memory;
+  struct wl_shm_pool *pool = wl_shm_create_pool(w->shm, fd, PICTURE_BYTES * PICTURE_SLOTS);
+  for (int i = 0; i < PICTURE_SLOTS; ++i) {
+    w->pictures[i].buffer = wl_shm_pool_create_buffer(pool, i * PICTURE_BYTES, PICTURE_SIDE, PICTURE_SIDE, PICTURE_SIDE * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_buffer_add_listener(w->pictures[i].buffer, &picture_listener, &w->pictures[i].busy);
+  }
+  wl_shm_pool_destroy(pool);
+  close(fd);
+  w->picture_surface = wl_compositor_create_surface(w->compositor);
+  if (w->viewporter) w->picture_viewport = wp_viewporter_get_viewport(w->viewporter, w->picture_surface);
+  return 1;
 }
 static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
   rw *w = data;
@@ -999,6 +1033,10 @@ void rw_close(rw *w) {
   if (w->decoration_manager) zxdg_decoration_manager_v1_destroy(w->decoration_manager);
   if (w->cursor_manager) wp_cursor_shape_manager_v1_destroy(w->cursor_manager);
   if (w->cursor_surface) wl_surface_destroy(w->cursor_surface);
+  if (w->picture_viewport) wp_viewport_destroy(w->picture_viewport);
+  if (w->picture_surface) wl_surface_destroy(w->picture_surface);
+  for (int i = 0; i < PICTURE_SLOTS; ++i) if (w->pictures[i].buffer) wl_buffer_destroy(w->pictures[i].buffer);
+  if (w->picture_memory) munmap(w->picture_memory, PICTURE_BYTES * PICTURE_SLOTS);
   if (w->cursor_theme) wl_cursor_theme_destroy(w->cursor_theme);
   if (w->shm) wl_shm_destroy(w->shm);
   if (w->frame_callback) wl_callback_destroy(w->frame_callback);
@@ -1125,6 +1163,35 @@ int32_t rw_set_cursor(rw *w, int32_t shape) {
   w->cursor_shape = shape;
   set_cursor_now(w);
   return w->cursor_manager ? 0 : theme_cursor(w) ? 2 : 1;
+}
+/* The picture CURSOR_PICTURE shows: premultiplied ARGB8888 rows, at most PICTURE_SIDE each way (the caller checks),
+ * covering logical_w x logical_h points. 0 kept, 1 no shared memory. */
+int32_t rw_set_cursor_picture(rw *w, const uint8_t *pixels, size_t stride, int32_t width, int32_t height, int32_t logical_w,
+                              int32_t logical_h, int32_t hot_x, int32_t hot_y) {
+  if (!make_pictures(w)) return 1;
+  /* The compositor copies or holds one or two buffers. With all of them held, the oldest is overwritten. */
+  int slot = (w->picture_last + 1) % PICTURE_SLOTS;
+  for (int i = 0; i < PICTURE_SLOTS && w->pictures[slot].busy; ++i) slot = (slot + 1) % PICTURE_SLOTS;
+  uint8_t *to = w->picture_memory + slot * PICTURE_BYTES;
+  if (!w->picture_viewport) memset(to, 0, PICTURE_BYTES); /* nothing crops the buffer, so the rest must be clear */
+  for (int32_t y = 0; y < height; ++y) memcpy(to + (size_t)y * PICTURE_SIDE * 4, pixels + (size_t)y * stride, (size_t)width * 4);
+  if (w->picture_viewport) {
+    wp_viewport_set_source(w->picture_viewport, 0, 0, wl_fixed_from_int(width), wl_fixed_from_int(height));
+    wp_viewport_set_destination(w->picture_viewport, logical_w, logical_h);
+  } else if (w->compositor_version >= 3) {
+    int32_t scale = (width + logical_w / 2) / logical_w; /* 256 divides by 1, 2 and 4 only */
+    wl_surface_set_buffer_scale(w->picture_surface, scale >= 4 ? 4 : scale >= 2 ? 2 : 1);
+  }
+  wl_surface_attach(w->picture_surface, w->pictures[slot].buffer, 0, 0);
+  wl_surface_damage(w->picture_surface, 0, 0, INT32_MAX, INT32_MAX);
+  wl_surface_commit(w->picture_surface);
+  w->pictures[slot].busy = 1;
+  w->picture_last = slot;
+  int moved = w->picture_hot_x != hot_x || w->picture_hot_y != hot_y;
+  w->picture_hot_x = hot_x;
+  w->picture_hot_y = hot_y;
+  if (moved && w->cursor_shape == CURSOR_PICTURE) set_cursor_now(w);
+  return 0;
 }
 /* The text around the caret (at most 4000 bytes, the protocol's bound; NULL: none) and the cursor and anchor as
  * byte offsets into it, sent to the input method with the text input state. 0 kept; 4 out of memory. */

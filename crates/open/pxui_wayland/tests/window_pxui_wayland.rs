@@ -159,7 +159,7 @@ fn damage_pacing_child() {
     use ogpu_core::backend as be;
     use ogpu_core::render_pass::Rect;
     use pxui_render::Instance;
-    use pxui_wayland::Window;
+    use pxui_wayland::{CursorShape, Window};
     let mut window = Window::open("pxui_wayland pacing", 320, 200).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(window.scale(), 1.0, "weston --backend=headless runs at scale 1");
     let mut gpu = gpu::Gpu::open(&mut window, || ogpu_vulkan::backend::create_with_validation((true, true)));
@@ -224,6 +224,19 @@ fn damage_pacing_child() {
         window.pump(&mut events);
         events.clear();
     }
+    // A program's own cursor: a new picture is one commit of the cursor surface, in buffers made with the first.
+    let picture = vec![0x80u8; 40 * 4 * 36];
+    let mut cursor = |i: i32| window.set_cursor_picture(&picture, 160, (36, 36), (24, 24), (i % 2, 3)).unwrap();
+    cursor(0);
+    let before = mem_sys::local_alloc_count();
+    eprintln!("R8MARK cursor");
+    for i in 0..3 {
+        cursor(i);
+    }
+    assert_eq!(mem_sys::local_alloc_count(), before, "a cursor picture allocates");
+    window.set_cursor(CursorShape::Picture).unwrap();
+    assert!(window.set_cursor_picture(&picture, 160, (40, 37), (24, 24), (0, 0)).is_err(), "short of pixels");
+    assert!(window.set_cursor_picture(&picture, 160, (257, 1), (24, 24), (0, 0)).is_err(), "too large");
     // Hidden: a minimised surface gets no frame callbacks, so a frame-paced animation stops after one frame.
     eprintln!("R8MARK hidden");
     window.minimize().unwrap();
@@ -278,20 +291,33 @@ fn window_wayland_damage_pacing() {
     // The toplevel is the first surface made; follow its requests phase by phase.
     let surface = log.lines().find_map(|l| l.split("create_surface(new id ").nth(1)).and_then(|r| r.split(')').next()).expect("a surface").to_owned();
     let (mut phase, mut phases): (String, Vec<(String, usize, Vec<[i64; 4]>)>) = (String::new(), Vec::new());
+    // NVIDIA's driver follows each vsynced present with a commit of its own: no buffer, no damage, only a
+    // wp_fifo_v1.wait_barrier that holds back the next present. It costs the compositor no frame, so count the
+    // commits that carry something, and accept an empty one only for such a barrier.
+    let (mut content, mut barrier) = (false, false);
     for line in log.lines() {
+        barrier |= line.contains(" -> wp_fifo_v1#") && line.ends_with(".wait_barrier()");
         if let Some(marker) = line.strip_prefix("R8MARK ") {
             phase = marker.to_owned();
             phases.push((phase.clone(), 0, Vec::new()));
         } else if let Some(entry) = phases.last_mut().filter(|_| line.contains(&format!(" -> {surface}."))) {
             if line.ends_with(".commit()") {
-                entry.1 += 1;
-            } else if let Some(args) = line.split(".damage_buffer(").nth(1) {
+                entry.1 += usize::from(content || !barrier);
+                (content, barrier) = (false, false);
+                continue;
+            }
+            content = true;
+            if let Some(args) = line.split(".damage_buffer(").nth(1) {
                 let v: Vec<i64> = args.trim_end_matches(')').split(", ").map(|n| n.parse().unwrap()).collect();
                 entry.2.push([v[0], v[1], v[2], v[3]]);
             }
         }
     }
     let _ = phase;
+    let cursor: Vec<&str> = log.lines().skip_while(|l| *l != "R8MARK cursor").take_while(|l| *l != "R8MARK hidden").collect();
+    let sent = |request: &str| cursor.iter().filter(|l| l.contains(request)).count();
+    assert_eq!((sent(".attach(wl_buffer"), sent(".commit()"), sent("new id")), (3, 3, 0), "three pictures, three commits, no new object: {cursor:?}");
+    assert_eq!((sent(".set_source(0.00000000, 0.00000000, 36.00000000, 36.00000000)"), sent(".set_destination(24, 24)")), (3, 3), "36 pixels on 24 points: {cursor:?}");
     let damaged: Vec<_> = phases.iter().filter(|p| p.0.starts_with("damage ")).collect();
     assert_eq!(damaged.len(), 6, "six damaged frames: {phases:?}");
     for (marker, commits, rects) in damaged {

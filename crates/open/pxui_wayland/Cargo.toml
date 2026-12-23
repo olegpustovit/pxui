@@ -18,6 +18,7 @@ cc = "1"
 ogpu_core = { path = "../ogpu_core" }
 ogpu_vulkan = { path = "../ogpu_vulkan" }
 pxui_render = { path = "../../private/pxui_render" }
+mem_sys = { path = "../mem_sys", features = ["counting"] }
 
 [[test]]
 name = "window_pxui_wayland"
