@@ -1035,9 +1035,12 @@ fn window_canvas_span_alpha_reaches_the_frame() {
         });
     })
     .unwrap();
-    let (_, _, rgba) = graphics.screenshot(&mut window, &ui).unwrap();
+    let (width, height, rgba) = graphics.screenshot(&mut window, &ui).unwrap();
+    assert_eq!((width, height), (96, 64));
+    let (rows, rest) = rgba.as_chunks::<{ 96 * 4 }>();
+    assert!(rest.is_empty());
     let brightest = |start| {
-        rgba.chunks_exact(96 * 4)
+        rows.iter()
             .flat_map(|row| row[start..start + 48 * 4].iter().step_by(4).copied())
             .max()
             .unwrap()
