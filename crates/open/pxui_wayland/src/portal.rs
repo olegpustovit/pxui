@@ -584,6 +584,9 @@ pub(crate) fn uri_path(uri: &str) -> Result<String, String> {
             _ => return Err(format!("the file dialog chose {uri}, which has a malformed escape")),
         }
     }
+    if bytes.contains(&0) {
+        return Err("a file URI contains a NUL byte".to_owned());
+    }
     String::from_utf8(bytes).map_err(|_| format!("the file dialog chose {uri}, whose path is not UTF-8"))
 }
 

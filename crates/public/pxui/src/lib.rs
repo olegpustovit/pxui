@@ -67,7 +67,7 @@ pub mod ui {
         let ((px, py), (rx, ry)) = (signal.press_point, signal.release_point);
         signal.released && signal.button == Some(1) && (px - rx) * (px - rx) + (py - ry) * (py - ry) < 16.0
     }
-    pub use crate::{Dialog, DialogButton, DismissOpts, Fill, GestureOpts, GestureState, Handle, ImageStyle, Language, Paint, ScrubPhase, Scroll, Segment, Signal, Stroke, SwipeActions, TextArea, TreeNode, Ui, ValueField, ViewTransform};
+    pub use crate::{Dialog, DialogButton, DismissOpts, Fill, GestureOpts, GestureState, Handle, ImageStyle, Language, Paint, ScrubPhase, Scroll, Segment, Signal, Stroke, SwipeActions, TextArea, Travel, TreeNode, Ui, ValueField, ViewTransform};
     pub use pxui_types::ui::ellipsis;
     pub use pxui_types::text_edit::{scrubbed, fuzzy_match, fuzzy_score, line_end, line_start};
     pub use pxui_types::ui::{
@@ -133,7 +133,7 @@ mod settled;
 mod surface;
 #[cfg(test)]
 mod panics;
-pub use interaction::Signal;
+pub use interaction::{Signal, Travel};
 mod keys;
 pub use keys::{KeyCode, Mods};
 pub use pxui_types::Node;

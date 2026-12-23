@@ -24,7 +24,7 @@ mod host {
     pub fn frame_ready(_: &Window) -> bool { true }
     pub fn request_frame(_: &mut Window) {}
     pub fn cursor(win: &mut Window, c: Option<u32>) {
-        let shape = match c { Some(1) => CursorShape::HorizontalResize, Some(2) => CursorShape::VerticalResize, Some(3) => CursorShape::Text, _ => CursorShape::Default };
+        let shape = match c { Some(1) => CursorShape::HorizontalResize, Some(2) => CursorShape::VerticalResize, Some(3) => CursorShape::Text, Some(4) => CursorShape::Pointer, _ => CursorShape::Default };
         let _ = win.set_cursor(shape);
     }
     pub fn clipboard(_: &mut Window, text: &str) { let _ = pxui_sdl::clipboard_set_text(text); }

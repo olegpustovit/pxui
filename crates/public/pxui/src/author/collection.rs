@@ -66,10 +66,40 @@ pub struct CellState {
     pub focused: bool,
     /// A press is held on the row (a drag may start: the app calls `Ui::carry(Some(&cell.handle), ..)` to carry the row's items).
     pub held: bool,
+    /// The pointer is over this enabled selection-list row or one of its children.
+    pub hovered: bool,
     /// The row's box (empty for a lead-in or heading): a per-row drop target (`Ui::drop_target(&cell.handle)`) or an anchor.
     pub handle: crate::Handle,
     /// The part's logical content Y (the lead-in 0).
     pub y: f32,
+}
+
+impl CellState {
+    /// Styles this selection-list row by its current state, overriding the list's row looks.
+    /// Use inside the row callback. A stale row or a part without a row is ignored.
+    /// Allocates: never on a warm frame.
+    /// Panics: if the chosen look contains an invalid value.
+    ///
+    /// ```
+    /// use pxui::{ui::{Look, SectionPart, States}, ListState, SelectionList};
+    /// const PLAIN: States = States::of(Look::NONE);
+    /// let mut state = ListState::new();
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     ui.selection_list("files", 2, &|i| i as i64, &mut state, &SelectionList::DEFAULT,
+    ///         &mut |ui, part, cell| {
+    ///             if part == SectionPart::Row(0) { cell.look(ui, &PLAIN); }
+    ///         });
+    /// });
+    /// ```
+    pub fn look(&self, ui: &mut Ui, states: &pxui_types::theme::States) {
+        let state = pxui_types::theme::State::default()
+            .hovered(self.hovered)
+            .pressed(self.held)
+            .checked(self.selected)
+            .focused(self.focused)
+            .disabled(!self.enabled);
+        ui.style(&self.handle, states, state);
+    }
 }
 
 /// A sorted column's direction; no sort (`None` where a sort is optional) is the rows' original order.
@@ -395,10 +425,12 @@ impl Ui {
     /// keyed by the item id `row_key(i)`, so a row's state follows its item when the items reorder (React's row key); ids must be unique
     /// among the rows (a repeated id takes a `#dup` key). With `SectionList::measured` each row takes the height it lays out to (the
     /// row height its estimate until built). `reveal(&returned_box, row)` scrolls a row into view (minimum scroll, heading respected).
+    /// `SectionList::content_w_px` sets a finite, nonnegative minimum width shared by all parts. A positive width
+    /// enables horizontal scrolling on the same handle. Read it with `Ui::scroll_x`.
     /// Allocates: never on a warm frame (a measured list's height cache grows with the count).
     /// Identity: `key` is unique among its siblings, resolved under the parent's seed (see `Key`); row boxes are `Key::Id(row_key(i))`
     /// under the list's rows.
-    /// Panics: when the library refuses the geometry (a row height that is not positive and finite, more than a million rows), or when
+    /// Panics: when the library refuses the geometry (a nonpositive or nonfinite row height, a negative or nonfinite content width, more than a million rows), or when
     /// `build` or `row_key` panics. A key over 256 bytes panics (a programmer error). Display text past 64 KiB is clipped at a character boundary, never refused.
     ///
     /// ```
@@ -437,7 +469,7 @@ impl Ui {
     /// Declares a selectable virtual list of `count` rows filling its parent, with the `SectionList` geometry the `SelectionList` gives
     /// (lead-in, sticky heading, measured rows, trailer): `cell(ui, part, cell)` builds the lead-in, the heading and each row in view
     /// inside the row node the `selection_list` body shapes (`item_text` for the kit's text row; any widgets otherwise), told the row's
-    /// `CellState` (selected, enabled, focused, its box, its content Y).
+    /// `CellState` (selected, enabled, focused, held, hovered, its box, its content Y). `SelectionList::look` sets row looks.
     ///
     /// Selection lives in the widget and the app-owned `state`: a click selects a row alone and sets the anchor; in
     /// `SelectMode::Multi` Command (Ctrl) toggles one and Shift selects the run from the anchor (in `SelectMode::Toggle` a plain click
@@ -447,7 +479,7 @@ impl Ui {
     /// longer reports them (Command chords other than Command-A stay the app's). A selection the app writes brings the keyboard's
     /// row to its anchor (U2b.4.26). A double click, or Enter on a selected keyboard row, reports `activated`, a secondary press (right click, Control-click, long press) `secondary`, both with the row's box in `row`. Rows the
     /// app flags `ListState::DISABLED` take no selection or presses and read as disabled. With `SelectionList::reorder` rows move as
-    /// `SectionList::reorder` describes (`moved`, `drop_at`). One Tab stop.
+    /// `SectionList::reorder` describes (`moved`, `drop_at`). One Tab stop unless `SelectionList::tab_stop(false)`.
     ///
     /// Row `i`'s box is keyed by the item id `row_key(i)`, so a row's state follows its item when the items reorder; ids must be unique
     /// among the rows (a repeated id takes a `#dup` key). `state` is by row index: when the app reorders its items it reorders `state`

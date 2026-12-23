@@ -110,6 +110,9 @@ fn dummy_video_window_lifecycle_and_typed_errors() {
     ).unwrap();
     assert_eq!(window.size().unwrap(), (96, 64));
     assert_eq!(window.title().unwrap(), "SDL3 Rust ownership test");
+    window.set_title("Document — 2").unwrap();
+    assert!(window.set_title("bad\0title").is_err());
+    assert_eq!(window.title().unwrap(), "Document — 2");
     assert_eq!(window.size_in_pixels().unwrap(), (96, 64));
     assert_eq!(window.pixel_density().unwrap(), 1.0);
     let _ = window.position().unwrap();
@@ -122,7 +125,33 @@ fn dummy_video_window_lifecycle_and_typed_errors() {
     let resizable = window.set_resizable(false);
     assert!(resizable.is_ok() || matches!(resizable, Err(error) if error.kind == ErrorKind::SdlError && !error.message.is_empty()));
     let resizable = window.set_resizable(true);
-    assert!(resizable.is_ok() || matches!(resizable, Err(error) if error.kind == ErrorKind::SdlError && !error.message.is_empty()));
+    assert!(
+        resizable.is_ok()
+            || matches!(&resizable, Err(error) if error.kind == ErrorKind::SdlError && !error.message.is_empty())
+    );
+    // the mode reads back what was set, and a minimum size holds a later, smaller size request
+    if resizable.is_ok() {
+        assert!(window.mode().unwrap().resizable && !window.mode().unwrap().fullscreen);
+        window.set_resizable(false).unwrap();
+        assert!(!window.mode().unwrap().resizable);
+        window.set_resizable(true).unwrap();
+    }
+    assert!(
+        matches!(window.set_minimum_size(-1, 10), Err(error) if error.kind == ErrorKind::InvalidArgument)
+    );
+    window.set_minimum_size(100, 70).unwrap();
+    assert_eq!(window.minimum_size().unwrap(), (100, 70));
+    window.set_size(40, 30).unwrap();
+    window.sync().unwrap();
+    assert_eq!(
+        window.size().unwrap(),
+        (100, 70),
+        "a size under the minimum is raised to it"
+    );
+    window.set_minimum_size(0, 0).unwrap();
+    window.set_size(112, 72).unwrap();
+    window.sync().unwrap();
+    assert_eq!(window.size().unwrap(), (112, 72));
     window.start_text_input().unwrap();
     window.set_text_input_area(crate::Rect { x: 3, y: 4, width: 40, height: 16 }, 7).unwrap();
     window.stop_text_input().unwrap();
@@ -139,7 +168,7 @@ fn dummy_video_window_lifecycle_and_typed_errors() {
     }
     for shape in [
         crate::CursorShape::Default, crate::CursorShape::Text,
-        crate::CursorShape::EwResize, crate::CursorShape::NsResize,
+        crate::CursorShape::EwResize, crate::CursorShape::NsResize, crate::CursorShape::Pointer,
     ] {
         match crate::Cursor::create(shape) {
             Err(error) => assert!(error.kind == ErrorKind::Unsupported && !error.message.is_empty()),

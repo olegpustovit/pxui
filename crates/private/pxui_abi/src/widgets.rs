@@ -24,6 +24,11 @@ mod scrub_tests {
                 assert_eq!(unsafe { pxui_ui_scrub(ui,label,value,min,max,step,&mut r,&mut out) }, PXUI_ERR_ARGUMENT);
                 assert_eq!((out.flags,out.node.box_key,out.preview,out.commit),(99,777,3.0,4.0));
             }
+            assert_eq!(
+                unsafe { pxui_ui_scrub_options(ui, label, 0.5, 0.0, 1.0, 0.1, 2, &mut r, &mut out) },
+                PXUI_ERR_ARGUMENT
+            );
+            assert_eq!(out.flags, 99);
             let invalid = [255u8];
             assert_eq!(unsafe { pxui_ui_scrub(ui,{ let mut record = Str::default(); record.ptr = invalid.as_ptr(); record.len = 1; record },0.5,0.0,1.0,0.1,&mut r,&mut out) }, PXUI_ERR_ARGUMENT);
             assert_eq!(unsafe { pxui_ui_scrub(ui,{ let mut record = Str::default(); record.ptr = core::ptr::null(); record.len = 1; record },0.5,0.0,1.0,0.1,&mut r,&mut out) }, PXUI_ERR_ARGUMENT);
@@ -81,6 +86,13 @@ mod keyed_tests {
             assert_eq!(unsafe { pxui_ui_slider(ui, &k("v", "Level"), 0.5, 1.0, 0.0, &mut out, &mut value) }, PXUI_ERR_ARGUMENT);
             assert_eq!(unsafe { pxui_ui_slider(ui, &k("v", "Level"), 2.0, 0.0, 1.0, &mut out, &mut value) }, 0);
             assert_eq!(value.preview, 1.0, "held in the range");
+            for (step, flags) in [(-1., 0), (f32::NAN, 1), (f32::INFINITY, 2), (1., 4)] {
+                let rc = unsafe {
+                    pxui_ui_slider_options(ui, &k("bad", ""), 0.5, 0., 1., step, flags, &mut out, &mut value)
+                };
+                assert_eq!(rc, PXUI_ERR_ARGUMENT);
+                assert_eq!(value.preview, 1.0);
+            }
             assert_eq!(unsafe { pxui_ui_progress(ui, &k("p", "Export###x"), 0, 0.0, &mut b) }, 0);
             assert_eq!(b.box_key, pxui_types::ui::key_of(pxui_types::ui::ROOT_KEY, "p"), "the name is never parsed for a key");
             assert_eq!(unsafe { pxui_ui_spinner(ui, &k("s", "Loading"), &mut b) }, 0);
@@ -101,23 +113,32 @@ mod keyed_tests {
 
 // ABI 1.76: `pxui_ui_scrub` that also reports the scrubber's complete `PxuiResponse` (its focus, hover, press and secondary press).
 export!(build pub unsafe fn pxui_ui_scrub(ui: *mut PxuiUi, label: Str, value: f32, min: f32, max: f32, step: f32, response: *mut PxuiResponse, out: *mut pxui_types::ffi::PxuiScrubOut) -> i32 {
+    unsafe { scrub_options(ui, label, value, min, max, step, 1, response, out) }
+});
+
+export!(build pub unsafe fn pxui_ui_scrub_options(ui: *mut PxuiUi, label: Str, value: f32, min: f32, max: f32, step: f32, tab_stop: u8, response: *mut PxuiResponse, out: *mut pxui_types::ffi::PxuiScrubOut) -> i32 {
+    unsafe { scrub_options(ui, label, value, min, max, step, tab_stop, response, out) }
+});
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn scrub_options(ui: *mut PxuiUi, label: Str, value: f32, min: f32, max: f32, step: f32, tab_stop: u8, response: *mut PxuiResponse, out: *mut pxui_types::ffi::PxuiScrubOut) -> i32 {
     let Some(state) = (unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
     let Some(response) = sized_mut!(response) else { return unsafe { fail(ui, "invalid scrub response") }; };
     let Some(out) = sized_mut!(out) else { return unsafe { fail(ui, "invalid scrub output") }; };
     let Some(label) = (unsafe { crate::state::checked_label(label) }) else { return unsafe { fail(ui, "invalid scrub label") }; };
-    if !value.is_finite() || !min.is_finite() || !max.is_finite() || min > max || !(max - min).is_finite() || !step.is_finite() || step <= 0.0 {
+    if tab_stop > 1 || !value.is_finite() || !min.is_finite() || !max.is_finite() || min > max || !(max - min).is_finite() || !step.is_finite() || step <= 0.0 {
         return unsafe { fail(ui, "invalid scrub range, value or step") };
     }
     if !state.shared().in_frame { return crate::PXUI_ERR_STATE; }
     let engine = unsafe { crate::state::engine(ui) }.unwrap();
-    let result = engine.scrub(label, value, min..=max, step);
+    let result = engine.scrub_focus(label, value, min..=max, step, tab_stop != 0);
     let signal = engine.signal(&result.node);
     let r = pxui_core::ui::Response { clicked: signal.clicked, hovered: signal.hovered, held: result.held, focused: engine.focused(&result.node), activated: signal.clicked && !signal.released,
         secondary: signal.pressed && signal.button == Some(input::MouseButton::RightButton), handle: result.node };
     trusted::respond(&r, response);
     write_scrub(&result, out);
     0
-});
+}
 
 /// A scrub's phases as the 1.x record carries them.
 fn write_scrub(result: &pxui_core::ui::Scrub, out: &mut pxui_types::ffi::PxuiScrubOut) {
@@ -142,12 +163,28 @@ pub(crate) unsafe fn read_keyed<'a>(desc: *const PxuiKeyedDesc) -> Option<(&'a s
 // `PxuiScrubOut`: flags 1 a held preview, 2 a commit (a release, a key or an assistive SetValue, `preview` equal to it), 4 held;
 // `preview` is the value shown (the held one, the committed one, or the caller's value held in the range).
 export!(trusted pub unsafe fn pxui_ui_slider(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, value: f32, min: f32, max: f32, out: *mut PxuiResponse, result: *mut pxui_types::ffi::PxuiScrubOut) -> i32 {
+    unsafe { slider_options(ui, keyed, value, min, max, 0.0, 0, out, result) }
+});
+
+export!(trusted pub unsafe fn pxui_ui_slider_options(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, value: f32, min: f32, max: f32, step: f32, flags: u8, out: *mut PxuiResponse, result: *mut pxui_types::ffi::PxuiScrubOut) -> i32 {
+    unsafe { slider_options(ui, keyed, value, min, max, step, flags, out, result) }
+});
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn slider_options(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, value: f32, min: f32, max: f32, step: f32, flags: u8, out: *mut PxuiResponse, result: *mut pxui_types::ffi::PxuiScrubOut) -> i32 {
     if unsafe { get(ui) }.is_none() { return PXUI_ERR_ARGUMENT; }
     let Some(result) = sized_mut!(result) else { return unsafe { fail(ui, "null or short slider result") } };
     let Some(out) = sized_mut!(out) else { return unsafe { fail(ui, "null or short slider response") } };
     let Some((key, text)) = (unsafe { read_keyed(keyed) }) else { return unsafe { fail(ui, "invalid keyed descriptor") } };
-    with_variant!(ui, BodyKind::slider, unsafe { (*keyed).variant }, unsafe { trusted::slider_result(ui, key, text, value, min, max, &Slider::DEFAULT, out, result) })
-});
+    if flags & !3 != 0 { return unsafe { fail(ui, "invalid slider flags") }; }
+    let style = Slider {
+        step_bits: (step != 0.0).then_some(step.to_bits()),
+        caption: flags & 1 == 0,
+        tab_stop: flags & 2 == 0,
+        ..Slider::DEFAULT
+    };
+    with_variant!(ui, BodyKind::slider, unsafe { (*keyed).variant }, unsafe { trusted::slider_result(ui, key, text, value, min, max, &style, out, result) })
+}
 
 // ABI 1.85: the kit section index keyed by `keyed.key`, named `keyed.name`, one strip child per string of `letters` (each checked once,
 // at most 4096), reporting into one `PxuiResponse` and a `PxuiSegmentedResult` (the letter chosen this frame, `has_chosen` 0 when nothing

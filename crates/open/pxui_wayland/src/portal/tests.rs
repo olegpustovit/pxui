@@ -22,6 +22,7 @@ fn filters_locations_and_uris() {
     assert_eq!(location(Some("out.rays"), DialogKind::SaveFile), (None, Some("out.rays")));
     assert_eq!(location(Some(""), DialogKind::SaveFile), (None, None));
     assert_eq!(uri_path("file:///tmp/a%20b%25.png"), Ok("/tmp/a b%.png".to_owned()));
+    assert!(uri_path("file:///bad%00path").is_err());
     assert_eq!(uri_path("file://localhost/x"), Ok("/x".to_owned()));
     assert_eq!(uri_path("file:///caf%C3%A9/%e2%9c%93"), Ok("/café/\u{2713}".to_owned()));
     assert!(uri_path("file:///latin1/caf%E9").is_err_and(|e| e.contains("not UTF-8")), "a non-UTF-8 path is an error, not a lossy path");

@@ -60,30 +60,59 @@ unsafe fn name_box(ui: *mut PxuiUi, handle: &crate::PxuiBox, name: &str) {
 }
 
 export!(trusted pub unsafe fn pxui_ui_section_list(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, desc: *const pxui_types::ffi::PxuiSectionListDesc, key: PxuiRowKey, build: pxui_types::ffi::PxuiListCell, user: *mut core::ffi::c_void, out: *mut pxui_types::ffi::PxuiListResult) -> i32 {
+    unsafe { section_list_width(ui, keyed, desc, 0.0, key, build, user, out) }
+});
+
+export!(trusted pub unsafe fn pxui_ui_section_list_width(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, desc: *const pxui_types::ffi::PxuiSectionListDesc, content_w: f32, key: PxuiRowKey, build: pxui_types::ffi::PxuiListCell, user: *mut core::ffi::c_void, out: *mut pxui_types::ffi::PxuiListResult) -> i32 {
+    unsafe { section_list_width(ui, keyed, desc, content_w, key, build, user, out) }
+});
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn section_list_width(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, desc: *const pxui_types::ffi::PxuiSectionListDesc, content_w: f32, key: PxuiRowKey, build: pxui_types::ffi::PxuiListCell, user: *mut core::ffi::c_void, out: *mut pxui_types::ffi::PxuiListResult) -> i32 {
     if unsafe { get(ui) }.is_none() { return PXUI_ERR_ARGUMENT; }
     let Some(out) = sized_mut!(out) else { return unsafe { fail(ui, "invalid list result") } };
     let Some((label, name)) = (unsafe { crate::widgets::read_keyed(keyed) }) else { return unsafe { fail(ui, "invalid keyed descriptor") } };
     let Some(desc) = sized!(desc) else { return unsafe { fail(ui, "invalid section list descriptor") } };
     let ids = key.map(|key| move |row| key(user, row));
     let mut row = unsafe { crate::state::row_handle(ui) };
-    let rc = unsafe { crate::trusted::section_list(ui, label, desc, ids.as_ref().map(|ids| ids as &dyn Fn(usize) -> i64), &mut |engine: &mut pxui_core::ui::Ui, index, c| if let Some(build) = build { debug_assert!(core::ptr::eq(engine, row.engine)); let h: *mut PxuiUi = &mut row; let _current = crate::state::Current::set(row.shared, h); build(user, h.cast(), index, crate::trusted::cell_state(c)) }, out) };
+    let rc = unsafe { crate::trusted::section_list(ui, label, desc, content_w, ids.as_ref().map(|ids| ids as &dyn Fn(usize) -> i64), &mut |engine: &mut pxui_core::ui::Ui, index, c| if let Some(build) = build { debug_assert!(core::ptr::eq(engine, row.engine)); let h: *mut PxuiUi = &mut row; let _current = crate::state::Current::set(row.shared, h); build(user, h.cast(), index, crate::trusted::cell_state(c)) }, out) };
     if rc == 0 { unsafe { name_box(ui, &out.handle, name) }; }
     rc
-});
+}
 
 export!(trusted pub unsafe fn pxui_ui_selection_list(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, desc: *const pxui_types::ffi::PxuiSelectionListDesc, key: PxuiRowKey, cell: pxui_types::ffi::PxuiListCell, user: *mut core::ffi::c_void, out: *mut pxui_types::ffi::PxuiListResult) -> i32 {
+    unsafe { selection_list_options(ui, keyed, desc, core::ptr::null(), 1, false, key, cell, user, out) }
+});
+
+export!(trusted pub unsafe fn pxui_ui_selection_list_options(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, desc: *const pxui_types::ffi::PxuiSelectionListDesc, states: *const pxui_types::ffi::PxuiLookDesc, tab_stop: u8, key: PxuiRowKey, cell: pxui_types::ffi::PxuiListCell, user: *mut core::ffi::c_void, out: *mut pxui_types::ffi::PxuiListResult) -> i32 {
+    unsafe { selection_list_options(ui, keyed, desc, states, tab_stop, true, key, cell, user, out) }
+});
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn selection_list_options(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, desc: *const pxui_types::ffi::PxuiSelectionListDesc, states: *const pxui_types::ffi::PxuiLookDesc, tab_stop: u8, hover: bool, key: PxuiRowKey, cell: pxui_types::ffi::PxuiListCell, user: *mut core::ffi::c_void, out: *mut pxui_types::ffi::PxuiListResult) -> i32 {
     if unsafe { get(ui) }.is_none() { return PXUI_ERR_ARGUMENT; }
     let Some(out) = sized_mut!(out) else { return unsafe { fail(ui, "invalid list result") } };
     let Some((label, name)) = (unsafe { crate::widgets::read_keyed(keyed) }) else { return unsafe { fail(ui, "invalid keyed descriptor") } };
     let Some(desc) = sized!(desc) else { return unsafe { fail(ui, "invalid selection list descriptor") } };
+    if tab_stop > 1 { return unsafe { fail(ui, "invalid list tab stop") }; }
+    let Ok(states) = (unsafe { crate::kit_ext::looks(states) }) else { return unsafe { fail(ui, "invalid row looks") }; };
     let drop_look = match desc.has_drop_look { 0 => None, 1 => crate::style::decode_look(desc.drop_look), _ => None };
     if desc.has_drop_look > 1 || (desc.has_drop_look == 1 && drop_look.is_none()) { enter!(ui); return unsafe { fail(ui, "invalid selection list descriptor") } }
     let ids = key.map(|key| move |row| key(user, row));
     let mut row = unsafe { crate::state::row_handle(ui) };
-    let rc = with_variant!(ui, pxui_types::theme::BodyKind::selection_list, unsafe { (*keyed).variant }, unsafe { crate::trusted::selection_list(ui, label, desc, drop_look, ids.as_ref().map(|ids| ids as &dyn Fn(usize) -> i64), &mut |engine: &mut pxui_core::ui::Ui, index, c| if let Some(cell) = cell { debug_assert!(core::ptr::eq(engine, row.engine)); let h: *mut PxuiUi = &mut row; let _current = crate::state::Current::set(row.shared, h); cell(user, h.cast(), index, crate::trusted::cell_state(c)) }, out) });
+    let rc = with_variant!(ui, pxui_types::theme::BodyKind::selection_list, unsafe { (*keyed).variant }, unsafe { crate::trusted::selection_list(ui, label, desc, drop_look, states.as_ref(), tab_stop != 0, ids.as_ref().map(|ids| ids as &dyn Fn(usize) -> i64), &mut |engine: &mut pxui_core::ui::Ui, index, c| if let Some(cell) = cell { debug_assert!(core::ptr::eq(engine, row.engine)); let h: *mut PxuiUi = &mut row; let _current = crate::state::Current::set(row.shared, h);
+        // The original callback contract guarantees a zero reserved word.
+        let legacy;
+        let c = if hover {
+            c
+        } else {
+            legacy = crate::trusted::ListCell { reserved: 0, ..*c };
+            &legacy
+        };
+        cell(user, h.cast(), index, crate::trusted::cell_state(c)) }, out) });
     if rc == 0 { unsafe { name_box(ui, &out.handle, name) }; }
     rc
-});
+}
 
 export!(trusted pub unsafe fn pxui_ui_table_head(ui: *mut PxuiUi, keyed: *const PxuiKeyedDesc, desc: *const pxui_types::ffi::PxuiTableHeadDesc, out: *mut pxui_types::ffi::PxuiHeadResult) -> i32 {
     if unsafe { get(ui) }.is_none() { return PXUI_ERR_ARGUMENT; }
@@ -124,6 +153,41 @@ mod tests {
         state.1
     }
     fn error(ui: *mut PxuiUi) -> String { let e = unsafe { pxui_last_error(ui) }; String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(e.ptr, e.len) }).into_owned() }
+
+    #[test]
+    fn invalid_list_options_leave_the_result_untouched() {
+        use pxui_types::ffi::{PxuiListResult, PxuiSectionListDesc, PxuiSelectionListDesc};
+        let ui = unsafe { crate::ui::create_test_ui() };
+        let keyed = PxuiKeyedDesc::new("rows", "");
+        let mut result = PxuiListResult::EMPTY;
+        result.selected = 123;
+        let section = PxuiSectionListDesc {
+            size: size_of::<PxuiSectionListDesc>() as u32,
+            row_height: 24.0,
+            ..unsafe { core::mem::zeroed() }
+        };
+        for width in [-1.0, f32::NAN, f32::INFINITY] {
+            let rc = in_frame(ui, &mut |ui| unsafe {
+                pxui_ui_section_list_width(ui, &keyed, &section, width, None, None, core::ptr::null_mut(), &mut result)
+            });
+            assert_eq!(rc, PXUI_ERR_ARGUMENT);
+            assert_eq!(result.selected, 123);
+        }
+        let list = PxuiSelectionListDesc {
+            size: size_of::<PxuiSelectionListDesc>() as u32,
+            row_height: 24.0,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let short = pxui_types::ffi::PxuiLookDesc { size: 0, ..Default::default() };
+        for (looks, tab) in [(core::ptr::null(), 2), (&short as *const _, 0)] {
+            let rc = in_frame(ui, &mut |ui| unsafe {
+                pxui_ui_selection_list_options(ui, &keyed, &list, looks, tab, None, None, core::ptr::null_mut(), &mut result)
+            });
+            assert_eq!(rc, PXUI_ERR_ARGUMENT);
+            assert_eq!(result.selected, 123);
+        }
+        assert_eq!(unsafe { pxui_ui_destroy(ui) }, 0);
+    }
 
     /// Review finding 14: a kept tree is a trust boundary. A C caller's `has_revision` past 1 and non-zero `reserved` bytes are
     /// refused before any effect; a caller that breaks its revision promise (writes `visible` past the nodes under the same revision)

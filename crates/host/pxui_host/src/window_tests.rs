@@ -1009,9 +1009,49 @@ fn worker_waker_wakes_idle_window_with_zero_warm_allocations() {
     waker.wake();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn window_canvas_span_alpha_reaches_the_frame() {
+    use crate::{Graphics, Window};
+    use pxui::{Fill, FrameIn, Node, Rgba, Ui};
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    let mut window = Window::open_with("PXUI ink", 96, 64, false, true, false).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    // Two draws of the same shaped line, with and without a fade, on black.
+    ui.frame(&FrameIn::new(96., 64.), &mut |ui| {
+        let node = ui.node("ink", Node::DEFAULT.w_px(96.).h_px(64.));
+        ui.canvas(&node, |paint, rect| {
+            paint.fill(rect, Fill::new(Rgba::BLACK));
+            for (x, alpha) in [(0., 255), (48., 96)] {
+                let span = pxui::TextSpan::new(0, 1).color(Rgba::rgba(255, 255, 255, alpha));
+                paint
+                    .text_spans(pxui::Point::new(x, 0.), pxui::Label::MONO.size(28.5), 0., "H", &[span])
+                    .unwrap();
+            }
+        });
+    })
+    .unwrap();
+    let (_, _, rgba) = graphics.screenshot(&mut window, &ui).unwrap();
+    let brightest = |start| {
+        rgba.chunks_exact(96 * 4)
+            .flat_map(|row| row[start..start + 48 * 4].iter().step_by(4).copied())
+            .max()
+            .unwrap()
+    };
+    assert_eq!(brightest(0), 255);
+    assert_eq!(brightest(48 * 4), 96);
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn main() {
     harness::run(&[
+        ("window_canvas_span_alpha_reaches_the_frame", window_canvas_span_alpha_reaches_the_frame),
         ("clipboard_media_is_taken_only_by_its_token", crate::platform::clipboard_media_is_taken_only_by_its_token),
         ("preferences_wake_frames_without_warm_allocations", crate::platform::preferences_wake_frames_without_warm_allocations),
         ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage",crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
@@ -1045,6 +1085,48 @@ pub(crate) fn main() {
 mod harness;
 
 #[cfg(target_os = "linux")]
+fn window_hidden_screenshot_draws_new_pixels_and_show_presents() {
+    use crate::{Graphics, Window};
+    use pxui::{Fill, FrameIn, Node, Rgba, Ui};
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    let mut window = Window::open_with("PXUI capture", 96, 64, false, true, false).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    assert!(graphics.can_draw());
+    graphics.set_no_layers(&mut ui, false);
+    for green in [20, 180] {
+        ui.frame(&FrameIn::new(96., 64.), &mut |ui| {
+            let sample = ui.view_of("sample", &green, |ui| {
+                let node = ui.node("fill", Node::DEFAULT.w_px(24.).h_px(16.));
+                ui.canvas(&node, move |paint, r| {
+                    paint.fill(r, Fill::new(Rgba::rgb(245, green, 10)).fractional());
+                });
+            });
+            if green == 180 {
+                ui.promote(&sample).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(ui.promoted().len(), usize::from(green == 180));
+        let (w, h, rgba) = graphics.screenshot(&mut window, &ui).unwrap();
+        assert_eq!((w, h, rgba.len()), (96, 64, 96 * 64 * 4));
+        assert_eq!(&rgba[..4], &[245, green, 10, 255]);
+        let panel = ui.theme().tokens.panel;
+        assert_eq!(&rgba[rgba.len() - 4..], &[panel.r, panel.g, panel.b, 255]);
+        assert_eq!(graphics.renderer_memory().drawable_bytes, 0);
+        assert_eq!(window.frame_stats().requests, 0);
+    }
+    window.show().unwrap();
+    assert!(graphics.draw(&mut window, &ui, None).unwrap());
+    assert_eq!(window.frame_stats().requests, 1);
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "linux")]
 fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
     use crate::{Graphics, Window};
     use pxui::{FrameIn, Ui};
@@ -1060,7 +1142,7 @@ fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
     for round in 0..20 {
         mem_sys::local_reset();
         ui.frame(&FrameIn::new(160., 100.), &mut |ui| { ui.label("warm", pxui::Label::DEFAULT); }).unwrap();
-        graphics.draw_forced(&mut window, &ui, None).unwrap();
+        assert!(graphics.draw_forced(&mut window, &ui, None).unwrap());
         let memory = graphics.renderer_memory();
         assert!(memory.atlas_texture_bytes >= 1024 * 2048);
         assert_eq!(memory.drawable_bytes, 0);
@@ -1189,22 +1271,30 @@ fn linux_worker_waker_wakes_idle_window_with_zero_warm_allocations() {
 #[cfg(target_os = "linux")]
 pub(crate) fn main() {
     harness::run(&[
+        ("window_canvas_span_alpha_reaches_the_frame", window_canvas_span_alpha_reaches_the_frame),
         ("clipboard_media_is_taken_only_by_its_token", crate::platform::clipboard_media_is_taken_only_by_its_token),
         ("preferences_wake_frames_without_warm_allocations", crate::platform::preferences_wake_frames_without_warm_allocations),
         ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage", crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
         ("mip_chain_halves_by_alpha_weight_down_to_one_texel", crate::images::tests::mip_chain_halves_by_alpha_weight_down_to_one_texel),
         ("first_resume_batch_reuses_the_cold_event_reserve", crate::events::tests::first_resume_batch_reuses_the_cold_event_reserve),
         ("touch_payload_growth_owns_full_identities_and_reuses_warm_storage", crate::events::tests::touch_payload_growth_owns_full_identities_and_reuses_warm_storage),
+        (
+            "linux_url_scheme_validation",
+            crate::platform::linux_url_scheme_validation,
+        ),
         ("gpu_shared_memory_shows_opaque_and_premultiplied_pixels", crate::headless_tests::gpu_shared_memory_shows_opaque_and_premultiplied_pixels),
         ("gpu_covered_windows_cost_no_frame", crate::headless_tests::gpu_covered_windows_cost_no_frame),
         ("gpu_resized_pictures_reuse_their_texture", crate::headless_tests::gpu_resized_pictures_reuse_their_texture),
         ("gpu_device_opened_ahead_is_used", crate::headless_tests::gpu_device_opened_ahead_is_used),
         #[cfg(target_os = "linux")]
         ("gpu_pipelines_are_kept_in_a_file", crate::headless_tests::gpu_pipelines_are_kept_in_a_file),
+        #[cfg(target_os = "linux")]
+        ("gpu_damaged_pipeline_file_is_replaced", crate::headless_tests::gpu_damaged_pipeline_file_is_replaced),
         ("gpu_windows_hide_others_together", crate::headless_tests::gpu_windows_hide_others_together),
         ("gpu_fractional_scales_copy_every_pixel", crate::headless_tests::gpu_fractional_scales_copy_every_pixel),
         ("gpu_client_dmabufs_show_and_release_by_fence", crate::headless_tests::gpu_client_dmabufs_show_and_release_by_fence),
         ("gpu_private_capture", crate::headless_tests::gpu_private_capture),
+        ("gpu_private_capture_of_scanout", crate::headless_tests::gpu_private_capture_of_scanout),
         ("gpu_scanout_buffers_take_turns", crate::headless_tests::gpu_scanout_buffers_take_turns),
         ("gpu_a_window_alone_is_known", crate::headless_tests::gpu_a_window_alone_is_known),
         ("gpu_scanout_draws_what_a_canvas_would", crate::headless_tests::gpu_scanout_draws_what_a_canvas_would),
@@ -1213,6 +1303,10 @@ pub(crate) fn main() {
         ("gpu_p010_video_shows_in_rgb", crate::headless_tests::gpu_p010_video_shows_in_rgb),
         ("gpu_ten_bit_dmabufs_show", crate::headless_tests::gpu_ten_bit_dmabufs_show),
         ("gpu_twenty_windows_draw_without_warm_allocations", crate::headless_tests::gpu_twenty_windows_draw_without_warm_allocations),
+        (
+            "window_hidden_screenshot_draws_new_pixels_and_show_presents",
+            window_hidden_screenshot_draws_new_pixels_and_show_presents,
+        ),
         ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
         ("window_vulkan_presents_without_warm_allocations", window_vulkan_presents_without_warm_allocations),
         ("linux_worker_waker_wakes_idle_window_with_zero_warm_allocations", linux_worker_waker_wakes_idle_window_with_zero_warm_allocations),

@@ -324,7 +324,7 @@ impl Ui {
         let (mut response, chosen, secondary) = {
             let (mut out, mut chosen, mut secondary) = (pxui_abi_link::trusted::EngineResponse::default(), None, None);
             let rc = unsafe { pxui_abi_link::trusted::segmented(self.0.as_ptr(), key, name, options, selected, segmented.enabled, segmented.h.unwrap_or(0.0), segmented.grow,
-                segmented.look, segmented.w.unwrap_or(0.0), segmented.padding, segmented.min_segment, segmented.focus_on_click, &mut out, &mut chosen, &mut secondary) };
+                segmented.look, segmented.w.unwrap_or(0.0), segmented.padding, segmented.min_segment, segmented.focus_on_click, segmented.tab_stop, &mut out, &mut chosen, &mut secondary) };
             check(self, rc);
             (engine_response(&out), chosen, secondary)
         };
@@ -338,7 +338,7 @@ impl Ui {
                 size: core::mem::size_of::<pxui_types::ffi::PxuiSegmentedDesc>() as u32, enabled: segmented.enabled as u8, grow: segmented.grow as u8, reserved: [0; 2], h: segmented.h.unwrap_or(0.0),
                 states: states.as_ref().map_or(core::ptr::null(), |l| l.as_ptr()), key: as_str(key), name: as_str(name), selected: selected.unwrap_or(0),
                 w: segmented.w.unwrap_or(0.0), padding: segmented.padding, min_segment: segmented.min_segment, variant: segmented.variant, reserved2: 0,
-                names: Slice { ptr: core::ptr::null(), len: 0 }, has_selected: selected.is_some() as u8, reserved3: [0; 7], focus_on_click: segmented.focus_on_click as u8, reserved4: [0; 7],
+                names: Slice { ptr: core::ptr::null(), len: 0 }, has_selected: selected.is_some() as u8, reserved3: [0; 7], focus_on_click: segmented.focus_on_click as u8, reserved4: [u8::from(!segmented.tab_stop), 0, 0, 0, 0, 0, 0],
             };
             let mut result = pxui_types::ffi::PxuiSegmentedResult::EMPTY;
             check(self, unsafe { lib::pxui_ui_segmented(self.0.as_ptr(), &desc, items.span(), &mut out, &mut result) });

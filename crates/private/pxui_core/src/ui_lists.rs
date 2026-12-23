@@ -25,7 +25,7 @@ pub const NO_DROP: u8 = 8;
 pub const MAX_COLUMNS: usize = 64;
 
 /// What a selection list or table row's builder is told about the row. It follows `pxui_types::ffi::PxuiCellState`'s layout (that
-/// record owns it; pxui_abi checks the two agree), so a C builder reads it as written: `size` set, the flags 0 or 1, `reserved` 0.
+/// record owns it; pxui_abi checks the two agree), so a C builder reads it as written: `size` set, the flags 0 or 1, `reserved` bit 0 for selection-row hover.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct ListCell {
@@ -115,11 +115,15 @@ pub(crate) fn moved_index(k: usize, (from, to): (usize, usize)) -> usize {
 /// drag spends it; a plain held press leaves it to the selection; a carry's `cancel_carry` spends it before). The keys it handles are taken from the app's `key_pressed`.
 /// In `SelectMode::None` keys move the keyboard's row and select nothing, and Enter activates that row whatever its state.
 #[allow(clippy::type_complexity)]
-fn key_selection(this: &Ui, frame: &Handle, count: usize, page: i64, flags: &mut [u8], anchor: &mut Option<usize>, mode: SelectMode, reorder: bool) -> (usize, usize, bool, Option<usize>, Option<(usize, usize)>) {
+fn key_selection(this: &Ui, frame: &Handle, count: usize, page: i64, flags: &mut [u8], anchor: &mut Option<usize>, mode: SelectMode, reorder: bool, tab_stop: bool) -> (usize, usize, bool, Option<usize>, Option<(usize, usize)>) {
     let (multi, selects) = (matches!(mode, SelectMode::Multi | SelectMode::Toggle), mode != SelectMode::None);
     let mut cursor = (this.state(frame, 0).max(0) as usize).min(count.saturating_sub(1));
     // a selection the app wrote (its anchor selected, the keyboard's row not) brings the keyboard's row to the anchor
     if let Some(a) = *anchor && a < count && flags[a] & SELECTED != 0 && flags[cursor] & SELECTED == 0 { cursor = a; }
+    // A key may already have been routed to the list before this build removed its Tab stop.
+    if !tab_stop {
+        return (cursor, cursor, false, None, None);
+    }
     let (mut c, mut enter, mut space, mut all, mut changed, mut moved) = (cursor, false, false, false, None, None);
     let mut clear = false;
     // Space selects on other platforms; on Apple it stays the app's (NSTableView takes no Space)
@@ -205,6 +209,7 @@ struct Rows {
     gap: f32,
     /// the theme's row looks and the insertion line's look (the drop look, else the accent), read once a list, not once a row
     states: States,
+    hover_children: bool,
     line: Look,
     /// the caller's content revision folded with what else the rows show (the body variant, a table's widths): rows are kept while
     /// it holds (`None`: rebuilt every frame)
@@ -291,7 +296,14 @@ fn row_in(ui: &mut Ui, r: &mut Rows, flags: &mut [u8], anchor: &mut Option<usize
     }
     let on = flags[i] & SELECTED != 0;
     let focused = r.focused && i == r.c;
-    let state = State { hovered: s.hovered && enabled, pressed: s.held && enabled, checked: on, focused, disabled: !enabled };
+    let hovered = r.kind == ITEM_LIST && enabled && (s.hovered || ui.hovered_within(&n));
+    let state = State {
+        hovered: if r.hover_children { hovered } else { s.hovered && enabled },
+        pressed: s.held && enabled,
+        checked: on,
+        focused,
+        disabled: !enabled,
+    };
     ui.style(&n, &r.states, state);
     ui.set_role(&n, r.role, if r.mode == SelectMode::None { 0 } else { st::SELECTABLE } | if on { st::SELECTED } else { 0 });
     ui.node_new(&n).state.disabled = !enabled;
@@ -300,7 +312,7 @@ fn row_in(ui: &mut Ui, r: &mut Rows, flags: &mut [u8], anchor: &mut Option<usize
         let to = i as i64 + i64::from(ui.signal_move(&n));
         if to != i as i64 && to >= 0 && (to as usize) < flags.len() { r.moved = Some((i, to as usize)); }
     }
-    let cell = ListCell { selected: on, enabled, focused, held: s.held && enabled, handle: n, y, ..ListCell::default() };
+    let cell = ListCell { selected: on, enabled, focused, held: s.held && enabled, handle: n, y, reserved: u32::from(hovered), ..ListCell::default() };
     let config = RowConfig { state, index: i, row: n, drop, line: r.line };
     let body = if r.kind == ITEM_TABLE { body_of!(ui, table_row) } else { body_of!(ui, selection_list) };
     let outer = (core::mem::replace(&mut ui.bodies.item, n), core::mem::replace(&mut ui.bodies.item_kind, r.kind));
@@ -464,20 +476,28 @@ impl Ui {
     /// (`SELECTED`, `DISABLED`; at least `count`), `anchor` the row Shift extends from. Row `i`'s box is keyed by `ids(i)`.
     #[allow(clippy::too_many_arguments)]
     pub fn selection_rows(&mut self, label: &str, count: usize, ids: &dyn Fn(usize) -> i64, flags: &mut [u8], anchor: &mut Option<usize>, revision: Option<u64>, list: &SelectionList, cell: &mut dyn FnMut(&mut Ui, usize, &ListCell)) -> ListResult {
+        self.selection_rows_look(label, count, ids, flags, anchor, revision, list, list.look, cell)
+    }
+
+    /// The ABI can lend decoded row looks for just this build.
+    #[allow(clippy::too_many_arguments)]
+    pub fn selection_rows_look(&mut self, label: &str, count: usize, ids: &dyn Fn(usize) -> i64, flags: &mut [u8], anchor: &mut Option<usize>, revision: Option<u64>, list: &SelectionList, row_look: Option<&States>, cell: &mut dyn FnMut(&mut Ui, usize, &ListCell)) -> ListResult {
         let count = count.min(flags.len());
         let flags = &mut flags[..count];
         let look = self.theme().scroll_view.idle;
         // a bare list has no frame: no look and no inset
         let (look, padding) = if list.bare { (Look::NONE, Edges::ZERO) } else { (look, Edges::all(1.0)) };
-        let frame = self.node_ref(label, &Node { flags: Flags::FOCUSABLE | Flags::CLIP, w: Size::Grow, h: if list.fit { Size::Fit } else { Size::Grow }, look, padding, ..Node::DEFAULT });
+        let flags_frame = if list.tab_stop { Flags::FOCUSABLE | Flags::CLIP } else { Flags::CLIP };
+        let frame = self.node_ref(label, &Node { flags: flags_frame, w: Size::Grow, h: if list.fit { Size::Fit } else { Size::Grow }, look, padding, ..Node::DEFAULT });
+        if !list.tab_stop && self.focused(&frame) { self.unfocus(); }
         let focused = self.focused(&frame);
         let page = (self.rect(&frame).h / list.row_height).floor().max(1.0) as i64;
-        let (cursor, c, enter, changed, key_moved) = key_selection(self, &frame, count, page, flags, anchor, list.mode, list.reorder);
+        let (cursor, c, enter, changed, key_moved) = key_selection(self, &frame, count, page, flags, anchor, list.mode, list.reorder, list.tab_stop);
         self.list_drop = None;
-        let mut rows = Rows { reorder: list.reorder, drop_look: list.drop_look, late: false, mode: list.mode, open_on_click: list.open_on_click, focused, c, moved: None, out: ListResult { selected: changed, activated: enter.then_some(c), ..ListResult::default() }, kind: ITEM_LIST, role: Role::ListItem, inset: self.space(2), side: self.space(2), gap: 4.0, states: self.theme().listbox, line: list.drop_look.unwrap_or(Look { fill: self.theme().tokens.accent, ..Look::NONE }),
+        let mut rows = Rows { reorder: list.reorder, drop_look: list.drop_look, late: false, mode: list.mode, open_on_click: list.open_on_click, focused, c, moved: None, out: ListResult { selected: changed, activated: enter.then_some(c), ..ListResult::default() }, kind: ITEM_LIST, role: Role::ListItem, inset: self.space(2), side: self.space(2), gap: 4.0, states: *row_look.unwrap_or(&self.theme().listbox), hover_children: row_look.is_some(), line: list.drop_look.unwrap_or(Look { fill: self.theme().tokens.accent, ..Look::NONE }),
             revision: revision.map(|v| mix(v, u64::from(self.bodies.variant))) };
         // the rows take drops themselves (their body draws the line), so the section draws none
-        let section = SectionList { count, row_height: list.row_height, leading_height: list.leading_height, header_height: list.header_height, trailing_height: list.trailing_height, overlay_scrollbar: list.overlay_scrollbar, measured: list.measured, reorder: false, follow_end: false };
+        let section = SectionList { content_w: 0.0, count, row_height: list.row_height, leading_height: list.leading_height, header_height: list.header_height, trailing_height: list.trailing_height, overlay_scrollbar: list.overlay_scrollbar, measured: list.measured, reorder: false, follow_end: false };
         let saved = self.enter(&frame);
         let mut part = |ui: &mut Ui, index: usize, y: f32| {
             if index < usize::MAX - 2 { return build_row(ui, &mut rows, flags, anchor, index, y, cell); }
@@ -533,7 +553,7 @@ impl Ui {
         let frame = self.node_ref(label, &Node { flags: Flags::FOCUSABLE | Flags::SCROLL_X | Flags::CLIP, w: Size::Grow, h: Size::Grow, look: frame_look, bar: Some(bar).into(), padding: Edges::all(inset), role: Role::Table, ..Node::DEFAULT });
         let focused = self.focused(&frame);
         let page = (self.rect(&frame).h / row_h - 1.0).floor().max(1.0) as i64;
-        let (cursor, c, enter, changed, _) = key_selection(self, &frame, count, page, flags, anchor, mode, false);
+        let (cursor, c, enter, changed, _) = key_selection(self, &frame, count, page, flags, anchor, mode, false, true);
         let avail = self.rect(&frame).w - 2.0 * inset;
         if columns.iter().any(|c| c.share > 0.0) { self.expect(frame.box_slot, avail + 2.0 * inset, f32::NAN); }
         lay_columns(columns, widths, avail);
@@ -550,7 +570,7 @@ impl Ui {
         let widths = &*widths;
         // a kept row's cells are as wide as their columns were: a resized column rebuilds the rows
         let revision = revision.map(|v| widths.iter().fold(mix(v, u64::from(self.bodies.variant)), |h, w| mix(h, u64::from(w.w.to_bits()))));
-        let mut rows = Rows { reorder: false, drop_look: None, late: false, mode, open_on_click, focused, c, moved: None, out: ListResult { selected: changed, activated: enter.then_some(c), ..ListResult::default() }, kind: ITEM_TABLE, role: Role::Row, inset: 0.0, side: self.space(2), gap: 1.0, states: self.theme().listbox, line: Look { fill: self.theme().tokens.accent, ..Look::NONE }, revision };
+        let mut rows = Rows { reorder: false, drop_look: None, late: false, mode, open_on_click, focused, c, moved: None, out: ListResult { selected: changed, activated: enter.then_some(c), ..ListResult::default() }, kind: ITEM_TABLE, role: Role::Row, inset: 0.0, side: self.space(2), gap: 1.0, states: self.theme().listbox, hover_children: false, line: Look { fill: self.theme().tokens.accent, ..Look::NONE }, revision };
         let mut cells = |ui: &mut Ui, row: usize, info: &ListCell| {
             let n = info.handle;
             for (col, (spec, w)) in columns.iter().zip(widths).enumerate() {

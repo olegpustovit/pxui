@@ -14,6 +14,7 @@ pub struct ProseArea<'a> {
     pub selection: Option<[usize; 2]>,
     pub focus: Option<bool>,
     pub command: Option<char>,
+    pub replacement: Option<&'a str>,
     pub menu_input: bool,
     pub measure: f32,
     pub max_bytes: usize,
@@ -290,9 +291,6 @@ impl Ui {
             Size::Px(h) => h,
             _ => previous.h,
         };
-        if !matches!(place.w, Size::Px(_)) || !matches!(place.h, Size::Px(_)) {
-            self.expect(area.box_slot, w, h);
-        }
         let width = (w - pad.l - pad.r).min(o.measure).max(1.0);
         match o.focus {
             Some(true)
@@ -355,6 +353,17 @@ impl Ui {
         });
         let cache = self.prose_state(&area);
         let mut layout = cache.layout.take().unwrap_or_default();
+        // Grow widths resolve during layout, so the settling build already sees the
+        // new width in previous.w. Compare against what the document used to wrap.
+        if layout.width != width {
+            row_hint = None;
+            reveal |= focused;
+        }
+        // Fit normally follows the document. A stretched or constrained area instead
+        // uses the last arranged height, with expect below checking both predictions.
+        let fit = |height: f32| (height + pad.t + pad.b).min(place.max_h).max(place.min_h);
+        let follows_text = matches!(place.h, Size::Fit)
+            && (layout.paragraphs.is_empty() || previous.h == fit(layout.height));
         if cache.marks.as_slice() != o.marks {
             let marks = Rc::make_mut(&mut cache.marks);
             marks.clear();
@@ -485,7 +494,15 @@ impl Ui {
                     }
                 }
             });
-            if let Some(letter) = o.command {
+            if let Some(text) = o.replacement {
+                let (a, b) = text_selection(&edit);
+                if edit.text.len() - (b - a) + text.len() <= o.max_bytes {
+                    self.clear_composition();
+                    self.edit_replacement(&mut edit, a, b, text, None);
+                    self.edit_column = -1.0;
+                    row_hint = None;
+                }
+            } else if let Some(letter) = o.command {
                 let command = if self.platform() == input::Platform::Apple {
                     Key::Meta
                 } else {
@@ -546,6 +563,10 @@ impl Ui {
         };
         let caret_rect = layout.caret(self.text_mut(), caret_byte, row);
         let extent = layout.height + pad.t + pad.b;
+        let h = if follows_text { fit(layout.height) } else { h };
+        if !matches!(place.w, Size::Px(_)) || !matches!(place.h, Size::Px(_)) {
+            self.expect(area.box_slot, w, h);
+        }
         if reveal || changed || start != (edit.anchor, edit.caret) {
             let y = caret_rect.y + pad.t;
             if y < offset {

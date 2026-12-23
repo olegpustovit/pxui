@@ -684,6 +684,7 @@ pub struct PopupOpts {
     pub look: Option<Look>,
     pub max_height: Option<f32>,
     pub dismiss_initial: bool,
+    pub dismiss_outside: bool,
     pub attached: bool,
     /// what the sheet is to a screen reader (a window by default; a menu, a dialog)
     pub role: Role,
@@ -701,7 +702,7 @@ pub(crate) struct PopupPose {
 
 impl Default for PopupOpts {
     fn default() -> Self {
-        PopupOpts { stroke: None, look: None, max_height: None, dismiss_initial: true, attached: false, role: Role::Window, present: Presentation::Centered, dismiss: DismissOpts::DEFAULT }
+        PopupOpts { stroke: None, look: None, max_height: None, dismiss_initial: true, dismiss_outside: true, attached: false, role: Role::Window, present: Presentation::Centered, dismiss: DismissOpts::DEFAULT }
     }
 }
 
@@ -833,7 +834,7 @@ impl Ui {
                 // a dialog waits through a visit to another window, such as the browser it opened
                 Event::FocusLost => dismissed |= opts.role != Role::Dialog,
                 Event::PointerPressed(_, point) => {
-                    if (slot.is_some() || opts.dismiss_initial)
+                    if opts.dismiss_outside && (slot.is_some() || opts.dismiss_initial)
                         && !rect.contains(p32(*point))
                         && !keep.iter().any(|r| r.contains(p32(*point)))
                     {
@@ -911,7 +912,7 @@ impl Ui {
     }
 
     /// A modal keyed by `key`, `overlay`'s width (320 by default) and named by its name (none without); a press outside it dismisses
-    /// it. Returns its root while open (and `f` ran).
+    /// it by default. Returns its root while open (and `f` ran).
     pub fn modal_root(&mut self, key: &str, overlay: &Overlay, f: &mut dyn FnMut(&mut Ui)) -> Option<Handle> {
         self.modal_named(overlay, key, Some(overlay.name.unwrap_or("")), f)
     }
@@ -939,7 +940,7 @@ impl Ui {
         let look = self.theme().modal.idle;
         let cap = 48.0f32.max(view_h - 32.0);
         let max_height = match present { Presentation::Centered => Some(cap), Presentation::Bottom => Some(overlay.max_h.unwrap_or(cap)), Presentation::Full => None, Presentation::Top => Some(overlay.max_h.unwrap_or(cap).min(48.0f32.max(view_h - (y - content.y) - 16.0))) };
-        let opts = PopupOpts { look: Some(look), max_height, dismiss_initial: false, role: Role::Dialog, present, dismiss: overlay.dismiss, ..PopupOpts::default() };
+        let opts = PopupOpts { look: Some(look), max_height, dismiss_initial: false, dismiss_outside: overlay.dismiss_outside, role: Role::Dialog, present, dismiss: overlay.dismiss, ..PopupOpts::default() };
         self.popup_with_related(opts, (x, y), width, height, label, name, &[], &[], f)
     }
 

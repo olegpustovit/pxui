@@ -1,13 +1,7 @@
 //! The proportional, wrapped mode of the multiline text area.
-use crate::{Error, Key, Label, Node, Rect, Response, Rgba, Str, TextStyle, Ui, as_str, as_text, lent_str};
-use pxui_types::ffi::PxuiProseAreaDesc as Desc;
-use pxui_types::ffi::{PxuiProseAreaDesc, PxuiProseAreaResult, PxuiResponse, Strided};
+use crate::{Error, Key, Label, Node, Rect, Response, Rgba, TextStyle, Ui};
 
 pub use pxui_types::ffi::PxuiProseMark as ProseMark;
-
-library!(lib {
-    fn pxui_ui_text_area_prose(ui: *mut PxuiUi, desc: *const PxuiProseAreaDesc, node: *const Node, out: *mut PxuiProseAreaResult) -> i32;
-});
 
 /// The display-only text drawn inside a prose document, for example a deletion preview.
 #[derive(Clone, Copy, Debug)]
@@ -100,7 +94,9 @@ pub struct ProseAreaResponse<'a> {
     pub changed: Option<&'a str>,
     /// Anchor and caret as byte offsets in the resulting document, preserving selection direction.
     pub selection: [usize; 2],
-    /// The caret in points relative to the area's origin, including its current scroll position.
+    /// The caret in points relative to the area's origin, already adjusted for scrolling.
+    /// Add the origin of `ui.rect(&response.handle)` for a popup in window points.
+    /// During a build that origin comes from the previous layout.
     pub caret: Rect,
     /// Command-Enter or Ctrl-Enter was pressed.
     pub submitted: bool,
@@ -133,6 +129,11 @@ impl Ui {
     ///
     /// The container's padding insets the text and scrolls with it. Pass the edited value back on
     /// the next frame to accept it. Controlled selections and marks address the input value.
+    /// A column with Fit height grows with wrapped lines up to `max_h`, then scrolls.
+    /// Tab moves focus by default. Give the node `Flags::KEEP_TAB` to leave Tab to
+    /// the app without inserting text. Command/Ctrl-Enter submits without adding a newline.
+    /// Check `ui.key_pressed` first and set `menu_input` to suppress the
+    /// editor's pointer and keyboard handling for a frame when a popup handles the input.
     /// Invalid geometry, UTF-8 offsets and styles return an error.
     /// Allocates: on first use, shaping cache misses, edits, and growth of retained text and draw buffers.
     /// Identity: the key is unique under the current parent, independently of the value and name.
@@ -144,6 +145,7 @@ impl Ui {
     ///     assert_eq!(area.changed, None);
     /// });
     /// ```
+    #[inline]
     pub fn text_area_prose<K: Into<Key>>(
         &mut self,
         key: K,
@@ -151,79 +153,46 @@ impl Ui {
         node: Node,
         prose: &ProseArea<'_>,
     ) -> Result<ProseAreaResponse<'_>, Error> {
-        self.text_area_prose_keyed(key.into(), value, &node, prose)
+        self.text_area_prose_keyed(key.into(), value, &node, prose, None)
     }
 
-    fn text_area_prose_keyed(
+    /// Builds a prose area and replaces its focused selection as a single undo step.
+    ///
+    /// An empty selection inserts at the caret. Empty replacement text deletes the selection.
+    /// The edit follows routed input, clears marked text and leaves the caret after the insertion.
+    /// It is skipped without focus or if the result exceeds the area's byte limit. Set focus to
+    /// `Some(true)` to resume editing after a toolbar press. Leave `command`
+    /// unset. Invalid options and more than 16 MiB of value, preview and replacement together
+    /// return an error. Issue the edit once, even if layout builds again in the same frame.
+    /// Allocates: on first use, shaping cache misses, edits and growth of retained buffers.
+    /// Identity: uses the same key under the same parent as `text_area_prose`.
+    /// Panics: when a string key exceeds 256 bytes.
+    ///
+    /// ```
+    /// use pxui::{Node, ProseArea};
+    /// let mut insert = Some("world");
+    /// let mut draft = String::from("Hello ");
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     let area = ProseArea { focus: Some(true), ..ProseArea::DEFAULT };
+    ///     let node = Node::column().w_px(180.0).max_h(120.0);
+    ///     let result = match insert.take() {
+    ///         Some(text) => ui.text_area_prose_replace("draft", &draft, node, &area, text),
+    ///         None => ui.text_area_prose("draft", &draft, node, &area),
+    ///     }.unwrap();
+    ///     if let Some(text) = result.changed { draft = text.to_owned(); }
+    /// });
+    /// assert_eq!(draft, "Hello world");
+    /// ```
+    #[inline]
+    pub fn text_area_prose_replace<K: Into<Key>>(
         &mut self,
-        key: Key,
+        key: K,
         value: &str,
-        node: &Node,
-        o: &ProseArea<'_>,
+        node: Node,
+        prose: &ProseArea<'_>,
+        replacement: &str,
     ) -> Result<ProseAreaResponse<'_>, Error> {
-        let mut label = [0; 17];
-        let (preview, preview_at, preview_inks) = match o.preview {
-            Some(p) => (
-                p.text,
-                u32::try_from(p.at).map_err(|_| Error::InvalidInput)?,
-                [p.background, p.strike],
-            ),
-            None => ("", 0, [Rgba::CLEAR; 2]),
-        };
-        let selection = match o.selection {
-            Some([a, b]) => [
-                u32::try_from(a).map_err(|_| Error::InvalidInput)?,
-                u32::try_from(b).map_err(|_| Error::InvalidInput)?,
-            ],
-            None => [0; 2],
-        };
-        let has = |condition, flag| if condition { flag } else { 0 };
-        let desc = Desc {
-            size: core::mem::size_of::<Desc>() as u32,
-            flags: has(o.heading.is_some(), Desc::HEADING)
-                | has(o.selection.is_some(), Desc::SELECTION)
-                | has(o.focus == Some(true), Desc::FOCUS)
-                | has(o.focus == Some(false), Desc::BLUR)
-                | has(o.menu_input, Desc::MENU_INPUT),
-            key: as_text(key.label(&mut label)),
-            name: as_str(o.name),
-            value: as_text(value),
-            placeholder: as_str(o.placeholder),
-            body: (&o.body).into(),
-            heading: (&o.heading.unwrap_or(o.body)).into(),
-            preview: as_text(preview),
-            marks: Strided::of(o.marks),
-            measure: o.measure,
-            max_bytes: o.max_bytes,
-            preview_at,
-            selection,
-            command: o.command.map_or(0, |command| command as u32),
-            preview_inks,
-            selection_inks: o.selection_inks,
-            caret_ink: o.caret_ink,
-            placeholder_ink: o.placeholder_ink,
-        };
-        let mut out = PxuiProseAreaResult {
-            size: core::mem::size_of::<PxuiProseAreaResult>() as u32,
-            response: PxuiResponse::EMPTY,
-            text: Str::default(),
-            selection: [0; 2],
-            caret: Rect::default(),
-            changed: 0,
-            submitted: 0,
-            reserved: [0; 6],
-        };
-        let rc = unsafe { lib::pxui_ui_text_area_prose(self.0.as_ptr(), &desc, node, &mut out) };
-        if rc != 0 {
-            return Err(Error::from_code(rc));
-        }
-        Ok(ProseAreaResponse {
-            response: crate::text_inputs::input_response(&out.response, out.changed != 0),
-            changed: (out.changed != 0).then(|| lent_str(out.text)),
-            selection: out.selection.map(|n| n as usize),
-            caret: out.caret,
-            submitted: out.submitted != 0,
-        })
+        self.text_area_prose_keyed(key.into(), value, &node, prose, Some(replacement))
     }
 }
 
@@ -425,7 +394,7 @@ mod tests {
         assert_eq!(ui.a11y_name_of(node), "Draft");
         assert_eq!(ui.a11y_value_of(node), Some(value.as_str()));
         assert_eq!(node.selection, [14, 6]);
-        let ime = as_text("片");
+        let ime = crate::as_text("片");
         let mut marked = Event::pointer(Event::TEXT_EDITING, 0, 0.0, 1.0);
         marked.text = ime;
         assert_eq!(
@@ -456,5 +425,159 @@ mod tests {
         value = frame(&mut ui, &value, &mut selection, &undo, None, false).unwrap();
         assert_eq!(value, "Title\nNew café\nBody");
         assert_eq!(selection, [15, 6]);
+    }
+
+    #[test]
+    fn prose_replace_undo_restores_direction_and_keeps_insertions_separate() {
+        let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+        let node = Node::column().w_px(160.0).h_px(80.0);
+        let mut value = String::from("a片b");
+        let mut selection = Some([4, 1]);
+        let mut step = |replacement: Option<&str>, events: &[Event], focus| {
+            crate::testing::frame(&mut ui, events, &mut |ui| {
+                let options = ProseArea {
+                    focus: Some(focus),
+                    selection,
+                    max_bytes: 6,
+                    ..ProseArea::DEFAULT
+                };
+                let area = match replacement {
+                    Some(text) => ui.text_area_prose_replace("p", &value, node, &options, text),
+                    None => ui.text_area_prose("p", &value, node, &options),
+                }
+                .unwrap();
+                if let Some(changed) = area.changed {
+                    value = changed.to_owned();
+                }
+                selection = Some(area.selection);
+            });
+            (value.clone(), selection.unwrap())
+        };
+        let undo = [
+            Event::key(Event::KEY_PRESSED, KeyCode::Ctrl.wire()),
+            Event::key(Event::KEY_PRESSED, u32::from('z')),
+            Event::key(Event::KEY_RELEASED, u32::from('z')),
+            Event::key(Event::KEY_RELEASED, KeyCode::Ctrl.wire()),
+        ];
+        assert_eq!(step(Some("x"), &[], false), ("a片b".into(), [4, 1]));
+        assert_eq!(step(Some("é"), &[], true), ("aéb".into(), [3, 3]));
+        assert_eq!(step(Some("!"), &[], true), ("aé!b".into(), [4, 4]));
+        assert_eq!(step(Some("!!"), &[], true), ("aé!b".into(), [4, 4]));
+        assert_eq!(step(None, &undo, true), ("aéb".into(), [3, 3]));
+        assert_eq!(step(None, &undo, true), ("a片b".into(), [4, 1]));
+        assert_eq!(step(Some(""), &[], true), ("ab".into(), [1, 1]));
+        assert_eq!(step(None, &undo, true), ("a片b".into(), [4, 1]));
+    }
+
+    #[test]
+    fn prose_grows_to_limit_and_reveals_caret_on_edit() {
+        let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+        let node = Node::column().w_px(100.0).min_h(24.0).max_h(60.0);
+        let options = ProseArea {
+            focus: Some(true),
+            body: Label::BODY.line_height(20.0),
+            ..ProseArea::DEFAULT
+        };
+        let mut value = String::from("a");
+        let mut step = |events: &[Event]| {
+            let mut handle = Handle::default();
+            let mut caret = Rect::default();
+            let mut builds = 0;
+            crate::testing::frame(&mut ui, events, &mut |ui| {
+                builds += 1;
+                let area = ui.text_area_prose("p", &value, node, &options).unwrap();
+                handle = area.response.handle;
+                caret = area.caret;
+                if let Some(text) = area.changed {
+                    value = text.to_owned();
+                }
+            });
+            (
+                ui.rect(&handle).h,
+                caret.y,
+                ui.scroll(&handle).settled,
+                builds,
+            )
+        };
+        let enter = [
+            Event::key(Event::KEY_PRESSED, KeyCode::Enter.wire()),
+            Event::key(Event::KEY_RELEASED, KeyCode::Enter.wire()),
+        ];
+        assert_eq!(step(&[]).0, 24.0);
+        assert_eq!(step(&enter), (40.0, 20.0, 0.0, 1));
+        assert_eq!(step(&enter), (60.0, 40.0, 0.0, 1));
+        assert_eq!(step(&enter), (60.0, 40.0, 20.0, 1));
+        let up = [Event::key(Event::KEY_PRESSED, KeyCode::ArrowUp.wire())];
+        assert_eq!(step(&up), (60.0, 20.0, 20.0, 1));
+    }
+
+    #[test]
+    fn prose_keeps_the_caret_in_view_when_its_column_narrows() {
+        let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+        let options = ProseArea {
+            focus: Some(true),
+            body: Label::BODY.line_height(20.0),
+            ..ProseArea::DEFAULT
+        };
+        let text = "one two three four five six seven eight nine ten";
+        let mut caret = Rect::default();
+        for width in [600.0, 80.0] {
+            ui.frame(&FrameIn::new(width, 120.0), &mut |ui| {
+                let node = Node::column().max_h(40.0);
+                let area = ui.text_area_prose("draft", text, node, &options).unwrap();
+                caret = area.caret;
+            })
+            .unwrap();
+            assert!((0.0..=20.0).contains(&caret.y));
+        }
+        assert_eq!(caret.y, 20.0);
+    }
+
+    #[test]
+    fn prose_tab_and_submit_can_be_left_to_the_app() {
+        use crate::{Flags, Mods};
+        let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+        let mut step = |events: &[Event], flags, focus, intercept| {
+            let mut result = (false, false, false);
+            crate::testing::frame(&mut ui, events, &mut |ui| {
+                let chord = ui.key_pressed(KeyCode::Enter, Mods::CTRL);
+                let options = ProseArea {
+                    focus,
+                    menu_input: intercept && chord,
+                    ..ProseArea::DEFAULT
+                };
+                let node = Node::column().w_px(160.0).h_px(80.0).flags(flags);
+                let area = ui.text_area_prose("p", "draft", node, &options).unwrap();
+                assert_eq!(area.changed, None);
+                result = (
+                    area.response.focused,
+                    area.submitted,
+                    chord || ui.key_pressed(KeyCode::Tab, Mods::NONE),
+                );
+                ui.button("next", "Next", &crate::Button::DEFAULT);
+            });
+            result
+        };
+        let submit = [
+            Event::key(Event::KEY_PRESSED, KeyCode::Ctrl.wire()),
+            Event::key(Event::KEY_PRESSED, KeyCode::Enter.wire()),
+            Event::key(Event::KEY_RELEASED, KeyCode::Enter.wire()),
+            Event::key(Event::KEY_RELEASED, KeyCode::Ctrl.wire()),
+        ];
+        let tab = [
+            Event::key(Event::KEY_PRESSED, KeyCode::Tab.wire()),
+            Event::key(Event::KEY_RELEASED, KeyCode::Tab.wire()),
+        ];
+        step(&[], Flags::KEEP_TAB, Some(true), false);
+        assert_eq!(
+            step(&tab, Flags::KEEP_TAB, None, false),
+            (true, false, true)
+        );
+        assert_eq!(
+            step(&submit, Flags::KEEP_TAB, None, true),
+            (true, false, true)
+        );
+        assert_eq!(step(&submit, Flags::NONE, None, false), (true, true, true));
+        assert!(!step(&tab, Flags::NONE, None, false).0);
     }
 }

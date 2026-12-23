@@ -356,7 +356,7 @@ pub fn layout_scroll_sticky() {
         vec![p, head, body]
     };
     lay(&mut ui, 0.0, vec![Event::PointerMoved((50.0, 50.0))], &mut build);
-    let r = lay(&mut ui, 0.1, vec![Event::Scrolled((-3.0, -4.0))], &mut build);
+    let r = lay(&mut ui, 0.1, vec![Event::Scrolled((3.0, -4.0))], &mut build);
     eq(r[2], -30.0, 20.0 - 40.0, 300.0, 300.0, "content scrolled on both axes");
     eq(r[1], -30.0, 0.0, 300.0, 20.0, "the sticky header stays at the top, scrolled sideways");
     ui.destroy();
@@ -436,7 +436,7 @@ pub fn layout_scroll_picks_the_box_that_moves_that_way() {
     lay(&mut ui, 0.1, vec![Event::Scrolled((0.0, -1.0))], &mut build);
     let down = lay(&mut ui, 0.5, vec![], &mut build)[0];
     check(down.y < 0.0 && down.x == 0.0, &format!("the wheel moves the page: {down:?}"));
-    lay(&mut ui, 1.0, vec![Event::Scrolled((-1.0, 0.0))], &mut build);
+    lay(&mut ui, 1.0, vec![Event::Scrolled((1.0, 0.0))], &mut build);
     let side = lay(&mut ui, 1.5, vec![], &mut build)[0];
     check(side.x < 0.0, &format!("a sideways wheel moves the row: {side:?}"));
     let mut pad = |delta, phase, time| lay(&mut ui, time, vec![Event::TrackpadScrolled { delta, phase, time }], &mut build)[0];
@@ -451,7 +451,12 @@ pub fn layout_scroll_picks_the_box_that_moves_that_way() {
 /// edge, as down does; right to left the fingers move the content as they move.
 pub fn layout_scroll_x_elastic() {
     use input::ScrollPhase::*;
-    let pad = |delta: f64, phase, time: f64| Event::TrackpadScrolled { delta: (delta, 0.0), phase, time };
+    // `delta` is how far the fingers travel to the right; the event's x is positive when the view scrolls right, so it is the negative
+    let pad = |delta: f64, phase, time: f64| Event::TrackpadScrolled {
+        delta: (-delta, 0.0),
+        phase,
+        time,
+    };
     for rtl in [false, true] {
         let mut ui = new_ui(None);
         if rtl {
@@ -499,6 +504,235 @@ pub fn layout_scroll_x_elastic() {
         check(start(r[0]) == -200.0, &format!("rtl {rtl}: rests at the far edge, at {}", start(r[0])));
         ui.destroy();
     }
+}
+
+/// A sideways scroll event is positive to the right, as SDL's wheel, the macOS host's negated `scrollingDeltaX` and Wayland's axis
+/// report it: the view moves right, so the content moves left. Fingers travelling right on a trackpad arrive negative and the content
+/// follows them, as AppKit's own scroll view moves it for a positive `scrollingDeltaX`. The vertical axis is unchanged: positive is
+/// away from the user and the content moves down.
+pub fn layout_scroll_x_sign() {
+    use input::ScrollPhase::*;
+    let mut ui = new_ui(None);
+    let mut build = |ui: &mut Ui| {
+        let p = ui.node(
+            "p".into(),
+            px(100.0, 100.0)
+                .flags(Flags::SCROLL | Flags::SCROLL_X | Flags::CLIP)
+                .scroll_step(10.0)
+                .at(0.0, 0.0),
+        );
+        let saved = ui.enter(&p);
+        let body = ui.node("body".into(), px(300.0, 300.0));
+        ui.leave(saved);
+        vec![body]
+    };
+    lay(
+        &mut ui,
+        0.0,
+        vec![Event::PointerMoved((50.0, 50.0))],
+        &mut build,
+    );
+    let r = lay(&mut ui, 0.1, vec![Event::Scrolled((2.0, -2.0))], &mut build);
+    eq(
+        r[0],
+        -20.0,
+        -20.0,
+        300.0,
+        300.0,
+        "two wheel steps right and toward the user: the content moves left and up",
+    );
+    let r = lay(&mut ui, 0.2, vec![Event::Scrolled((-1.0, 1.0))], &mut build);
+    eq(
+        r[0],
+        -10.0,
+        -10.0,
+        300.0,
+        300.0,
+        "one step back on both axes",
+    );
+    let pad = |x: f64, y: f64, phase, time: f64| Event::TrackpadScrolled {
+        delta: (x, y),
+        phase,
+        time,
+    };
+    lay(&mut ui, 0.3, vec![pad(0.0, 0.0, Touched, 0.3)], &mut build);
+    // the fingers travel 6 points right and 4 down: AppKit's scrollingDelta is (6, 4), the host sends (-6, 4)
+    let r = lay(&mut ui, 0.32, vec![pad(-6.0, 4.0, Moved, 0.32)], &mut build);
+    eq(
+        r[0],
+        -4.0,
+        -6.0,
+        300.0,
+        300.0,
+        "the content follows the fingers right and down",
+    );
+    lay(&mut ui, 1.0, vec![pad(0.0, 0.0, Lifted, 1.0)], &mut build);
+    let r = lay(&mut ui, 1.1, vec![], &mut build);
+    eq(
+        r[0],
+        -4.0,
+        -6.0,
+        300.0,
+        300.0,
+        "fingers that rested before lifting leave it there",
+    );
+    ui.destroy();
+}
+
+/// A node flagged `GESTURES` (a canvas with its own camera) takes the wheel, the trackpad and the pinch over it without being a
+/// scroll box: the scroll box around it stays put, the fingers' precise travel wins over the wheel copy of the same gesture, the
+/// gesture stays with the node it began over, the system's momentum follows it after the lift, and a wheel's steps are scaled by
+/// the node's scroll step. Travel is as the content moves: right and down positive.
+pub fn layout_gestures_travel() {
+    use input::ScrollPhase::*;
+    let mut ui = new_ui(None);
+    let handles = RefCell::new(Vec::new());
+    let mut build = |ui: &mut Ui| {
+        let page = ui.node(
+            "page".into(),
+            px(100.0, 100.0)
+                .flags(Flags::SCROLL | Flags::CLIP)
+                .scroll_step(10.0)
+                .at(0.0, 0.0),
+        );
+        let saved = ui.enter(&page);
+        let map = ui.node(
+            "map".into(),
+            px(100.0, 60.0).flags(Flags::GESTURES).scroll_step(10.0),
+        );
+        let rest = ui.node("rest".into(), px(100.0, 300.0));
+        ui.leave(saved);
+        *handles.borrow_mut() = vec![page, map, rest];
+    };
+    let mut step = |ui: &mut Ui, t: f64, events: Vec<Event>| {
+        ui.frame(&at(t, events), &mut build);
+        let h = handles.borrow();
+        (
+            ui.travel(&h[0]),
+            ui.travel(&h[1]),
+            ui.signal(&h[1]),
+            ui.rect(&h[2]).y,
+        )
+    };
+    let pad = |x: f64, y: f64, phase, time: f64| Event::TrackpadScrolled {
+        delta: (x, y),
+        phase,
+        time,
+    };
+    let quiet = Travel::default();
+    let (_, travel, signal, rest) = step(&mut ui, 0.0, vec![Event::PointerMoved((50.0, 30.0))]);
+    check(
+        travel == quiet && rest == 60.0,
+        &format!("at rest: {travel:?}, the rest at {rest}"),
+    );
+    let (_, _, signal_now, _) = step(&mut ui, 0.05, vec![]);
+    check(
+        !signal.hovered && signal_now.hovered,
+        "the node is hovered from the frame after the pointer reaches it",
+    );
+    // a mouse wheel: one step right, two toward the user; the content moves left and up by the node's scroll step
+    let (page, travel, signal, rest) = step(&mut ui, 0.1, vec![Event::Scrolled((1.0, -2.0))]);
+    check(
+        travel
+            == Travel {
+                delta: (-10.0, -20.0),
+                bits: 0,
+            },
+        &format!("wheel steps in points: {travel:?}"),
+    );
+    check(
+        signal.scroll == (1.0, -2.0) && page == quiet && rest == 60.0,
+        &format!("the page under it did not scroll: {page:?}, rest at {rest}"),
+    );
+    // a trackpad: the gesture's wheel copy is left out, the fingers' points are the travel (6 right, 4 down)
+    let (page, travel, _, rest) = step(
+        &mut ui,
+        0.2,
+        vec![
+            pad(0.0, 0.0, Touched, 0.2),
+            Event::Scrolled((0.5, -0.5)),
+            pad(-6.0, 4.0, Moved, 0.21),
+        ],
+    );
+    check(
+        travel
+            == Travel {
+                delta: (6.0, 4.0),
+                bits: Travel::PRECISE | Travel::TOUCHED,
+            },
+        &format!("fingers: {travel:?}"),
+    );
+    check(
+        page == quiet && rest == 60.0,
+        "the fingers did not scroll the page",
+    );
+    // the pointer leaves the node mid-gesture: the gesture stays where it began
+    let (page, travel, _, _) = step(
+        &mut ui,
+        0.3,
+        vec![Event::PointerMoved((50.0, 80.0)), pad(0.0, 3.0, Moved, 0.3)],
+    );
+    check(
+        travel
+            == Travel {
+                delta: (0.0, 3.0),
+                bits: Travel::PRECISE,
+            }
+            && page == quiet,
+        &format!("held by the node: {travel:?}, page {page:?}"),
+    );
+    let (_, travel, _, _) = step(&mut ui, 0.4, vec![pad(0.0, 0.0, Lifted, 0.4)]);
+    check(
+        travel
+            == Travel {
+                delta: (0.0, 0.0),
+                bits: Travel::PRECISE | Travel::LIFTED,
+            },
+        &format!("lifted: {travel:?}"),
+    );
+    let (page, travel, _, rest) = step(&mut ui, 0.45, vec![pad(-1.0, 2.0, Momentum, 0.45)]);
+    check(
+        travel
+            == Travel {
+                delta: (1.0, 2.0),
+                bits: Travel::PRECISE | Travel::MOMENTUM,
+            },
+        &format!("the system's momentum: {travel:?}"),
+    );
+    check(
+        page == quiet && rest == 60.0,
+        "momentum over the page's rows still belongs to the node the fingers left",
+    );
+    // a pinch goes where the wheel goes
+    step(&mut ui, 0.5, vec![Event::PointerMoved((50.0, 30.0))]);
+    let (_, travel, signal, _) = step(
+        &mut ui,
+        0.55,
+        vec![Event::Pinched(1.25), Event::Pinched(2.0)],
+    );
+    check(
+        signal.pinch == 2.5 && signal.pointer == (50.0, 30.0) && travel == quiet,
+        &format!("pinch {} about {:?}", signal.pinch, signal.pointer),
+    );
+    // a gesture that begins over the page's own rows is the page's: it scrolls, and the node hears nothing
+    step(&mut ui, 0.6, vec![Event::PointerMoved((50.0, 80.0))]);
+    let (page, travel, _, rest) = step(
+        &mut ui,
+        0.7,
+        vec![pad(0.0, 0.0, Touched, 0.7), pad(0.0, -5.0, Moved, 0.71)],
+    );
+    check(
+        page == Travel {
+            delta: (0.0, -5.0),
+            bits: Travel::PRECISE | Travel::TOUCHED,
+        } && travel == quiet,
+        &format!("the page's: {page:?}, node {travel:?}"),
+    );
+    check(
+        rest == 55.0,
+        &format!("the page scrolled by the fingers: rest at {rest}"),
+    );
+    ui.destroy();
 }
 
 /// A `Fit` column holding a wrapping `Grow` row hugs all its lines from the first frame (the row's
@@ -688,6 +922,19 @@ fn layout_grid_keeps_fitting_cells_on_resize() {
     }
 }
 
+/// A sideways grid whose offset changes after it chose the cells has to choose them again this frame.
+pub fn layout_scroll_x_settles_grid() {
+    let mut ui = new_ui(None);
+    let mut visible = false;
+    ui.frame(&at(0.0, vec![]), &mut |ui| {
+        visible = false;
+        let grid = ui.grid_list_x("g", 10_000, 30.0, 20.0, &mut |_, i| visible |= i == 1200);
+        ui.set_scroll_offset_x_and_settle(&grid, 3000.0);
+    });
+    assert!(visible);
+    ui.destroy();
+}
+
 /// A virtual grid of 100,000 cells builds only the lines in view and the overscan, wrapping either
 /// way, mirrored right to left, and allocates nothing while it scrolls once warm.
 pub fn layout_grid_list() {
@@ -713,7 +960,7 @@ pub fn layout_grid_list() {
         ui.frame(&at(0.0, vec![Event::PointerMoved((100.0, 100.0))]), &mut build);
         // to line 1,000 (the wheel steps a line)
         let lines = if sideways { 100_000.0 / 12.0 } else { 100_000.0 / 10.0 };
-        let step = if sideways { Event::Scrolled((-1000.0 * if rtl { -1.0 } else { 1.0 }, 0.0)) } else { Event::Scrolled((0.0, -1000.0)) };
+        let step = if sideways { Event::Scrolled((1000.0 * if rtl { -1.0 } else { 1.0 }, 0.0)) } else { Event::Scrolled((0.0, -1000.0)) };
         ui.frame(&at(0.1, vec![step]), &mut build);
         *probe.borrow_mut() = None;
         ui.frame(&at(2.0, vec![]), &mut build);
@@ -1266,6 +1513,9 @@ pub const CASES: &[(&str, fn())] = &[
     ("layout_rtl", layout_rtl),
     ("layout_scroll_x_elastic", layout_scroll_x_elastic),
     ("layout_scroll_picks_the_box_that_moves_that_way", layout_scroll_picks_the_box_that_moves_that_way),
+    ("layout_scroll_x_sign", layout_scroll_x_sign),
+    ("layout_gestures_travel", layout_gestures_travel),
+    ("layout_scroll_x_settles_grid", layout_scroll_x_settles_grid),
     ("layout_grid_list", layout_grid_list),
     ("layout_split_drag", layout_split_drag),
     ("layout_cached_view_not_rerun", layout_cached_view_not_rerun),
