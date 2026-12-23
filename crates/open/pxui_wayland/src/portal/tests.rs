@@ -821,10 +821,21 @@ fn disks_are_listed_opened_and_ejected() {
     // The service may start later than we do.
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(disks.take(), None);
-    let mut service = Udisks { conn: Conn::open(&address).unwrap(), mounted: false, held: false, calls: Vec::new() };
-    let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
-    request.s("org.freedesktop.UDisks2").u(4);
-    service.conn.call(request, 2000).unwrap();
+    let start = || {
+        let service = Udisks { conn: Conn::open(&address).unwrap(), mounted: false, held: false, calls: Vec::new() };
+        let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+        request.s("org.freedesktop.UDisks2").u(4);
+        service.conn.call(request, 2000).unwrap();
+        service
+    };
+    // One that leaves while it is asked, and one that comes after it.
+    let hung = start();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !matches!(hung.conn.pop(), Ok(Some(call)) if call.member() == "GetManagedObjects") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(1)); }
+    drop(hung);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!((disks.take(), disks.take_failure()), (None, None));
+    let mut service = start();
 
     let mut list = Vec::new();
     service.serve(&mut |_| disks.take().map(|new| list = new).is_some());
