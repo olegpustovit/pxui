@@ -10,3 +10,5 @@ These failures reproduced on Windows with Rust 1.99.1 Windows GNU and Vulkan on 
 ## macOS
 
 - `RAYS_SLOW=1 cargo t --release -p pxui_gallery --no-default-features abi_bench_pages` exceeds the 3% dynamic-wrapper instruction budget on Controls, Overlays, and Lists at both `36a8603b` and `7c99bff3`. In three alternating runs on the same Apple Silicon Mac mini, the Overlays wall-time overhead was 5.43–5.83% at `36a8603b` and 6.27–6.51% at `7c99bff3`, against a 6% cap. The Overlays retired-instruction ratio was 1.03138 on both pins.
+- `gpu_processor_paints_the_same_picture` in `pxui_render` fails on the Apple Silicon Mac mini at `c037ec18`: backdrop blur case 2 at scale 1.25 differs from the Metal painter's in 580 pixels, by up to 190 of 255. At scale 1 the two agree.
+- `surface::system_fonts_reach_standalone_and_ui_shapers_without_warm_allocations` in `pxui` fails there at `c037ec18` too: text laid out before `enable_system_fonts` looks the same after it.
