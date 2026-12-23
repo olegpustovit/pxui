@@ -37,5 +37,6 @@ fn a_linear_buffer_needs_only_the_bytes_its_texels_reach() {
     assert_eq!(needed, 1344 * 776 + 333 * 4);
     assert!(needed <= (1344 * 777_u64).next_multiple_of(4096) && needed <= 1344 * 777);
     assert_eq!(extent(1, 1, 64, 256, RGBA16F), 64 + 8);
-    assert_eq!(extent(u32::MAX, u32::MAX, 0, u64::from(u32::MAX), RGBA8), u64::from(u32::MAX) * u64::from(u32::MAX - 1) + u64::from(u32::MAX) * 4);
+    // No 32-bit wrap at the largest stride a buffer can name.
+    assert_eq!(extent(16384, 16384, 0, u64::from(u32::MAX), RGBA8), u64::from(u32::MAX) * 16383 + 16384 * 4);
 }
