@@ -50,7 +50,7 @@ pub mod gesture;
 mod reorder;
 mod promotion;
 mod images;
-pub use images::opaque_cover;
+pub use images::{image_pixels, opaque_cover, opaque_image, Pixels, Uncovered};
 use string_pool::{EmptyStrings, Field as StringField};
 
 impl StringField {
@@ -1457,6 +1457,8 @@ pub struct Ui {
     /// slot for its zone only in such a frame
     drop_zones: i64,
     density: i64,
+    /// Device pixels per point, exactly.
+    pixel_scale: f32,
     kit_row_height: i64,
     /// The kit row exactly (`kit_row_height` is it rounded): the theme's row in a frame, `font_points + 11` (at least 24) between.
     row_points: f32,
@@ -1814,6 +1816,7 @@ impl Ui {
             first_build: 1,
             drop_zones: -1,
             density: 1,
+            pixel_scale: 1.0,
             kit_row_height: 24,
             row_points: 24.0,
             closed_section: NONE,
@@ -6716,6 +6719,8 @@ pub struct Paint {
     pub row_height: i64,
     /// device pixels per point
     pub density: i64,
+    /// Device pixels per point, exactly (`density` is it rounded).
+    pub pixel_scale: f32,
     /// the `Ui`'s colour tokens resolved for `theme` (`Ui::color`), transparent past the table
     pub colors: [Rgba; pxui_types::theme::ColorToken::LIMIT],
     /// the root theme's label look, which a `Label`'s unset fields resolve from (`Paint::label`)
@@ -7174,17 +7179,19 @@ impl Paint {
         }
     }
 
-    /// The `source` texels of an image stretched over `rect`, with its own corner radii. Texels that land one to one on device
-    /// pixels are copied exactly; any other size filters linearly.
+    /// The `source` texels of an image stretched over `rect`, with its own corner radii. When `rect` is as many device pixels
+    /// as `source` has texels, rounded either way at a fractional scale, they are copied exactly, within the pixels `rect`
+    /// touches; any other size filters linearly.
     pub fn image_region(&mut self, rect: Rect, image: &Image, source: Rect, radii: [f32; 4], tint: Rgba) {
         if rect.w <= 0.0 || rect.h <= 0.0 || source.w <= 0.0 || source.h <= 0.0 { return; }
         self.bind(image);
-        let scale = self.density as f32;
-        let exact = rect.w * scale == source.w && rect.h * scale == source.h
-            && [rect.x * scale, rect.y * scale, source.x, source.y].iter().all(|v| v.fract() == 0.0);
+        // Programs round a fractional size up, down or to the nearest: any of them is this many pixels.
+        let near = |points: f32, texels: f32| (points * self.pixel_scale - texels).abs() < 1.0;
+        let exact = near(rect.w, source.w) && near(rect.h, source.h) && [source.x, source.y, source.w, source.h].iter().all(|v| v.fract() == 0.0);
+        let rect = if exact { Rect::new(rect.x, rect.y, source.w / self.pixel_scale, source.h / self.pixel_scale) } else { rect };
         let (w, h) = (image.width as f32, image.height as f32);
         let uv = [source.x / w, source.y / h, (source.x + source.w) / w, (source.y + source.h) / h];
-        let flags = image.alpha | if exact { 0 } else { crate::draw::flags::image::SMOOTH };
+        let flags = image.alpha | if exact { crate::draw::flags::image::PIXELS } else { crate::draw::flags::image::SMOOTH };
         self.push(Instance { flags, ..Instance::image([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h], uv, rgba(tint)).radii(radii) });
     }
 
@@ -7983,6 +7990,7 @@ impl Ui {
             font_size: self.font_size,
             row_height: self.kit_row_height,
             density: self.density,
+            pixel_scale: self.pixel_scale,
             colors: self.theme_colors.unwrap_or(self.colors[self.theme.tokens.is_dark() as usize]),
             label_look: self.theme.label.idle,
             selected_ink: self.theme.label.checked.text,
@@ -8464,13 +8472,14 @@ impl Ui {
         if self.counter_at.is_none() { self.phase_counts = None; }
         let (scale_x, scale_y) = frame.pixel_scale;
         let density = 1.max(scale_x.max(scale_y).round() as i64);
+        let pixel_scale = scale_x.max(scale_y) as f32;
         let size = (frame.input.size.0 as f32, frame.input.size.1 as f32);
         self.height_changed = size.1 != self.view_h;
-        if density != self.density || size != (self.view_w, self.view_h) {
+        if density != self.density || pixel_scale != self.pixel_scale || size != (self.view_w, self.view_h) {
             let previous = self.epoch;
             self.epoch += 1;
             self.full_damage = true;
-            if density == self.density {
+            if density == self.density && pixel_scale == self.pixel_scale {
                 for view in &mut self.views[1..] {
                     if view.viewport_independent && view.epoch == previous {
                         view.epoch = self.epoch;
@@ -8479,6 +8488,7 @@ impl Ui {
             }
         }
         self.density = density;
+        self.pixel_scale = pixel_scale;
         if let Some((source, target)) = self.repaint_palette.take() && target == self.epoch {
             self.recolor_views(source);
         }
@@ -9232,6 +9242,8 @@ pub fn cull_bounds(i: &Instance) -> [f32; 4] {
         kind::MASK if i.flags & flags::mask::LIGHT != 0 => 1.0 / half((i.extra[0] >> 16) as u16).max(1.0),
         // These shaders can write to the edge of the padded vertex quad.
         kind::GRID | kind::SHADOW => 1.0,
+        // It may move to the next device pixel.
+        kind::IMAGE if i.flags & flags::image::PIXELS != 0 => 1.0,
         _ => 0.0,
     };
     let edges = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
@@ -9239,7 +9251,7 @@ pub fn cull_bounds(i: &Instance) -> [f32; 4] {
 }
 
 fn geometry_bounds(i: &Instance) -> Rect {
-    use crate::draw::kind;
+    use crate::draw::{flags, kind};
     let [a, b, c, d] = i.rect;
     let span = |x0: f32, y0: f32, x1: f32, y1: f32, grow: f32| Rect::new(x0 - grow, y0 - grow, x1 - x0 + 2.0 * grow, y1 - y0 + 2.0 * grow);
     match i.kind {
@@ -9254,6 +9266,8 @@ fn geometry_bounds(i: &Instance) -> Rect {
             let grow = 3.0 * half(i.extra[1] as u16) + half((i.extra[1] >> 16) as u16).abs();
             span(a.min(a + dx), b.min(b + dy), c.max(c + dx), d.max(d + dy), grow)
         }
+        // It may move to the next device pixel.
+        kind::IMAGE if i.flags & flags::image::PIXELS != 0 => span(a, b, c, d, 1.0),
         _ => Rect::new(a, b, c - a, d - b),
     }
 }

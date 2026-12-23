@@ -246,6 +246,9 @@ struct client {
     int32_t fd, fence, x, y;
     uint32_t width,height,stride,offset,format,overlay;
 };
+// Cursor pictures: three buffers, so one is always neither on screen nor in the commit before it.
+enum { SHAPES=8, HIDDEN=SHAPES, PICTURE, SIDE=256 };
+struct picture { struct buffer buffer; uint8_t *map; size_t size; uint32_t pitch; };
 struct cached {
     struct buffer buffer;
     struct client layout;
@@ -269,7 +272,10 @@ struct host {
     drmModeCrtcPtr saved;
     struct gbm_device *gbm;
     uint32_t mode,generation;
-    struct buffer frames[2], cursors[8];
+    struct buffer frames[2], cursors[SHAPES];
+    struct picture pictures[3];
+    uint32_t *image; // the scaled picture, side x side, kept for a new output
+    int side,last_side,slot,scanned[2],hot_x,hot_y;
     struct cached imports[4];
     unsigned victim;
     uint32_t front;
@@ -334,6 +340,50 @@ static bool make_cursor(int fd,struct buffer *f,unsigned shape) {
     uint32_t handles[4]={d.handle},pitches[4]={d.pitch},offsets[4]={0};
     return !drmModeAddFB2(fd,64,64,DRM_FORMAT_ARGB8888,handles,pitches,offsets,&f->fb,0);
 }
+static bool make_picture(int fd,struct picture *p,unsigned side) {
+    struct drm_mode_create_dumb d={.width=side,.height=side,.bpp=32};
+    if (drmIoctl(fd,DRM_IOCTL_MODE_CREATE_DUMB,&d)) return false;
+    p->buffer.dumb=d.handle;
+    struct drm_mode_map_dumb m={.handle=d.handle};
+    if (drmIoctl(fd,DRM_IOCTL_MODE_MAP_DUMB,&m)) return false;
+    void *map=mmap(NULL,d.size,PROT_WRITE,MAP_SHARED,fd,m.offset);
+    if (map==MAP_FAILED) return false;
+    p->map=map; p->size=d.size; p->pitch=d.pitch;
+    uint32_t handles[4]={d.handle},pitches[4]={d.pitch},offsets[4]={0};
+    return !drmModeAddFB2(fd,side,side,DRM_FORMAT_ARGB8888,handles,pitches,offsets,&p->buffer.fb,0);
+}
+// Premultiplied ARGB rows scaled to w x h at the top left of a clear side x side image: a copy at 1:1, else bilinear.
+static void scale_picture(uint32_t *to,int side,int w,int h,const uint8_t *from,size_t stride,int sw,int sh) {
+    memset(to,0,(size_t)side*side*4);
+    if (w==sw && h==sh) {
+        for (int y=0;y<h;y++) memcpy(to+y*side,from+y*stride,(size_t)w*4);
+        return;
+    }
+    for (int y=0;y<h;y++) for (int x=0;x<w;x++) {
+        // Sample position at the pixel centre, in 1/256 of a source pixel.
+        int u=(int)(((2*x+1)*(int64_t)sw*128)/w)-128, v=(int)(((2*y+1)*(int64_t)sh*128)/h)-128;
+        u=u<0?0:u>(sw-1)*256?(sw-1)*256:u; v=v<0?0:v>(sh-1)*256?(sh-1)*256:v;
+        int x0=u>>8, y0=v>>8, x1=x0+1<sw?x0+1:x0, y1=y0+1<sh?y0+1:y0, fx=u&255, fy=v&255;
+        const uint8_t *a=from+y0*stride, *b=from+y1*stride;
+        uint8_t *out=(uint8_t *)(to+y*side+x);
+        for (int c=0;c<4;c++)
+            out[c]=((a[x0*4+c]*(256-fx)+a[x1*4+c]*fx)*(256-fy)+(b[x0*4+c]*(256-fx)+b[x1*4+c]*fx)*fy+32768)>>16;
+    }
+}
+static void upload_picture(struct host *s) {
+    int slot=0;
+    while (slot==s->scanned[0] || slot==s->scanned[1]) slot++;
+    struct picture *p=&s->pictures[slot];
+    for (int y=0;y<s->side;y++) memcpy(p->map+(size_t)y*p->pitch,s->image+y*s->side,(size_t)s->side*4);
+    s->slot=slot;
+    s->dirty=true;
+}
+// A commit with the cursor in it succeeded.
+static void cursor_shown(struct host *s) {
+    s->dirty=false;
+    if (s->shape!=PICTURE || s->slot==s->scanned[0]) return;
+    s->scanned[1]=s->scanned[0]; s->scanned[0]=s->slot;
+}
 static void release(int fd,struct buffer *f) {
     if (f->fb) drmModeRmFB(fd,f->fb);
     if (f->bo) gbm_bo_destroy(f->bo);
@@ -345,7 +395,11 @@ static void release(int fd,struct buffer *f) {
 }
 static void cursor(struct host *s,struct batch *b) {
     struct output *o=&s->output;
-    if (s->shape==COUNT(s->cursors)) {
+    if (s->shape==PICTURE && s->side) {
+        place(b,&o->cursor,o->crtc,s->pictures[s->slot].buffer.fb,s->x-s->hot_x,s->y-s->hot_y,s->side,s->side);
+        return;
+    }
+    if (s->shape>=HIDDEN) {
         place(b,&o->cursor,0,0,0,0,0,0);
         return;
     }
@@ -353,15 +407,24 @@ static void cursor(struct host *s,struct batch *b) {
     place(b,&o->cursor,o->crtc,s->cursors[s->shape].fb,s->x-hot,s->y-hot,64,64);
 }
 int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
-    if (shape>COUNT(s->cursors) || !s->output.cursor.id) return -1;
+    if (shape>PICTURE || !s->output.cursor.id) return -1;
     s->x=x; s->y=y; s->shape=shape; s->dirty=true;
     if (!s->started || s->pending || s->blanked) return 0;
     struct batch b={0};
     cursor(s,&b);
     if (submit(s->card.fd,&b,0,0)) return -1;
-    s->dirty=false;
+    cursor_shown(s);
     return 0;
 }
+// The picture shape PICTURE shows, w x h device pixels scaled from sw x sh. The next cursor call puts it on screen.
+int pxui_drm_picture(struct host *s,const uint8_t *from,size_t stride,int sw,int sh,int w,int h,int hot_x,int hot_y) {
+    if (!s->side || w>s->side || h>s->side) return -1;
+    scale_picture(s->image,s->side,w,h,from,stride,sw,sh);
+    s->hot_x=hot_x; s->hot_y=hot_y;
+    upload_picture(s);
+    return 0;
+}
+
 
 static bool readable(int fd,int timeout) {
     struct pollfd p={fd,POLLIN,0};
@@ -451,7 +514,7 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     }
     if (!rc) s->flip_deadline=pxui_drm_now()+2000000000ULL;
     if (blob) drmModeDestroyPropertyBlob(fd,blob);
-    if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; s->dirty=false; }
+    if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; cursor_shown(s); }
     return rc;
 }
 #ifdef PXUI_DRM_TEST_DEVICE
@@ -579,6 +642,12 @@ static void disconnect(struct host *s) {
     s->saved=NULL;
     for (unsigned i=0;i<2;i++) release(fd,&s->frames[i]);
     for (unsigned i=0;i<COUNT(s->cursors);i++) release(fd,&s->cursors[i]);
+    for (unsigned i=0;i<COUNT(s->pictures);i++) {
+        if (s->pictures[i].map) munmap(s->pictures[i].map,s->pictures[i].size);
+        release(fd,&s->pictures[i].buffer);
+        s->pictures[i]=(struct picture){0};
+    }
+    s->side=0;
     for (unsigned i=0;i<COUNT(s->imports);i++) release(fd,&s->imports[i].buffer);
     s->front=0; s->overlay=false;
     if (s->gbm) gbm_device_destroy(s->gbm);
@@ -597,6 +666,18 @@ static bool setup(struct host *s) {
     for (unsigned i=0;i<2;i++) if (!make_frame(s,&s->frames[i])) return false;
     if (o->cursor.id) for (unsigned i=0;i<COUNT(s->cursors);i++) if (!make_cursor(fd,&s->cursors[i],i)) {
         o->cursor.id=0; break;
+    }
+    if (o->cursor.id) {
+        uint64_t cw=64,ch=64;
+        drmGetCap(fd,DRM_CAP_CURSOR_WIDTH,&cw); drmGetCap(fd,DRM_CAP_CURSOR_HEIGHT,&ch);
+        int side=cw<ch?cw:ch;
+        side=side>SIDE?SIDE:side<64?64:side;
+        bool ok=s->image || (s->image=calloc(SIDE*SIDE,4));
+        for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=make_picture(fd,&s->pictures[i],side);
+        s->scanned[0]=s->scanned[1]=-1;
+        // Another card may want another size: the client's next picture fills it.
+        if (ok && side!=s->last_side) memset(s->image,0,SIDE*SIDE*4);
+        if (ok) { s->side=s->last_side=side; upload_picture(s); }
     }
     struct batch b={0};
     layout(&b,o,s->mode,o->crtc);
@@ -682,6 +763,7 @@ void pxui_drm_close(struct host *s) {
     if (s->seat) libseat_close_seat(s->seat);
     if (s->keys) xkb_state_unref(s->keys);
     free(s->keymap_text);
+    free(s->image);
     if (s->map) xkb_keymap_unref(s->map);
     if (s->ctx) xkb_context_unref(s->ctx);
     if (s->monitor) udev_monitor_unref(s->monitor);
@@ -940,6 +1022,30 @@ int pxui_drm_fake_client(int fd) {
         flip_wait(&s,s.flip_deadline,-1)!=0) return 0;
     s.started=s.pending=s.basic=false; s.tag=2;
     return commit(&s,9,-1,NULL,0,&out,NULL,reject_optional) && !s.pending && !s.started && s.tag==3;
+}
+// Pictures on plain memory: exact at 1:1, blended when scaled, never written while on screen or just before.
+int pxui_drm_test_picture(void) {
+    static uint32_t image[64*64],maps[3][64*64];
+    struct host s={.side=64,.image=image,.shape=PICTURE,.scanned={-1,-1},.started=true,.x=100,.y=50};
+    s.output.crtc=3; s.output.cursor.id=9;
+    for (int i=0;i<=H;i++) s.output.cursor.prop[i]=i+1;
+    for (unsigned i=0;i<3;i++) s.pictures[i]=(struct picture){.buffer.fb=20+i,.map=(uint8_t *)maps[i],.pitch=256};
+    uint32_t two[4]={0xff000000,0xffffffff,0xff000000,0xffffffff};
+    for (int i=0;i<8;i++) {
+        if (pxui_drm_picture(&s,(uint8_t *)two,8,2,2,2,2,1,2) || !s.dirty) return 0;
+        if (s.slot==s.scanned[0] || s.slot==s.scanned[1]) return 0;
+        uint32_t *map=maps[s.slot];
+        if (map[0]!=two[0] || map[1]!=two[1] || map[2] || map[65]!=two[3] || map[128]) return 0;
+        struct batch b={0};
+        cursor(&s,&b);
+        if (b.values[FB]!=20u+s.slot || (int)b.values[X]!=99 || (int)b.values[Y]!=48 || b.values[W]!=64) return 0;
+        cursor_shown(&s);
+        if (s.dirty || s.scanned[0]!=s.slot) return 0;
+    }
+    if (pxui_drm_picture(&s,(uint8_t *)two,8,2,2,4,4,0,0)) return 0;
+    uint32_t *map=maps[s.slot];
+    if (map[0]!=0xff000000 || map[1]!=0xff404040 || map[2]!=0xffbfbfbf || map[3]!=0xffffffff || map[4]) return 0;
+    return pxui_drm_picture(&s,(uint8_t *)two,8,2,2,65,4,0,0)==-1;
 }
 // Exercise the real event decoder and atomic property layout without opening a device.
 int pxui_drm_fake(int fd) {

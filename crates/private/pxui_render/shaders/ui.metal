@@ -29,7 +29,8 @@ float light_extra(float3 srgb, float ppem) {
 }
 constant uint INSTANCE_CLIP = 256u, VIEW_CLIP = 512u, OPAQUE_INTERIOR = 1024u;
 constant uint RECT = 0u, MASK = 1u, IMAGE = 2u, SHADOW = 3u, LINE = 4u, ARC = 5u, CURVE = 6u, GRID = 7u, BORDER = 8u, TRIANGLE = 9u;
-constant uint INNER = 4u, ROUND = 8u;
+constant uint INNER = 4u, ROUND = 8u, PIXELS = 16u;
+constant float SLIVER = 1.0 / 256.0;  // of a pixel: too little to see, more than points * scale is off by
 constant float TAU = 6.2831853;
 constant float2 CORNERS[6] = {float2(0, 0), float2(1, 0), float2(0, 1), float2(0, 1), float2(1, 0), float2(1, 1)};
 
@@ -53,6 +54,19 @@ vertex VOut ui_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
   float pad = max(1.0, 1.0 / max(va.w * sqrt(abs(vm.x * vm.w - vm.y * vm.z)), 1e-3));
   float width = half2x16(I.c.x).x;
   float4 r = I.rect + (kind == ARC ? float4(off, 0.0, 0.0) : off.xyxy);
+  float whole = 0.0;
+  if (kind == IMAGE && (flags & PIXELS) != 0u) {
+    // one texel per device pixel, within the pixels its box touches; filtered when the view scales or turns it
+    float s = abs(g[0].w);
+    if (s > 0.0 && va.w == 1.0 && all(vm == float4(1.0, 0.0, 0.0, 1.0))) {
+      float2 size = floor((I.rect.zw - I.rect.xy) * s + 0.5);
+      r.xy = min(floor(r.xy * s + 0.5), ceil(r.zw * s - SLIVER) - size) / s;
+      r.zw = r.xy + size / s;
+      whole = s;
+    } else {
+      flags |= 1u;
+    }
+  }
   float4 p0 = (kind == ARC || kind == CURVE || kind == TRIANGLE || kind == GRID) ? float4(as_type<float2>(I.c.zw), 0.0, 0.0) : float4(half2x16(I.c.z), half2x16(I.c.w));
   if (kind == CURVE || kind == TRIANGLE || kind == GRID) p0.xy += off;
   float4 p2 = kind == GRID ? float4(as_type<float2>(I.b.xy), 0.0, 0.0) : (kind == RECT || kind == BORDER) ? unpack_unorm4x8_to_float(I.b.x) : float4(half2x16(I.b.x), half2x16(I.b.y));
@@ -89,6 +103,11 @@ vertex VOut ui_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
   o.v_radii = float4(half2x16(I.b.z), half2x16(I.b.w));
   o.v_clip = float4(i16x2(I.a.x), i16x2(I.a.y)) + off.xyxy;
   o.v_vclip = vclip;
+  if (whole > 0.0) {
+    // no clip leaves part of a pixel
+    o.v_clip = float4(floor(o.v_clip.xy * whole + SLIVER), ceil(o.v_clip.zw * whole - SLIVER)) / whole;
+    o.v_vclip = float4(floor(vclip.xy * whole + SLIVER), ceil(vclip.zw * whole - SLIVER)) / whole;
+  }
   o.v_color = unpack_unorm4x8_to_float(I.a.z);
   o.v_color2 = unpack_unorm4x8_to_float(I.a.w);
   o.v_p0 = p0;

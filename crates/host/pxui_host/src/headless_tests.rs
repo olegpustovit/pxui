@@ -96,6 +96,96 @@ pub(crate) fn gpu_covered_windows_cost_no_frame() {
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
 }
 
+/// Two windows side by side and the title bar over them hide a third together; a gap of a pixel shows it again.
+pub(crate) fn gpu_windows_hide_others_together() {
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (128, 128), 1.0).unwrap();
+    let below = picture(&mut graphics, &mut ui, 96, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let [left, right] = [[0, 255, 0, 0], [0, 128, 0, 0]].map(|color| picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, color));
+    let build = |ui: &mut Ui, graphics: &Graphics, gap: f32| {
+        let windows = [(below, 8., 40., 48.), (left, 0., 40., 64.), (right, 64. + gap, 40., 64.)].map(|(id, x, y, size)| (graphics.picture(id).unwrap(), Rect::new(x, y, size, size)));
+        ui.frame(&FrameIn::new(128., 128.), &mut |ui| {
+            for (at, (image, rect)) in windows.iter().enumerate() {
+                let (image, rect) = (*image, if at == 0 { Rect::new(16., 20., 96., 80.) } else { *rect });
+                let node = ui.node(at as u64, Node::stack().at(rect.x, rect.y).w_px(rect.w).h_px(rect.h));
+                ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., rect.w.min(96.), rect.h.min(96.)), [0.; 4], WHITE).unwrap());
+            }
+            let title = ui.node("title", Node::stack().at(0., 16.).w_px(128.).h_px(24.));
+            ui.canvas(&title, |paint, rect| paint.fill(rect, Fill::new(Rgba::rgb(9, 9, 9))));
+        }).unwrap();
+    };
+    build(&mut ui, &graphics, 0.);
+    graphics.render(&ui).unwrap();
+    let blue = solid(96, [255, 0, 0, 0]);
+    let before = mem_sys::local_alloc_count();
+    let shown = graphics.show_pixels(&mut ui, below, &pixels(96, dmabuf::XRGB8888, &blue), &[]).unwrap();
+    assert!(!shown.visible && !shown.rebuild);
+    assert!(!graphics.render(&ui).unwrap(), "a window hidden by several needs no frame");
+    assert_eq!(mem_sys::local_alloc_count(), before);
+    build(&mut ui, &graphics, 1.);
+    graphics.render(&ui).unwrap();
+    assert_eq!(pixel(&mut graphics, 64, 60), [0, 0, 255, 255], "the gap shows what it was given meanwhile");
+    assert!(graphics.show_pixels(&mut ui, below, &pixels(96, dmabuf::XRGB8888, &solid(96, [255; 4])), &[]).unwrap().visible);
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 64, 60), [255; 4]);
+    assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+}
+
+/// Programs draw `points * scale` pixels, rounded. Wherever the window stands, each lands on one pixel of the screen.
+pub(crate) fn gpu_fractional_scales_copy_every_pixel() {
+    // Firefox rounds down, foot and Qt to the nearest.
+    for (scale, down) in [(1.0f32, false), (1.25, false), (1.5, false), (1.5, true), (1.75, false), (1.75, true), (2.0, false)] {
+        let mut ui = ui();
+        let mut graphics = Graphics::headless(&mut ui, (105, 105), scale).unwrap();
+        let size = |points: f32| (points * scale + 0.5).floor() as u32;
+        let (points, n) = (33., if down { (33. * scale) as u32 } else { size(33.) });
+        let noise = |seed: u32| -> Vec<u8> { (0..n * n).flat_map(|i| (i * 7919 + seed).wrapping_mul(2654435761).to_le_bytes()).collect() };
+        let below = picture(&mut graphics, &mut ui, n, dmabuf::XRGB8888, [255; 4]);
+        let above = picture(&mut graphics, &mut ui, n, dmabuf::XRGB8888, [255; 4]);
+        let mut first = noise(1);
+        for (at, seed) in [(5., 11.), (6., 7.), (7., 7.)].into_iter().zip(2..) {
+            let windows = [(graphics.picture(below).unwrap(), Rect::new(at.0, at.1, points, points)), (graphics.picture(above).unwrap(), Rect::new(at.0, at.1, points, points))];
+            let build = |ui: &mut Ui, windows: &[(Image, Rect)]| {
+                ui.frame(&FrameIn::new(105. / scale, 105. / scale).scale(scale), &mut |ui| {
+                    for (at, (image, rect)) in windows.iter().enumerate() {
+                        let image = *image;
+                        let node = ui.node(at as u64, Node::stack().at(rect.x, rect.y).w_px(rect.w).h_px(rect.h));
+                        ui.set_view(&node, &pxui::ui::ViewTransform::DEFAULT.clip(Some(*rect)));
+                        ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., image.width as f32, image.height as f32), [0.; 4], WHITE).unwrap());
+                    }
+                }).unwrap();
+            };
+            build(&mut ui, &windows[..1]);
+            graphics.show_pixels(&mut ui, below, &pixels(n, dmabuf::XRGB8888, &first), &[]).unwrap();
+            graphics.render(&ui).unwrap();
+            let shown = |graphics: &mut Graphics, texels: &[u8]| {
+                let (width, _, canvas) = graphics.read_canvas().unwrap();
+                let start = |from: f32| size(from).min((from * scale + n as f32).ceil() as u32 - n) as usize;
+                let (x0, y0) = (start(at.0), start(at.1));
+                for (i, texel) in texels.chunks_exact(4).enumerate() {
+                    let (x, y) = (x0 + i % n as usize, y0 + i / n as usize);
+                    let is = &canvas[(y * width as usize + x) * 4..][..3];
+                    assert_eq!(is, [texel[2], texel[1], texel[0]], "scale {scale} at {at:?}: pixel {x},{y}");
+                }
+            };
+            shown(&mut graphics, &first);
+            // A change of the last corner repaints it whole, though the window may stand up to half a pixel off its points.
+            let last = first.len() - 4;
+            first[last..].copy_from_slice(&[9, 99, 199, 0]);
+            let corner = [n as i32 - 1, n as i32 - 1, 1, 1];
+            assert!(graphics.show_pixels(&mut ui, below, &pixels(n, dmabuf::XRGB8888, &first), &[corner]).unwrap().visible);
+            assert!(graphics.render(&ui).unwrap());
+            shown(&mut graphics, &first);
+            assert!(graphics.verify_canvas(&ui, scale).unwrap());
+            // A window of the same place and size hides it.
+            build(&mut ui, &windows);
+            graphics.render(&ui).unwrap();
+            assert!(!graphics.show_pixels(&mut ui, below, &pixels(n, dmabuf::XRGB8888, &noise(seed)), &[]).unwrap().visible, "scale {scale} at {at:?}");
+            first = noise(seed);
+        }
+    }
+}
+
 /// A GBM buffer this device can render to and sample, or None after a printed skip.
 fn buffer(graphics: &Graphics, size: (u32, u32), fourcc: u32) -> Option<gbm::Buffer> {
     let formats = graphics.dmabuf_formats();
