@@ -1222,7 +1222,7 @@ static const struct wl_registry_listener registry_listener = {.global = registry
 void rw_close(rw *w);
 
 /* NULL with *error: 1 no compositor connection, 2 no wl_compositor/xdg_wm_base, 3 no first configure, 4 out of memory. */
-rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
+rw *rw_open(const char *title, int32_t width, int32_t height, int32_t fullscreen, int32_t *error) {
   rw *w = calloc(1, sizeof *w);
   if (!w) { *error = 4; return NULL; }
   w->paste_fd = -1;
@@ -1278,6 +1278,7 @@ rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
     w->exported = zxdg_exporter_v2_export_toplevel(w->exporter, w->surface);
     zxdg_exported_v2_add_listener(w->exported, &exported_listener, w);
   }
+  if (fullscreen) xdg_toplevel_set_fullscreen(w->toplevel, NULL); /* before the first commit: the first configure has the screen's size */
   wl_surface_commit(w->surface); /* no buffer: asks for the first configure (the export's handle comes with it) */
   for (int i = 0; i < 20 && !w->configured; ++i) if (wl_display_roundtrip(w->display) < 0) break;
   if (!w->configured) { rw_close(w); *error = 3; return NULL; }

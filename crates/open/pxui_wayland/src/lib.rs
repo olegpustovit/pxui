@@ -208,7 +208,7 @@ struct ClipboardFormat {
 }
 
 unsafe extern "C" {
-    fn rw_open(title: *const c_char, width: i32, height: i32, error: *mut i32) -> *mut c_void;
+    fn rw_open(title: *const c_char, width: i32, height: i32, fullscreen: i32, error: *mut i32) -> *mut c_void;
     fn rw_close(window: *mut c_void);
     fn rw_display(window: *mut c_void) -> *mut c_void;
     fn rw_surface(window: *mut c_void) -> *mut c_void;
@@ -360,6 +360,16 @@ impl Window {
     /// `high_density` false keeps the drawable at the logical size. A `hidden` window reports `visible() == false`
     /// until `show`; any Wayland window appears with its first present.
     pub fn open_with(title: &str, width: i64, height: i64, vsync: bool, hidden: bool, high_density: bool) -> Result<Window, Error> {
+        Window::open_as(title, width, height, vsync, hidden, high_density, false)
+    }
+
+    /// `open`, but it covers an output of the compositor's choice from the first frame on, so nothing is drawn at
+    /// another size first. `width` and `height` are for when it leaves full screen.
+    pub fn open_fullscreen(title: &str, width: i64, height: i64) -> Result<Window, Error> {
+        Window::open_as(title, width, height, true, false, true, true)
+    }
+
+    fn open_as(title: &str, width: i64, height: i64, vsync: bool, hidden: bool, high_density: bool, fullscreen: bool) -> Result<Window, Error> {
         let (w, h) = (dimension(width)?, dimension(height)?);
         let title = CString::new(title).map_err(|_| "title contains a NUL byte".to_owned())?;
         let mut error = 0;
@@ -370,7 +380,7 @@ impl Window {
             inner: Arc::new(WakeInner { sender, alive: AtomicBool::new(true), pending: AtomicBool::new(false) }),
         };
         // SAFETY: plain values in; the shim returns an owned window or NULL with an error code.
-        let raw = NonNull::new(unsafe { rw_open(title.as_ptr(), w, h, &mut error) }).ok_or_else(|| {
+        let raw = NonNull::new(unsafe { rw_open(title.as_ptr(), w, h, i32::from(fullscreen), &mut error) }).ok_or_else(|| {
             match error {
                 1 => "no Wayland compositor (WAYLAND_DISPLAY / XDG_RUNTIME_DIR)",
                 2 => "the compositor lacks wl_compositor or xdg_wm_base",
