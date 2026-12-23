@@ -148,6 +148,17 @@ fn work_alone(device: &crate::vulkan::Device, seed: u32, rounds: u32) {
     }
 }
 
+/// Submits work and lets go of all it uses, without waiting for the GPU.
+fn leave_working(device: &crate::vulkan::Device) {
+    let queue = device.queue().unwrap();
+    let mut source = device.buffer(1 << 26, crate::vulkan::BufferKind::DeviceLocal).unwrap();
+    for round in 0..8 {
+        source.zero().unwrap();
+        source.write(0, &[round; 1 << 16]).unwrap();
+        queue.begin().unwrap().commit().unwrap();
+    }
+}
+
 #[test]
 fn gpu_a_device_without_ray_tracing_is_valid() {
     let device = crate::vulkan::Device::create(true, true, false).unwrap();
@@ -173,14 +184,16 @@ fn gpu_two_threads_share_a_driver_device() {
         let thread = std::thread::spawn(move || {
             work_alone(&second, 1000, 200);
             if first_goes_first {
-                wait.recv().unwrap();
+                while wait.try_recv().is_err() { work_alone(&second, 3000, 5); } // the other closes meanwhile
                 work_alone(&second, 3000, 20);
             }
+            leave_working(&second);
             second.release_check().unwrap();
         });
         work_alone(&first, 2000, 200);
         first.release_check().unwrap();
         if first_goes_first {
+            leave_working(&first);
             drop(first);
             go.send(()).unwrap();
             thread.join().unwrap();
@@ -192,6 +205,91 @@ fn gpu_two_threads_share_a_driver_device() {
     // Asked for one, there is one.
     let one = vk::Device::create(true, true, true).unwrap();
     work_alone(&one, 7, 3);
+}
+
+/// One thread draws into a dma-buf on its queue, and the other reads each picture on its own as soon as the fence of the first says.
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_pictures_go_from_one_queue_to_the_other() {
+    use crate::vulkan as vk;
+    use ogpu_core::{caps::Caps, dmabuf::{self, Dmabuf, Plane}, validation::{admit_texture, StorageMode, TextureProfile}};
+    use std::os::fd::AsFd;
+    const SIZE: u32 = 256;
+    fn import(device: &vk::Device, caps: &Caps, buffer: &gbm::Buffer, render: bool) -> vk::Texture {
+        let usage = vec![if render { TextureUsage::RenderAttachment } else { TextureUsage::TextureBinding }, TextureUsage::TextureCopySrc];
+        let profile = TextureProfile::descriptor_2d(dmabuf::texture_format(buffer.fourcc).unwrap(), SIZE as usize, SIZE as usize, StorageMode::Private, usage, None);
+        let planes = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+        let shape = Dmabuf { width: SIZE, height: SIZE, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &planes };
+        device.import_dmabuf(&admit_texture(caps, profile).unwrap(), &shape, render).unwrap()
+    }
+    let (first, second) = vk::Device::create_two(true, true, false, None).unwrap();
+    let Some(second) = second else { eprintln!("skip: one queue"); return };
+    let hooks = first.external();
+    if !(hooks.dmabuf && hooks.sync_file_export && hooks.sync_file_import) { eprintln!("skip: no dma-buf or fences"); return }
+    let layouts: Vec<u64> = first.dmabuf_formats().unwrap().iter().filter(|f| f.fourcc == dmabuf::ABGR8888).flat_map(|f| &f.modifiers)
+        .filter(|m| m.texture && m.render && m.planes == 1).map(|m| m.modifier).collect();
+    let Some(buffer) = gbm::allocate(SIZE, SIZE, dmabuf::ABGR8888, &layouts) else { eprintln!("skip: no buffer from GBM"); return };
+    let buffer = std::sync::Arc::new(buffer);
+    let caps = first.facts().unwrap().capabilities();
+    let (drawn, pictures) = std::sync::mpsc::channel();
+    let (seen, next) = std::sync::mpsc::channel::<()>();
+    let theirs = buffer.clone();
+    let thread = std::thread::spawn(move || {
+        let queue = second.queue().unwrap();
+        let caps = second.facts().unwrap().capabilities();
+        let target = import(&second, &caps, &theirs, true);
+        for round in 0..100u32 {
+            leave_working(&second); // so that the fence is not done when the other gets it
+            let mut commands = queue.begin().unwrap();
+            let clear = [f64::from(round) / 255., 1., 0., 1.];
+            commands.render_begin(&[vk::ColorAttachment { texture: target.clone(), resolve: None, load: 1, store: 0, clear }], None, vk::Size { width: SIZE, height: SIZE }).unwrap();
+            commands.render_end();
+            second.fence_next_commit().unwrap();
+            commands.commit().unwrap();
+            drawn.send(second.take_fence().unwrap()).unwrap();
+            next.recv().unwrap();
+        }
+    });
+    let picture = import(&first, &caps, &buffer, false);
+    for round in 0..100u32 {
+        first.import_sync_file(pictures.recv().unwrap()).unwrap();
+        let mut bytes = vec![0; (SIZE * SIZE * 4) as usize];
+        picture.read(&mut bytes, u64::from(SIZE) * 4, 4).unwrap();
+        assert!(bytes.chunks_exact(4).all(|pixel| pixel == [round as u8, 255, 0, 255]), "picture {round}");
+        seen.send(()).unwrap();
+    }
+    thread.join().unwrap();
+}
+
+/// The first device closes only once the thread that closed the second has ended, or says that nobody joined it.
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_closing_waits_for_the_other_thread_to_end() {
+    use crate::vulkan as vk;
+    let (first, second) = vk::Device::create_two(true, true, false, None).unwrap();
+    let Some(second) = second else { eprintln!("skip: one queue"); return };
+    let pair = first.pair().unwrap();
+    let (send, closed) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        work_alone(&second, 1, 3);
+        drop(second);
+        send.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
+    closed.recv().unwrap();
+    assert!(!pair.closed());
+    drop(first);
+    assert!(pair.closed() && thread.is_finished());
+
+    let (first, second) = vk::Device::create_two(true, true, false, None).unwrap();
+    let (end, wait) = std::sync::mpsc::channel::<()>();
+    let (send, closed) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || { drop(second); send.send(()).unwrap(); let _ = wait.recv(); });
+    closed.recv().unwrap();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(first)));
+    assert_eq!(caught.is_err(), cfg!(debug_assertions));
+    drop(end);
+    thread.join().unwrap();
 }
 
 #[test]

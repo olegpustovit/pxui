@@ -2111,9 +2111,11 @@ fn take_warm(of: Option<std::thread::ThreadId>) -> Option<vk::Device> {
 /// nobody took, so the process never ends inside the driver.
 pub struct Warmup { thread: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>, opened: std::sync::Arc<Opened> }
 
-/// Whether the opening ended, who waits for it, and the device for another thread.
 #[derive(Default)]
-struct Opened(std::sync::Mutex<(bool, Option<Box<dyn FnOnce() + Send>>, Option<vk::Device>)>);
+struct Opened(std::sync::Mutex<OpenedState>);
+#[derive(Default)]
+struct OpenedState { ended: bool, waiting: Option<Box<dyn FnOnce() + Send>>, /* the device for another thread */ second: Option<vk::Device>, pair: Option<vk::Pair> }
+impl Opened { fn state(&self) -> std::sync::MutexGuard<'_, OpenedState> { self.0.lock().unwrap_or_else(|e| e.into_inner()) } }
 
 impl Warmup {
     /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
@@ -2141,8 +2143,9 @@ impl Warmup {
             } else {
                 (vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()), None)
             };
+            { let mut state = tell.state(); state.pair = second.as_ref().and_then(vk::Device::pair); state.second = second; }
             let _ = opened.send(first);
-            let waiting = { let mut state = tell.0.lock().unwrap_or_else(|e| e.into_inner()); state.0 = true; state.2 = second; state.1.take() };
+            let waiting = { let mut state = tell.state(); state.ended = true; state.waiting.take() };
             if let Some(wake) = waiting { wake(); }
             let _ = ended.recv();
         }).ok()?;
@@ -2151,18 +2154,18 @@ impl Warmup {
     }
 
     /// Whether the next UI device can be had without waiting for the driver, or the opening failed.
-    pub fn ready(&self) -> bool { self.opened.0.lock().unwrap_or_else(|e| e.into_inner()).0 }
+    pub fn ready(&self) -> bool { self.opened.state().ended }
 
     /// The device for another thread, once `ready` is true. It shares the UI's driver device and has a queue, memory and objects of
     /// its own (see [`vk::Device::create_two`]). None without [`Warmup::start_for_two`], or if the GPU has no second queue: open one
-    /// with [`vk::Device::create`] then. The driver's device closes with the last of the two, and no thread that used either may
-    /// be ending at that moment: join the other thread first.
-    pub fn take_second(&self) -> Option<vk::Device> { self.opened.0.lock().unwrap_or_else(|e| e.into_inner()).2.take() }
+    /// with [`vk::Device::create`] then. Drop it on the other thread and join that before the UI's device closes: a debug build
+    /// panics if the thread still runs then, and a release build gives it a moment to end.
+    pub fn take_second(&self) -> Option<vk::Device> { self.opened.state().second.take() }
 
     /// Calls `wake` once, on the opening thread, when `ready` turns true; at once if it is.
     pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) {
-        let mut state = self.opened.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.0 { state.1 = Some(wake); return; }
+        let mut state = self.opened.state();
+        if !state.ended { state.waiting = Some(wake); return; }
         drop(state);
         wake();
     }
@@ -2173,6 +2176,8 @@ impl Drop for Warmup {
         let Some((end, thread)) = self.thread.take() else { return };
         drop(take_warm(Some(thread.thread().id())));
         drop(self.take_second());
+        // The other thread closes the driver's device when it likes, and no thread that used that may end meanwhile: this one stays.
+        if self.opened.state().pair.as_ref().is_some_and(|pair| !pair.closed()) { std::mem::forget(end); return; }
         drop(end);
         let _ = thread.join();
     }

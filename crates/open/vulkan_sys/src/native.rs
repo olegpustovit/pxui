@@ -303,10 +303,44 @@ unsafe extern "C" {
     fn rv_accel_write_compacted(commands:*mut c_void,accel:*mut c_void,buffer:*mut c_void,offset:u64,uint64:u8)->i32;
 }
 
-struct DeviceInner { raw: NonNull<c_void>, /* Vulkan externally synchronizes each VkPipelineCache. */ pipeline_cache: Mutex<()> }
+struct DeviceInner { raw: NonNull<c_void>, /* Vulkan externally synchronizes each VkPipelineCache. */ pipeline_cache: Mutex<()>, /* and whether this is the second */ pair: Option<(Pair, bool)> }
 unsafe impl Send for DeviceInner {}
 unsafe impl Sync for DeviceInner {}
-impl Drop for DeviceInner { fn drop(&mut self) { unsafe { rv_device_destroy(self.raw.as_ptr()) } } }
+impl Drop for DeviceInner {
+    fn drop(&mut self) {
+        if let Some((pair, second)) = &self.pair { pair.closing(*second); }
+        unsafe { rv_device_destroy(self.raw.as_ptr()) }
+        if let Some((pair, _)) = &self.pair { pair.state().closed += 1; }
+    }
+}
+
+/// What is left of the two devices of [`Device::create_two`].
+#[derive(Clone, Default)]
+pub struct Pair(Arc<Mutex<PairState>>);
+#[derive(Default)]
+struct PairState { closed: u32, /* the one that closed the second device */ thread: Option<std::path::PathBuf> }
+impl Pair {
+    fn state(&self) -> std::sync::MutexGuard<'_, PairState> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+    /// Whether both have closed, and with them the driver's device.
+    pub fn closed(&self) -> bool { self.state().closed == 2 }
+
+    /// NVIDIA's driver may wait forever when a thread that used it ends while another closes the driver's device. So the first
+    /// device waits here until the thread that closed the second has ended, which takes no time once it is joined.
+    fn closing(&self, second: bool) {
+        // Linux names each thread by a folder that is there until the thread has quite ended.
+        let own = std::fs::read_link("/proc/thread-self").ok().map(|thread| std::path::Path::new("/proc").join(thread));
+        if second { self.state().thread = own; return; }
+        let Some(thread) = self.state().thread.take().filter(|thread| Some(thread) != own.as_ref()) else { return };
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while thread.exists() {
+            if std::time::Instant::now() > end {
+                debug_assert!(std::thread::panicking(), "join the thread that used the second device before closing the first");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Device { inner: Arc<DeviceInner> }
@@ -319,25 +353,29 @@ impl Device {
     pub fn create_with_cache(validation: bool, fatal: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<Self, Error> {
         let mut raw = std::ptr::null_mut();
         Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw, std::ptr::null_mut()) })?;
-        Self::created(raw)
+        Self::created(raw, None)
     }
     /// The same, and a second device for another thread, which takes far less time and memory than opening the driver twice. The
     /// two share the driver's device and nothing else: each has a queue, memory and objects of its own, and objects of one do not
-    /// work with the other. The driver's device closes with the last of them. None if the GPU has only one such queue, as
-    /// Intel's and AMD's do: open another device then.
+    /// work with the other. What makes the GPU give up on one (`VK_ERROR_DEVICE_LOST`) ends both. The driver's device closes with the
+    /// last of them. If that is the first, join the thread that used the second before: a debug build panics if it still runs. None
+    /// if the GPU has only one such queue, as Intel's and AMD's do: open another device then.
     pub fn create_two(validation: bool, fatal: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<(Self, Option<Self>), Error> {
         let (mut raw, mut second) = (std::ptr::null_mut(), std::ptr::null_mut());
         Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw, &mut second) })?;
-        Ok((Self::created(raw)?, Self::created(second).ok()))
+        let pair = (!second.is_null()).then(Pair::default);
+        Ok((Self::created(raw, pair.clone().map(|pair| (pair, false)))?, Self::created(second, pair.map(|pair| (pair, true))).ok()))
     }
-    fn created(raw: *mut c_void) -> Result<Self, Error> {
+    fn created(raw: *mut c_void, pair: Option<(Pair, bool)>) -> Result<Self, Error> {
         let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;
-        Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()) }) })
+        Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()), pair }) })
     }
+    /// What tells when both devices of [`Device::create_two`] have closed; None for a device that is alone.
+    pub fn pair(&self) -> Option<Pair> { self.inner.pair.as_ref().map(|(pair, _)| pair.clone()) }
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> {
         let mut raw = std::ptr::null_mut();
         Error::status(unsafe { rv_device_adopt(&native, &mut raw) })?;
-        Self::created(raw)
+        Self::created(raw, None)
     }
     pub fn validation_messages() -> u32 { unsafe { rv_validation_messages().max(0) as u32 } }
     pub fn facts(&self) -> Result<DeviceFacts, Error> {

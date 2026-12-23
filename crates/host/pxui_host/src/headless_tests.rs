@@ -164,6 +164,29 @@ pub(crate) fn gpu_device_opened_ahead_for_two_threads() {
     drop(warmup);
     // Nobody takes this one's second device.
     drop(crate::VulkanWarmup::start_for_two(None).expect("the first pair is gone"));
+
+    // This one's outlives the UI and the warm-up, and closes the driver's device itself.
+    let warmup = crate::VulkanWarmup::start_for_two(None).unwrap();
+    let (send, opened) = std::sync::mpsc::channel();
+    warmup.when_ready(Box::new(move || send.send(()).unwrap()));
+    opened.recv().unwrap();
+    let second = warmup.take_second().unwrap();
+    let pair = second.pair().unwrap();
+    let mut ui = self::ui(); // the last one still shows a picture that is gone
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    desk(&mut ui, (64., 64.), &[]);
+    graphics.render(&ui).unwrap();
+    drop(graphics);
+    drop(warmup);
+    assert!(!pair.closed());
+    std::thread::spawn(move || {
+        let mut buffer = second.buffer(4096, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
+        buffer.write(0, &[7; 4096]).unwrap();
+        let mut read = [0; 4096];
+        buffer.read(0, &mut read).unwrap();
+        assert_eq!(read, [7; 4096]);
+    }).join().unwrap();
+    assert!(pair.closed());
 }
 
 /// Draws once on a device that keeps its pipelines in `file`; the file's bytes afterwards.

@@ -13,7 +13,7 @@ use vulkan_sys as sys;
 pub use sys::{
     GeometryKind,
     AccelerationSizes, Acquire, Binding, BlitDescriptor, BufferKind, DeviceFacts, DeviceMemory, NativeHandles,
-    PipelineDescriptor, Rect, SamplerDescriptor, Size, TextureDescriptor,
+    Pair, PipelineDescriptor, Rect, SamplerDescriptor, Size, TextureDescriptor,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +64,8 @@ impl Device {
     pub fn create_two(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<(Self, Option<Self>), Error> {
         sys::Device::create_two(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(|(first, second)| (Self(first), second.map(Self)))
     }
+    /// What tells when both devices of [`Device::create_two`] have closed; None for a device that is alone.
+    pub fn pair(&self) -> Option<Pair> { self.0.pair() }
     /// A device over the app's handles: it records into the app's command buffers and never submits.
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> { sys::Device::adopt(native).map_err(|failure| error("device_adopt", failure)).map(Self) }
     pub fn native_handles(&self) -> Result<NativeHandles, Error> { self.0.native_handles().map_err(|failure| error("device_native", failure)) }
