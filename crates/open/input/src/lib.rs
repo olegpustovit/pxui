@@ -92,6 +92,8 @@ pub enum Event {
     TextEditing { text: String, start: i64, length: i64 },
     /// A completed host drop; transport failures reject the whole set.
     FilesDropped { position: (f64, f64), paths: Result<Vec<String>, String> },
+    /// A completed drop with at least one path outside UTF-8. Bytes exclude the terminating NUL.
+    FilesDroppedBytes { position: (f64, f64), paths: Vec<Vec<u8>> },
     FileDragMoved((f64, f64)),
     FileDragEnded,
     Pinched(f64),
@@ -265,7 +267,7 @@ pub fn keys_before_into(previous: &[Key], held: &[Key], events: &[Event], keys: 
 
 pub fn validate(v: &Frame) -> Result<(), String> {
     let event_valid = |event: &Event| match event {
-        Event::PointerMoved(p) | Event::Scrolled(p) | Event::FileDragMoved(p) | Event::FilesDropped { position: p, .. } => finite_pair(*p),
+        Event::PointerMoved(p) | Event::Scrolled(p) | Event::FileDragMoved(p) | Event::FilesDropped { position: p, .. } | Event::FilesDroppedBytes { position: p, .. } => finite_pair(*p),
         Event::PointerPressed(_, p) | Event::PointerReleased(_, p) => finite_pair(*p),
         Event::Pinched(f) => f.is_finite(),
         Event::TrackpadScrolled { delta, time, .. } => finite_pair(*delta) && time.is_finite(),
@@ -409,6 +411,13 @@ fn put_event(out: &mut String, event: &Event) {
                 Err(error) => { put_byte(out, 1); put_str(out, error); }
             }
         }
+        Event::FilesDroppedBytes { position, paths } => {
+            put_byte(out, 32); put_pair(out, *position); put_len(out, paths.len());
+            for path in paths {
+                put_len(out, path.len());
+                for &byte in path { put_byte(out, byte); }
+            }
+        }
         Event::FileDragMoved(p) => { put_byte(out, 10); put_pair(out, *p); }
         Event::FileDragEnded => put_byte(out, 11),
         Event::Pinched(f) => { put_byte(out, 12); put_f64(out, *f); }
@@ -466,6 +475,7 @@ fn event_eq(a: &Event, b: &Event) -> bool {
         (EnvironmentChanged, EnvironmentChanged) | (FileDragEnded, FileDragEnded) | (FocusLost, FocusLost) | (FocusGained, FocusGained) | (Closed, Closed) => true,
         (Pinched(a), Pinched(b)) => float_eq(*a, *b),
         (FileDialog { id: ai, result: ar }, FileDialog { id: bi, result: br }) => ai == bi && ar == br,
+        (FilesDroppedBytes { position: a, paths: ap }, FilesDroppedBytes { position: b, paths: bp }) => pair_eq(*a, *b) && ap == bp,
         (FilesDropped { position: a, paths: ap }, FilesDropped { position: b, paths: bp }) => pair_eq(*a, *b) && ap == bp,
         (DialogOpened(a), DialogOpened(b)) | (MenuAction(a), MenuAction(b)) => a == b,
         (Resized(a), Resized(b)) | (PixelSizeChanged(a), PixelSizeChanged(b)) => a == b,

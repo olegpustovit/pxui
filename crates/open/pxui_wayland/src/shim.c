@@ -765,7 +765,7 @@ void rw_set_image_drops(rw *w, int32_t enabled) { w->image_drops = enabled; }
 static void drag_position(rw *w, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
   w->drop_x = wl_fixed_to_double(x);
   w->drop_y = wl_fixed_to_double(y);
-  push_kind(w, RW_DRAG, 0, 0, time, w->drop_x, w->drop_y);
+  if (!w->drop_media) push_kind(w, RW_DRAG, 0, 0, time, w->drop_x, w->drop_y);
 }
 static void drag_done(rw *w) {
   if (!w->drag) return;
@@ -778,6 +778,7 @@ static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, 
   rw *w = data;
   (void)d; (void)s;
   if (w->dropping) { if (offer) offer_free(offer); return; } /* the last drop is still being read */
+  if (w->drag && !w->drop_media) push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0);
   drag_done(w);
   if (!offer) return;
   int last = w->image_drops ? CLIPBOARD_IMAGES : 0;
@@ -807,7 +808,12 @@ static void device_drop(void *data, struct wl_data_device *d) {
   rw *w = data;
   (void)d;
   int fds[2];
-  if (!w->drag || w->drop_fd >= 0 || transfer_pipe(fds) != 0) { drag_done(w); push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0); return; }
+  if (!w->drag || w->dropping) return;
+  if (transfer_pipe(fds) != 0) {
+    push_kind(w, RW_DROP, w->drop_media + 1, -1, 0, w->drop_x, w->drop_y);
+    drag_done(w);
+    return;
+  }
   wl_data_offer_receive(w->drag, media_mimes[w->drop_media], fds[1]);
   close(fds[1]);
   w->drop_fd = fds[0];

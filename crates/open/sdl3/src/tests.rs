@@ -258,6 +258,7 @@ fn typed_event_trace_and_async_dialog_outcomes_match_native_bridge() {
         crate::Event::Key { key: K::Unknown(0x444), modifiers: 0, down: true, repeat: false },
         crate::Event::TextInput("žirafa".into()),
         crate::Event::TextEditing { text: "č".into(), start: 1, length: 2 },
+        crate::Event::Drop { change: crate::DropChange::File(String::new()), x: 1.0, y: 1.0 },
         crate::Event::MouseMotion { x: 11.5, y: 22.5, dx: 7.0, dy: 3.0 },
         crate::Event::MouseButton { button: crate::MouseButton::Left, down: true, x: 30.0, y: 40.0 },
         crate::Event::MouseButton { button: crate::MouseButton::Middle, down: false, x: 31.0, y: 41.0 },
@@ -280,6 +281,7 @@ fn typed_event_trace_and_async_dialog_outcomes_match_native_bridge() {
         crate::Event::Drop { change: crate::DropChange::Begin, x: 0.0, y: 0.0 },
         crate::Event::Drop { change: crate::DropChange::Position, x: 5.5, y: 6.5 },
         crate::Event::Drop { change: crate::DropChange::File("/tmp/žaba.png".into()), x: 30.0, y: 40.0 },
+        crate::Event::Drop { change: crate::DropChange::FileBytes(b"/tmp/\xff.png".to_vec()), x: 30.0, y: 40.0 },
         crate::Event::Drop { change: crate::DropChange::Complete, x: 0.0, y: 0.0 },
         crate::Event::Quit,
     ];
@@ -289,6 +291,8 @@ fn typed_event_trace_and_async_dialog_outcomes_match_native_bridge() {
     assert!(events.iter().any(|event| matches!(event, crate::Event::TextEditing { text, .. } if text == "č")));
     assert!(events.iter().any(|event| matches!(event,
         crate::Event::Drop { change: crate::DropChange::File(path), .. } if path == "/tmp/žaba.png")));
+    assert!(events.iter().any(|event| matches!(event,
+        crate::Event::Drop { change: crate::DropChange::FileBytes(path), .. } if path == b"/tmp/\xff.png")));
 
     let outcomes = || -> Vec<(i32, crate::DialogOutcome)> {
         crate::event::poll_coalesced().unwrap().into_iter().filter_map(|(_, event)| match event {

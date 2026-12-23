@@ -20,6 +20,13 @@ fn window_completed_drop_spans_pumps_and_cancel_reuses_buffers() {
     events.clear();
     window.pump(&mut events);
     assert!(!events.iter().any(|event|matches!(event,Event::FilesDropped {..})),"delivery is one-shot");
+    events.clear();
+    assert!(sdl3_sys::test_util::push_drop(3));
+    window.pump(&mut events);
+    let drops: Vec<_> = events.iter().filter(|e| matches!(e, Event::FilesDropped {..} | Event::FilesDroppedBytes {..})).collect();
+    assert_eq!(drops, [&Event::FilesDroppedBytes {
+        position: start, paths: vec![b"/a b".to_vec(), b"/c\n%ff".to_vec(), b"/\xff".to_vec()],
+    }]);
     for round in 0..8 {
         events.clear();
         assert!(sdl3_sys::test_util::push_drop(2));
