@@ -676,6 +676,31 @@ fn the_tray_names_programs_and_reads_their_menus() {
     assert_eq!(tray.take().unwrap()[0].name, "Safe 2");
     assert!(woken.recv_timeout(Duration::from_millis(100)).is_err() && tray.take().is_none());
 
+    // Qt registers an item over one connection and has it on another, by its number or by a name.
+    let (other, named) = (Conn::open(&address).unwrap(), Conn::open(&address).unwrap());
+    let mut own = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+    own.s("org.kde.StatusNotifierItem-1-1").u(0);
+    named.call(own, 2000).unwrap();
+    let mut owner = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "GetNameOwner");
+    owner.s("org.kde.StatusNotifierItem-1-1");
+    let number = named.call(owner, 2000).unwrap().read_str().unwrap().to_owned();
+    let mut register = watcher("RegisterStatusNotifierItem");
+    register.s("org.kde.StatusNotifierItem-1-1");
+    program.call(register, 2000).unwrap();
+    tray_program(&named, "Named", &mut |_| false);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(tray.take().unwrap().iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Safe 2", "Named"]);
+    // The same one again is no second one, and nobody's name is none.
+    for name in [number.as_str(), ":1.99999", "nobody"] {
+        let mut register = watcher("RegisterStatusNotifierItem");
+        register.s(name);
+        other.call(register, 2000).unwrap();
+    }
+    tray_program(&named, "Named", &mut |_| false);
+    drop(named);
+    while tray.take().is_none_or(|items| items.len() != 1) { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    while woken.try_recv().is_ok() {}
+
     // One program cannot fill it, and one that leaves is gone.
     for index in 0..20 {
         let mut register = watcher("RegisterStatusNotifierItem");
