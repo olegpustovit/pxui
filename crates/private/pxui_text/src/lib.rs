@@ -1517,9 +1517,8 @@ impl Text {
     }
 
     /// Draw the layout at a snapped baseline without calling back for every unadorned cached glyph.
-    pub fn draw_at_baseline(&mut self, key: u64, at: (f32, f32), density: i64, paint: GlyphPaint, out: &mut Vec<Instance>, breaks: &mut Vec<Break>) {
-        let scale = density as f32;
-        let inverse = (density as u64).is_power_of_two().then(|| scale.recip());
+    pub fn draw_at_baseline(&mut self, key: u64, at: (f32, f32), scale: f32, paint: GlyphPaint, out: &mut Vec<Instance>, breaks: &mut Vec<Break>) {
+        let inverse = (scale.fract() == 0.0 && (scale as u64).is_power_of_two()).then(|| scale.recip());
         self.emit_glyphs(key, at, scale, true, Some((paint, inverse, out, breaks)), &mut |_| {});
     }
 

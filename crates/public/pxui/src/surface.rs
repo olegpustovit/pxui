@@ -3642,8 +3642,7 @@ fn pixel_fit_text_rounds_density_and_reuses_recycled_identity_style_and_span_lay
                     let node=ui.node("plain-limited",Node::DEFAULT.flags(pxui_types::Flags::FIT_TEXT|pxui_types::Flags::FIT_TEXT_PIXEL).w(Size::Fit).max_w(10.25).h_px(24.0).look(Look::NONE.text(crate::geom::Rgba::rgba(255,0,0,255)).font(Font::BODY.size(14.0))));
                     ui.text(&node,values[0]);nodes[8]=Some(node);
                 }).unwrap();
-                let density=ui.density();
-                let ceil=|value:f32|(value*density).ceil()/density;
+                let ceil=|value:f32|(value*scale).ceil()/scale;
                 for index in 0..4 {assert_eq!(ui.rect(&nodes[index].unwrap()).w,ceil(widths[variant][index]));}
                 assert_eq!(ui.rect(&nodes[4].unwrap()).w,ceil(span_width));
                 assert_eq!(ui.rect(&nodes[5].unwrap()).w,ceil(plain_width));

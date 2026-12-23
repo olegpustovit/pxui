@@ -2922,6 +2922,8 @@ impl Ui {
 
     /// Integer rendering density shared with Paint (host scale rounded to at least one).
     pub fn density(&self) -> i64 { self.density }
+    /// Device pixels per point, exactly, and at least one: what edges, text and glyphs snap to.
+    pub fn scale(&self) -> f32 { self.pixel_scale.max(1.0) }
 
     pub fn view_size(&self) -> (f32, f32) {
         (self.view_w, self.view_h)
@@ -5583,10 +5585,11 @@ impl Ui {
                 let spans=rich.map_or(&[][..], |r|r.spans(&self.span_arena));
                 let ahead=self.boxes[index].ahead;
                 let deferred=text.queue_counts().0;
+                let scale=self.pixel_scale.max(1.0);
                 let mut natural=if matches!(n.w,Size::Fit) {
                     lay_out_node(text,&stored.text_layout,n.flags,&style,0.0,value,spans,ahead).unwrap().1.w+inset.l+inset.r
                 } else {0.0};
-                if pixel { natural=(natural*self.density as f32).ceil()/self.density as f32; }
+                if pixel { natural=(natural*scale).ceil()/scale; }
                 if matches!(n.w,Size::Fit) {cw=cw.max(natural);}
                 if line_box && matches!(n.h,Size::Fit) {
                     let width=match n.w {
@@ -5980,8 +5983,8 @@ impl Ui {
                     g.velocity = SCROLL_BOUNCE_LAUNCH * arrival / (SCROLL_BOUNCE_B - SCROLL_BOUNCE_A);
                 } else {
                     // on whole device pixels, so text is sharp where the coast ends
-                    let density = self.density as f64;
-                    *self.offset_mut(ax, slot) = ((y * density).round() / density) as f32;
+                    let scale = f64::from(self.scale());
+                    *self.offset_mut(ax, slot) = ((y * scale).round() / scale) as f32;
                     let minimum = if g.mode == 3 { SCROLL_FINGER_MIN_VELOCITY } else { SCROLL_MIN_VELOCITY };
                     if (g.velocity * (-t / tau).exp()).abs() < minimum {
                         self.glides[ax][slot].mode = 0;
@@ -6692,7 +6695,7 @@ fn scroll_travel(overscroll: f64, height: f64) -> f64 {
 #[derive(Default)]
 pub(crate) struct MonoRun {
     generation: u64,
-    key: Option<((f32, f32), f32, Rect, u16, i64, i64, Rgba)>,
+    key: Option<((f32, f32), f32, Rect, u16, i64, u32, Rgba)>,
     evictions: u64,
     fonts: Option<std::sync::Arc<()>>,
     text: String,
@@ -6717,7 +6720,7 @@ pub struct Paint {
     pub theme: Tokens,
     pub font_size: i64,
     pub row_height: i64,
-    /// device pixels per point
+    /// device pixels per point, rounded; `Shapes::scale` is what to snap with
     pub density: i64,
     /// Device pixels per point, exactly (`density` is it rounded).
     pub pixel_scale: f32,
@@ -6819,7 +6822,7 @@ impl Paint {
     pub fn chars(&mut self, at: (f32, f32), style: &Style, color: Option<Rgba>, caps: bool, text: &str) -> f32 {
         let (key, zero) = lay_out(&mut self.text, style, 0.0, "0");
         if text.bytes().any(|byte| byte.is_ascii_digit()) {
-            let scale = self.density as f32;
+            let scale = self.scale();
             self.text.prepare_glyphs(key, scale);
             for digit in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "-"] {
                 let (key, _) = lay_out(&mut self.text, style, 0.0, digit);
@@ -7253,7 +7256,7 @@ impl Paint {
     }
 
     pub(crate) fn retained_mono_run(&mut self, saved: &mut MonoRun, at: (f32, f32), char_w: f32, text: &str, ink: Rgba, colors: &[(usize, usize, Rgba)]) {
-        let key = (at, char_w, self.clip_rect, self.view, self.font_size, self.density, ink);
+        let key = (at, char_w, self.clip_rect, self.view, self.font_size, self.scale().to_bits(), ink);
         let evictions = self.text.evictions();
         if saved.key == Some(key) && saved.evictions == evictions && saved.text == text && saved.colors == colors
             && saved.fonts.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, self.text.font_generation()))
@@ -7334,7 +7337,7 @@ impl Paint {
     }
 
     fn paint_layout(&mut self, at: (f32, f32), below: f32, color: Option<Rgba>, key: u64, m: Metrics, opacity: f32, decorated: bool, growing: bool) -> Metrics {
-        let d = self.density as f32;
+        let d = self.scale();
         let snap = |v: f32| (v * d).round() / d;
         let baseline = snap(at.1 + below);
         let left = snap(at.0);
@@ -7350,14 +7353,14 @@ impl Paint {
         };
         if decorated { t.decorations(key,false,&mut |deco|decoration(deco,layer)); }
         let glyph_paint = pxui_text::GlyphPaint { clip, view, color, opacity, growing };
-        t.draw_at_baseline(key, (left, baseline), self.density, glyph_paint, &mut layer.instances, &mut layer.breaks);
+        t.draw_at_baseline(key, (left, baseline), d, glyph_paint, &mut layer.instances, &mut layer.breaks);
         if decorated { t.decorations(key,true,&mut |deco|decoration(deco,layer)); }
         m
     }
 
     /// Paints a selectable text's highlight; returns where its rectangles are, for `ink_selected`.
     fn text_highlight(&mut self, hit: &std::cell::Cell<Option<TextHit>>, [a, b]: [usize; 2], at: (f32, f32), below: f32, key: u64, opacity: f32) -> std::ops::Range<usize> {
-        let d = self.density as f32;
+        let d = self.scale();
         let snap = |v: f32| (v * d).round() / d;
         let origin = (snap(at.0), snap(at.1 + below) - self.text.glyph_baseline(key));
         hit.set(Some(TextHit { key, origin }));
@@ -7442,8 +7445,8 @@ impl Paint {
     pub(crate) fn styled_selection_fill(&mut self, style: &Style, text: &str, range: (usize, usize), at: (f32, f32), height: f32, color: Rgba) {
         let (key, _) = lay_out(&mut self.text, style, 0.0, text);
         let (clip,clip_radius,view)=self.stamp();
-        let density=self.density as f32;
-        let snap=|value:f32|(value*density-0.5).ceil()/density;
+        let scale=self.scale();
+        let snap=|value:f32|(value*scale-0.5).ceil()/scale;
         let (top,bottom)=(snap(at.1),snap(at.1+height));
         let instances=&mut self.layers[self.layer].instances;
         self.text.selection(key,range.0,range.1,&mut |r| {
@@ -7527,6 +7530,9 @@ impl Shapes for Paint {
     }
     fn density(&self) -> i64 {
         self.density
+    }
+    fn scale(&self) -> f32 {
+        self.pixel_scale.max(1.0)
     }
     fn theme(&self) -> Tokens {
         self.theme

@@ -248,6 +248,66 @@ fn import(graphics: &mut Graphics, buffer: &gbm::Buffer) -> BufferId {
     graphics.import_buffer(&Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &planes }).unwrap()
 }
 
+/// Fills, borders and lines at fractional scales have no half-covered pixels, a line is as thick on every side of a box, and a glyph
+/// is the one a whole scale draws at the same size in pixels.
+pub(crate) fn gpu_fractional_scales_draw_whole_pixels() {
+    use pxui::{ui::Look, Label, Point, Stroke};
+    const POINTS: f32 = 160.; // whole pixels at every scale below
+    const PAPER: Rgba = Rgba::rgb(0, 0, 255);
+    const INK: Rgba = Rgba::rgb(255, 0, 0);
+    let side = |scale: f32| (POINTS * scale).round() as usize;
+    let draw = |scale: f32, build: &mut dyn FnMut(&mut Ui)| {
+        let mut ui = ui();
+        let mut graphics = Graphics::headless(&mut ui, (side(scale) as u32, side(scale) as u32), scale).unwrap();
+        ui.frame(&FrameIn::new(POINTS, POINTS).scale(scale), build).unwrap();
+        assert!(graphics.render(&ui).unwrap());
+        graphics.read_canvas().unwrap().2.to_vec()
+    };
+    for scale in [1.25f32, 1.5, 1.65, 2.] {
+        for (at, width) in [(7., 1.), (10.3, 1.), (8., 2.), (9.55, 2.)] {
+            let pixels = draw(scale, &mut |ui| {
+                let root = ui.node("paper", Node::stack().w_px(POINTS).h_px(POINTS));
+                ui.canvas(&root, move |paint, rect| { assert_eq!(paint.scale(), scale); paint.fill(rect, Fill::new(PAPER)) });
+                ui.node("box", Node::stack().at(at, at).w_px(41.).h_px(50.).look(Look::NONE.border(INK, width)));
+                let lines = ui.node("lines", Node::stack().at(at + 60., at).w_px(30.).h_px(60.));
+                ui.canvas(&lines, move |paint, r| for i in 0..6 {
+                    let y = r.y + 3.3 + i as f32 * 7.;
+                    paint.line((r.x, y), (r.x + r.w, y), Stroke::new(INK).width(width));
+                });
+            });
+            let mixed = pixels.chunks_exact(4).position(|p| [[255u8, 0, 0], [0, 0, 255]].iter().all(|c| (0..3).any(|i| p[i].abs_diff(c[i]) > 2)));
+            assert!(mixed.is_none(), "{:?} at {:?}, scale {scale}, {at}, {width}", mixed.map(|i| &pixels[i * 4..][..4]), mixed.map(|i| (i % side(scale), i / side(scale))));
+            // The lengths of the red runs across the box, down the box and down the lines.
+            let runs = |start: usize, step: usize| {
+                let mut runs = Vec::new();
+                let mut red = 0;
+                for at in 0..side(scale) {
+                    if pixels[(start + at * step) * 4] > 250 { red += 1; } else if red > 0 { runs.push(std::mem::take(&mut red)); }
+                }
+                runs
+            };
+            let (row, down) = (((at + 25.) * scale) as usize * side(scale), side(scale));
+            let whole = (width * scale - 0.5).ceil() as usize;
+            assert_eq!(runs(row, 1)[..2], [whole; 2], "{scale}, {at}, {width}");
+            assert_eq!(runs(((at + 20.) * scale) as usize, down), [whole; 2], "{scale}, {at}, {width}");
+            assert_eq!(runs(((at + 75.) * scale) as usize, down), [whole; 6], "{scale}, {at}, {width}");
+        }
+        let glyph = |scale: f32, size: f32| draw(scale, &mut |ui| {
+            let node = ui.node("text", Node::stack().at(20. / scale, 20. / scale).w_px(100.).h_px(100.));
+            ui.canvas(&node, move |paint, r| { paint.text(Point::new(r.x, r.y), Label::BODY.size(size), 0., "R"); });
+        });
+        let (scaled, whole) = (glyph(scale, 24.), glyph(1., 24. * scale));
+        assert!(scaled.chunks_exact(4).any(|p| p[..3] != scaled[..3]), "a glyph");
+        // The baseline may round to the next pixel; the shape is the same.
+        let ink = |pixels: &[u8], side: usize| {
+            let paper = &pixels[..4];
+            let rows = pixels.chunks_exact(side * 4).filter(|row| row.chunks_exact(4).any(|p| p != paper));
+            rows.flat_map(|row| row[..100 * 4].to_vec()).collect::<Vec<u8>>()
+        };
+        assert!(ink(&scaled, side(scale)) == ink(&whole, side(1.)), "another glyph at {scale}");
+    }
+}
+
 /// A client (its own device, headless Graphics drawing into GBM buffers) and the compositor that shows those buffers.
 pub(crate) fn gpu_client_dmabufs_show_and_release_by_fence() {
     let mut client_ui = ui();
@@ -346,48 +406,83 @@ pub(crate) fn gpu_twenty_windows_draw_without_warm_allocations() {
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
 }
 
-/// A video frame as a decoder leaves it: brightness and colour in two block-linear planes, here filled through a device of its own.
-pub(crate) fn gpu_nv12_video_shows_in_rgb() {
+pub(crate) fn gpu_nv12_video_shows_in_rgb() { video_shows_in_rgb(dmabuf::NV12, [dmabuf::R8, dmabuf::GR88], [dmabuf::R8, dmabuf::GR88]); }
+pub(crate) fn gpu_p010_video_shows_in_rgb() { video_shows_in_rgb(dmabuf::P010, [dmabuf::R16, dmabuf::GR1616], [dmabuf::GR88, dmabuf::ARGB8888]); }
+
+/// Ten bits a colour: the steps between eight-bit ones survive, and red and blue keep their places.
+pub(crate) fn gpu_ten_bit_dmabufs_show() {
+    let mut client_ui = ui();
+    let client = Graphics::headless(&mut client_ui, (32, 32), 1.0).unwrap();
+    for fourcc in [dmabuf::XRGB2101010, dmabuf::ARGB2101010, dmabuf::XBGR2101010, dmabuf::ABGR2101010] {
+        // GBM names few of these formats; the memory of another one of 32 bits is the same.
+        let Some(mut shared) = buffer(&client, (32, 32), dmabuf::ARGB8888) else { return };
+        shared.fourcc = fourcc;
+        fill(&shared, &|_| [200, 100, 50, 255]);
+        let mut ui = ui();
+        let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+        let buffer = import(&mut graphics, &shared);
+        let window = graphics.add_picture(&ui).unwrap();
+        graphics.show_buffer(&mut ui, window, buffer, &[]).unwrap();
+        desk(&mut ui, (64., 64.), &[(graphics.picture(window).unwrap(), Rect::new(16., 16., 32., 32.))]);
+        assert!(graphics.render(&ui).unwrap());
+        assert_eq!(pixel(&mut graphics, 20, 20), [200, 100, 50, 255], "{fourcc:x}");
+    }
+}
+
+/// Writes RGBA pixels, by index, into a buffer through a device of its own, which converts them to its format.
+fn fill(buffer: &gbm::Buffer, color: &dyn Fn(usize) -> [u8; 4]) {
     use ogpu_core::backend as be;
     use ogpu_core::types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage};
+    let device = be::create_device(ogpu_vulkan::backend::create()).unwrap();
+    let queue = be::create_queue(&device).unwrap();
+    let size = buffer.width as usize;
+    let source = be::create_texture(&device, TextureDescriptor { label: None, width: size as i64, height: size as i64, depth: 1, mip_levels: 1, sample_count: 1,
+        format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureCopyDst, TextureUsage::TextureCopySrc] }).unwrap();
+    let bytes: Vec<u8> = (0..size * size).flat_map(color).collect();
+    be::write_texture(&source, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: size as i64, height: size as i64, depth: 1 }, size as i64 * 4, &bytes).unwrap();
+    let plane = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+    let target = be::import_dmabuf(&device, &Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &plane }, true).unwrap();
+    let commands = be::begin_commands(&queue).unwrap();
+    be::blit_texture(&commands, &source, &target, None).unwrap();
+    let receipt = be::commit(&commands).unwrap();
+    be::complete_through(&queue, receipt.epoch).unwrap();
+    for texture in [&source, &target] { be::destroy_texture(texture).unwrap(); }
+    be::destroy_queue(&queue).unwrap();
+    be::destroy_device(&device).unwrap();
+}
+
+/// A video frame as a decoder leaves it: brightness and colour in two block-linear planes. `memory` are formats of the planes' sizes that
+/// GBM knows.
+fn video_shows_in_rgb(fourcc: u32, codes: [u32; 2], memory: [u32; 2]) {
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
     let formats = graphics.dmabuf_formats();
-    let Some(video) = formats.iter().find(|f| f.fourcc == dmabuf::NV12) else { println!("RAYS_TEST_SKIP: pxui_host video: no layout for both planes"); return };
+    let Some(video) = formats.iter().find(|f| f.fourcc == fourcc) else { println!("RAYS_TEST_SKIP: pxui_host video: no layout for both planes"); return };
     assert!(video.modifiers.iter().all(|m| m.planes == 2 && m.texture));
     let planes = video.modifiers.iter().find_map(|m| {
-        let luma = gbm::allocate(32, 32, dmabuf::R8, &[m.modifier])?;
-        Some((luma, gbm::allocate(16, 16, dmabuf::GR88, &[m.modifier])?))
+        let luma = gbm::allocate(32, 32, memory[0], &[m.modifier])?;
+        let chroma = gbm::allocate(16, 16, memory[1], &[m.modifier])?;
+        Some((gbm::Buffer { fourcc: codes[0], ..luma }, gbm::Buffer { fourcc: codes[1], ..chroma }))
     });
     let Some((luma, chroma)) = planes else { println!("RAYS_TEST_SKIP: pxui_host video: GBM allocates no plane in a common layout"); return };
 
-    let device = be::create_device(ogpu_vulkan::backend::create()).unwrap();
-    let queue = be::create_queue(&device).unwrap();
     // Red in limited BT.601, the matrix of a small picture; the right half is black.
     for (buffer, left, right) in [(&luma, [81u8, 0, 0, 255], [16u8, 0, 0, 255]), (&chroma, [90, 240, 0, 255], [128, 128, 0, 255])] {
         let size = buffer.width as usize;
-        let source = be::create_texture(&device, TextureDescriptor { label: None, width: size as i64, height: size as i64, depth: 1, mip_levels: 1, sample_count: 1,
-            format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureCopyDst, TextureUsage::TextureCopySrc] }).unwrap();
-        let bytes: Vec<u8> = (0..size * size).flat_map(|i| if i % size < size / 2 { left } else { right }).collect();
-        be::write_texture(&source, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: size as i64, height: size as i64, depth: 1 }, size as i64 * 4, &bytes).unwrap();
-        let plane = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
-        let target = be::import_dmabuf(&device, &Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &plane }, true).unwrap();
-        let commands = be::begin_commands(&queue).unwrap();
-        be::blit_texture(&commands, &source, &target, None).unwrap();
-        let receipt = be::commit(&commands).unwrap();
-        be::complete_through(&queue, receipt.epoch).unwrap();
-        for texture in [&source, &target] { be::destroy_texture(texture).unwrap(); }
+        fill(buffer, &|i| if i % size < size / 2 { left } else { right });
     }
 
     let planes = [&luma, &chroma].map(|b| Plane { fd: b.fd.as_fd(), offset: b.offset, stride: b.stride });
-    let buffer = graphics.import_buffer(&Dmabuf { width: 32, height: 32, fourcc: dmabuf::NV12, modifier: luma.modifier, planes: &planes }).unwrap();
+    let buffer = graphics.import_buffer(&Dmabuf { width: 32, height: 32, fourcc, modifier: luma.modifier, planes: &planes }).unwrap();
     let window = graphics.add_picture(&ui).unwrap();
     assert!(graphics.show_buffer(&mut ui, window, buffer, &[]).unwrap().rebuild);
     desk(&mut ui, (64., 64.), &[(graphics.picture(window).unwrap(), Rect::new(16., 16., 32., 32.))]);
     assert!(graphics.render(&ui).unwrap());
     let red = pixel(&mut graphics, 20, 20);
     assert!(red[0] >= 250 && red[1] <= 4 && red[2] <= 4 && red[3] == 255, "{red:?}");
-    assert_eq!(pixel(&mut graphics, 44, 44), [0, 0, 0, 255]);
+    // Filling sixteen bits from eight leaves black a sixteenth of a step too bright.
+    let black = pixel(&mut graphics, 44, 44);
+    assert!(black[..3].iter().all(|v| *v <= u8::from(fourcc == dmabuf::P010)) && black[3] == 255, "{black:?}");
     for round in 0..12 {
         if round == 6 { mem_sys::local_reset(); }
         assert!(graphics.show_buffer(&mut ui, window, buffer, &[]).unwrap().visible);
@@ -397,6 +492,4 @@ pub(crate) fn gpu_nv12_video_shows_in_rgb() {
     graphics.remove_picture(&mut ui, window).unwrap();
     graphics.forget_buffer(buffer);
     assert!(graphics.render(&ui).unwrap());
-    be::destroy_queue(&queue).unwrap();
-    be::destroy_device(&device).unwrap();
 }

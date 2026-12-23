@@ -32,6 +32,8 @@ struct Buffer {
     texture: be::Texture,
     /// the colour plane of a video buffer
     chroma: Option<be::Texture>,
+    /// the planes of a video buffer have sixteen bits a sample
+    deep: bool,
     image: Image,
     /// the last submission that may sample it
     used: u64,
@@ -62,7 +64,7 @@ struct Picture {
 impl Buffer {
     fn new(texture: be::Texture, code: u32, forgotten: bool) -> Result<Self, Error> {
         let image = image_of(&texture, code)?;
-        Ok(Self { texture, chroma: None, image, used: 0, forgotten })
+        Ok(Self { texture, chroma: None, deep: false, image, used: 0, forgotten })
     }
 
     fn destroy(&self) {
@@ -86,12 +88,17 @@ fn format(fourcc: u32) -> Option<(TextureFormat, u32)> {
     let code = match format {
         TextureFormat::Bgra8Unorm => Image::FORMAT_BGRA8,
         TextureFormat::Rgba8Unorm => Image::FORMAT_RGBA8,
+        TextureFormat::Rgb10a2Unorm => Image::FORMAT_RGB10A2,
+        TextureFormat::Bgr10a2Unorm => Image::FORMAT_BGR10A2,
         TextureFormat::Rgba16Float => Image::FORMAT_RGBA16F,
         _ => return None,
     };
-    let opaque = matches!(fourcc, dmabuf::XRGB8888 | dmabuf::XBGR8888 | dmabuf::XBGR16161616F);
+    let opaque = matches!(fourcc, dmabuf::XRGB8888 | dmabuf::XBGR8888 | dmabuf::XRGB2101010 | dmabuf::XBGR2101010 | dmabuf::XBGR16161616F);
     Some((format, code | if opaque { Image::FORMAT_OPAQUE } else { Image::FORMAT_PREMULTIPLIED }))
 }
+
+/// Video formats with those of their two planes, and whether a sample has sixteen bits.
+const VIDEO: [(u32, [u32; 2], bool); 2] = [(dmabuf::NV12, [dmabuf::R8, dmabuf::GR88], false), (dmabuf::P010, [dmabuf::R16, dmabuf::GR1616], true)];
 
 fn image_of(texture: &be::Texture, format: u32) -> Result<Image, Error> {
     let native = be::native_texture(texture).map_err(|_| { let _ = be::destroy_texture(texture); Error::Gpu })?;
@@ -105,7 +112,7 @@ impl Surfaces {
             let (Some(from), Some(to)) = (picture.video, picture.buffer) else { continue; };
             let (Some(from), Some(to), Some(converter)) = (&self.buffers[from], &self.buffers[to], &self.converter) else { return Err(Error::State); };
             let chroma = from.chroma.as_ref().ok_or(Error::State)?;
-            converter.convert(device, commands, scratch, &mut picture.pass, [&from.texture, chroma], &to.texture)?;
+            converter.convert(device, commands, scratch, &mut picture.pass, [&from.texture, chroma], from.deep, &to.texture)?;
         }
         Ok(())
     }
@@ -157,15 +164,15 @@ fn texture(device: &be::Device, format: TextureFormat, (width, height): (u32, u3
 impl Graphics {
     /// The DRM formats and modifiers [`Graphics::import_buffer`] and [`Graphics::add_target`] accept (`Modifier::texture` and
     /// `Modifier::render`): what a compositor advertises to its clients and picks its own buffers from.
-    /// [`dmabuf::NV12`] has two planes (`Modifier::planes`) and only shows.
+    /// [`dmabuf::NV12`] and [`dmabuf::P010`] have two planes (`Modifier::planes`) and only show.
     /// Allocates: the list.
     pub fn dmabuf_formats(&self) -> Vec<dmabuf::Format> {
         let mut formats = be::dmabuf_formats(&self.device);
         let plain = |fourcc: u32| formats.iter().filter(move |f| f.fourcc == fourcc).flat_map(|f| &f.modifiers).filter(|m| m.texture && m.planes == 1);
-        let video: Vec<dmabuf::Modifier> = plain(dmabuf::R8).filter(|m| plain(dmabuf::GR88).any(|c| c.modifier == m.modifier))
-            .map(|m| dmabuf::Modifier { planes: 2, render: false, ..*m }).collect();
+        let video = VIDEO.map(|(fourcc, [luma, chroma], _)| dmabuf::Format { fourcc, modifiers: plain(luma)
+            .filter(|m| plain(chroma).any(|c| c.modifier == m.modifier)).map(|m| dmabuf::Modifier { planes: 2, render: false, ..*m }).collect() });
         formats.retain(|f| format(f.fourcc).is_some());
-        if !video.is_empty() { formats.push(dmabuf::Format { fourcc: dmabuf::NV12, modifiers: video }); }
+        formats.extend(video.into_iter().filter(|f| !f.modifiers.is_empty()));
         formats
     }
 
@@ -173,20 +180,20 @@ impl Graphics {
     /// Formats without alpha are opaque, the others premultiplied, as Wayland has them.
     /// Allocates: the import. Attaching it later allocates nothing.
     pub fn import_buffer(&mut self, dmabuf: &Dmabuf) -> Result<BufferId, Error> {
-        if dmabuf.fourcc == dmabuf::NV12 { return self.import_video(dmabuf); }
+        if let Some(&(_, planes, deep)) = VIDEO.iter().find(|v| v.0 == dmabuf.fourcc) { return self.import_video(dmabuf, planes, deep); }
         let (_, code) = format(dmabuf.fourcc).ok_or(Error::InvalidInput)?;
         let texture = be::import_dmabuf(&self.device, dmabuf, false).map_err(|_| Error::Gpu)?;
         Ok(BufferId(self.surfaces.add(Buffer::new(texture, code, false)?) as u32))
     }
 
-    fn import_video(&mut self, dmabuf: &Dmabuf) -> Result<BufferId, Error> {
+    fn import_video(&mut self, dmabuf: &Dmabuf, codes: [u32; 2], deep: bool) -> Result<BufferId, Error> {
         let [luma, chroma] = dmabuf.planes else { return Err(Error::InvalidInput); };
         if self.surfaces.converter.is_none() { self.surfaces.converter = Some(Converter::new(&self.device).map_err(|_| Error::Gpu)?); }
-        let texture = be::import_dmabuf(&self.device, &Dmabuf { fourcc: dmabuf::R8, planes: std::slice::from_ref(luma), ..*dmabuf }, false).map_err(|_| Error::Gpu)?;
+        let texture = be::import_dmabuf(&self.device, &Dmabuf { fourcc: codes[0], planes: std::slice::from_ref(luma), ..*dmabuf }, false).map_err(|_| Error::Gpu)?;
         let mut buffer = Buffer::new(texture, Image::FORMAT_RGBA8 | Image::FORMAT_OPAQUE, false)?;
-        let half = Dmabuf { width: dmabuf.width.div_ceil(2), height: dmabuf.height.div_ceil(2), fourcc: dmabuf::GR88, planes: std::slice::from_ref(chroma), ..*dmabuf };
+        let half = Dmabuf { width: dmabuf.width.div_ceil(2), height: dmabuf.height.div_ceil(2), fourcc: codes[1], planes: std::slice::from_ref(chroma), ..*dmabuf };
         match be::import_dmabuf(&self.device, &half, false) {
-            Ok(chroma) => buffer.chroma = Some(chroma),
+            Ok(chroma) => (buffer.chroma, buffer.deep) = (Some(chroma), deep),
             Err(_) => { buffer.destroy(); return Err(Error::Gpu); }
         }
         Ok(BufferId(self.surfaces.add(buffer) as u32))
@@ -266,7 +273,7 @@ impl Graphics {
     /// `damage` is in texels (none: all of it); a new size or format copies everything.
     /// Allocates: when the format changes, and when the size does, in steps.
     pub fn show_pixels(&mut self, ui: &mut Ui, picture: PictureId, pixels: &Pixels, damage: &[[i32; 4]]) -> Result<Shown, Error> {
-        let (texels, code) = format(pixels.fourcc).filter(|(format, _)| *format != TextureFormat::Rgba16Float).ok_or(Error::InvalidInput)?;
+        let (texels, code) = format(pixels.fourcc).filter(|(format, _)| matches!(format, TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm)).ok_or(Error::InvalidInput)?;
         let (width, height, stride) = (pixels.width as usize, pixels.height as usize, pixels.stride as usize);
         if width == 0 || height == 0 || stride % 4 != 0 || stride < width * 4 || pixels.bytes.len() < stride * (height - 1) + width * 4 { return Err(Error::InvalidInput); }
         let (at, kept) = self.own(picture, texels, code, (pixels.width, pixels.height), true)?;

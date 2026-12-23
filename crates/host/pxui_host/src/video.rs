@@ -1,4 +1,4 @@
-//! NV12 video buffers: the two planes are drawn into a picture's own RGBA texture, on the GPU, when a new one is shown.
+//! NV12 and P010 video buffers: the two planes are drawn into a picture's own RGBA texture, on the GPU, when a new one is shown.
 use crate::graphics_vulkan::{color_attachment, open_pass};
 use ogpu_core::backend::{self as be, ShaderStage};
 use ogpu_core::binding::{self, Kind, LayoutEntry};
@@ -39,13 +39,13 @@ impl Converter {
 
     /// Records the conversion outside a pass. `pass` is kept with `target` so the next one allocates nothing.
     pub(crate) fn convert(&self, device: &be::Device, commands: &be::Commands, scratch: &mut be::RenderTarget, pass: &mut Option<be::PreparedRenderTarget>,
-        [luma, chroma]: [&be::Texture; 2], target: &be::Texture) -> Result<(), pxui::Error> {
+        [luma, chroma]: [&be::Texture; 2], deep: bool, target: &be::Texture) -> Result<(), pxui::Error> {
         let encoder = open_pass(device, commands, scratch, pass, color_attachment(target, Load::DontCare, (0., 0., 0., 1.)))?;
         be::set_render_pipeline(&encoder, &self.pipeline)
             .and_then(|()| be::set_stage_texture(&encoder, ShaderStage::Fragment, 1, luma))
             .and_then(|()| be::set_stage_texture(&encoder, ShaderStage::Fragment, 2, chroma))
             .and_then(|()| be::set_stage_sampler(&encoder, ShaderStage::Fragment, 3, &self.sampler))
-            .and_then(|()| be::draw(&encoder, Primitive::TriangleList, 0, 3, None))
+            .and_then(|()| be::draw(&encoder, Primitive::TriangleList, if deep { 3 } else { 0 }, 3, None))
             .and_then(|()| be::end_render(&encoder)).map_err(|_| pxui::Error::Host("could not convert video"))
     }
 
