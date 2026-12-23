@@ -2034,7 +2034,7 @@ fn create_device(device_live: &Rc<Cell<bool>>, validation: (bool, bool), rays: b
     if device_live.get() {
         return Err(fail(OP, ErrorKind::InvalidState, "adapter already owns a live device"));
     }
-    let warm = if rays { None } else { take_warm() };
+    let warm = if rays { None } else { take_warm(None) };
     let device = match warm {
         Some(device) => device,
         None => vk::Device::create(validation.0, validation.1, rays).map_err(|failure| of_vk(OP, failure))?,
@@ -2095,11 +2095,13 @@ pub fn create_for_ui() -> Box<dyn Driver> {
 }
 
 type Opening = std::sync::mpsc::Receiver<Result<vk::Device, vk::Error>>;
-static WARM: std::sync::Mutex<Option<Opening>> = std::sync::Mutex::new(None);
+/// The device being opened and the thread that opens it: a [`Warmup`] closes only its own.
+static WARM: std::sync::Mutex<Option<(std::thread::ThreadId, Opening)>> = std::sync::Mutex::new(None);
 
 /// The device a [`Warmup`] opened, once it is open. None if there is none or it failed: the caller opens its own and reports why.
-fn take_warm() -> Option<vk::Device> {
-    let opening = WARM.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+/// With `of`, only the one that thread opens.
+fn take_warm(of: Option<std::thread::ThreadId>) -> Option<vk::Device> {
+    let (_, opening) = WARM.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(thread, _)| of.is_none_or(|of| of == *thread))?;
     opening.recv().ok()?.ok()
 }
 
@@ -2133,7 +2135,7 @@ impl Warmup {
             if let Some(wake) = waiting { wake(); }
             let _ = ended.recv();
         }).ok()?;
-        *warm = Some(opening);
+        *warm = Some((thread.thread().id(), opening));
         Some(Self { thread: Some((end, thread)), opened: ready })
     }
 
@@ -2151,8 +2153,10 @@ impl Warmup {
 
 impl Drop for Warmup {
     fn drop(&mut self) {
-        drop(take_warm());
-        if let Some((end, thread)) = self.thread.take() { drop(end); let _ = thread.join(); }
+        let Some((end, thread)) = self.thread.take() else { return };
+        drop(take_warm(Some(thread.thread().id())));
+        drop(end);
+        let _ = thread.join();
     }
 }
 

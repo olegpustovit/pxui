@@ -138,10 +138,10 @@ export!(pub unsafe fn pxui_ui_dismiss_popup(ui: *mut PxuiUi) -> i32 {
     0
 });
 
-// `shape`: 1 horizontal resize, 2 vertical resize, 3 text.
+// `shape`: 1 horizontal resize, 2 vertical resize, 3 text, 4 pointing hand.
 export!(pub unsafe fn pxui_ui_request_cursor(ui: *mut PxuiUi, shape: u32) -> i32 {
     let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
-    let shape = match shape { 1 => Cursor::HorizontalResize, 2 => Cursor::VerticalResize, 3 => Cursor::Text, _ => return unsafe { fail(ui, "unknown cursor shape") } };
+    let shape = match shape { 1 => Cursor::HorizontalResize, 2 => Cursor::VerticalResize, 3 => Cursor::Text, 4 => Cursor::Pointer, _ => return unsafe { fail(ui, "unknown cursor shape") } };
     e.request_cursor(shape);
     0
 });

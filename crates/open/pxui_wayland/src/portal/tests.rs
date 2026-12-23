@@ -22,6 +22,7 @@ fn filters_locations_and_uris() {
     assert_eq!(location(Some("out.rays"), DialogKind::SaveFile), (None, Some("out.rays")));
     assert_eq!(location(Some(""), DialogKind::SaveFile), (None, None));
     assert_eq!(uri_path("file:///tmp/a%20b%25.png"), Ok("/tmp/a b%.png".to_owned()));
+    assert!(uri_path("file:///bad%00path").is_err());
     assert_eq!(uri_path("file://localhost/x"), Ok("/x".to_owned()));
     assert_eq!(uri_path("file:///caf%C3%A9/%e2%9c%93"), Ok("/café/\u{2713}".to_owned()));
     assert!(uri_path("file:///latin1/caf%E9").is_err_and(|e| e.contains("not UTF-8")), "a non-UTF-8 path is an error, not a lossy path");
@@ -59,6 +60,63 @@ fn settings_changed(fake: &Conn, namespace: &str, key: &str, value: u32) {
     }).unwrap());
     signal.s(namespace).s(key).open(b'v', "u").u(value).close();
     fake.send(signal).expect("setting change sent");
+}
+
+/// A socket in front of `bus` that passes everything on only after `wait`, or never without a bus.
+fn slow_bus(name: &str, bus: Option<(&str, Duration)>) -> String {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+    let own = format!("pxui-bus-{name}-{}", std::process::id());
+    let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&own).unwrap()).unwrap();
+    let real = bus.map(|(address, wait)| {
+        let of = |key| address.split([':', ',']).find_map(|part| part.strip_prefix(key));
+        let to = of("path=").map(|path| SocketAddr::from_pathname(path).unwrap()).or_else(|| Some(SocketAddr::from_abstract_name(of("abstract=")?).unwrap()));
+        (to.expect("a unix socket"), wait)
+    });
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for client in listener.incoming().flatten() {
+            let Some((real, wait)) = &real else { held.push(client); continue };
+            std::thread::sleep(*wait);
+            let server = UnixStream::connect_addr(real).unwrap();
+            for (mut from, mut to) in [(client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client)] {
+                std::thread::spawn(move || { let _ = std::io::copy(&mut from, &mut to); let _ = to.shutdown(std::net::Shutdown::Both); });
+            }
+        }
+    });
+    format!("unix:abstract={own}")
+}
+
+#[test]
+fn a_bus_that_says_nothing_has_a_time_limit_and_holds_up_no_other() {
+    let silent = slow_bus("silent", None);
+    let began = Instant::now();
+    assert_eq!(Conn::open_within(&silent, 200).err().unwrap(), "the bus does not answer");
+    assert!((200..5000).contains(&began.elapsed().as_millis()));
+    let began = Instant::now();
+    assert!(Conn::open("unix:path=/nonexistent/bus").is_err());
+    assert!(began.elapsed() < Duration::from_secs(5));
+
+    // Dropping a service that waits for a bus does not wait with it.
+    let began = Instant::now();
+    drop((super::tray::Tray::serve(Some(&silent), Box::new(|| {})).unwrap(), super::disks::Disks::watch(Some(&silent), Box::new(|| {})).unwrap(),
+        super::notifications::Notifications::serve("test", "1", Some(&silent), Box::new(|| {})).unwrap()));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland bus limits: no dbus-daemon");
+        return;
+    };
+    let waiting = std::thread::spawn(move || Conn::open_within(&silent, 2000).is_err());
+    std::thread::sleep(Duration::from_millis(100));
+    let conn = Conn::open(&address).unwrap();
+    assert!(conn.unique_name().starts_with(':') && conn.add_match(OWNER_RULE).is_ok());
+    assert!(!waiting.is_finished(), "a healthy bus answers while another does not");
+
+    // One that answers late is only late.
+    let late = Conn::open_within(&slow_bus("late", Some((&address, Duration::from_millis(400)))), 5000).unwrap();
+    assert_ne!(late.unique_name(), conn.unique_name());
+    late.add_match(OWNER_RULE).unwrap();
+    assert!(waiting.join().unwrap());
 }
 
 #[test]
@@ -146,7 +204,7 @@ fn next_call(fake: &Conn) -> Msg {
         assert!(Instant::now() < deadline, "the fake portal got no call");
         let mut connected = 0;
         // SAFETY: a live connection; the popped message is ours.
-        if let Some(m) = NonNull::new(unsafe { pd_wait(fake.0.as_ptr(), 50, &mut connected) }).map(Msg)
+        if let Some(m) = NonNull::new(unsafe { pd_wait(fake.raw.as_ptr(), 50, &mut connected) }).map(Msg)
             && m.kind() == 1
         {
             return m;
@@ -344,7 +402,7 @@ fn heard(client: &Conn) -> (String, u32, String) {
     loop {
         let mut connected = 0;
         // SAFETY: a live connection; the message is ours.
-        let mut m = Msg(NonNull::new(unsafe { pd_wait(client.0.as_ptr(), 2000, &mut connected) }).expect("a signal"));
+        let mut m = Msg(NonNull::new(unsafe { pd_wait(client.raw.as_ptr(), 2000, &mut connected) }).expect("a signal"));
         if m.kind() != SIGNAL || m.path() != "/org/freedesktop/Notifications" { continue; }
         let (member, id) = (m.member().to_owned(), m.read_u32().unwrap());
         return (member, id, if m.arg() == b'u' { m.read_u32().unwrap().to_string() } else { m.read_str().unwrap().to_owned() });

@@ -128,6 +128,10 @@ impl Label {
     /// This style in font `family`: an index into the `Ui`'s font order (0 is the UI face, then the fonts in the order `Ui::new`
     /// and `UiText::add_font` registered them), so one value names the same face in the library and on the worker shapers forked from it.
     ///
+    /// The files are those of `UiDesc::fonts`: index 0 its first file, 1 its second. An index names that file's *family*; which of
+    /// the family's registered files draws the text is chosen by `weight` (and italic), so the Regular and SemiBold files of one
+    /// family are one family under either index.
+    ///
     /// Allocates: never.
     /// Panics: never (a font the `Ui` has not loaded is refused when the label is shown).
     ///
@@ -163,7 +167,10 @@ impl Label {
     /// ```
     #[inline]
     pub const fn bold(mut self) -> Label { self.0.weight = Some(700); self }
-    /// This style at weight `weight` (400 regular, 500 medium, 700 bold).
+    /// This style at weight `weight` (400 regular, 500 medium, 600 semibold, 700 bold).
+    ///
+    /// The face is the one of the style's family (`font`) whose weight is nearest among the font files registered with the `Ui`:
+    /// register each weight's file of a family (`UiDesc::fonts`) and select between them with this alone.
     ///
     /// Allocates: never.
     /// Panics: never.
@@ -224,6 +231,10 @@ impl Label {
     #[inline]
     pub const fn pad(mut self, points: f32) -> Label { self.0.pad = Some(points); self }
     /// Uses the active theme's colour `token` when building or painting the label.
+    ///
+    /// A label takes a token, never a literal colour: the app numbers its palette (`ColorToken(0)`, `ColorToken(1)`, ...) and each
+    /// theme fills the numbers with `ThemeHandle::set_color`, so a theme swap recolours every label. A token no theme has set reads
+    /// transparent (the text is invisible).
     ///
     /// Allocates: never.
     /// Panics: never.

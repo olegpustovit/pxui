@@ -61,7 +61,36 @@ impl Ui {
     /// ```
     #[inline]
     #[track_caller]
-    pub fn text_field<K: Into<Key>>(&mut self, key: K, value: &str, field: &TextField<'_>) -> TextFieldResponse<'_> { self.text_field_key(key.into(), value, field) }
+    pub fn text_field<K: Into<Key>>(&mut self, key: K, value: &str, field: &TextField<'_>) -> TextFieldResponse<'_> { self.text_field_key(key.into(), value, field, None) }
+
+    /// Builds a borderless single-line editor with the typography of a label and no padding.
+    ///
+    /// The field fills the available width and is one line high in logical points (zero line height
+    /// means 1.2 times the font size). It uses the label's font, size, weight, tracking, features and
+    /// colour. Text starts at the left edge and scrolls to the caret. Label layout, capitals and
+    /// registered field bodies are ignored. The placeholder uses the same typography in
+    /// `placeholder_color` until the value or marked input is nonempty, including while focused.
+    /// `field` sets the name, focus, security and keyboard traits as in [`Ui::text_field`]. Changed
+    /// text is borrowed until the next call on the UI.
+    /// Allocates: nothing once warm. New text may allocate for shaping or editing.
+    /// Identity: `key` resolves under the parent's seed and must be unique among siblings.
+    /// Panics: outside a frame, for an invalid font or metrics, a key over 256 bytes or a value over 16 MiB.
+    ///
+    /// ```
+    /// use pxui::{theme::ColorToken, Label, TextField};
+    /// const TITLE: Label = Label::BODY.size(64.0).weight(700).tracking(-0.035).line_height(76.0);
+    /// const FIND: TextField = TextField::SEARCH.name("Find").grab(false);
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     let entry = ui.text_field_styled("find", "", &FIND, TITLE, "Search", ColorToken::ACCENT);
+    ///     assert!(entry.response.focused && entry.changed.is_none());
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn text_field_styled<K: Into<Key>>(&mut self, key: K, value: &str, field: &TextField<'_>, style: crate::Label,
+        placeholder: &str, placeholder_color: crate::theme::ColorToken) -> TextFieldResponse<'_> {
+        self.text_field_key(key.into(), value, field, Some((&style, placeholder, placeholder_color.0)))
+    }
 
     /// A multiline text area laid out by `node`: its response, the new text when it changed (else none) and whether it was submitted. The
     /// closures in `callbacks` run during this call on this thread and are not kept; the text is borrowed from the library, valid until
@@ -109,7 +138,7 @@ impl Ui {
 
     /// Behavior for a caller-painted scrubber. Pointer capture previews until release; routed arrows/Page/Home/End and accessibility
     /// adjustments take over capture and commit. A collapsed range is read-only. Use `set_node_layout` to size the returned node and `draw`
-    /// to paint its body.
+    /// to paint its body. `Scrubber::tab_stop(false)` leaves the keyboard to the app.
     ///
     /// `scrubber` carries the arrow-key step and the accessible name (the scrubber is unnamed without one). A held drag supplies
     /// `preview`; a release, key or accessibility edit supplies `commit` with `preview` set to the same value, so a caller painting from

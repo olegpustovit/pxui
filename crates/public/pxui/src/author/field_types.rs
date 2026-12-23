@@ -929,13 +929,26 @@ impl<'a> Picker<'a> {
 /// How `Ui::scrub` builds the caller-painted scrubber's behaviour, as a `Copy` value built with `const fn` builders from `Scrubber::DEFAULT`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scrubber<'a> {
+    pub(crate) tab_stop: bool,
     pub(crate) step: f32,
     pub(crate) name: &'a str,
 }
 
 impl<'a> Scrubber<'a> {
     /// The plain scrubber: a step of 1, unnamed.
-    pub const DEFAULT: Scrubber<'a> = Scrubber { step: 1.0, name: "" };
+    pub const DEFAULT: Scrubber<'a> = Scrubber { step: 1.0, name: "", tab_stop: true };
+
+    /// Sets whether Tab focuses the scrubber. Pointer capture still works without focus.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let _ = pxui::Scrubber::DEFAULT.tab_stop(false);
+    /// ```
+    pub const fn tab_stop(mut self, on: bool) -> Scrubber<'a> {
+        self.tab_stop = on;
+        self
+    }
     /// Sets what an arrow key moves the value by (1 by default).
     /// Allocates: never.
     /// Panics: never.

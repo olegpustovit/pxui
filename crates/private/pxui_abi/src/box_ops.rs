@@ -205,6 +205,39 @@ export!(pub unsafe fn pxui_ui_set_scroll_offset(ui: *mut PxuiUi, box_: *const Px
     0
 });
 
+// The horizontal pair of the two above; `which` as there.
+export!(
+    pub unsafe fn pxui_ui_scroll_offset_x(
+        ui: *mut PxuiUi,
+        box_: *const PxuiBox,
+        which: u32,
+        out: *mut f32,
+    ) -> i32 {
+        let (e, b) = match unsafe { boxed(ui, box_) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if out.is_null() || which > 1 {
+            return unsafe { fail(ui, "invalid scroll query") };
+        }
+        unsafe {
+            *out = if which == 0 {
+                e.scroll_offset_x(&b)
+            } else {
+                e.scroll_position_x(&b)
+            };
+        }
+        0
+    }
+);
+
+export!(pub unsafe fn pxui_ui_set_scroll_offset_x(ui: *mut PxuiUi, box_: *const PxuiBox, value: f32) -> i32 {
+    let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
+    if !value.is_finite() { return unsafe { fail(ui, "scroll offset is not finite") }; }
+    e.set_scroll_offset_x_and_settle(&b, value);
+    0
+});
+
 export!(pub unsafe fn pxui_ui_reveal(ui: *mut PxuiUi, list: *const PxuiBox, index: usize) -> i32 {
     let (engine, list) = match unsafe { boxed(ui, list) } { Ok(v) => v, Err(code) => return code };
     engine.reveal(&list, index);

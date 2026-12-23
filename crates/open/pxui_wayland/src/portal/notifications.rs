@@ -149,7 +149,7 @@ fn run(address: Option<String>, server: &[String; 2], listen: UnixStream, shared
             Ok(None) => {}
             Err(()) => return Err("the session bus closed".to_owned()),
         }
-        if !sleep(&conn, &listen)? { return Ok(()); }
+        if !sleep(&conn, &listen, None)? { return Ok(()); }
     }
 }
 

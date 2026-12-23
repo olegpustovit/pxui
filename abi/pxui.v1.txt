@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 43
+minor 45
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -189,16 +189,20 @@ function pxui_ui_root_at int32_t pxui_ui_root_at ( PxuiUi * ui , float x , float
 function pxui_ui_row_points int32_t pxui_ui_row_points ( PxuiUi * ui , float * out ) ;
 function pxui_ui_scope int32_t pxui_ui_scope ( PxuiUi * ui , PxuiStr label , PxuiBuild build , void * user ) ;
 function pxui_ui_scroll_offset int32_t pxui_ui_scroll_offset ( PxuiUi * ui , const PxuiBox * box , uint32_t which , float * out ) ;
+function pxui_ui_scroll_offset_x int32_t pxui_ui_scroll_offset_x ( PxuiUi * ui , const PxuiBox * box , uint32_t which , float * out ) ;
 function pxui_ui_scroll_view int32_t pxui_ui_scroll_view ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiNode * node , PxuiBuild build , void * user , PxuiBox * out ) ;
 function pxui_ui_scrub int32_t pxui_ui_scrub ( PxuiUi * ui , PxuiStr label , float value , float min , float max , float step , PxuiResponse * response , PxuiScrubOut * out ) ;
+function pxui_ui_scrub_options int32_t pxui_ui_scrub_options ( PxuiUi * ui , PxuiStr label , float value , float min , float max , float step , uint8_t tab_stop , PxuiResponse * response , PxuiScrubOut * out ) ;
 function pxui_ui_search_field int32_t pxui_ui_search_field ( PxuiUi * ui , PxuiStr label , PxuiStr icon , PxuiStr value , PxuiStr placeholder , PxuiStr name , uint8_t action , uint16_t variant , uint8_t * changed , PxuiStr * out , PxuiResponse * response ) ;
 function pxui_ui_section_index int32_t pxui_ui_section_index ( PxuiUi * ui , const PxuiKeyedDesc * keyed , PxuiStrSpan letters , PxuiResponse * out , PxuiSegmentedResult * result ) ;
 function pxui_ui_section_list int32_t pxui_ui_section_list ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiSectionListDesc * desc , PxuiRowKey key , PxuiListCell build , void * user , PxuiListResult * out ) ;
+function pxui_ui_section_list_width int32_t pxui_ui_section_list_width ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiSectionListDesc * desc , float content_w , PxuiRowKey key , PxuiListCell build , void * user , PxuiListResult * out ) ;
 function pxui_ui_secure_text_input uint8_t pxui_ui_secure_text_input ( PxuiUi * ui ) ;
 function pxui_ui_segmented int32_t pxui_ui_segmented ( PxuiUi * ui , const PxuiSegmentedDesc * desc , PxuiPickItemSpan items , PxuiResponse * out , PxuiSegmentedResult * result ) ;
 function pxui_ui_selectable_row_text int32_t pxui_ui_selectable_row_text ( PxuiUi * ui , const PxuiBox * box , size_t start , size_t * out ) ;
 function pxui_ui_selectable_text int32_t pxui_ui_selectable_text ( PxuiUi * ui , const PxuiBox * box , size_t * out ) ;
 function pxui_ui_selection_list int32_t pxui_ui_selection_list ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiSelectionListDesc * desc , PxuiRowKey key , PxuiListCell cell , void * user , PxuiListResult * out ) ;
+function pxui_ui_selection_list_options int32_t pxui_ui_selection_list_options ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiSelectionListDesc * desc , const PxuiLookDesc * states , uint8_t tab_stop , PxuiRowKey key , PxuiListCell cell , void * user , PxuiListResult * out ) ;
 function pxui_ui_set_a11y int32_t pxui_ui_set_a11y ( PxuiUi * ui , uint8_t on ) ;
 function pxui_ui_set_at int32_t pxui_ui_set_at ( PxuiUi * ui , const PxuiBox * box , float x , float y ) ;
 function pxui_ui_set_dir int32_t pxui_ui_set_dir ( PxuiUi * ui , uint32_t dir ) ;
@@ -208,11 +212,13 @@ function pxui_ui_set_node_layout int32_t pxui_ui_set_node_layout ( PxuiUi * ui ,
 function pxui_ui_set_promotion int32_t pxui_ui_set_promotion ( PxuiUi * ui , uint8_t enabled ) ;
 function pxui_ui_set_role int32_t pxui_ui_set_role ( PxuiUi * ui , const PxuiBox * box , uint32_t role , uint32_t states ) ;
 function pxui_ui_set_scroll_offset int32_t pxui_ui_set_scroll_offset ( PxuiUi * ui , const PxuiBox * box , float value ) ;
+function pxui_ui_set_scroll_offset_x int32_t pxui_ui_set_scroll_offset_x ( PxuiUi * ui , const PxuiBox * box , float value ) ;
 function pxui_ui_set_state int32_t pxui_ui_set_state ( PxuiUi * ui , const PxuiBox * box , int64_t value ) ;
 function pxui_ui_set_text_state int32_t pxui_ui_set_text_state ( PxuiUi * ui , const PxuiBox * box , uint8_t present , PxuiStr value ) ;
 function pxui_ui_set_text_worker int32_t pxui_ui_set_text_worker ( PxuiUi * ui , const PxuiTextWorker * worker ) ;
 function pxui_ui_signal int32_t pxui_ui_signal ( PxuiUi * ui , const PxuiBox * box , PxuiSignal * out ) ;
 function pxui_ui_slider int32_t pxui_ui_slider ( PxuiUi * ui , const PxuiKeyedDesc * keyed , float value , float min , float max , PxuiResponse * out , PxuiScrubOut * result ) ;
+function pxui_ui_slider_options int32_t pxui_ui_slider_options ( PxuiUi * ui , const PxuiKeyedDesc * keyed , float value , float min , float max , float step , uint8_t flags , PxuiResponse * out , PxuiScrubOut * result ) ;
 function pxui_ui_slot int32_t pxui_ui_slot ( PxuiUi * ui , PxuiSlot slot , uint8_t * out ) ;
 function pxui_ui_spinner int32_t pxui_ui_spinner ( PxuiUi * ui , const PxuiKeyedDesc * keyed , PxuiBox * out ) ;
 function pxui_ui_split int32_t pxui_ui_split ( PxuiUi * ui , const PxuiSplitDesc * desc , PxuiResponse * out , uint8_t * has_ratio , float * ratio ) ;
@@ -227,8 +233,10 @@ function pxui_ui_tabs int32_t pxui_ui_tabs ( PxuiUi * ui , const PxuiKeyedDesc *
 function pxui_ui_text int32_t pxui_ui_text ( PxuiUi * ui , const PxuiBox * box , PxuiStr value , const PxuiLabelStyle * style , const PxuiTextSpans * spans , uint8_t line_box ) ;
 function pxui_ui_text_area int32_t pxui_ui_text_area ( PxuiUi * ui , const PxuiTextAreaDesc * desc , const PxuiNode * node , const PxuiAreaCallbacks * cbs , PxuiStr name , PxuiStr * out_text , uint8_t * out_changed , uint8_t * out_submitted , PxuiResponse * response ) ;
 function pxui_ui_text_area_prose int32_t pxui_ui_text_area_prose ( PxuiUi * ui , const PxuiProseAreaDesc * desc , const PxuiNode * node , PxuiProseAreaResult * out ) ;
+function pxui_ui_text_area_prose_replace int32_t pxui_ui_text_area_prose_replace ( PxuiUi * ui , const PxuiProseAreaDesc * desc , const PxuiNode * node , PxuiStr replacement , PxuiProseAreaResult * out ) ;
 function pxui_ui_text_area_ranges int32_t pxui_ui_text_area_ranges ( PxuiUi * ui , const PxuiTextAreaDesc * desc , const PxuiNode * node , const PxuiAreaCallbacks * cbs , PxuiAreaColorRange colors , PxuiAreaBracketsRange brackets , PxuiStr name , PxuiStr * out_text , uint8_t * out_changed , uint8_t * out_submitted , PxuiResponse * response ) ;
 function pxui_ui_text_field int32_t pxui_ui_text_field ( PxuiUi * ui , const PxuiTextFieldDesc * desc , PxuiStr * changed , uint8_t * out_changed , PxuiResponse * response ) ;
+function pxui_ui_text_field_styled int32_t pxui_ui_text_field_styled ( PxuiUi * ui , const PxuiTextFieldDesc * desc , const PxuiLabelStyle * style , PxuiStr placeholder , uint16_t placeholder_color , PxuiStr * changed , uint8_t * out_changed , PxuiResponse * response ) ;
 function pxui_ui_text_input_focused uint8_t pxui_ui_text_input_focused ( PxuiUi * ui ) ;
 function pxui_ui_text_input_options int32_t pxui_ui_text_input_options ( PxuiUi * ui , PxuiTextInputOptions * out ) ;
 function pxui_ui_text_state int32_t pxui_ui_text_state ( PxuiUi * ui , const PxuiBox * box , uint8_t * present , PxuiStr * out ) ;
@@ -242,6 +250,7 @@ function pxui_ui_toasts_at int32_t pxui_ui_toasts_at ( PxuiUi * ui , const PxuiK
 function pxui_ui_toggle int32_t pxui_ui_toggle ( PxuiUi * ui , const PxuiToggleDesc * desc , PxuiResponse * out ) ;
 function pxui_ui_toggle_plain int32_t pxui_ui_toggle_plain ( PxuiUi * ui , PxuiStr key , PxuiStr text , uint8_t on , PxuiResponse * out ) ;
 function pxui_ui_transfer_carry int32_t pxui_ui_transfer_carry ( PxuiUi * ui , const PxuiBox * to , uint8_t * out ) ;
+function pxui_ui_travel int32_t pxui_ui_travel ( PxuiUi * ui , const PxuiBox * box , PxuiTravel * out ) ;
 function pxui_ui_tree int32_t pxui_ui_tree ( PxuiUi * ui , const PxuiTreeViewDesc * desc , size_t * activated ) ;
 function pxui_ui_unfocus int32_t pxui_ui_unfocus ( PxuiUi * ui ) ;
 function pxui_ui_use_theme int32_t pxui_ui_use_theme ( PxuiUi * ui , const PxuiTheme * theme ) ;
@@ -416,6 +425,7 @@ layout PxuiTokens 136 8 0 4 8 12 16 20 24 28 36 52 64 72 80 88 96 124 128
 layout PxuiTooltipConfig 72 8 0 4 8 16 48 64
 layout PxuiTrack 8 4
 layout PxuiTransition 24 4
+layout PxuiTravel 16 4 0 4 8
 layout PxuiTreeNode 4 2 0 2
 layout PxuiTreeRowConfig 96 8 0 4 16 17 24 32 40 48 80 88
 layout PxuiTreeViewDesc 112 8 0 4 5 8 24 40 56 64 80 88 96 104

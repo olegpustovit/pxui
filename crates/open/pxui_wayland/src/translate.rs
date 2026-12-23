@@ -94,15 +94,50 @@ pub fn drawable(logical: (i64, i64), scale120: i32) -> (i64, i64) {
     (px(logical.0), px(logical.1))
 }
 
+// Wayland sends absolute scales since begin. PXUI multiplies consecutive factors.
+pub(super) fn pinch(last: &mut f64, begin: bool, scale: f64, events: &mut Vec<Event>) {
+    if begin {
+        *last = 1.0;
+    } else if scale > 0.0 && scale.is_finite() && scale != *last {
+        events.push(Event::Pinched(scale / *last));
+        *last = scale;
+    }
+}
+
 /// A dropped text/uri-list (RFC 2483: CRLF lines, `#` comments) as the local paths it names; other URIs, and
 /// paths that are not UTF-8, are skipped.
 pub fn uri_list(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|uri| crate::portal::uri_path(uri).ok()).collect()
 }
 
+pub(super) fn dropped(
+    format: i32,
+    bytes: &[u8],
+    position: (f64, f64),
+    events: &mut Vec<Event>,
+) -> Option<file_access_sys::ClipboardMedia> {
+    if format != 1 {
+        events.push(Event::FileDragEnded);
+        return clipboard_media(format, bytes);
+    }
+    let paths = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .map(uri_list)
+        .ok_or_else(|| "The file drop was invalid or too large.".to_owned());
+    if !matches!(&paths, Ok(list) if list.is_empty()) {
+        events.push(Event::FilesDropped { position, paths });
+    }
+    events.push(Event::FileDragEnded);
+    None
+}
+
 /// Interprets an owned Wayland selection, preserving image bytes and local file paths.
 pub fn clipboard_media(format: i32, bytes: &[u8]) -> Option<file_access_sys::ClipboardMedia> {
     use file_access_sys::{ClipboardMedia, FileSelection};
+    if bytes.is_empty() || bytes.len() > file_access_sys::MAX_CLIPBOARD_IMAGE {
+        return None;
+    }
     let mime = match format {
         1 => {
             let paths = uri_list(std::str::from_utf8(bytes).ok()?);
@@ -434,6 +469,54 @@ mod tests {
         out.clear();
         scroll.frame(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn drops_preserve_position_and_binary_images_without_pasting() {
+        let at = (12.5, 28.25);
+        let mut events = Vec::new();
+        dropped(1, b"file:///tmp/a%20b.png\r\n", at, &mut events);
+        assert_eq!(
+            events,
+            [
+                Event::FilesDropped {
+                    position: at,
+                    paths: Ok(vec!["/tmp/a b.png".into()]),
+                },
+                Event::FileDragEnded,
+            ]
+        );
+        events.clear();
+        dropped(1, b"file:///partial\0corrupt", at, &mut events);
+        assert!(matches!(
+            events[0],
+            Event::FilesDropped { paths: Err(_), .. }
+        ));
+        events.clear();
+        let image = dropped(2, b"png\0bytes", at, &mut events);
+        assert!(
+            matches!(image, Some(file_access_sys::ClipboardMedia::Image { mime: "image/png", bytes }) if bytes == b"png\0bytes")
+        );
+        assert_eq!(events, [Event::FileDragEnded]);
+    }
+
+    #[test]
+    fn pinch_updates_are_multiplicative_and_restart_at_one() {
+        let mut events = Vec::new();
+        let mut scale = 1.0;
+        for value in [1.5, 0.0, 1.5, 0.75] {
+            pinch(&mut scale, false, value, &mut events);
+        }
+        pinch(&mut scale, true, 1.0, &mut events);
+        pinch(&mut scale, false, 1.25, &mut events);
+        assert_eq!(
+            events,
+            [
+                Event::Pinched(1.5),
+                Event::Pinched(0.5),
+                Event::Pinched(1.25)
+            ]
+        );
     }
 
     #[test]

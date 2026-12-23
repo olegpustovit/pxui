@@ -71,7 +71,19 @@ fn window_wayland_present() {
 
     let text = "pxui_wayland clipboard \u{2713}";
     if protocols.has(Protocols::DATA_DEVICE) {
+        let image = b"png\0bytes";
+        window.clipboard_set_image("image/png", image).unwrap();
+        assert!(!window.clipboard_has_text());
+        assert_eq!(window.clipboard_get_text().unwrap(), "");
+        window.request_paste_with_media(true).unwrap();
+        assert!(window.pump(&mut events));
+        assert!(matches!(
+            window.take_media_paste(),
+            Some(file_access_sys::ClipboardMedia::Image { mime: "image/png", bytes }) if bytes == image
+        ));
+        assert!(window.take_media_paste().is_none());
         window.clipboard_set_text(text).unwrap();
+        assert!(window.clipboard_has_text());
         // let the compositor take the selection and echo an offer before reading it back
         for _ in 0..3 {
             window.wait(Some(window.time() + 0.05));
@@ -162,6 +174,27 @@ fn damage_pacing_child() {
     use pxui_wayland::{CursorShape, Window};
     let mut window = Window::open("pxui_wayland pacing", 320, 200).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(window.scale(), 1.0, "weston --backend=headless runs at scale 1");
+    assert!(window.resizable().unwrap());
+    window.set_resizable(false).unwrap();
+    assert!(!window.resizable().unwrap());
+    assert!(!window.fullscreen().unwrap());
+    assert_eq!(window.title().unwrap(), "pxui_wayland pacing");
+    assert!(window.set_title("bad\0title").is_err());
+    window.set_title("Pacing — test").unwrap();
+    assert_eq!(window.title().unwrap(), "Pacing — test");
+    assert_eq!(window.min_size().unwrap(), (0, 0));
+    assert!(window.set_min_size(-1, 0).is_err());
+    assert!(window.set_min_size(0, i64::MAX).is_err());
+    window.set_min_size(360, 0).unwrap();
+    assert_eq!(window.size(), (360, 200));
+    window.set_resizable(true).unwrap();
+    assert!(window.resizable().unwrap());
+    assert_eq!(window.min_size().unwrap(), (360, 0));
+    window.resize(320, 180).unwrap();
+    assert_eq!(window.size(), (360, 180));
+    window.set_min_size(0, 0).unwrap();
+    window.resize(320, 200).unwrap();
+    window.set_resizable(false).unwrap();
     let mut gpu = gpu::Gpu::open(&mut window, || ogpu_vulkan::backend::create_with_validation((true, true)));
     let (w, h) = (320usize, 200usize);
     gpu::ok(be::capture_presents(gpu.surface(), (w * h * 4) as u64));
@@ -224,6 +257,24 @@ fn damage_pacing_child() {
         window.pump(&mut events);
         events.clear();
     }
+    eprintln!("R8MARK fullscreen");
+    gpu::ok(be::capture_presents(gpu.surface(), 0));
+    for enabled in [true, false] {
+        window.set_fullscreen(enabled).unwrap();
+        assert_ne!(window.fullscreen().unwrap(), enabled);
+        let until = window.time() + 1.0;
+        while window.fullscreen().unwrap() != enabled {
+            window.wait(Some(until));
+            assert!(window.pump(&mut events));
+            assert!(
+                window.time() < until,
+                "no fullscreen configure for {enabled}"
+            );
+        }
+        assert_eq!(window.size(), if enabled { (640, 480) } else { (320, 200) });
+        // Acknowledge the transition with a frame of the configured size before asking to leave.
+        assert!(gpu.frame(&mut window, &scene(x)));
+    }
     // A program's own cursor: a new picture is one commit of the cursor surface, in buffers made with the first.
     let picture = vec![0x80u8; 40 * 4 * 36];
     let mut cursor = |i: i32| window.set_cursor_picture(&picture, 160, (36, 36), (24, 24), (i % 2, 3)).unwrap();
@@ -254,9 +305,15 @@ fn damage_pacing_child() {
     let frames = window.frame_stats();
     println!("pxui_wayland pacing: hidden draws {hidden_draws}, {frames:?}, {stats:?}");
     assert!(frames.requests >= 8 && frames.callbacks >= 7, "frames were paced by callbacks: {frames:?}");
-    gpu::ok(be::capture_presents(gpu.surface(), 0));
+
     gpu.close();
     window.destroy().unwrap();
+    assert!(window.set_min_size(0, 0).is_err());
+    assert!(window.title().is_err());
+    assert!(window.min_size().is_err());
+    assert!(window.set_title("gone").is_err());
+    assert!(window.resizable().is_err());
+    assert!(window.fullscreen().is_err());
 }
 
 /// Against its own `weston --backend=headless`: damage-only presents send one wl_surface.damage_buffer per damage
@@ -288,6 +345,7 @@ fn window_wayland_damage_pacing() {
     let log = String::from_utf8_lossy(&child.stderr);
     print!("{}", String::from_utf8_lossy(&child.stdout));
     assert!(child.status.success(), "the pacing child failed: {}", log.lines().filter(|l| !l.starts_with('[')).collect::<Vec<_>>().join("\n"));
+    assert!(log.contains(".set_title(\"Pacing — test\")"));
     // The toplevel is the first surface made; follow its requests phase by phase.
     let surface = log.lines().find_map(|l| l.split("create_surface(new id ").nth(1)).and_then(|r| r.split(')').next()).expect("a surface").to_owned();
     let (mut phase, mut phases): (String, Vec<(String, usize, Vec<[i64; 4]>)>) = (String::new(), Vec::new());

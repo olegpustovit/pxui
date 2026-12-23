@@ -145,6 +145,7 @@ pub enum CursorShape {
     HorizontalResize,
     VerticalResize,
     Text,
+    Pointer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +164,7 @@ pub struct DialogFilter {
 
 pub struct Window {
     handle: SdlWindow,
+    title: String,
     /// SDL's id for the window: the key the process router delivers its events by
     id: u32,
     view: NativeView,
@@ -319,17 +321,27 @@ impl Window {
             (snapshot.appearance, snapshot.reduced_motion != 0)
         })
     }
-    /// A visible, vsynced, high-density window.
+    /// A visible, vsynced, high-density window of `width` by `height` logical points.
+    ///
+    /// The window has a **fixed size**: the person cannot resize it and macOS disables its zoom (green) button and full
+    /// screen. A document window calls `set_resizable(true)` after opening, and usually `set_min_size`; read the state back
+    /// with `resizable` and `fullscreen`. The default stays fixed so that captures and tests get the size they asked for.
     pub fn open(title: &str, width: i64, height: i64) -> Result<Window, Error> {
         Window::open_with(title, width, height, true, false, true)
     }
 
-    /// `high_density` asks for a drawable at the display's native density; false keeps the
-    /// drawable at the logical size, so a capture is the same bytes on every display.
+    /// `open` with its choices spelled out: `vsync` paces drawing to the display, `hidden` keeps the window off screen
+    /// (tests, captures; `show` reveals it). `high_density` asks for a drawable at the display's native density; false keeps
+    /// the drawable at the logical size, so a capture is the same bytes on every display.
+    ///
+    /// Like `open`, the window is not resizable until `set_resizable(true)`.
     pub fn open_with(title: &str, width: i64, height: i64, vsync: bool, hidden: bool, high_density: bool) -> Result<Window, Error> {
         if width <= 0 || height <= 0 {
             return Err("dimensions must be positive".to_owned());
         }
+        // SDL's signal handlers turn SIGINT/SIGTERM into a flag checked only when pumping events, which never
+        // wakes SDL_WaitEventTimeout on Cocoa; leave signals to the OS so Ctrl+C terminates immediately.
+        let _ = sdl3::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
         sdl3::init::init(&[sdl3::init::Subsystem::Video]).map_err(fail)?;
         // The window and view release themselves when `build` returns; a failure then quits video.
         let build = || -> Result<Window, Error> {
@@ -376,6 +388,7 @@ impl Window {
             router::register(id);
             Ok(Window {
                 handle,
+                title: title.to_owned(),
                 id,
                 view,
                 #[cfg(target_os = "macos")]
@@ -627,9 +640,77 @@ impl Window {
         Ok(())
     }
 
+    /// Sets the title, rejecting embedded NUL bytes.
+    pub fn set_title(&mut self, title: &str) -> Result<(), Error> {
+        self.live()?;
+        self.handle.set_title(title).map_err(fail)?;
+        title.clone_into(&mut self.title);
+        Ok(())
+    }
+
+    /// The last title supplied by the app. Fails after destruction.
+    pub fn title(&self) -> Result<&str, Error> {
+        self.live()?;
+        Ok(&self.title)
+    }
+
+    /// The minimum content size in logical points, zero on unrestricted axes.
+    pub fn min_size(&self) -> Result<(i64, i64), Error> {
+        self.live()?;
+        let (width, height) = self.handle.minimum_size().map_err(fail)?;
+        let points = |n| if n == 0 { 0 } else { to_points(self.unit, n) };
+        Ok((points(width), points(height)))
+    }
+
+    /// Lets the person resize the window (`open` gives a fixed size). On macOS this is also what enables the zoom (green)
+    /// button and the system's full screen. `Resized` and `PixelSizeChanged` events report each new size; pass `size()` and
+    /// `scale()` to the frame as always.
     pub fn set_resizable(&mut self, enabled: bool) -> Result<(), Error> {
         self.live()?;
         self.handle.set_resizable(enabled).map_err(fail)
+    }
+
+    /// Whether the person can resize the window: what `set_resizable` last set (false after `open`).
+    pub fn resizable(&self) -> Result<bool, Error> {
+        self.live()?;
+        Ok(self.handle.mode().map_err(fail)?.resizable)
+    }
+
+    /// The smallest content size, in logical points, a resize can reach; `(0, 0)` lifts the limit. A window smaller than
+    /// the minimum grows to it. This is the plain window's call: it leaves the title bar alone (`Chrome::open` also takes a
+    /// minimum, and turns on full-size content under a transparent title bar).
+    pub fn set_min_size(&mut self, width: i64, height: i64) -> Result<(), Error> {
+        self.live()?;
+        if width < 0 || height < 0 {
+            return Err("a minimum dimension cannot be negative".to_owned());
+        }
+        // zero stays zero: it lifts the limit on that axis
+        let native = |points: i64| {
+            if points == 0 {
+                0
+            } else {
+                to_window(self.unit, points)
+            }
+        };
+        self.handle
+            .set_minimum_size(native(width), native(height))
+            .map_err(fail)?;
+        self.extent = extent_in(self.unit, &self.handle)?;
+        Ok(())
+    }
+
+    /// Enters or leaves the system's full screen (on macOS its own space, as the green button does for a resizable
+    /// window). The change is animated by the system: the new size arrives as `Resized` events, and `fullscreen` reads true
+    /// once it is in.
+    pub fn set_fullscreen(&mut self, enabled: bool) -> Result<(), Error> {
+        self.live()?;
+        self.handle.set_fullscreen(enabled).map_err(fail)
+    }
+
+    /// Whether the window is full screen now, whoever put it there (`set_fullscreen`, the green button, the system's shortcut).
+    pub fn fullscreen(&self) -> Result<bool, Error> {
+        self.live()?;
+        Ok(self.handle.mode().map_err(fail)?.fullscreen)
     }
 
     /// The native window's own background (sRGB, 0..1): what the title bar shows, since a Rays
@@ -666,6 +747,7 @@ impl Window {
                         CursorShape::HorizontalResize => Shape::EwResize,
                         CursorShape::VerticalResize => Shape::NsResize,
                         CursorShape::Text => Shape::Text,
+                        CursorShape::Pointer => Shape::Pointer,
                     };
                     // Lookup is by key; retained list order determines destruction order.
                     self.cursors.insert(0, (shape, Cursor::create(native).map_err(fail)?));

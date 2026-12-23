@@ -39,8 +39,8 @@ struct Target {
 /// A frame drawn into a target.
 #[derive(Debug)]
 pub struct Drawn {
-    /// Signals when the GPU has finished the frame: the plane's `IN_FENCE_FD`. `None` when the driver has no sync_file fences;
-    /// the frame is finished then.
+    /// Signals when the GPU has finished the frame: the plane's `IN_FENCE_FD`. `None` when the driver has no sync_file fences
+    /// or was done before one was asked for; the frame is finished then.
     pub fence: Option<OwnedFd>,
     /// What differs from the frame before, in pixels: the plane's `FB_DAMAGE_CLIPS`.
     pub damage: DamageList,
@@ -121,7 +121,10 @@ fn offscreen(device: &be::Device, (w, h): (i64, i64), format: TextureFormat) -> 
 }
 
 impl Graphics {
-    pub fn can_draw(&self) -> bool { !self.hidden }
+    /// A hidden Wayland window still has a drawable offscreen canvas.
+    pub fn can_draw(&self) -> bool {
+        self.renderer.is_some()
+    }
 
     pub fn open(window: &mut Window, ui: &mut Ui) -> Result<Self, Error> {
         pxui_wayland::configure_native_process().map_err(|_| Error::Host("could not configure the Wayland process"))?;
@@ -306,12 +309,14 @@ impl Graphics {
     pub fn draw(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>) -> Result<bool, Error> {
         self.draw_inner(window, ui, trace, false)
     }
+    /// Draws a full frame, offscreen while the window is hidden.
     pub fn draw_forced(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>) -> Result<bool, Error> {
         self.draw_inner(window, ui, trace, true)
     }
 
-    /// Keeps what this build changed until a frame shows it.
-    fn hold(&mut self, ui: &Ui) {
+    /// Keeps what this build changed until a frame shows it. For a build that another follows before the next draw.
+    /// Allocates: never.
+    pub fn hold(&mut self, ui: &Ui) {
         let viewport = Rect::new(0.0, 0.0, self.extent.logical.0 as f32, self.extent.logical.1 as f32);
         let reported = ui.damage_list();
         let count_rects = usize::from(reported.count);
@@ -329,7 +334,19 @@ impl Graphics {
         self.acquire_wall = std::time::Duration::ZERO;
         let count = || if trace.is_some() { mem_sys::local_alloc_count() } else { 0 };
         let before = count();
-        if !self.can_draw() { return Ok(false); }
+        if self.hidden {
+            if window.visible().map_err(|_| Error::State)? {
+                // The first present maps a window opened hidden, even if its canvas is unchanged.
+                self.surface = Some(
+                    be::create_surface(&self.device, configuration(window))
+                        .map_err(|_| Error::Host("could not create surface"))?,
+                );
+                self.hidden = false;
+                self.present_debt = true;
+            } else if !force {
+                return Ok(false);
+            }
+        }
         if self.surface.is_some() && !window.frame_ready() && !force {
             // Its damage is gone by the next build, and only `needs_present` brings the host back once the callback comes.
             self.hold(ui);
@@ -446,11 +463,19 @@ impl Graphics {
         self.canvas.as_ref().or_else(|| self.targets[self.last?].as_ref().map(|t| &t.texture)).ok_or(Error::State)
     }
 
-    /// The last frame as RGBA8 rows, once the GPU has drawn it.
+    fn last_frame(&self) -> Result<&be::Texture, Error> {
+        if self.composed_last && self.canvas.is_some() {
+            self.composed.as_ref().ok_or(Error::State)
+        } else {
+            self.drawn()
+        }
+    }
+
+    /// The last frame including promoted layers as RGBA8 rows, once the GPU has drawn it.
     pub fn read_canvas(&mut self) -> Result<(u32, u32, Vec<u8>), Error> {
         self.finish()?;
         let (width, height) = self.extent.drawable;
-        let mut pixels = be::read_texture(self.drawn()?, width * 4).map_err(|_| Error::Host("could not read canvas"))?;
+        let mut pixels = be::read_texture(self.last_frame()?, width * 4).map_err(|_| Error::Host("could not read canvas"))?;
         if self.format == TextureFormat::Bgra8Unorm { for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); pixel[3] = 255; } }
         Ok((width as u32, height as u32, pixels))
     }
@@ -655,8 +680,12 @@ impl Graphics {
         }
     }
 
+    /// Draws and reads the current frame as top-down RGBA8 rows in drawable pixels.
+    /// A hidden window stays offscreen. Returns an error if no frame could be drawn.
     pub fn screenshot(&mut self, window: &mut Window, ui: &Ui) -> Result<(u32, u32, Vec<u8>), Error> {
-        self.draw_forced(window, ui, None)?;
+        if !self.draw_forced(window, ui, None)? {
+            return Err(Error::Host("could not draw screenshot"));
+        }
         self.read_canvas()
     }
 

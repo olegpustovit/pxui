@@ -702,7 +702,7 @@ export!(pub unsafe fn pxui_renderer_draw_calls(renderer:*mut PxuiRenderer) -> u6
     unsafe { renderer.as_ref() }.map_or(0, |r| r.painter.draw_calls())
 });
 
-// ABI 2.43: the last frame painted by the processor, for what an app shows before its GPU is ready. The frame stays undrawn: a
+// ABI 2.45: the last frame painted by the processor, for what an app shows before its GPU is ready. The frame stays undrawn: a
 // renderer's first frame shows all of it. "pixels" are rows of "stride" bytes, four bytes a pixel, blue first; the target is opaque.
 // A picture that only the GPU has is left out.
 export!(pub unsafe fn pxui_ui_draw_pixels(ui:*mut PxuiUi, pixels:*mut u8, stride:usize, width:u32, height:u32, scale:f32) -> i32 {

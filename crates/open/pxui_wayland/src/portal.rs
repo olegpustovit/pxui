@@ -4,12 +4,14 @@
 //! portal.c, pxui_atspi's shim under its own prefix.
 use crate::{DialogFilter, DialogKind, Error, NO_FILE_DIALOG};
 use input::Event;
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{ErrorKind, Read as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Instant;
 
 pub(crate) mod disks;
 pub(crate) mod notifications;
@@ -22,10 +24,10 @@ struct RawConn(c_void);
 struct RawMsg(c_void);
 
 unsafe extern "C" {
-    fn pd_open(address: *const c_char, err: *mut c_char, errlen: usize) -> *mut RawConn;
+    fn pd_open(address: *const c_char, timeout_ms: c_int, name: *mut c_char, namelen: usize, err: *mut c_char, errlen: usize) -> *mut RawConn;
+    pub(crate) fn pd_no_system_bus();
     fn pd_close(c: *mut RawConn);
     fn pd_fd(c: *mut RawConn) -> c_int;
-    fn pd_unique_name(c: *mut RawConn) -> *const c_char;
     fn pd_add_match(c: *mut RawConn, rule: *const c_char, err: *mut c_char, errlen: usize) -> c_int;
     fn pd_new_call(dest: *const c_char, path: *const c_char, iface: *const c_char, member: *const c_char) -> *mut RawMsg;
     fn pd_free(m: *mut RawMsg);
@@ -33,7 +35,7 @@ unsafe extern "C" {
     fn pd_open_container(m: *mut RawMsg, kind: c_int, sig: *const c_char);
     fn pd_close_container(m: *mut RawMsg);
     fn pd_send(c: *mut RawConn, m: *mut RawMsg) -> u32;
-    fn pd_flush(c: *mut RawConn);
+    fn pd_flush(c: *mut RawConn) -> c_int;
     fn pd_buffered(c: *mut RawConn) -> c_int;
     fn pd_call_block(c: *mut RawConn, m: *mut RawMsg, timeout_ms: c_int, err: *mut c_char, errlen: usize) -> *mut RawMsg;
     fn pd_pop(c: *mut RawConn, connected: *mut c_int) -> *mut RawMsg;
@@ -56,7 +58,7 @@ unsafe extern "C" {
     fn pd_valid_path(path: *const c_char) -> c_int;
     fn pd_no_reply(m: *mut RawMsg) -> c_int;
     fn pd_limit(c: *mut RawConn, bytes: i64);
-    fn pd_wait_either(bus: c_int, wake: c_int) -> c_int;
+    fn pd_wait_either(bus: c_int, wake: c_int, timeout_ms: c_int) -> c_int;
 }
 
 const METHOD_RETURN: i32 = 2;
@@ -76,28 +78,36 @@ fn text<'a>(p: *const c_char) -> &'a str {
     if p.is_null() { "" } else { unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("") }
 }
 
-/// A private connection to one bus.
-struct Conn(NonNull<RawConn>);
+/// How long a bus or a service may take to answer, in milliseconds. A thread that has nothing else to do waits for it.
+const ANSWER_MS: i32 = 25_000;
+
+/// A private connection to one bus. Nothing here waits without a limit or holds a lock that another connection needs.
+struct Conn {
+    raw: NonNull<RawConn>,
+    name: String,
+    /// The bus stopped reading what we send.
+    stuck: Cell<bool>,
+}
 
 impl Conn {
-    fn open(address: &str) -> Result<Conn, String> {
+    fn open(address: &str) -> Result<Conn, String> { Conn::open_within(address, ANSWER_MS) }
+    fn open_within(address: &str, timeout_ms: i32) -> Result<Conn, String> {
         let address = cstr(address);
-        let mut err = [0u8; 256];
-        // SAFETY: a NUL-terminated address and an error buffer of the length given.
-        let raw = unsafe { pd_open(address.as_ptr(), err.as_mut_ptr().cast(), err.len()) };
-        NonNull::new(raw).map(Conn).ok_or_else(|| error_text(&err))
+        let (mut name, mut err) = ([0u8; 256], [0u8; 256]);
+        // SAFETY: a NUL-terminated address and two buffers of the lengths given.
+        let raw = unsafe { pd_open(address.as_ptr(), timeout_ms, name.as_mut_ptr().cast(), name.len(), err.as_mut_ptr().cast(), err.len()) };
+        let raw = NonNull::new(raw).ok_or_else(|| error_text(&err))?;
+        Ok(Conn { raw, name: error_text(&name), stuck: Cell::new(false) })
     }
     fn fd(&self) -> i32 {
         // SAFETY: a live connection (for every Conn method below too).
-        unsafe { pd_fd(self.0.as_ptr()) }
+        unsafe { pd_fd(self.raw.as_ptr()) }
     }
-    fn unique_name(&self) -> String {
-        text(unsafe { pd_unique_name(self.0.as_ptr()) }).to_owned()
-    }
+    fn unique_name(&self) -> &str { &self.name }
     fn add_match(&self, rule: &str) -> Result<(), String> {
         let rule = cstr(rule);
         let mut err = [0u8; 256];
-        let ok = unsafe { pd_add_match(self.0.as_ptr(), rule.as_ptr(), err.as_mut_ptr().cast(), err.len()) };
+        let ok = unsafe { pd_add_match(self.raw.as_ptr(), rule.as_ptr(), err.as_mut_ptr().cast(), err.len()) };
         if ok != 0 { Ok(()) } else { Err(error_text(&err)) }
     }
     /// Queue `msg`; its serial, or `None` when it was malformed (e.g. invalid UTF-8) and was dropped.
@@ -105,8 +115,8 @@ impl Conn {
         let raw = msg.0.as_ptr();
         std::mem::forget(msg);
         // SAFETY: the shim takes the message and frees it.
-        let serial = unsafe { pd_send(self.0.as_ptr(), raw) };
-        unsafe { pd_flush(self.0.as_ptr()) };
+        let serial = unsafe { pd_send(self.raw.as_ptr(), raw) };
+        if unsafe { pd_flush(self.raw.as_ptr()) } == 0 { self.stuck.set(true); }
         (serial != 0).then_some(serial)
     }
     fn call(&self, call: Msg, timeout_ms: i32) -> Result<Msg, String> {
@@ -114,20 +124,21 @@ impl Conn {
         std::mem::forget(call);
         let mut err = [0u8; 256];
         // SAFETY: the shim takes the call and frees it; the reply is ours.
-        let reply = unsafe { pd_call_block(self.0.as_ptr(), raw, timeout_ms, err.as_mut_ptr().cast(), err.len()) };
+        let reply = unsafe { pd_call_block(self.raw.as_ptr(), raw, timeout_ms, err.as_mut_ptr().cast(), err.len()) };
         NonNull::new(reply).map(Msg).ok_or_else(|| error_text(&err))
     }
     /// The next incoming message without blocking; `Err` once disconnected.
     fn pop(&self) -> Result<Option<Msg>, ()> {
+        if self.stuck.get() { return Err(()); }
         let mut connected = 0;
-        let m = NonNull::new(unsafe { pd_pop(self.0.as_ptr(), &mut connected) }).map(Msg);
+        let m = NonNull::new(unsafe { pd_pop(self.raw.as_ptr(), &mut connected) }).map(Msg);
         if m.is_none() && connected == 0 { Err(()) } else { Ok(m) }
     }
     fn buffered(&self) -> bool {
-        unsafe { pd_buffered(self.0.as_ptr()) != 0 }
+        unsafe { pd_buffered(self.raw.as_ptr()) != 0 }
     }
     /// Stop reading the bus while messages of this many bytes wait here.
-    fn limit(&self, bytes: i64) { unsafe { pd_limit(self.0.as_ptr(), bytes) } }
+    fn limit(&self, bytes: i64) { unsafe { pd_limit(self.raw.as_ptr(), bytes) } }
 }
 
 /// Whether a path from another program may be called: libdbus ends the process for one that is not valid.
@@ -137,10 +148,16 @@ fn valid_path(path: &str) -> bool {
     unsafe { pd_valid_path(path.as_ptr()) != 0 }
 }
 
-/// Sleeps until the bus has a message or the owner of a service writes to `listen`; false once that has closed it.
-fn sleep(conn: &Conn, listen: &UnixStream) -> Result<bool, String> {
+/// Sleeps until the bus has a message or the owner of a service writes to `listen`; false once that has closed it. An error
+/// when neither happens by `until`.
+fn sleep(conn: &Conn, listen: &UnixStream, until: Option<Instant>) -> Result<bool, String> {
+    let limit = until.map_or(-1, |until| until.saturating_duration_since(Instant::now()).as_millis() as c_int + 1);
     // SAFETY: both descriptors stay open while this waits.
-    if unsafe { pd_wait_either(conn.fd(), listen.as_raw_fd()) } == 0 { return Ok(true); }
+    match unsafe { pd_wait_either(conn.fd(), listen.as_raw_fd(), limit) } {
+        0 => return Ok(true),
+        2 => return Err("the service does not answer".to_owned()),
+        _ => {}
+    }
     let mut listen = listen;
     match listen.read(&mut [0; 64]) {
         Ok(0) => Ok(false),
@@ -171,7 +188,7 @@ fn clean(text: &str, limit: usize, lines: bool) -> String {
 impl Drop for Conn {
     fn drop(&mut self) {
         // SAFETY: the connection is ours and closed once.
-        unsafe { pd_close(self.0.as_ptr()) }
+        unsafe { pd_close(self.raw.as_ptr()) }
     }
 }
 
@@ -323,7 +340,8 @@ impl Portal {
     /// activated; `NO_FILE_DIALOG` otherwise.
     pub(crate) fn connect(address: Option<&str>) -> Result<Portal, Error> {
         let address = address.map(str::to_owned).or_else(session_address).ok_or_else(|| NO_FILE_DIALOG.to_owned())?;
-        let conn = Conn::open(&address).map_err(|_| NO_FILE_DIALOG.to_owned())?;
+        // The window's thread waits for this one.
+        let conn = Conn::open_within(&address, 2000).map_err(|_| NO_FILE_DIALOG.to_owned())?;
         let ask = |member: &str, name: Option<&str>| {
             let mut call = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, member);
             if let Some(name) = name {
@@ -565,6 +583,9 @@ pub(crate) fn uri_path(uri: &str) -> Result<String, String> {
             (Some(hi), Some(lo)) => bytes.push((hi * 16 + lo) as u8),
             _ => return Err(format!("the file dialog chose {uri}, which has a malformed escape")),
         }
+    }
+    if bytes.contains(&0) {
+        return Err("a file URI contains a NUL byte".to_owned());
     }
     String::from_utf8(bytes).map_err(|_| format!("the file dialog chose {uri}, whose path is not UTF-8"))
 }
