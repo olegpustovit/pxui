@@ -564,6 +564,66 @@ fn notifications_are_bounded_cleaned_and_answered() {
     while service.take_failure().is_none_or(|why| why != "the session bus closed") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
 }
 
+/// The desktop of a session may start before the session's bus and outlive it; its tray and notifications then come by themselves.
+#[test]
+fn a_desktops_services_follow_the_bus() {
+    use super::{notifications::Notifications, tray::Tray};
+    let folder = std::env::temp_dir().join(format!("pxui-bus-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let address = format!("unix:path={}", folder.join("bus").display());
+    let bus = || Command::new("dbus-daemon").arg(concat!("--config-file=", env!("CARGO_MANIFEST_DIR"), "/src/portal/test-bus.conf"))
+        .args(["--nofork", "--nopidfile", &format!("--address={address}")]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(Daemon);
+    let notices = Notifications::serve_next("PxOS", "1", Some(&address), Box::new(|| {})).unwrap();
+    let tray = Tray::serve_next(Some(&address), Box::new(|| {})).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    let wait = |what: &mut dyn FnMut() -> bool| while !what() { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); };
+    for round in 0..2 {
+        wait(&mut || notices.take_failure().is_some());
+        wait(&mut || tray.take_failure().is_some());
+        let Ok(daemon) = bus() else {
+            println!("RAYS_TEST_SKIP: pxui_wayland following the bus: no dbus-daemon");
+            return;
+        };
+        for name in ["org.freedesktop.Notifications", "org.kde.StatusNotifierWatcher"] {
+            wait(&mut || Conn::open(&address).is_ok_and(|conn| {
+                let mut owned = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "NameHasOwner");
+                owned.s(name);
+                conn.call(owned, 2000).is_ok_and(|mut m| m.read_bool() == Some(true))
+            }));
+        }
+        let program = Conn::open(&address).unwrap();
+        notify(&program, "mail", 0, &format!("Round {round}"), "", &[], 1, 0);
+        assert_eq!(notices.take().unwrap().len(), 1);
+        std::thread::sleep(Duration::from_millis(1100));
+        drop(daemon);
+        wait(&mut || notices.take().is_some_and(|list| list.is_empty()));
+    }
+    // Dropping them while they wait ends their threads.
+    drop((notices, tray));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The first in line has the notifications as soon as the one before is gone.
+#[test]
+fn notifications_wait_in_line() {
+    use super::notifications::Notifications;
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland notifications in line: no dbus-daemon");
+        return;
+    };
+    let first = Conn::open(&address).unwrap();
+    let mut own = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+    own.s("org.freedesktop.Notifications").u(4);
+    first.call(own, 2000).unwrap();
+    let service = Notifications::serve_next("PxOS", "1", Some(&address), Box::new(|| {})).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while service.take_failure().is_none_or(|why| why != "another program already shows them") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    drop(first);
+    let client = Conn::open(&address).unwrap();
+    notify(&client, "mail", 0, "Now ours", "", &[], 1, 0);
+    assert_eq!(service.take().unwrap().len(), 1);
+}
+
 /// What a program with a tray item answers to one call, or to none.
 fn tray_program(program: &Conn, title: &str, serve: &mut dyn FnMut(&mut Msg) -> bool) {
     let mut call = next_call(program);
