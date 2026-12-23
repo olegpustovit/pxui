@@ -1201,10 +1201,13 @@ pub(crate) fn main() {
         ("gpu_device_opened_ahead_is_used", crate::headless_tests::gpu_device_opened_ahead_is_used),
         #[cfg(target_os = "linux")]
         ("gpu_pipelines_are_kept_in_a_file", crate::headless_tests::gpu_pipelines_are_kept_in_a_file),
+        #[cfg(target_os = "linux")]
+        ("gpu_damaged_pipeline_file_is_replaced", crate::headless_tests::gpu_damaged_pipeline_file_is_replaced),
         ("gpu_windows_hide_others_together", crate::headless_tests::gpu_windows_hide_others_together),
         ("gpu_fractional_scales_copy_every_pixel", crate::headless_tests::gpu_fractional_scales_copy_every_pixel),
         ("gpu_client_dmabufs_show_and_release_by_fence", crate::headless_tests::gpu_client_dmabufs_show_and_release_by_fence),
         ("gpu_private_capture", crate::headless_tests::gpu_private_capture),
+        ("gpu_private_capture_of_scanout", crate::headless_tests::gpu_private_capture_of_scanout),
         ("gpu_scanout_buffers_take_turns", crate::headless_tests::gpu_scanout_buffers_take_turns),
         ("gpu_a_window_alone_is_known", crate::headless_tests::gpu_a_window_alone_is_known),
         ("gpu_scanout_draws_what_a_canvas_would", crate::headless_tests::gpu_scanout_draws_what_a_canvas_would),

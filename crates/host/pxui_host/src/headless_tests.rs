@@ -129,32 +129,44 @@ pub(crate) fn gpu_device_opened_ahead_is_used() {
     assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
 }
 
-/// Pipelines go to the file once drawing pauses. The next device reads them and has none to add; a damaged file counts as none.
+/// Draws once on a device that keeps its pipelines in `file`; the file's bytes afterwards.
+#[cfg(target_os = "linux")]
+fn draw_with_pipelines(file: &std::path::Path) -> Vec<u8> {
+    let name = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+    let _warmup = crate::VulkanWarmup::start_with_cache(Some(name)).unwrap();
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let image = graphics.picture(window).unwrap();
+    desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
+    graphics.trim().unwrap();
+    std::fs::read(file).unwrap()
+}
+
+/// Pipelines go to the file once drawing pauses. The next device reads them and has none to add.
 #[cfg(target_os = "linux")]
 pub(crate) fn gpu_pipelines_are_kept_in_a_file() {
     let file = std::env::temp_dir().join(format!("pxui-pipelines-{}", std::process::id()));
-    let draw = || {
-        let name = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
-        let _warmup = crate::VulkanWarmup::start_with_cache(Some(name)).unwrap();
-        let mut ui = ui();
-        let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
-        let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
-        let image = graphics.picture(window).unwrap();
-        desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
-        assert!(graphics.render(&ui).unwrap());
-        assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
-        graphics.trim().unwrap();
-        std::fs::read(&file).unwrap()
-    };
     let _ = std::fs::remove_file(&file);
-    let first = draw();
+    let first = draw_with_pipelines(&file);
     assert!(first.len() > 1000, "{} bytes", first.len());
     let written = || std::fs::metadata(&file).unwrap().modified().unwrap();
     let before = written();
-    assert!(draw() == first && written() == before, "nothing to add, so nothing is written");
+    assert!(draw_with_pipelines(&file) == first && written() == before, "nothing to add, so nothing is written");
+    std::fs::remove_file(&file).unwrap();
+}
+
+/// A damaged file of pipelines counts as none: the device compiles its own and writes them.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_damaged_pipeline_file_is_replaced() {
+    let file = std::env::temp_dir().join(format!("pxui-pipelines-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let first = draw_with_pipelines(&file);
     for damaged in [&first[..first.len() / 2], &[&first[..first.len() - 1], &[first[first.len() - 1] ^ 1]].concat()] {
         std::fs::write(&file, damaged).unwrap();
-        assert_eq!(draw().len(), first.len());
+        assert_eq!(draw_with_pipelines(&file).len(), first.len());
     }
     std::fs::remove_file(&file).unwrap();
 }
@@ -249,10 +261,11 @@ pub(crate) fn gpu_windows_hide_others_together() {
 
 /// Programs draw `points * scale` pixels, rounded. Wherever the window stands, each lands on one pixel of the screen.
 pub(crate) fn gpu_fractional_scales_copy_every_pixel() {
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (105, 105), 1.0).unwrap();
     // Firefox rounds down, foot and Qt to the nearest.
     for (scale, down) in [(1.0f32, false), (1.25, false), (1.5, false), (1.5, true), (1.75, false), (1.75, true), (2.0, false)] {
-        let mut ui = ui();
-        let mut graphics = Graphics::headless(&mut ui, (105, 105), scale).unwrap();
+        graphics.resize((105, 105), scale).unwrap();
         let size = |points: f32| (points * scale + 0.5).floor() as u32;
         let (points, n) = (33., if down { (33. * scale) as u32 } else { size(33.) });
         let noise = |seed: u32| -> Vec<u8> { (0..n * n).flat_map(|i| (i * 7919 + seed).wrapping_mul(2654435761).to_le_bytes()).collect() };
@@ -299,6 +312,7 @@ pub(crate) fn gpu_fractional_scales_copy_every_pixel() {
             assert!(!graphics.show_pixels(&mut ui, below, &pixels(n, dmabuf::XRGB8888, &noise(seed)), &[]).unwrap().visible, "scale {scale} at {at:?}");
             first = noise(seed);
         }
+        for id in [below, above] { graphics.remove_picture(&mut ui, id).unwrap(); }
     }
 }
 
@@ -330,16 +344,22 @@ pub(crate) fn gpu_fractional_scales_draw_whole_pixels() {
     const PAPER: Rgba = Rgba::rgb(0, 0, 255);
     const INK: Rgba = Rgba::rgb(255, 0, 0);
     let side = |scale: f32| (POINTS * scale).round() as usize;
-    let draw = |scale: f32, build: &mut dyn FnMut(&mut Ui)| {
+    // Opening a device costs far more than drawing: one takes every scale, one draws the glyphs to compare with.
+    let open = || {
         let mut ui = ui();
-        let mut graphics = Graphics::headless(&mut ui, (side(scale) as u32, side(scale) as u32), scale).unwrap();
-        ui.frame(&FrameIn::new(POINTS, POINTS).scale(scale), build).unwrap();
-        assert!(graphics.render(&ui).unwrap());
-        graphics.read_canvas().unwrap().2.to_vec()
+        let graphics = Graphics::headless(&mut ui, (side(1.) as u32, side(1.) as u32), 1.).unwrap();
+        (ui, graphics)
     };
+    let draw = |(ui, graphics): &mut (Ui, Graphics), scale: f32, build: &mut dyn FnMut(&mut Ui)| {
+        graphics.resize((side(scale) as u32, side(scale) as u32), scale).unwrap();
+        ui.frame(&FrameIn::new(POINTS, POINTS).scale(scale), build).unwrap();
+        assert!(graphics.render(ui).unwrap());
+        graphics.read_canvas().unwrap().2
+    };
+    let (mut screen, mut plain) = (open(), open());
     for scale in [1.25f32, 1.5, 1.65, 2.] {
         for (at, width) in [(7., 1.), (10.3, 1.), (8., 2.), (9.55, 2.)] {
-            let pixels = draw(scale, &mut |ui| {
+            let pixels = draw(&mut screen, scale, &mut |ui| {
                 let root = ui.node("paper", Node::stack().w_px(POINTS).h_px(POINTS));
                 ui.canvas(&root, move |paint, rect| { assert_eq!(paint.scale(), scale); paint.fill(rect, Fill::new(PAPER)) });
                 ui.node("box", Node::stack().at(at, at).w_px(41.).h_px(50.).look(Look::NONE.border(INK, width)));
@@ -366,11 +386,11 @@ pub(crate) fn gpu_fractional_scales_draw_whole_pixels() {
             assert_eq!(runs(((at + 20.) * scale) as usize, down), [whole; 2], "{scale}, {at}, {width}");
             assert_eq!(runs(((at + 75.) * scale) as usize, down), [whole; 6], "{scale}, {at}, {width}");
         }
-        let glyph = |scale: f32, size: f32| draw(scale, &mut |ui| {
+        let glyph = |screen: &mut (Ui, Graphics), scale: f32, size: f32| draw(screen, scale, &mut |ui| {
             let node = ui.node("text", Node::stack().at(20. / scale, 20. / scale).w_px(100.).h_px(100.));
             ui.canvas(&node, move |paint, r| { paint.text(Point::new(r.x, r.y), Label::BODY.size(size), 0., "R"); });
         });
-        let (scaled, whole) = (glyph(scale, 24.), glyph(1., 24. * scale));
+        let (scaled, whole) = (glyph(&mut screen, scale, 24.), glyph(&mut plain, 1., 24. * scale));
         assert!(scaled.chunks_exact(4).any(|p| p[..3] != scaled[..3]), "a glyph");
         // The baseline may round to the next pixel; the shape is the same.
         let ink = |pixels: &[u8], side: usize| {
@@ -526,42 +546,49 @@ pub(crate) fn gpu_p010_video_shows_in_rgb() { video_shows_in_rgb(dmabuf::P010, [
 
 /// Ten bits a colour: the steps between eight-bit ones survive, and red and blue keep their places.
 pub(crate) fn gpu_ten_bit_dmabufs_show() {
-    let mut client_ui = ui();
-    let client = Graphics::headless(&mut client_ui, (32, 32), 1.0).unwrap();
-    for fourcc in [dmabuf::XRGB2101010, dmabuf::ARGB2101010, dmabuf::XBGR2101010, dmabuf::ABGR2101010] {
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let mut shared = Vec::new();
+    for (at, fourcc) in [dmabuf::XRGB2101010, dmabuf::ARGB2101010, dmabuf::XBGR2101010, dmabuf::ABGR2101010].into_iter().enumerate() {
         // GBM names few of these formats; the memory of another one of 32 bits is the same.
-        let Some(mut shared) = buffer(&client, (32, 32), dmabuf::ARGB8888) else { return };
-        shared.fourcc = fourcc;
-        fill(&shared, &|_| [200, 100, 50, 255]);
-        let mut ui = ui();
-        let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
-        let buffer = import(&mut graphics, &shared);
+        let Some(memory) = buffer(&graphics, (32, 32), dmabuf::ARGB8888) else { return };
+        shared.push((gbm::Buffer { fourcc, ..memory }, [200 - at as u8, 100, 50 + at as u8, 255]));
+    }
+    fill(&shared.iter().map(|(b, color)| (b, *color, *color)).collect::<Vec<_>>());
+    for (shared, color) in &shared {
+        let fourcc = shared.fourcc;
+        let buffer = import(&mut graphics, shared);
         let window = graphics.add_picture(&ui).unwrap();
         graphics.show_buffer(&mut ui, window, buffer, &[]).unwrap();
         desk(&mut ui, (64., 64.), &[(graphics.picture(window).unwrap(), Rect::new(16., 16., 32., 32.))]);
         assert!(graphics.render(&ui).unwrap());
-        assert_eq!(pixel(&mut graphics, 20, 20), [200, 100, 50, 255], "{fourcc:x}");
+        assert_eq!(pixel(&mut graphics, 20, 20), *color, "{fourcc:x}");
+        graphics.remove_picture(&mut ui, window).unwrap();
+        graphics.forget_buffer(buffer);
     }
 }
 
-/// Writes RGBA pixels, by index, into a buffer through a device of its own, which converts them to its format.
-fn fill(buffer: &gbm::Buffer, color: &dyn Fn(usize) -> [u8; 4]) {
+/// Fills the left and right half of each buffer with an RGBA colour through a device of their own, which converts it to the
+/// buffer's format.
+fn fill(buffers: &[(&gbm::Buffer, [u8; 4], [u8; 4])]) {
     use ogpu_core::backend as be;
     use ogpu_core::types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage};
     let device = be::create_device(ogpu_vulkan::backend::create()).unwrap();
     let queue = be::create_queue(&device).unwrap();
-    let size = buffer.width as usize;
-    let source = be::create_texture(&device, TextureDescriptor { label: None, width: size as i64, height: size as i64, depth: 1, mip_levels: 1, sample_count: 1,
-        format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureCopyDst, TextureUsage::TextureCopySrc] }).unwrap();
-    let bytes: Vec<u8> = (0..size * size).flat_map(color).collect();
-    be::write_texture(&source, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: size as i64, height: size as i64, depth: 1 }, size as i64 * 4, &bytes).unwrap();
-    let plane = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
-    let target = be::import_dmabuf(&device, &Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &plane }, true).unwrap();
-    let commands = be::begin_commands(&queue).unwrap();
-    be::blit_texture(&commands, &source, &target, None).unwrap();
-    let receipt = be::commit(&commands).unwrap();
-    be::complete_through(&queue, receipt.epoch).unwrap();
-    for texture in [&source, &target] { be::destroy_texture(texture).unwrap(); }
+    for (buffer, left, right) in buffers {
+        let size = buffer.width as usize;
+        let source = be::create_texture(&device, TextureDescriptor { label: None, width: size as i64, height: size as i64, depth: 1, mip_levels: 1, sample_count: 1,
+            format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureCopyDst, TextureUsage::TextureCopySrc] }).unwrap();
+        let bytes: Vec<u8> = (0..size * size).flat_map(|i| if i % size < size / 2 { *left } else { *right }).collect();
+        be::write_texture(&source, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: size as i64, height: size as i64, depth: 1 }, size as i64 * 4, &bytes).unwrap();
+        let plane = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+        let target = be::import_dmabuf(&device, &Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &plane }, true).unwrap();
+        let commands = be::begin_commands(&queue).unwrap();
+        be::blit_texture(&commands, &source, &target, None).unwrap();
+        let receipt = be::commit(&commands).unwrap();
+        be::complete_through(&queue, receipt.epoch).unwrap();
+        for texture in [&source, &target] { be::destroy_texture(texture).unwrap(); }
+    }
     be::destroy_queue(&queue).unwrap();
     be::destroy_device(&device).unwrap();
 }
@@ -582,10 +609,7 @@ fn video_shows_in_rgb(fourcc: u32, codes: [u32; 2], memory: [u32; 2]) {
     let Some((luma, chroma)) = planes else { println!("RAYS_TEST_SKIP: pxui_host video: GBM allocates no plane in a common layout"); return };
 
     // Red in limited BT.601, the matrix of a small picture; the right half is black.
-    for (buffer, left, right) in [(&luma, [81u8, 0, 0, 255], [16u8, 0, 0, 255]), (&chroma, [90, 240, 0, 255], [128, 128, 0, 255])] {
-        let size = buffer.width as usize;
-        fill(buffer, &|i| if i % size < size / 2 { left } else { right });
-    }
+    fill(&[(&luma, [81, 0, 0, 255], [16, 0, 0, 255]), (&chroma, [90, 240, 0, 255], [128, 128, 0, 255])]);
 
     let planes = [&luma, &chroma].map(|b| Plane { fd: b.fd.as_fd(), offset: b.offset, stride: b.stride });
     let buffer = graphics.import_buffer(&Dmabuf { width: 32, height: 32, fourcc, modifier: luma.modifier, planes: &planes }).unwrap();
@@ -610,7 +634,8 @@ fn video_shows_in_rgb(fourcc: u32, codes: [u32; 2], memory: [u32; 2]) {
 }
 
 /// The chosen window is hidden by blue. Copying that window must still show red and its green child.
-pub(crate) fn gpu_private_capture() { for scanout in [false, true] { private_capture(scanout); } }
+pub(crate) fn gpu_private_capture() { private_capture(false); }
+pub(crate) fn gpu_private_capture_of_scanout() { private_capture(true); }
 
 fn private_capture(scanout: bool) {
     let mut scene = ui();
@@ -640,10 +665,11 @@ fn private_capture(scanout: bool) {
     for _ in 0..100 { host.capture_to(screen,None).unwrap(); host.capture_to(chosen,Some(&layers)).unwrap(); }
     assert_eq!(mem_sys::local_alloc_count(),0);
     println!("200 GPU captures {} ns/capture, zero warm allocations",start.elapsed().as_nanos()/200);
+    let mut view=ui();
+    let mut reader=Graphics::headless(&mut view,(64,64),1.).unwrap();
     let mut check = |target, buffer: &gbm::Buffer, layers| {
         let fence = host.capture_to(target,layers).unwrap();
-        let mut view=ui();
-        let mut reader=Graphics::headless(&mut view,(buffer.width,buffer.height),1.).unwrap();
+        reader.resize((buffer.width,buffer.height),1.).unwrap();
         let image=import(&mut reader,buffer);
         if let Some(fd)=fence{reader.wait_fence(fd).unwrap();}
         let picture=reader.add_picture(&view).unwrap();
