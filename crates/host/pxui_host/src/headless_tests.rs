@@ -58,10 +58,12 @@ pub(crate) fn gpu_shared_memory_shows_opaque_and_premultiplied_pixels() {
     assert_eq!(pixel(&mut graphics, 60, 60), [0x20, 0x40, 0x60, 255]);
     assert!(!graphics.render(&ui).unwrap(), "nothing changed, nothing drawn");
 
-    // Pixels change, the Ui does not: a small part redraws, and only it is uploaded.
+    // Preserve the small image update across an otherwise unchanged UI rebuild.
     let red = solid(16, [0, 0, 255, 0]);
     let shown = graphics.show_pixels(&mut ui, opaque, &pixels(16, dmabuf::XRGB8888, &red), &[[4, 4, 4, 4]]).unwrap();
     assert!(shown.visible && !shown.rebuild);
+    assert!(graphics.needs_present(), "visible picture damage belongs to the host before a rebuild");
+    desk(&mut ui, (64., 64.), &windows);
     assert!(graphics.render(&ui).unwrap());
     assert_eq!(pixel(&mut graphics, 5, 5), [255, 0, 0, 255]);
     assert_eq!(pixel(&mut graphics, 12, 12), [200, 20, 10, 255]);

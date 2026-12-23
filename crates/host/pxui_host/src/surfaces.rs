@@ -363,7 +363,12 @@ impl Graphics {
             for (to, &[x, y, w, h]) in rects.iter_mut().zip(damage) { *to = Rect::new(x as f32, y as f32, w as f32, h as f32); }
             &rects[..damage.len()]
         };
-        Ok(Shown { rebuild, visible: ui.damage_image(&image, rects)? })
+        let visible = ui.damage_image(&image, rects)?;
+        if visible {
+            // A rebuild can replace the UI damage list before we draw the new pixels.
+            self.wants_render(ui);
+        }
+        Ok(Shown { rebuild, visible })
     }
 
     /// The window is gone: the picture shows nothing (black where it was opaque) until the Ui is built without it, and its id is dead.
