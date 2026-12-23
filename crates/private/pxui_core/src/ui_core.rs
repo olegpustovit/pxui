@@ -487,6 +487,8 @@ struct ViewRec {
     reflow: bool,
     /// `run` in layer `layer` holds its output, painted at frame and time `kept_paint`
     valid: bool,
+    /// What its output covers, where `built_rect` is. It can reach outside the box: a moat, a shadow.
+    drawn: Option<Rect>,
     layer: i64,
     run: (u32, u32),
     kept_paint: (i64, f64),
@@ -582,6 +584,7 @@ impl ViewRec {
             verify: false,
             reflow: false,
             valid: false,
+            drawn: None,
             layer: 0,
             run: (0, 0),
             kept_paint: (-1, 0.0),
@@ -8554,6 +8557,15 @@ impl Ui {
             }
         }
         let node_end = (start + fresh.len()) as u32;
+        // a patch may paint further than its view did, and than the views around it
+        for new in fresh.iter().filter_map(bounds) {
+            let mut v = owner;
+            while v != 0 {
+                let r = &mut self.views[v as usize];
+                r.drawn = Some(union(r.drawn, new));
+                v = r.parent;
+            }
+        }
         if !fresh.is_empty() || target.instances.len() != old_len {
             let at = target.runs.partition_point(|run| run.to <= start as u32);
             if target.instances.len() == old_len
@@ -10606,7 +10618,8 @@ impl Ui {
         let tracked = r.index != 0 && r.slot != NONE;
         let old_entry = r.entry();
         let old_cover = (tracked && self.shown(v) && !self.full_damage
-            && (self.promotion.current.is_empty() || !self.promoted_view(r.index))).then(|| r.cover(r.screen));
+            && (self.promotion.current.is_empty() || !self.promoted_view(r.index)))
+            .then(|| (r.cover(r.screen), r.drawn.map(|d| r.window_cover(d))));
         let pxf = self.views[parent as usize].xf;
         let p = &self.views[pxf as usize];
         let (pshift, palpha, pouter) = (p.shift, p.alpha, p.outer);
@@ -10652,10 +10665,15 @@ impl Ui {
         let b = r.built_rect;
         r.screen = Rect::new(b.x + r.shift.0, b.y + r.shift.1, b.w, b.h).intersect(r.outer);
         if tracked && r.entry() != old_entry {
-            if let Some(old_cover) = old_cover {
+            if let Some((old_cover, old_drawn)) = old_cover {
                 let cover = if r.flat { r.screen } else { r.cover(r.screen) };
+                let drawn = r.drawn.map(|d| r.window_cover(d));
                 self.add_damage(old_cover);
                 self.add_damage(cover);
+                // what it paints outside its box moves and fades with it
+                for over in old_drawn.into_iter().chain(drawn) {
+                    self.add_damage(over);
+                }
             }
             self.invalidate_a11y_view(v);
         }
@@ -11573,9 +11591,12 @@ impl Ui {
                     // a break back to the atlas (`None`) is replayed too
                     breaks.push((b.at_instance - start, texture(b)));
                 }
+                let drawn = (self.views[v].index != 0).then(|| {
+                    d.instances[start as usize..stop as usize].iter().filter_map(bounds).reduce(|a, b| union(Some(a), b))
+                }).flatten();
                 let r = &mut self.views[v];
                 // the layer moves with the run: until now `verify_runs` reads the kept run where it was
-                (r.layer, r.run, r.valid, r.tex0, r.breaks) = (key, (start, stop), true, tex0, breaks);
+                (r.layer, r.run, r.valid, r.tex0, r.breaks, r.drawn) = (key, (start, stop), true, tex0, breaks, drawn);
                 let mut piece = first;
                 for shape in &mut self.palette_shapes[v][..r.palette_shape_count as usize] {
                     while piece + 1 < end && pieces[piece].b <= shape.at { piece += 1; }
