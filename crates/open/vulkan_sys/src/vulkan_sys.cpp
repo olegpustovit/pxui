@@ -47,6 +47,7 @@ constexpr uint32_t MAX_SLOTS = 64;
 constexpr uint32_t MAX_PIPELINE_BINDINGS = 32;
 constexpr uint32_t DURATIONS = 16;
 constexpr VkDeviceSize CHUNK_BYTES = 1u << 20;
+constexpr uint64_t SPARE_TICKS = 16;
 constexpr uint32_t MAX_WAITS = 32;
 
 struct Device;
@@ -63,6 +64,7 @@ struct Chunk {
   VmaAllocation allocation{};
   char *map{};
   VkDeviceSize size{}, used{};
+  uint64_t tick{};  // when it was last given back
 };
 struct Garbage {
   Garbage *next{};
@@ -506,6 +508,12 @@ void drain_garbage(Device *d) {
     Garbage *g = ready; ready = g->next; g->destroy(d, g->payload);
     std::lock_guard<std::recursive_mutex> lock(d->qlock); g->next = d->spare_garbage; d->spare_garbage = g;
   }
+  // A large upload no frame repeats (a window's first picture) must not keep its memory: one large chunk goes per submit,
+  // once SPARE_TICKS of them did without it.
+  std::lock_guard<std::recursive_mutex> lock(d->qlock);
+  for (Chunk **k = &d->free_chunks; *k; k = &(*k)->next) if ((*k)->size > CHUNK_BYTES && (*k)->tick + SPARE_TICKS < d->next_tick) {
+    Chunk *c = *k; *k = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c; break;
+  }
 }
 Chunk *chunk_new(Device *d, VkDeviceSize size) {
   {
@@ -516,18 +524,19 @@ Chunk *chunk_new(Device *d, VkDeviceSize size) {
     if (at) { Chunk *c = *at; *at = c->next; c->used = 0; c->next = nullptr; return c; }
   }
   auto *c = new (std::nothrow) Chunk{}; if (!c) return nullptr;
-  c->size = std::max(size, CHUNK_BYTES);
+  c->size = (size + CHUNK_BYTES - 1) / CHUNK_BYTES * CHUNK_BYTES;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = c->size;
   bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
   // Host memory: a plain AUTO takes the small window into a discrete card's own memory, which the CPU writes several times slower.
   VmaAllocationCreateInfo ai{}; ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+  if (c->size > CHUNK_BYTES) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;  // it goes back to the system, see drain_garbage
   VmaAllocationInfo out{}; if (vmaCreateBuffer(d->allocator, &bi, &ai, &c->buffer, &c->allocation, &out) != VK_SUCCESS) { delete c; return nullptr; }
   c->map = static_cast<char *>(out.pMappedData); return c;
 }
 void chunks_release(Device *d, Chunk *c) {
   std::lock_guard<std::recursive_mutex> lock(d->qlock);
-  while (c) { Chunk *next = c->next; c->next = d->free_chunks; d->free_chunks = c; c = next; }
+  while (c) { Chunk *next = c->next; c->tick = d->next_tick; c->next = d->free_chunks; d->free_chunks = c; c = next; }
 }
 char *arena(Command *c, VkDeviceSize size, VkDeviceSize align, VkBuffer *buffer, VkDeviceSize *offset) {
   Chunk *k = c->chunks; VkDeviceSize at = k ? (k->used + align - 1) / align * align : 0;
