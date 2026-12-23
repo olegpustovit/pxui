@@ -1158,6 +1158,7 @@ fn every_box_taking_export_answers_a_foreign_handle_with_the_stale_status() {
         ("state", Box::new(|u, h| unsafe { pxui_ui_state(u, h, 0, &mut 0) })),
         ("set_state", Box::new(|u, h| unsafe { pxui_ui_set_state(u, h, 1) })),
         ("signal", Box::new(|u, h| unsafe { let mut out: PxuiSignal = core::mem::zeroed(); out.size = core::mem::size_of::<PxuiSignal>() as u32; pxui_ui_signal(u, h, &mut out) })),
+        ("travel", Box::new(|u, h| unsafe { crate::interaction::pxui_ui_travel(u, h, &mut pxui_types::ffi::PxuiTravel::default()) })),
         ("patch_text", Box::new(move |u, h| unsafe { pxui_ui_patch_text(u, h, text, &mut 0) })),
         ("busy_step", Box::new(|u, h| unsafe { pxui_ui_busy_step(u, h, 1.0, &mut 0) })),
         ("rect", Box::new(|u, h| unsafe { pxui_ui_rect(u, h, &mut PxuiRect::default()) })),
@@ -1177,6 +1178,8 @@ fn every_box_taking_export_answers_a_foreign_handle_with_the_stale_status() {
         ("local_rect", Box::new(|u, h| unsafe { pxui_ui_local_rect(u, h, &mut PxuiRect::default()) })),
         ("scroll_offset", Box::new(|u, h| unsafe { pxui_ui_scroll_offset(u, h, 0, &mut 0.0) })),
         ("set_scroll_offset", Box::new(|u, h| unsafe { pxui_ui_set_scroll_offset(u, h, 1.0) })),
+        ("scroll_offset_x", Box::new(|u, h| unsafe { crate::box_ops::pxui_ui_scroll_offset_x(u, h, 0, &mut 0.0) })),
+        ("set_scroll_offset_x", Box::new(|u, h| unsafe { crate::box_ops::pxui_ui_set_scroll_offset_x(u, h, 1.0) })),
         ("reveal", Box::new(|u, h| unsafe { pxui_ui_reveal(u, h, 0) })),
         ("gesture", Box::new(move |u, h| unsafe { let mut out: PxuiGestureOut = core::mem::zeroed(); out.size = core::mem::size_of::<PxuiGestureOut>() as u32; pxui_ui_gesture(u, h, &gin, 0, &mut out) })),
         ("swipe_actions", Box::new(move |u, h| unsafe { pxui_ui_swipe_actions(u, h, &swipe) })),
@@ -1220,8 +1223,19 @@ fn every_box_taking_export_answers_a_foreign_handle_with_the_stale_status() {
         0
     });
     assert_eq!(rc, 0);
+    let short = pxui_types::ffi::PxuiTravel {
+        size: 4,
+        flags: 99,
+        ..Default::default()
+    };
+    let mut out = short;
+    assert_eq!(
+        unsafe { pxui_ui_travel(a, &mine, &mut out) },
+        PXUI_ERR_ARGUMENT
+    );
+    assert_eq!(out, short);
     // outside a frame the queries answer too
-    for (name, call) in &calls { if ["rect", "state", "signal", "focused", "scroll_offset", "local_rect"].contains(name) { assert_eq!(call(a, &theirs), PXUI_ERR_STALE, "{name} outside a frame"); } }
+    for (name, call) in &calls { if ["rect", "state", "signal", "travel", "focused", "scroll_offset", "scroll_offset_x", "local_rect"].contains(name) { assert_eq!(call(a, &theirs), PXUI_ERR_STALE, "{name} outside a frame"); } }
     unsafe { pxui_ui_destroy(a); pxui_ui_destroy(b); }
 }
 

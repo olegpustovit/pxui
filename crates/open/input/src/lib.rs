@@ -82,6 +82,9 @@ pub enum Event {
     PointerPressed(MouseButton, (f64, f64)),
     PointerReleased(MouseButton, (f64, f64)),
     PointerCancelled(MouseButton),
+    /// Wheel steps (x, y): x positive to the right, y positive away from the user. The content of what scrolls moves by
+    /// (-x, y) steps, so a scroll offset changes by (x, -y). A trackpad's two-finger gesture arrives as these steps too, next to
+    /// its `TrackpadScrolled` events: the two describe one motion, and a frame that has the precise form ignores this copy.
     Scrolled((f64, f64)),
     TextInput(String),
     /// The clipboard's text, sent by the host with the frame after the UI asked for it.
@@ -102,6 +105,11 @@ pub enum Event {
     VisibilityChanged(bool),
     /// Host safe-area or keyboard geometry changed.
     EnvironmentChanged,
+    /// The fingers' travel on a trackpad, in points, with `Scrolled`'s signs: x positive when the view scrolls right, y positive
+    /// when it scrolls up, so the content moves by (-x, y) and follows the fingers (on macOS the delta is
+    /// (-scrollingDeltaX, scrollingDeltaY) with the system's scroll direction already applied). `Touched` begins a gesture,
+    /// `Moved` carries it, `Lifted` ends it, and `Momentum` is the system's coasting after the lift. The same motion also
+    /// arrives as `Scrolled` steps; use one of the two. `time` is the event's own clock in seconds, for velocities.
     TrackpadScrolled { delta: (f64, f64), phase: ScrollPhase, time: f64 },
     /// The host opened a URL scheme or notification link for this application.
     OpenUrl(String),

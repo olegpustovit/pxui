@@ -169,7 +169,7 @@ impl Ui {
     /// Declares a kit segmented control (`options` side by side in one strip, the choice filled) under the current parent and reports the
     /// strip's response, the choice and the option a secondary press began on.
     ///
-    /// A radio group (the standard pattern): every option is a Radio that assistive technology can focus (FOCUSABLE, with the Focus
+    /// `Segmented::tab_stop(false)` disables keyboard focus, including focus on click. By default every option is a Radio that assistive technology can focus (FOCUSABLE, with the Focus
     /// action), but only one is a Tab stop, the chosen option (the first when `selected` is `None`). Left and Right on the focused option
     /// move the focus and the choice to its neighbour (reversed right to left), Space or Enter chooses the focused option, and a press
     /// chooses the option under it (with `Segmented::focus_on_click` the pressed option takes the focus on the press itself, and keeps it when

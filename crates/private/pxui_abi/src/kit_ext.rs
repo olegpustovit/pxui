@@ -122,7 +122,7 @@ unsafe fn press_curves(press: *const pxui_types::Curve) -> Option<Option<&'stati
 fn size(kind: u8, value: f32) -> Option<Size> { match kind { 0 => Some(Size::Fit), 1 => Some(Size::Px(value)), 2 => Some(Size::Grow), _ => None } }
 
 /// The six looks behind `states` (none when null); `Err` when one does not decode.
-unsafe fn looks(states: *const pxui_types::ffi::PxuiLookDesc) -> Result<Option<States>, ()> {
+pub(crate) unsafe fn looks(states: *const pxui_types::ffi::PxuiLookDesc) -> Result<Option<States>, ()> {
     if states.is_null() { return Ok(None); }
     // the six are spaced by the first one's size (a caller's record may be longer than ours): every one carries that same size, and
     // none is read before the first one's size covers the record
@@ -205,12 +205,12 @@ unsafe fn segmented_desc(ui: *mut PxuiUi, desc: *const PxuiSegmentedDesc, items:
     if desc.is_null() { return unsafe { fail(ui, "null segmented argument") }; }
     let Some(out) = sized_mut!(out) else { return unsafe { fail(ui, "null or short segmented response") } };
     let Some(d) = read_desc!(desc, PxuiSegmentedDesc) else { return unsafe { fail(ui, "invalid segmented descriptor") }; };
-    if d.enabled > 1 || d.grow > 1 || d.reserved != [0; 2] || d.reserved2 != 0 || d.names.len != 0 || d.has_selected > 1 || d.reserved3 != [0; 7] || d.focus_on_click > 1 || d.reserved4 != [0; 7] { return unsafe { fail(ui, "invalid segmented descriptor") }; }
+    if d.enabled > 1 || d.grow > 1 || d.reserved != [0; 2] || d.reserved2 != 0 || d.names.len != 0 || d.has_selected > 1 || d.reserved3 != [0; 7] || d.focus_on_click > 1 || d.reserved4[0] > 1 || d.reserved4[1..] != [0; 6] { return unsafe { fail(ui, "invalid segmented descriptor") }; }
     let Ok(states) = (unsafe { looks(d.states) }) else { return unsafe { fail(ui, "invalid segmented looks") } };
     let selected = (d.has_selected == 1).then_some(d.selected);
     let (Some(key), Some(name)) = (unsafe { crate::state::checked_key(d.key) }, unsafe { checked(d.name) }) else { return unsafe { fail(ui, "invalid segmented strings") } };
     let Some(items) = (unsafe { checked_items(items) }) else { return unsafe { fail(ui, "invalid segmented items") } };
-    with_variant!(ui, BodyKind::segmented, d.variant, unsafe { trusted::segmented_checked(ui, key, name, items.len(), &|i| segment_of(&items[i]), selected, d.enabled != 0, d.h, d.grow != 0, states.as_ref(), d.w, d.padding, d.min_segment, d.focus_on_click != 0, out, chosen, secondary) })
+    with_variant!(ui, BodyKind::segmented, d.variant, unsafe { trusted::segmented_checked(ui, key, name, items.len(), &|i| segment_of(&items[i]), selected, d.enabled != 0, d.h, d.grow != 0, states.as_ref(), d.w, d.padding, d.min_segment, d.focus_on_click != 0, d.reserved4[0] == 0, out, chosen, secondary) })
 }
 
 /// `items` checked once, in one pass before the call (at most `MAX_OPTIONS`, `has_id` 0 or 1 with `reserved` zero, every string UTF-8

@@ -56,6 +56,9 @@ pub struct Device(sys::Device);
 impl Device {
     pub fn trim(&self) { self.0.trim(); }
     pub fn create(validation: bool, fatal_validation: bool, rays: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation, rays).map_err(|failure| error("device_create", failure)).map(Self) }
+    pub fn create_with_cache(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<Self, Error> {
+        sys::Device::create_with_cache(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(Self)
+    }
     /// A device over the app's handles: it records into the app's command buffers and never submits.
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> { sys::Device::adopt(native).map_err(|failure| error("device_adopt", failure)).map(Self) }
     pub fn native_handles(&self) -> Result<NativeHandles, Error> { self.0.native_handles().map_err(|failure| error("device_native", failure)) }

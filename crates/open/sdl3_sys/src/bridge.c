@@ -150,9 +150,32 @@ bool pxui_sdl3_set_window_size(SDL_Window *window, int width, int height)
 {
   return SDL_SetWindowSize(window, width, height);
 }
+bool pxui_sdl3_set_window_title(SDL_Window *window, const char *title)
+{
+  return SDL_SetWindowTitle(window, title);
+}
+bool pxui_sdl3_window_minimum_size(SDL_Window *window, int *width, int *height)
+{
+  return SDL_GetWindowMinimumSize(window, width, height);
+}
 bool pxui_sdl3_set_window_resizable(SDL_Window *window, bool enabled)
 {
   return SDL_SetWindowResizable(window, enabled);
+}
+bool pxui_sdl3_set_window_minimum_size(SDL_Window *window, int width, int height)
+{
+  return SDL_SetWindowMinimumSize(window, width, height);
+}
+bool pxui_sdl3_set_window_fullscreen(SDL_Window *window, bool enabled)
+{
+  return SDL_SetWindowFullscreen(window, enabled);
+}
+uint32_t pxui_sdl3_window_mode(SDL_Window *window)
+{
+  SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+  return ((flags & SDL_WINDOW_RESIZABLE) != 0 ? 1u : 0u)
+      | ((flags & SDL_WINDOW_FULLSCREEN) != 0 ? 2u : 0u)
+      | ((flags & SDL_WINDOW_MAXIMIZED) != 0 ? 4u : 0u);
 }
 bool pxui_sdl3_set_window_relative_mouse(SDL_Window *window, bool enabled)
 {

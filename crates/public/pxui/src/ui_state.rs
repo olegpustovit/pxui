@@ -520,7 +520,11 @@ impl Ui {
     /// Panics: when the library refuses the call (outside a frame).
     ///
     /// ```
-    /// pxui::doc::frames(1, &mut |ui| ui.request_cursor(pxui::ui::Cursor::Text));
+    /// let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    /// ui.frame(&pxui::FrameIn::default(), &mut |ui| {
+    ///     ui.request_cursor(pxui::ui::Cursor::Pointer);
+    /// }).unwrap();
+    /// assert_eq!(ui.output().platform.cursor, 4);
     /// ```
     #[inline]
     #[track_caller]

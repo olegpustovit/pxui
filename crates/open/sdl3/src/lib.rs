@@ -28,7 +28,7 @@ use sdl3_sys as sys;
 pub use sdl3_sys::{
     TextInputOptions, NativeMenu, NativeMenuItem,
     DialogFilter, DialogKind, DialogOutcome, FileSelection, DropChange, Event, Key, KeyModifier, MouseButton,
-    PinchPhase, Rect, ScrollPhase, TouchPhase, Version, WheelDirection, WindowChange, WindowState,
+    PinchPhase, Rect, ScrollPhase, TouchPhase, Version, WheelDirection, WindowChange, WindowMode, WindowState,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,9 +349,39 @@ pub mod window {
             }
             self.native("SDL3.Window.set_size")?.set_size(width, height).map_err(|failure| native_error("SDL3.Window.set_size", failure))
         }
+        pub fn set_title(&self, title: &str) -> std::result::Result<(), Error> {
+            self.native("SDL3.Window.set_title")?
+                .set_title(title)
+                .map_err(|failure| native_error("SDL3.Window.set_title", failure))
+        }
+        pub fn minimum_size(&self) -> std::result::Result<(i32, i32), Error> {
+            self.native("SDL3.Window.minimum_size")?
+                .minimum_size()
+                .map_err(|failure| native_error("SDL3.Window.minimum_size", failure))
+        }
         pub fn set_resizable(&self, enabled: bool) -> std::result::Result<(), Error> {
             self.native("SDL3.Window.set_resizable")?.set_resizable(enabled).map_err(|failure| native_error("SDL3.Window.set_resizable", failure))
         }
+        /// The smallest content size a resize can reach, in window coordinates; (0, 0) lifts it.
+        pub fn set_minimum_size(&self, width: i32, height: i32) -> std::result::Result<(), Error> {
+            if width < 0 || height < 0 {
+                return Err(error(
+                    "SDL3.Window.set_minimum_size",
+                    ErrorKind::InvalidArgument,
+                    "a minimum window dimension cannot be negative",
+                ));
+            }
+            self.native("SDL3.Window.set_minimum_size")?
+                .set_minimum_size(width, height)
+                .map_err(|failure| native_error("SDL3.Window.set_minimum_size", failure))
+        }
+        pub fn set_fullscreen(&self, enabled: bool) -> std::result::Result<(), Error> {
+            self.native("SDL3.Window.set_fullscreen")?
+                .set_fullscreen(enabled)
+                .map_err(|failure| native_error("SDL3.Window.set_fullscreen", failure))
+        }
+        /// Whether the window is resizable, full screen or zoomed right now.
+        pub fn mode(&self) -> std::result::Result<super::WindowMode, Error> { self.native("SDL3.Window.mode")?.mode().map_err(|failure| native_error("SDL3.Window.mode", failure)) }
         pub fn set_background(&self, red: f32, green: f32, blue: f32) -> std::result::Result<(), Error> {
             self.native("SDL3.Window.set_background")?.set_background(red, green, blue).map_err(|failure| native_error("SDL3.Window.set_background", failure))
         }

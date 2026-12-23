@@ -67,7 +67,7 @@ pub mod ui {
         let ((px, py), (rx, ry)) = (signal.press_point, signal.release_point);
         signal.released && signal.button == Some(1) && (px - rx) * (px - rx) + (py - ry) * (py - ry) < 16.0
     }
-    pub use crate::{Dialog, DialogButton, DismissOpts, Fill, GestureOpts, GestureState, Handle, ImageStyle, Language, Paint, ScrubPhase, Scroll, Segment, Signal, Stroke, SwipeActions, TextArea, TreeNode, Ui, ValueField, ViewTransform};
+    pub use crate::{Dialog, DialogButton, DismissOpts, Fill, GestureOpts, GestureState, Handle, ImageStyle, Language, Paint, ScrubPhase, Scroll, Segment, Signal, Stroke, SwipeActions, TextArea, Travel, TreeNode, Ui, ValueField, ViewTransform};
     pub use pxui_types::ui::ellipsis;
     pub use pxui_types::text_edit::{scrubbed, fuzzy_match, fuzzy_score, line_end, line_start};
     pub use pxui_types::ui::{
@@ -133,7 +133,7 @@ mod settled;
 mod surface;
 #[cfg(test)]
 mod panics;
-pub use interaction::Signal;
+pub use interaction::{Signal, Travel};
 mod keys;
 pub use keys::{KeyCode, Mods};
 pub use pxui_types::Node;
@@ -931,6 +931,10 @@ impl Ui {
     ///
     /// The host supplies ordered event edges, logical points and a monotonic time in seconds.
     /// Use [Ui::frame_with_snapshot] if the host owns the held input state. The draw output borrows the Ui.
+    /// Layout can call `build` again in the same frame to settle a resized view or a changed scroll gutter. Those calls have no
+    /// input events. A click or key press is delivered once. Keep any action the input build emitted in a frame-local variable,
+    /// updating it only when the callback reports an action. Apply it after this method returns. Handles and other layout output
+    /// should come from the last build.
     /// Malformed input returns `Error::InvalidInput`. Calling inside a frame callback returns
     /// `Error::State`. A panic caught inside the library returns `Error::Panic`.
     /// Allocates: when input or retained build storage grows.

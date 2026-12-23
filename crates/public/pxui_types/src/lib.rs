@@ -93,6 +93,10 @@ impl Flags {
     /// (no press, release or key), its view is not dirtied. The owner reads the drag between builds
     /// (`signal` on the kept handle; `field_drag` for a `value_field`) and patches what shows it.
     pub const DRAG_FREE: Flags = Flags(1048576);
+    /// Takes the wheel, a trackpad's two-finger travel and its pinch at the pointer without being a scroll box: a canvas with its
+    /// own camera (a map, a timeline, a zoomable image). The topmost node under the pointer with this flag or a scroll flag is the
+    /// one they go to; read them with `Ui::travel` and `Signal::pinch`. The node is hovered like a clickable one.
+    pub const GESTURES: Flags = Flags(8388608);
     /// The union of two flag sets.
     ///
     /// Allocates: never.
@@ -1168,7 +1172,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 42;
+pub const ABI_BUILT: u32 = (2 << 16) | 44;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]

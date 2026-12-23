@@ -41,12 +41,14 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=PATH");
+    // Not PATH itself while the tools are there: every shell with another PATH would rebuild this crate and all that use it.
     let (Some(glslang), Some(link)) = (tool("glslangValidator"), tool("spirv-link")) else {
+        println!("cargo:rerun-if-env-changed=PATH");
         println!("cargo:warning=glslangValidator or spirv-link not found: the gpu_ conformance tests cannot run");
         println!("cargo:rustc-env=OGPU_VK_SPV_DIR=");
         return;
     };
+    for tool in [&glslang, &link] { println!("cargo:rerun-if-changed={}", tool.display()); }
     let target = "vulkan1.3";
     let compile = |entry: Option<&str>, name: &str, src: &str| -> bool {
         let output = out.join(format!("{name}.spv"));

@@ -10,6 +10,8 @@ use crate::PxuiBox as Handle;
 /// builders from `SectionList::new(count)` (`Ui::section_list`). The fields are what the engine reads; write them through the builders.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SectionList {
+    /// Minimum width in points for all parts. Zero means vertical scrolling only.
+    pub content_w: f32,
     /// Number of rows.
     pub count: usize,
     /// Height of each row in points (its estimate until built when `measured`).
@@ -33,6 +35,20 @@ pub struct SectionList {
 }
 
 impl SectionList {
+    /// Lets all parts scroll horizontally together, at least this many points wide.
+    /// Zero restores vertical scrolling only. Rows still build only near the viewport.
+    /// Allocates: never.
+    /// Panics: never. The list refuses a negative or nonfinite width.
+    ///
+    /// ```
+    /// use pxui_types::ui::SectionList;
+    /// assert_eq!(SectionList::new(1000).content_w_px(900.0).content_w, 900.0);
+    /// ```
+    pub const fn content_w_px(mut self, width: f32) -> SectionList {
+        self.content_w = width;
+        self
+    }
+
     /// `count` rows of the kit's 24 points, no lead-in, heading or trailer, a scrollbar beside the rows, fixed heights.
     ///
     /// Allocates: never.
@@ -43,7 +59,7 @@ impl SectionList {
     /// assert_eq!(SONGS.row_height, 44.0);
     /// ```
     pub const fn new(count: usize) -> SectionList {
-        SectionList { count, row_height: 24.0, leading_height: 0.0, header_height: 0.0, trailing_height: 0.0, overlay_scrollbar: false, measured: false, reorder: false, follow_end: false }
+        SectionList { content_w: 0.0, count, row_height: 24.0, leading_height: 0.0, header_height: 0.0, trailing_height: 0.0, overlay_scrollbar: false, measured: false, reorder: false, follow_end: false }
     }
 
     /// Sets each row's height in points (positive and finite; the estimate until built when `measured`).
@@ -151,6 +167,10 @@ pub enum SelectMode {
 /// measured rows, overlay scrollbar), reordering and the `selection_list` body variant. The row count is the call's runtime parameter.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelectionList {
+    /// Row looks by state. None uses the theme's listbox.
+    pub look: Option<&'static States>,
+    /// Whether the list takes keyboard focus.
+    pub tab_stop: bool,
     /// What presses and keys do to the selection.
     pub mode: SelectMode,
     /// Height of each row in points (its estimate until built when `measured`).
@@ -183,7 +203,34 @@ pub struct SelectionList {
 
 impl SelectionList {
     /// One row selected at a time (`SelectMode::Single`), 24-point fixed rows, no lead-in, heading or trailer, not reorderable, the theme's row body.
-    pub const DEFAULT: SelectionList = SelectionList { mode: SelectMode::Single, row_height: 24.0, leading_height: 0.0, header_height: 0.0, trailing_height: 0.0, overlay_scrollbar: false, measured: false, reorder: false, variant: 0, fit: false, open_on_click: false, drop_look: None, bare: false };
+    pub const DEFAULT: SelectionList = SelectionList { look: None, tab_stop: true, mode: SelectMode::Single, row_height: 24.0, leading_height: 0.0, header_height: 0.0, trailing_height: 0.0, overlay_scrollbar: false, measured: false, reorder: false, variant: 0, fit: false, open_on_click: false, drop_look: None, bare: false };
+
+    /// Sets whether the list takes keyboard focus. A click can still select or activate a row.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(!pxui_types::ui::SelectionList::DEFAULT.tab_stop(false).tab_stop);
+    /// ```
+    pub const fn tab_stop(mut self, on: bool) -> SelectionList {
+        self.tab_stop = on;
+        self
+    }
+
+    /// Replaces the theme's row looks with these looks by state.
+    /// For a per-row look borrowed during the build, use `CellState::look` in the cell callback.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::{ui::SelectionList, theme::{Look, States}};
+    /// const ROWS: States = States::of(Look::NONE);
+    /// assert!(SelectionList::DEFAULT.look(&ROWS).look.is_some());
+    /// ```
+    pub const fn look(mut self, states: &'static States) -> SelectionList {
+        self.look = Some(states);
+        self
+    }
 
     /// Sets what presses and keys do to the selection (`SelectMode`; `Single` by default).
     /// Allocates: never.
@@ -489,13 +536,56 @@ impl Dropdown {
 /// How `Ui::slider` varies the kit's slider, as a `Copy` value built with `const fn` builders from `Slider::DEFAULT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slider {
+    /// Whether the caption is visible.
+    pub caption: bool,
+    /// Distance between values as `f32` bits, or none for continuous motion. Set it with `Slider::step`.
+    pub step_bits: Option<u32>,
+    /// Whether the track takes keyboard focus.
+    pub tab_stop: bool,
     /// The variant a registered slider body reads from its config (0: none).
     pub variant: u16,
 }
 
 impl Slider {
     /// The plain kit slider: the text, then a rail with the filled part and an 8 x 14 thumb.
-    pub const DEFAULT: Slider = Slider { variant: 0 };
+    pub const DEFAULT: Slider = Slider { variant: 0, caption: true, step_bits: None, tab_stop: true };
+
+    /// Sets whether the text appears beside the track. It always names the slider for accessibility.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(!pxui_types::ui::Slider::DEFAULT.caption(false).caption);
+    /// ```
+    pub const fn caption(mut self, on: bool) -> Slider {
+        self.caption = on;
+        self
+    }
+
+    /// Sets whether Tab and pointer presses can focus the track. Dragging still works without focus.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(!pxui_types::ui::Slider::DEFAULT.tab_stop(false).tab_stop);
+    /// ```
+    pub const fn tab_stop(mut self, on: bool) -> Slider {
+        self.tab_stop = on;
+        self
+    }
+
+    /// Snaps the value, previews and commits to steps from the lower bound.
+    /// Both endpoints remain reachable. Arrows move one step and Page keys ten.
+    /// Allocates: never.
+    /// Panics: never. The slider refuses a nonpositive or nonfinite step.
+    ///
+    /// ```
+    /// assert_eq!(pxui_types::ui::Slider::DEFAULT.step(1.0).step_bits, Some(1.0f32.to_bits()));
+    /// ```
+    pub const fn step(mut self, step: f32) -> Slider {
+        self.step_bits = Some(step.to_bits());
+        self
+    }
 
     /// Sets the variant a registered slider body reads from its config (0 by default). The built-in body ignores it.
     /// Allocates: never.
@@ -688,6 +778,8 @@ pub enum SectionPart {
 /// content's height, no limit, the theme's look, no padding, a sheet (not a window), unnamed, under its anchor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Overlay<'a> {
+    /// Whether a press outside a modal dismisses it.
+    pub dismiss_outside: bool,
     /// The sheet's top-left in window points (panel, popup).
     pub at: (f32, f32),
     /// The width in points (`None`: the call's own).
@@ -771,8 +863,20 @@ impl<'a> Overlay<'a> {
     /// The plain sheet of each call.
     pub const DEFAULT: Overlay<'a> = Overlay {
         at: (12.0, 12.0), w: None, h: None, max_h: None, stroke: None, look: None, padding: 0.0, window: false, dismiss_initial: false, attached: false,
-        name: None, place: crate::layout::Placement::BELOW, present: Presentation::Centered, dismiss: DismissOpts::DEFAULT,
+        dismiss_outside: true, name: None, place: crate::layout::Placement::BELOW, present: Presentation::Centered, dismiss: DismissOpts::DEFAULT,
     };
+
+    /// Sets whether pressing outside dismisses a modal (on by default). Escape still dismisses it.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(!pxui_types::ui::Overlay::DEFAULT.dismiss_outside(false).dismiss_outside);
+    /// ```
+    pub const fn dismiss_outside(mut self, on: bool) -> Overlay<'a> {
+        self.dismiss_outside = on;
+        self
+    }
 
     /// Places the sheet's top-left at (`x`, `y`) window points (panel, popup).
     /// Allocates: never.
@@ -1617,6 +1721,8 @@ impl<'a> Segment<'a> {
 /// The default is the kit's plain strip: the theme's control height, each segment as wide as its text plus 16, the text 8 in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Segmented<'a> {
+    /// Whether the strip takes keyboard focus.
+    pub tab_stop: bool,
     /// The strip's height in points (`None`: the theme's control height).
     pub h: Option<f32>,
     /// The strip fills its line and its segments share its width.
@@ -1641,7 +1747,19 @@ pub struct Segmented<'a> {
 
 impl<'a> Segmented<'a> {
     /// The plain kit segmented control.
-    pub const DEFAULT: Segmented<'a> = Segmented { h: None, grow: false, look: None, enabled: true, name: None, variant: 0, w: None, padding: 8.0, min_segment: 0.0, focus_on_click: false };
+    pub const DEFAULT: Segmented<'a> = Segmented { tab_stop: true, h: None, grow: false, look: None, enabled: true, name: None, variant: 0, w: None, padding: 8.0, min_segment: 0.0, focus_on_click: false };
+
+    /// Sets whether the strip takes focus. When off, even focus_on_click leaves the keyboard alone.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// assert!(!pxui_types::ui::Segmented::DEFAULT.tab_stop(false).tab_stop);
+    /// ```
+    pub const fn tab_stop(mut self, on: bool) -> Segmented<'a> {
+        self.tab_stop = on;
+        self
+    }
 
     /// Sets the strip's height in points.
     /// Allocates: never.

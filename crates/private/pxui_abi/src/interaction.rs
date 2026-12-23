@@ -5,6 +5,7 @@ use crate::{PXUI_ERR_ARGUMENT, PxuiBox, PxuiSignal, Str};
 use input::{Event, ScrollPhase};
 use pxui_core::ui::Signal;
 use pxui_types::Event as FfiEvent;
+use pxui_types::ffi::PxuiTravel;
 
 export!(pub unsafe fn pxui_ui_focus_box(ui: *mut PxuiUi, box_: *const PxuiBox) -> i32 {
     let Some(state) = (unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
@@ -228,9 +229,61 @@ export!(pub unsafe fn pxui_ui_signal(ui: *mut PxuiUi, box_: *const PxuiBox, out:
     0
 });
 
+// 2.43: the wheel's or the trackpad's travel routed to the box this frame, as its content moves; scalars only.
+export!(
+    pub unsafe fn pxui_ui_travel(
+        ui: *mut PxuiUi,
+        box_: *const PxuiBox,
+        out: *mut PxuiTravel,
+    ) -> i32 {
+        let Some(state) = (unsafe { get(ui) }) else {
+            return PXUI_ERR_ARGUMENT;
+        };
+        if box_.is_null() {
+            return unsafe { fail(ui, "invalid travel box") };
+        }
+        let Some(out) = sized_mut!(out) else {
+            return unsafe { fail(ui, "invalid travel output") };
+        };
+        let engine = unsafe { &*state.engine };
+        let Some(box_) = live_box(engine, unsafe { *box_ }) else {
+            return unsafe {
+                crate::state::fail_code(ui, "stale travel box", crate::PXUI_ERR_STALE)
+            };
+        };
+        let travel = engine.travel(&box_);
+        // the core's bits are the record's flags
+        *out = PxuiTravel {
+            flags: u32::from(travel.bits),
+            delta: [travel.delta.0, travel.delta.1],
+            ..PxuiTravel::default()
+        };
+        0
+    }
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn travel_flags_are_the_engine_bits() {
+        use pxui_core::ui::Travel;
+        assert_eq!(
+            (
+                u32::from(Travel::PRECISE),
+                u32::from(Travel::TOUCHED),
+                u32::from(Travel::LIFTED),
+                u32::from(Travel::MOMENTUM)
+            ),
+            (
+                PxuiTravel::PRECISE,
+                PxuiTravel::TOUCHED,
+                PxuiTravel::LIFTED,
+                PxuiTravel::MOMENTUM
+            )
+        );
+    }
 
     #[test]
     fn signal_event_encoding_preserves_edit_trackpad_and_file_dialog_fields() {

@@ -201,7 +201,7 @@ impl Graphics {
                 be::end_render(&pass).map_err(|_| Error::Gpu)?;
             } else {
                 // Scanout targets hold whole frames, animated layers included.
-                let src = if self.composed_last && self.canvas.is_some() { self.composed.as_ref().ok_or(Error::State)? } else { self.drawn()? };
+                let src = self.last_frame()?;
                 let dest = self.captures[id.0].as_ref().ok_or(Error::State)?;
                 be::blit_texture(&commands, src, &dest.texture, None).map_err(|_| Error::Gpu)?;
             }

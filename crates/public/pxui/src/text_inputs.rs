@@ -1,7 +1,8 @@
 //! Text widgets with options: the text field, line field, value field (slide, scrub and validity callbacks), the text area, and the text edit the `Ui` keeps.
 //! The non-generic bodies of the key-first calls in `author/fields.rs`.
 use core::mem::MaybeUninit;
-use crate::Handle;
+use crate::{Handle, ProseArea, ProseAreaResponse};
+use pxui_types::ffi::{PxuiProseAreaDesc, PxuiProseAreaResult};
 use crate::composite::{defer_callback_panic, deferred};
 use crate::{as_str, as_text, check, lent_str, lent_string, live, AreaCallbacks, Key, LineField, LineFieldResponse, Response, TextArea, TextAreaResponse, TextField, TextFieldResponse, Ui, ValueCallbacks, ValueField, ValueFieldResponse};
 use core::ffi::c_void;
@@ -13,12 +14,15 @@ pub use pxui_types::ui::ScrubPhase;
 pub const AREA_DATA: usize = 64;
 
 library!(lib {
+    fn pxui_ui_text_area_prose(ui: *mut PxuiUi, desc: *const PxuiProseAreaDesc, node: *const pxui_types::Node, out: *mut PxuiProseAreaResult) -> i32;
+    fn pxui_ui_text_area_prose_replace(ui: *mut PxuiUi, desc: *const PxuiProseAreaDesc, node: *const pxui_types::Node, replacement: Str, out: *mut PxuiProseAreaResult) -> i32;
     fn pxui_ui_text_area(ui: *mut PxuiUi, desc: *const PxuiTextAreaDesc, node: *const pxui_types::Node, cbs: *const PxuiAreaCallbacks, name: Str, out_text: *mut Str, out_changed: *mut u8, out_submitted: *mut u8, response: *mut PxuiResponse) -> i32;
     fn pxui_ui_text_area_ranges(ui: *mut PxuiUi, desc: *const PxuiTextAreaDesc, node: *const pxui_types::Node, cbs: *const PxuiAreaCallbacks, colors: AreaColorRange, brackets: AreaBracketsRange, name: Str, out_text: *mut Str, out_changed: *mut u8, out_submitted: *mut u8, response: *mut PxuiResponse) -> i32;
     fn pxui_ui_value_field(ui: *mut PxuiUi, desc: *const PxuiValueFieldDesc, valid: Option<extern "C" fn(*mut c_void, Str) -> u8>, slide: Option<extern "C" fn(*mut c_void, f32, *mut Str)>, scrub: Option<extern "C" fn(*mut c_void, Str, f32, u8, *mut Str)>, user: *mut c_void, name: Str, out_text: *mut Str, out_changed: *mut u8, out_editing: *mut u8, response: *mut PxuiResponse) -> i32;
     fn pxui_ui_patch_field(ui: *mut PxuiUi, box_: *const PxuiBox, desc: *const PxuiValueFieldDesc, text: Str, out: *mut u8) -> i32;
     fn pxui_ui_line_field(ui: *mut PxuiUi, x: f32, y: f32, w: f32, h: f32, grab: u8, placeholder: Str, label: Str, value: Str, name: Str, text: *mut Str, step: *mut u32, response: *mut PxuiResponse) -> i32;
     fn pxui_ui_text_field(ui: *mut PxuiUi, desc: *const PxuiTextFieldDesc, changed: *mut Str, out_changed: *mut u8, response: *mut PxuiResponse) -> i32;
+    fn pxui_ui_text_field_styled(ui: *mut PxuiUi, desc: *const PxuiTextFieldDesc, style: *const pxui_types::ffi::PxuiLabelStyle, placeholder: Str, placeholder_color: u16, changed: *mut Str, out_changed: *mut u8, response: *mut PxuiResponse) -> i32;
     fn pxui_ui_load_text_edit(ui: *mut PxuiUi, key: i64, text: Str, out_text: *mut Str, caret: *mut u64, anchor: *mut u64) -> i32;
     fn pxui_ui_remember(ui: *mut PxuiUi, key: i64, text: Str, caret: u64, anchor: u64, typing: u8) -> i32;
 });
@@ -229,18 +233,104 @@ extern "C" fn rewrite(user: *mut c_void, value: Str, caret: i64, out: *mut PxuiR
 pub(crate) fn input_response(out: &PxuiResponse, changed: bool) -> Response { Response { changed, ..crate::kit_ext::response(out) } }
 
 impl Ui {
+    pub(crate) fn text_area_prose_keyed(
+        &mut self,
+        key: Key,
+        value: &str,
+        node: &crate::Node,
+        o: &ProseArea<'_>,
+        replacement: Option<&str>,
+    ) -> Result<ProseAreaResponse<'_>, crate::Error> {
+        use crate::{Error, Rgba};
+        use pxui_types::ffi::{PxuiProseAreaDesc as Desc, Strided};
+        let mut label = [0; 17];
+        let (preview, preview_at, preview_inks) = match o.preview {
+            Some(p) => (
+                p.text,
+                u32::try_from(p.at).map_err(|_| Error::InvalidInput)?,
+                [p.background, p.strike],
+            ),
+            None => ("", 0, [Rgba::CLEAR; 2]),
+        };
+        let selection = match o.selection {
+            Some([a, b]) => [
+                u32::try_from(a).map_err(|_| Error::InvalidInput)?,
+                u32::try_from(b).map_err(|_| Error::InvalidInput)?,
+            ],
+            None => [0; 2],
+        };
+        let has = |condition, flag| if condition { flag } else { 0 };
+        let desc = Desc {
+            size: core::mem::size_of::<Desc>() as u32,
+            flags: has(o.heading.is_some(), Desc::HEADING)
+                | has(o.selection.is_some(), Desc::SELECTION)
+                | has(o.focus == Some(true), Desc::FOCUS)
+                | has(o.focus == Some(false), Desc::BLUR)
+                | has(o.menu_input, Desc::MENU_INPUT),
+            key: as_text(key.label(&mut label)),
+            name: as_str(o.name),
+            value: as_text(value),
+            placeholder: as_str(o.placeholder),
+            body: (&o.body).into(),
+            heading: (&o.heading.unwrap_or(o.body)).into(),
+            preview: as_text(preview),
+            marks: Strided::of(o.marks),
+            measure: o.measure,
+            max_bytes: o.max_bytes,
+            preview_at,
+            selection,
+            command: o.command.map_or(0, |command| command as u32),
+            preview_inks,
+            selection_inks: o.selection_inks,
+            caret_ink: o.caret_ink,
+            placeholder_ink: o.placeholder_ink,
+        };
+        let mut out = PxuiProseAreaResult {
+            size: core::mem::size_of::<PxuiProseAreaResult>() as u32,
+            response: PxuiResponse::EMPTY,
+            text: Str::default(),
+            selection: [0; 2],
+            caret: Rect::default(),
+            changed: 0,
+            submitted: 0,
+            reserved: [0; 6],
+        };
+        let rc = unsafe {
+            match replacement {
+                Some(text) => lib::pxui_ui_text_area_prose_replace(
+                    self.0.as_ptr(),
+                    &desc,
+                    node,
+                    as_text(text),
+                    &mut out,
+                ),
+                None => lib::pxui_ui_text_area_prose(self.0.as_ptr(), &desc, node, &mut out),
+            }
+        };
+        if rc != 0 {
+            return Err(Error::from_code(rc));
+        }
+        Ok(ProseAreaResponse {
+            response: input_response(&out.response, out.changed != 0),
+            changed: (out.changed != 0).then(|| lent_str(out.text)),
+            selection: out.selection.map(|n| n as usize),
+            caret: out.caret,
+            submitted: out.submitted != 0,
+        })
+    }
+
     /// The one body of `text_field`: the key's label, the body variant around the engine call.
     #[track_caller]
-    pub(crate) fn text_field_key(&mut self, key: Key, value: &str, field: &TextField<'_>) -> TextFieldResponse<'_> {
+    pub(crate) fn text_field_key(&mut self, key: Key, value: &str, field: &TextField<'_>, bare: Option<(&crate::Label, &str, u16)>) -> TextFieldResponse<'_> {
         let mut id_label = [0u8; 17];
         let label = key.label(&mut id_label);
         let mut out = PxuiResponse::EMPTY;
-        let variant = field.body_variant();
+        let variant = if bare.is_some() { 0 } else { field.body_variant() };
         let traits = field.traits();
         if variant != 0 { self.set_variant(pxui_types::theme::BodyKind::text_field, variant); }
         // static: a Rust key and value are UTF-8 by their types, so the trusted entry checks only their lengths
         #[cfg(feature = "static")]
-        let changed = { let mut changed = None; check(self, unsafe { pxui_abi_link::trusted::text_field(self.0.as_ptr(), label, field.accessible_name(), value, traits, field.focus, field.secure, &mut changed, &mut out) }); changed };
+        let changed = { let mut changed = None; check(self, unsafe { pxui_abi_link::trusted::text_field(self.0.as_ptr(), label, field.accessible_name(), value, traits, field.focus, field.secure, bare.map(|(label, prompt, color)| (label.fields(), prompt, color)), &mut changed, &mut out) }); changed };
         #[cfg(not(feature = "static"))]
         let changed = {
             let (mut changed, mut did_change) = (Str::default(), 0);
@@ -248,7 +338,13 @@ impl Ui {
                 size: core::mem::size_of::<PxuiTextFieldDesc>() as u32, autocorrect: traits.autocorrects() as u8, capitalization: traits.capitalizes() as u8, action: traits.return_key() as u8, reserved: 0,
                 key: as_text(label), name: as_str(field.accessible_name()), value: as_text(value), variant, reserved_variant: [field.focus, field.secure as u8, traits.uses_email_keyboard() as u8, 0, 0, 0],
             };
-            check(self, unsafe { lib::pxui_ui_text_field(self.0.as_ptr(), &desc, &mut changed, &mut did_change, &mut out) });
+            let rc = if let Some((style, prompt, color)) = bare {
+                let style = pxui_types::ffi::PxuiLabelStyle::from(style);
+                unsafe { lib::pxui_ui_text_field_styled(self.0.as_ptr(), &desc, &style, as_str(prompt), color, &mut changed, &mut did_change, &mut out) }
+            } else {
+                unsafe { lib::pxui_ui_text_field(self.0.as_ptr(), &desc, &mut changed, &mut did_change, &mut out) }
+            };
+            check(self, rc);
             (did_change != 0).then_some(changed)
         };
         if variant != 0 { self.set_variant(pxui_types::theme::BodyKind::text_field, 0); }

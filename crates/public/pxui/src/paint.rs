@@ -2,6 +2,8 @@
 //! layer's instance storage (one 64-byte store each, no library call); the library is called when the span is full, and for
 //! what needs the engine: text, images and measurement. Every library call commits the span first, so instances land in call
 //! order.
+mod paths;
+
 use crate::Handle;
 use crate::composite::{defer_callback_panic, deferred};
 use crate::sys::PxuiPaint as RawPaint;
@@ -264,8 +266,10 @@ impl<'a> Paint<'a> {
     /// Draws `text` at `at` (the top-left of its layout, in points; the first baseline is `TextMetrics::baseline` below it) in one shaped layout, wrapped within `width` points (0: unbounded), with up to 256 styled byte ranges `spans`; returns its metrics.
     ///
     /// `style` is a `Label`, resolved in this call under the painter's theme as `Paint::text` resolves it; the text is in the label's colour
-    /// token, or the theme's ink when the label sets none. Spans may colour their own ranges. Spans are ordered, non-overlapping and nonempty, as UTF-8 byte ranges of `text` on character boundaries.
-    /// Allocates: never when warm; text it has not shaped before is shaped once.
+    /// token, or the theme's ink when the label sets none. Each span colour includes its own alpha for this draw. Spans are ordered, non-overlapping and nonempty, as UTF-8 byte ranges of `text` on character boundaries.
+    /// An unbounded left-to-right line with zero tracking and foreground colours can reuse its shaping across fades and zooms.
+    /// Glyphs rasterize at the requested fractional size and display scale.
+    /// Allocates: on a shaping miss or when glyph or draw storage grows. Warm calls allocate nothing.
     /// Panics: never; a bad argument is the `Err` below.
     /// Errors: `Error::InvalidInput` for more than 256 or overlapping spans, a bad range or a non-finite size; `Error::State` when a span is open.
     ///
@@ -278,8 +282,8 @@ impl<'a> Paint<'a> {
     ///     let node = ui.node("rich", pxui::Node::DEFAULT.w(pxui::ui::Size::Px(200.0)).h(pxui::ui::Size::Px(30.0)));
     ///     let out = out.clone();
     ///     ui.canvas(&node, move |paint, rect| {
-    ///         let bold = TextSpan::new(0, 5).weight(700);
-    ///         out.set(paint.text_spans(pxui::Point::new(rect.x, rect.y), Label::BODY, 0.0, "Hello world", &[bold]).unwrap().width);
+    ///         let bold = TextSpan::new(0, 5).weight(700).color(pxui::Rgba::rgba(30, 60, 90, 128));
+    ///         out.set(paint.text_spans(pxui::Point::new(rect.x, rect.y), Label::BODY.size(12.5), 0.0, "Hello world", &[bold]).unwrap().width);
     ///     });
     /// });
     /// assert!(width.get() > 0.0);
@@ -305,7 +309,7 @@ impl<'a> Paint<'a> {
     pub fn text_service(&mut self) -> crate::UiText<'_> { crate::UiText::from_paint(self) }
 }
 
-/// How a shape's area is filled: one colour, its edges snapped to whole device pixels unless `fractional`.
+/// How a shape's area is filled: a solid colour or a rectangular gradient, its edges snapped to whole device pixels unless `fractional`.
 ///
 /// A `Copy` value made with const builders, so an app names its fills once: `const RULE: Fill = Fill::new(Rgba::token(LINE)).fractional();`.
 /// The colour may be an app colour token (`Rgba::token`): the painter resolves it for its theme each time it paints, so a const fill
@@ -314,6 +318,7 @@ impl<'a> Paint<'a> {
 pub struct Fill {
     pub(crate) color: Rgba,
     pub(crate) fractional: bool,
+    gradient: Option<(Rgba, f32)>,
 }
 
 impl Fill {
@@ -331,7 +336,27 @@ impl Fill {
     /// const RULE: Fill = Fill::new(Rgba::token(ColorToken(3)));
     /// assert_ne!(INK, RULE);
     /// ```
-    #[inline] pub const fn new(color: Rgba) -> Fill { Fill { color, fractional: false } }
+    #[inline] pub const fn new(color: Rgba) -> Fill { Fill { color, fractional: false, gradient: None } }
+
+    /// Fills a rectangle with a linear gradient from `from` to `to`.
+    ///
+    /// Like `Look::angle`, the angle is in degrees clockwise from up in the unit rectangle.
+    /// 90 runs left to right and 180 top to bottom. Other shapes and a non-finite angle use
+    /// just the first colour. Both stops may name theme tokens.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui::{Fill, geom::Rgba};
+    /// const SHADE: Fill = Fill::linear(Rgba::BLACK, Rgba::WHITE, 90.0);
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let node = ui.node("strip", pxui::Node::DEFAULT.w_px(40.0).h_px(5.0));
+    ///     ui.canvas(&node, |paint, rect| paint.fill(rect, SHADE));
+    /// });
+    /// ```
+    pub const fn linear(from: Rgba, to: Rgba, angle: f32) -> Fill {
+        Fill { gradient: Some((to, angle)), ..Self::new(from) }
+    }
     /// The same fill with unsnapped edges and analytic (pixel-area) coverage: a rectangle at fractional points keeps its exact area,
     /// its edge pixels partly covered.
     ///
@@ -427,6 +452,26 @@ impl Paint<'_> {
     #[inline]
     pub fn fill(&mut self, rect: Rect, fill: Fill) {
         let (Rect { x, y, w, h }, color) = (rect, self.ink(fill.color));
+        if let Some((stop, angle)) = fill.gradient.filter(|(_, angle)| angle.is_finite()) {
+            let mut edges = [x, y, x + w, y + h];
+            if !fill.fractional {
+                edges = edges.map(|v| self.w.snap(v));
+            }
+            if edges[2] > edges[0] && edges[3] > edges[1] && edges.iter().all(|v| v.is_finite()) {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let end = self.ink(stop);
+                let mut shape = Instance::rect(edges, [color.r, color.g, color.b, color.a]).linear(
+                    [0.5 - sin / 2.0, 0.5 + cos / 2.0],
+                    [0.5 + sin / 2.0, 0.5 - cos / 2.0],
+                    [end.r, end.g, end.b, end.a],
+                );
+                if fill.fractional {
+                    shape.flags |= pxui_types::draw::flags::rect::AREA;
+                }
+                self.w.push(shape);
+            }
+            return;
+        }
         if fill.fractional { Shapes::fill_fractional(&mut self.w, x, y, w, h, color) } else { Shapes::fill(&mut self.w, x, y, w, h, color) }
     }
     /// Strokes the edges of `rect` with a band `stroke.width` wide centred on them (half outside the rectangle), snapped to device pixels.
@@ -721,7 +766,10 @@ impl crate::Ui {
     /// Draws `f` into node `b` each time it paints, given the node's final laid-out rectangle: after its look, before its children.
     ///
     /// `f` is kept (boxed in a pooled slot) until the library lets go of it; it must not call the `Ui`, and a panic in it surfaces at
-    /// the frame call. Shapes and text land in call order.
+    /// the frame call. Shapes and text land in call order. A canvas is for drawing no widget does (a map, a chart, a waveform), not
+    /// for controls, lists, text entry or scrolling regions. Its input is the node's: `Ui::signal(b)` (flag the node
+    /// `Flags::CLICKABLE`), `Ui::travel(b)` and `Signal::pinch` for the wheel, trackpad and pinch (`Flags::GESTURES`); name it
+    /// for assistive technology with `Ui::set_role` and `Ui::a11y_name`.
     /// Allocates: on a miss in the per-thread pool (up to 256 released boxes per capture layout).
     /// Panics: when the library refuses the call (a stale box, outside a frame).
     ///
@@ -798,6 +846,42 @@ mod tests {
             let node = ui.node("canvas", Node::DEFAULT.w(Size::Px(80.0)).h(Size::Px(40.0)));
             if let Some(canvas) = canvas.take() { ui.canvas(&node, canvas); }
         }).map(|_| ())
+    }
+
+    #[test]
+    fn canvas_paths_keep_trim_endpoints_and_dash_spacing() {
+        let mut ui = crate::Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        frame_with(&mut ui, |p, _| {
+            let stroke = Stroke::new(INK);
+            let (a, b, c) = ((0., 0.), (8., 16.), (16., 0.));
+            p.curve_trim(a, b, c, 0.25, 0.75, stroke);
+            let cubic = [a, (0., 16.), (16., 16.), c];
+            p.cubic_trim(cubic, 0.5, 2.0, stroke);
+            p.curve_trim(a, b, c, 0.75, 0.25, stroke);
+            p.cubic_trim(cubic, f32::NAN, 1., stroke);
+            p.dashed_curve(a, (f32::INFINITY, 0.), c, stroke);
+            p.dashed_curve(a, a, c, stroke);
+            p.dashed_cubic([a, a, a, c], stroke);
+            p.dashed_curve(a, b, c, stroke);
+        })
+        .unwrap();
+        let wires: Vec<_> = ui.layers().flat_map(|l| l.instances.iter())
+            .filter(|i| i.kind == pxui_types::draw::kind::CURVE).collect();
+        assert_eq!(wires[0].rect, [4., 6., 12., 6.]);
+        assert_eq!(wires[0].extra.map(f32::from_bits), [8., 10.]);
+        assert_eq!(&wires[1].rect[..2], &[8., 12.]);
+        assert_eq!(&wires[4].rect[2..], &[16., 0.]);
+        // Both horizontal curves start at zero speed. Equal parameter steps
+        // would crowd the first dashes and leave a long gap at the end.
+        for row in wires[5..11].chunks_exact(3) {
+            for (wire, (x, end)) in row.iter().zip([(0., 4.), (7., 11.), (14., 16.)]) {
+                assert!((wire.rect[0] - x).abs() < 0.13);
+                assert!((wire.rect[2] - end).abs() < 0.13);
+            }
+        }
+        assert_eq!(wires.len(), 15);
+        assert!(wires[11].rect[3] > 3.0);
+        assert_eq!(&wires[14].rect[2..], &[16., 0.]);
     }
 
     /// A clip changed mid-drawing (as `grid` narrows it) with more shapes under it than one span holds: every refilled span is

@@ -960,6 +960,19 @@ pub(crate) fn label_style(style: *const pxui_types::ffi::PxuiLabelStyle) -> Opti
 // ABI 1.82: a text field of `desc` that reports what happened to the field's box in `response` (box, hover, press, focus and click). The
 // trusted entry checks the handle (once: the export does not count the call itself).
 export!(trusted pub unsafe fn pxui_ui_text_field(ui: *mut PxuiUi, desc: *const pxui_types::ffi::PxuiTextFieldDesc, changed: *mut Str, out_changed: *mut u8, response: *mut pxui_types::ffi::PxuiResponse) -> i32 {
+    unsafe { text_field_call(ui, desc, None, changed, out_changed, response) }
+});
+
+export!(trusted pub unsafe fn pxui_ui_text_field_styled(ui: *mut PxuiUi, desc: *const pxui_types::ffi::PxuiTextFieldDesc, style: *const pxui_types::ffi::PxuiLabelStyle, placeholder: Str, placeholder_color: u16, changed: *mut Str, out_changed: *mut u8, response: *mut pxui_types::ffi::PxuiResponse) -> i32 {
+    if unsafe { get(ui) }.is_none() { return PXUI_ERR_ARGUMENT; }
+    let (Some((label, false)), Some(prompt)) = (label_style(style), unsafe { checked(placeholder) }) else {
+        return unsafe { fail(ui, "invalid text field style or placeholder") };
+    };
+    unsafe { text_field_call(ui, desc, Some((&label, prompt, placeholder_color)), changed, out_changed, response) }
+});
+
+unsafe fn text_field_call(ui: *mut PxuiUi, desc: *const pxui_types::ffi::PxuiTextFieldDesc,
+    bare: Option<(&pxui_types::text::LabelFields, &str, u16)>, changed: *mut Str, out_changed: *mut u8, response: *mut pxui_types::ffi::PxuiResponse) -> i32 {
     if unsafe { get(ui) }.is_none() { return PXUI_ERR_ARGUMENT; }
     if desc.is_null() || changed.is_null() || out_changed.is_null() { return unsafe { fail(ui, "null text field descriptor or output") }; }
     let Some(response) = sized_mut!(response) else { return unsafe { fail(ui, "null or short text field response") } };
@@ -968,11 +981,11 @@ export!(trusted pub unsafe fn pxui_ui_text_field(ui: *mut PxuiUi, desc: *const p
     let (Some(key), Some(name), Some(value)) = (unsafe { crate::state::checked_key(d.key) }, unsafe { checked(d.name) }, unsafe { crate::state::checked_text(d.value) }) else { return unsafe { fail(ui, "invalid text field text") }; };
     let Some(traits) = pxui_types::TextTraits::from_numbers(d.autocorrect as u32, d.capitalization as u32, d.action as u32).filter(|_| d.reserved == 0 && d.reserved_variant[0] <= 2 && d.reserved_variant[1] <= 1 && d.reserved_variant[2] <= 1 && d.reserved_variant[3..] == [0; 3]) else { return unsafe { fail(ui, "invalid text input options") }; };
     let mut text = None;
-    let rc = with_variant!(ui, pxui_types::theme::BodyKind::text_field, d.variant, unsafe { trusted::text_field(ui, key, name, value, traits.email_keyboard(d.reserved_variant[2] != 0), d.reserved_variant[0], d.reserved_variant[1] != 0, &mut text, response) });
+    let rc = with_variant!(ui, pxui_types::theme::BodyKind::text_field, d.variant, unsafe { trusted::text_field(ui, key, name, value, traits.email_keyboard(d.reserved_variant[2] != 0), d.reserved_variant[0], d.reserved_variant[1] != 0, bare, &mut text, response) });
     // a refused call (outside a frame among them) leaves the outputs alone
     if rc == 0 { unsafe { (*changed, *out_changed) = text.map_or((Str::default(), 0), |text| (text, 1)); } }
     rc
-});
+}
 
 #[cfg(test)]
 mod tests {
@@ -1017,6 +1030,13 @@ mod tests {
         assert_eq!(unsafe {pxui_ui_text_field(ui,&good,&mut changed,&mut flag,&mut r)},PXUI_ERR_STATE);
         in_frame(ui,&mut |ui| {
             let built=unsafe {&*(*ui).engine}.built_nodes();
+            let style = pxui_types::ffi::PxuiLabelStyle::from(&pxui_types::Label::BODY);
+            let invalid = pxui_types::ffi::PxuiLabelStyle::from(&pxui_types::Label::BODY.size(-1.0));
+            for (label, prompt) in [(&style, bad_utf8), (&invalid, text("find"))] {
+                assert_eq!(unsafe { pxui_ui_text_field_styled(ui, &good, label, prompt, 0, &mut changed, &mut flag, &mut r) }, PXUI_ERR_ARGUMENT);
+                assert_eq!((changed.len, flag), (8, 77));
+                assert_eq!(unsafe { &*(*ui).engine }.built_nodes(), built);
+            }
             for (i,desc) in cases.iter().enumerate() {
                 // a refused call must not leave the Ui poisoned or with a node
                 assert_eq!(unsafe {pxui_ui_text_field(ui,desc,&mut changed,&mut flag,&mut r)},PXUI_ERR_ARGUMENT,"case {i}");

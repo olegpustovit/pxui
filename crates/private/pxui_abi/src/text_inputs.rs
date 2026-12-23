@@ -229,6 +229,23 @@ export!(build pub unsafe fn pxui_ui_text_area_prose(
     ui: *mut PxuiUi, desc: *const PxuiProseAreaDesc, node: *const Node,
     out: *mut PxuiProseAreaResult,
 ) -> i32 {
+    unsafe { prose_area(ui, desc, node, None, out) }
+});
+
+export!(build pub unsafe fn pxui_ui_text_area_prose_replace(
+    ui: *mut PxuiUi, desc: *const PxuiProseAreaDesc, node: *const Node,
+    replacement: Str, out: *mut PxuiProseAreaResult,
+) -> i32 {
+    unsafe { prose_area(ui, desc, node, Some(replacement), out) }
+});
+
+unsafe fn prose_area(
+    ui: *mut PxuiUi,
+    desc: *const PxuiProseAreaDesc,
+    node: *const Node,
+    replacement: Option<Str>,
+    out: *mut PxuiProseAreaResult,
+) -> i32 {
     use pxui_types::{ffi::{PxuiProseAreaDesc as Desc, PxuiProseMark}, geom::Rgba};
     use pxui_core::ui_text::{ProseArea, ProsePreview};
 
@@ -244,12 +261,22 @@ export!(build pub unsafe fn pxui_ui_text_area_prose(
     let (Some(key), Some(name), Some(value), Some(placeholder), Some(preview)) = (unsafe {
         (crate::state::checked_label(d.key), checked(d.name), checked_text(d.value), checked(d.placeholder), checked_text(d.preview))
     }) else { return unsafe { fail(ui, "invalid prose area strings") }; };
+    let replacement = match replacement {
+        Some(text) => {
+            let Some(text) = (unsafe { checked_text(text) }) else {
+                return unsafe { fail(ui, "invalid prose replacement") };
+            };
+            Some(text)
+        }
+        None => None,
+    };
     let boundary = |at: u32| value.is_char_boundary(at as usize);
     let has = |flag| d.flags & flag != 0;
     if (!preview.is_empty() && !boundary(d.preview_at))
         || (has(Desc::SELECTION) && !d.selection.iter().copied().all(boundary))
         || (!matches!(d.command, 0 | 97 | 99 | 118 | 120))
-        || value.len() + preview.len() > MAX_TOTAL_TEXT_BYTES
+        || (replacement.is_some() && d.command != 0)
+        || value.len() + preview.len() + replacement.map_or(0, str::len) > MAX_TOTAL_TEXT_BYTES
         || d.marks.len > 256 || !d.marks.is_valid() || d.marks.stride != core::mem::size_of::<PxuiProseMark>()
     { return unsafe { fail(ui, "invalid prose area options") }; }
     let Some(marks) = (unsafe { d.marks.as_slice() }) else { return unsafe { fail(ui, "invalid prose area marks") }; };
@@ -279,7 +306,7 @@ export!(build pub unsafe fn pxui_ui_text_area_prose(
         styles: [body, heading], inks: [body_ink, heading_ink],
         selection: has(Desc::SELECTION).then(|| d.selection.map(|n| n as usize)),
         focus: if has(Desc::FOCUS) { Some(true) } else if has(Desc::BLUR) { Some(false) } else { None },
-        menu_input: has(Desc::MENU_INPUT),
+        menu_input: has(Desc::MENU_INPUT), replacement,
         command: (d.command != 0).then_some(d.command as u8 as char),
         measure: if d.measure > 0.0 { d.measure } else { f32::MAX },
         max_bytes: if d.max_bytes == 0 { crate::state::MAX_TEXT_BYTES } else { (d.max_bytes as usize).min(crate::state::MAX_TEXT_BYTES) },
@@ -298,7 +325,7 @@ export!(build pub unsafe fn pxui_ui_text_area_prose(
             changed: changed as u8, submitted: submitted as u8, reserved: [0; 6] }); }
     }
     rc
-});
+}
 
 /// Text a callback wrote, copied into the engine's `String` (refused, and the call fails, when it is not UTF-8 or too long).
 fn produced(invalid: &Cell<bool>, out: Str) -> String {

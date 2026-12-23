@@ -217,10 +217,10 @@ pub unsafe fn toggle_with(ui: *mut PxuiUi, key: &str, text: &str, on: bool, trac
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) unsafe fn segmented_checked<'a>(ui: *mut PxuiUi, key: &str, name: &str, count: usize, item: &dyn Fn(usize) -> Segment<'a>, selected: Option<usize>, enabled: bool, h: f32, grow: bool,
-    states: Option<&States>, w: f32, padding: f32, min_segment: f32, focus_on_click: bool, out: &mut PxuiResponse, chosen: &mut Option<usize>, secondary: &mut Option<usize>) -> i32 {
+    states: Option<&States>, w: f32, padding: f32, min_segment: f32, focus_on_click: bool, tab_stop: bool, out: &mut PxuiResponse, chosen: &mut Option<usize>, secondary: &mut Option<usize>) -> i32 {
     enter!(ui);
     let mut r = EngineResponse::default();
-    let rc = unsafe { segmented_body(ui, key, name, count, item, selected, enabled, h, grow, states, w, padding, min_segment, focus_on_click, &mut r, chosen, secondary) };
+    let rc = unsafe { segmented_body(ui, key, name, count, item, selected, enabled, h, grow, states, w, padding, min_segment, focus_on_click, tab_stop, &mut r, chosen, secondary) };
     if rc == 0 { respond(&r, out); }
     rc
 }
@@ -228,11 +228,11 @@ pub(crate) unsafe fn segmented_checked<'a>(ui: *mut PxuiUi, key: &str, name: &st
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn segmented_body<'a>(ui: *mut PxuiUi, key: &str, name: &str, count: usize, item: &dyn Fn(usize) -> Segment<'a>, selected: Option<usize>, enabled: bool, h: f32, grow: bool,
-    states: Option<&States>, w: f32, padding: f32, min_segment: f32, focus_on_click: bool, out: &mut EngineResponse, chosen: &mut Option<usize>, secondary: &mut Option<usize>) -> i32 {
+    states: Option<&States>, w: f32, padding: f32, min_segment: f32, focus_on_click: bool, tab_stop: bool, out: &mut EngineResponse, chosen: &mut Option<usize>, secondary: &mut Option<usize>) -> i32 {
     if ![h, w, padding, min_segment].iter().all(|v| (0.0..=f32::MAX).contains(v)) { return unsafe { fail(ui, "invalid segmented descriptor") }; }
     let mut opts = SegmentedOpts { enabled, h: (h > 0.0).then_some(h), grow, states: None, w: (w > 0.0).then_some(w), padding, min_segment, focus_on_click };
     if let Some(states) = states { opts.states = Some(*states); }
-    let (r, at, pressed) = unsafe { engine(ui) }.segmented_options(key, name, count, item, selected, &opts);
+    let (r, at, pressed) = unsafe { engine(ui) }.segmented_focus(key, name, count, item, selected, &opts, tab_stop);
     *out = r;
     (*chosen, *secondary) = (at, pressed);
     0
@@ -241,12 +241,18 @@ unsafe fn segmented_body<'a>(ui: *mut PxuiUi, key: &str, name: &str, count: usiz
 /// A text field keyed by `key`, named `name` (unnamed when empty), `traits` its keyboard: `changed` takes the new text (borrowed until the
 /// next frame) when the user changed it; `out` what happened to its box. `pxui_ui_text_field`'s body; the key is the caller's checked one.
 #[inline]
-pub unsafe fn text_field(ui: *mut PxuiUi, key: &str, name: &str, value: &str, traits: pxui_types::TextTraits, focus: u8, secure: bool, changed: &mut Option<Str>, out: &mut PxuiResponse) -> i32 {
+pub unsafe fn text_field(ui: *mut PxuiUi, key: &str, name: &str, value: &str, traits: pxui_types::TextTraits, focus: u8, secure: bool, bare: Option<(&pxui_types::text::LabelFields, &str, u16)>, changed: &mut Option<Str>, out: &mut PxuiResponse) -> i32 {
     enter!(ui);
     let name = clip(name);
     if bad_key(key) || value.len() > MAX_TEXT_BYTES { return unsafe { fail(ui, "invalid text field text") }; }
     *changed = None;
-    if let Some(text) = unsafe { engine(ui) }.text_field_keyed(key, name, value, traits, focus, secure) {
+    let edited = if let Some((style, prompt, color)) = bare {
+        match unsafe { engine(ui) }.text_field_styled(key, name, value, traits, focus, secure, style, clip(prompt), color) {
+            Ok(text) => text,
+            Err(reason) => return unsafe { fail(ui, reason) },
+        }
+    } else { unsafe { engine(ui) }.text_field_keyed(key, name, value, traits, focus, secure) };
+    if let Some(text) = edited {
         let Ok(text) = (unsafe { &*ui }).give(text) else { return crate::PXUI_ERR_STATE };
         *changed = Some(text);
     }
@@ -504,7 +510,7 @@ pub type SliderResult = (EngineResponse, f32, Option<f32>, Option<f32>);
 pub unsafe fn slider_engine(ui: *mut PxuiUi, key: &str, text: &str, value: f32, min: f32, max: f32, slider: &Slider, out: &mut SliderResult) -> i32 {
     enter!(ui);
     let text = clip(text);
-    if !value.is_finite() || !min.is_finite() || !max.is_finite() || min > max || bad_key(key) { return unsafe { fail(ui, "invalid slider arguments") }; }
+    if !value.is_finite() || !min.is_finite() || !max.is_finite() || min > max || slider.step_bits.map(f32::from_bits).is_some_and(|s| !s.is_finite() || s <= 0.0) || bad_key(key) { return unsafe { fail(ui, "invalid slider arguments") }; }
     *out = unsafe { engine(ui) }.slider_result(key, text, value, min..=max, slider);
     0
 }
@@ -1132,12 +1138,12 @@ fn write_head(h: &pxui_core::ui_lists::HeadResult, sort: Option<(i64, bool)>, ou
 /// its trailer; `f` gets the borrowed handle, the part's index (`usize::MAX - 2` the trailer) and its cell: a row's box (the lead-in,
 /// heading and trailer the empty box) and the part's logical content Y, enabled, nothing selected, focused or held.
 #[inline]
-pub unsafe fn section_list(ui: *mut PxuiUi, key: &str, desc: &PxuiSectionListDesc, ids: Option<&dyn Fn(usize) -> i64>, f: &mut dyn FnMut(&mut Ui, usize, &ListCell), out: &mut PxuiListResult) -> i32 {
+pub unsafe fn section_list(ui: *mut PxuiUi, key: &str, desc: &PxuiSectionListDesc, content_w: f32, ids: Option<&dyn Fn(usize) -> i64>, f: &mut dyn FnMut(&mut Ui, usize, &ListCell), out: &mut PxuiListResult) -> i32 {
     enter!(ui);
     let follow_end = pxui_types::ffi::SECTION_LIST_FOLLOW_END;
-    if bad_key(key) || desc.overlay_scrollbar > 1 || desc.measured > 1 || desc.reorder > 1 || desc.reserved & !follow_end != 0
+    if bad_key(key) || !(0.0..=f32::MAX).contains(&content_w) || desc.overlay_scrollbar > 1 || desc.measured > 1 || desc.reorder > 1 || desc.reserved & !follow_end != 0
         || !geometry_ok(desc.count, desc.row_height, [desc.leading_height, desc.header_height, desc.trailing_height]) { return unsafe { fail(ui, "invalid section list descriptor") }; }
-    let section = pxui_types::ui::SectionList { count: desc.count, row_height: desc.row_height, leading_height: desc.leading_height, header_height: desc.header_height, trailing_height: desc.trailing_height, overlay_scrollbar: desc.overlay_scrollbar != 0, measured: desc.measured != 0, reorder: desc.reorder != 0, follow_end: desc.reserved & follow_end != 0 };
+    let section = pxui_types::ui::SectionList { content_w, count: desc.count, row_height: desc.row_height, leading_height: desc.leading_height, header_height: desc.header_height, trailing_height: desc.trailing_height, overlay_scrollbar: desc.overlay_scrollbar != 0, measured: desc.measured != 0, reorder: desc.reorder != 0, follow_end: desc.reserved & follow_end != 0 };
     // a row builds inside its box (the entered node); the other parts get the empty box
     let body = unsafe { engine(ui) }.section_list(key, &section, ids, true, &mut |e, index, y| {
         let handle = if index < usize::MAX - 2 { e.entered() } else { Default::default() };
@@ -1152,7 +1158,7 @@ pub unsafe fn section_list(ui: *mut PxuiUi, key: &str, desc: &PxuiSectionListDes
 /// `count` bytes at least), then the list keyed by `key`; `cell` gets the borrowed handle, the part's index and its cell record.
 /// `drop_look` is the record's drop look as a typed value (the export decodes and checks `has_drop_look` and the look; the static
 /// wrapper passes its own, so it is never encoded and decoded).
-pub unsafe fn selection_list(ui: *mut PxuiUi, key: &str, desc: &PxuiSelectionListDesc, drop_look: Option<pxui_types::theme::Look>, ids: Option<&dyn Fn(usize) -> i64>, cell: &mut dyn FnMut(&mut Ui, usize, &ListCell), out: &mut PxuiListResult) -> i32 {
+pub unsafe fn selection_list(ui: *mut PxuiUi, key: &str, desc: &PxuiSelectionListDesc, drop_look: Option<pxui_types::theme::Look>, look: Option<&States>, tab_stop: bool, ids: Option<&dyn Fn(usize) -> i64>, cell: &mut dyn FnMut(&mut Ui, usize, &ListCell), out: &mut PxuiListResult) -> i32 {
     enter!(ui);
     if bad_key(key) || desc.mode > 3 || [desc.fit, desc.open_on_click, desc.overlay_scrollbar, desc.measured, desc.reorder, desc.bare, desc.has_revision].iter().any(|f| *f > 1) || desc.reserved != [0; 3]
         || !geometry_ok(desc.count, desc.row_height, [desc.leading_height, desc.header_height, desc.trailing_height])
@@ -1161,11 +1167,11 @@ pub unsafe fn selection_list(ui: *mut PxuiUi, key: &str, desc: &PxuiSelectionLis
     let mut anchor = (desc.anchor < desc.count).then_some(desc.anchor);
     use pxui_types::ui::SelectMode;
     let mode = match desc.mode { 0 => SelectMode::Single, 1 => SelectMode::Multi, 2 => SelectMode::Toggle, _ => SelectMode::None };
-    let list = pxui_types::ui::SelectionList { mode, row_height: desc.row_height, leading_height: desc.leading_height, header_height: desc.header_height, trailing_height: desc.trailing_height,
+    let list = pxui_types::ui::SelectionList { look: None, tab_stop, mode, row_height: desc.row_height, leading_height: desc.leading_height, header_height: desc.header_height, trailing_height: desc.trailing_height,
         overlay_scrollbar: desc.overlay_scrollbar != 0, measured: desc.measured != 0, fit: desc.fit != 0, open_on_click: desc.open_on_click != 0,
-        reorder: desc.reorder != 0, drop_look, bare: desc.bare != 0, ..pxui_types::ui::SelectionList::DEFAULT };
+        reorder: desc.reorder != 0, drop_look, bare: desc.bare != 0, variant: 0 };
     let revision = (desc.has_revision != 0).then_some(desc.revision);
-    let r = unsafe { engine(ui) }.selection_rows(key, desc.count, ids.unwrap_or(&|i| i as i64), flags, &mut anchor, revision, &list, cell);
+    let r = unsafe { engine(ui) }.selection_rows_look(key, desc.count, ids.unwrap_or(&|i| i as i64), flags, &mut anchor, revision, &list, look, cell);
     write_list(&r, anchor, out);
     0
 }
@@ -1254,13 +1260,13 @@ mod segment_tests {
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub unsafe fn segmented(ui: *mut PxuiUi, key: &str, name: &str, options: &[Segment], selected: Option<usize>, enabled: bool, h: f32, grow: bool, states: Option<&States>,
-    w: f32, padding: f32, min_segment: f32, focus_on_click: bool, out: &mut EngineResponse, chosen: &mut Option<usize>, secondary: &mut Option<usize>) -> i32 {
+    w: f32, padding: f32, min_segment: f32, focus_on_click: bool, tab_stop: bool, out: &mut EngineResponse, chosen: &mut Option<usize>, secondary: &mut Option<usize>) -> i32 {
     enter!(ui);
     let name = clip(name);
     let mut spare = Vec::new();
     let (options, ok) = checked_segments(options, &mut spare);
     if bad_key(key) || !ok { return unsafe { fail(ui, "invalid widget strings") }; }
-    unsafe { segmented_body(ui, key, name, options.len(), &|i| options[i], selected, enabled, h, grow, states, w, padding, min_segment, focus_on_click, out, chosen, secondary) }
+    unsafe { segmented_body(ui, key, name, options.len(), &|i| options[i], selected, enabled, h, grow, states, w, padding, min_segment, focus_on_click, tab_stop, out, chosen, secondary) }
 }
 
 /// Hands the registered bodies of kind number `kind` that the call in progress builds `variant` (0 clears it): what the static wrapper
