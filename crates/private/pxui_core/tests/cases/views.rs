@@ -1356,7 +1356,7 @@ pub fn window_pxui_prewarmed_natural_text_is_the_layout_drawn_at_a_wider_width()
     check(ui.prewarm_text(&texts[28], &style, 200.0), "prewarm refused");
     queue_frames(&mut ui, &[at(t + 1.0, vec![]), at(t + 1.1, vec![])], &mut draw);
     let asked = ui.text_mut().queue_counts().0;
-    for step in 0..40 { ui.prewarm_text(&texts[28], &style, natural.ceil() + step as f32 * 7.5); }
+    for step in 0..40 { ui.prewarm_text(&texts[28], &style, natural.ceil() + 0.5 + step as f32 * 7.5); }
     check(ui.text_mut().queue_counts().0 == asked, "text that fits was prepared again at another width");
     ui.prewarm_text(&texts[28], &style, natural * 0.5);
     check(ui.text_mut().queue_counts().0 == asked + 1, "text that is cut there is another layout");

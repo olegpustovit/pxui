@@ -1239,7 +1239,8 @@ impl Text {
                     && e.style == *style && e.shaped_with(&self.font_generation))
             } else { None };
             restored = same.is_some();
-            let fit = same.or_else(|| spare.iter().rposition(|e| e.text.capacity() >= text.len())).or(spare.len().checked_sub(1));
+            let fit = same.or_else(|| spare.iter().rposition(|e| e.text.capacity() >= text.len() && e.glyphs.capacity() >= text.len()))
+                .or_else(|| spare.iter().rposition(|e| e.text.capacity() >= text.len())).or(spare.len().checked_sub(1));
             match fit.map(|at| spare.swap_remove(at)) {
                 Some(mut e) => {
                     *cache_bytes += e.glyphs.capacity() * size_of::<CachedGlyph>();
