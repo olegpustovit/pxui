@@ -27,6 +27,7 @@
 #include <sys/sysmacros.h>
 #include <signal.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/eventfd.h>
 
 // Count only this shim's heap requests. System libraries own their internal allocations.
@@ -294,7 +295,8 @@ struct host {
     struct xkb_keymap *map;
     char *keymap_text;
     struct xkb_state *keys;
-    bool enabled,failed,started,pending,suspended,disabling;
+    _Atomic bool enabled,disabling; // libseat may call back on the input thread too, while that opens a device
+    bool failed,started,pending,suspended;
     struct device card;
     struct output output;
     drmModeCrtcPtr saved;
@@ -328,6 +330,7 @@ struct host {
     pthread_cond_t moved;
     pthread_t reader,mover;
     bool threads,quit,want,live,full,lost_input;
+    bool claimed; // the caller wants `kms`: the cursor's thread leaves it
     int kick,ready; // eventfds: the input thread looks again; the queue has something
     struct raw queue[QUEUE];
     unsigned head,count;
@@ -458,6 +461,12 @@ static void ask(struct host *s) {
     s->want=true;
     if (s->threads) pthread_cond_signal(&s->moved);
 }
+// Takes `kms` for the caller. A moving pointer has its thread take it again at once, and a mutex is not fair.
+static void claim(struct host *s) {
+    pthread_mutex_lock(&s->in); s->claimed=true; pthread_mutex_unlock(&s->in);
+    pthread_mutex_lock(&s->kms);
+    pthread_mutex_lock(&s->in); s->claimed=false; if (s->threads) pthread_cond_signal(&s->moved); pthread_mutex_unlock(&s->in);
+}
 static void upload_picture(struct host *s) {
     int slot=0;
     while (slot==s->slot || slot==s->scanned[0] || slot==s->scanned[1] || slot==s->committing) slot++;
@@ -555,7 +564,7 @@ static int simulated_move(struct host *s,const struct placed *p) {
 // so none is refused as busy on its account). A picture already there only moves, by the call other drivers never hold
 // up. A new picture waits for the frame on its way, unless \p now.
 static void show(struct host *s,bool now) {
-    pthread_mutex_lock(&s->kms);
+    if (now) claim(s); else pthread_mutex_lock(&s->kms);
     pthread_mutex_lock(&s->in);
     bool go=s->want && s->live && s->output.cursor.id,waiting=false;
     s->want=s->want && !s->live; // kept for when frames are shown again
@@ -601,7 +610,8 @@ static void *cursor_thread(void *data) {
     pthread_mutex_lock(&s->in);
     while (!s->quit) {
         if (s->parked && pxui_drm_now()-s->parked>=HOLD_NS) s->want=true;
-        if (s->want && s->live) {
+        if (s->claimed) pthread_cond_wait(&s->moved,&s->in);
+        else if (s->want && s->live) {
             pthread_mutex_unlock(&s->in);
             show(s,false);
             pthread_mutex_lock(&s->in);
@@ -776,7 +786,7 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
         pthread_mutex_unlock(&s->in);
     }
     if (with) {
-        pthread_mutex_lock(&s->kms); // no commit of the cursor's beside it
+        claim(s); // no commit of the cursor's beside it
         pthread_mutex_lock(&s->in);
         pointer=placement(s);
         s->committing=pointer.slot;
@@ -791,6 +801,15 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     if (client) rc=send_batch(fd,&b,DRM_MODE_ATOMIC_TEST_ONLY|(flags&DRM_MODE_ATOMIC_ALLOW_MODESET),0);
     if (!s->basic && o->out) b.values[out_index]=(uintptr_t)out;
     if (!rc) rc=send_batch(fd,&b,flags,++s->tag);
+    // Drivers on the kernel's own helpers (not NVIDIA's) refuse a flip while a new picture of the cursor's, committed alone, waits for its
+    // refresh. Its thread has `kms` until that is over.
+    if (rc && errno==EBUSY && s->started && o->cursor.id) {
+        if (!with) claim(s);
+        for (int i=0;rc && errno==EBUSY && i<20;i++) { if (i) usleep(1000); rc=send_batch(fd,&b,flags,s->tag); }
+        int error=errno;
+        if (!with) pthread_mutex_unlock(&s->kms);
+        errno=error;
+    }
     // NVIDIA may accept the primary TEST_ONLY yet reject optional sync properties at modeset.
     // Retry once with the preflight layout. Wait on the renderer first and retain flip events.
     if (rc && !client && !s->started && !s->basic && (errno==EINVAL || errno==EOPNOTSUPP)) {
@@ -905,12 +924,15 @@ static void deactivate(struct host *s);
 static int seat_dispatch(struct host *s,int ms) {
     pthread_mutex_lock(&s->seats);
     int rc=libseat_dispatch(s->seat,ms);
+    bool off=s->disabling,on=s->enabled;
+    s->disabling=false;
     pthread_mutex_unlock(&s->seats);
-    if (s->disabling) {
-        s->disabling=false;
+    if (off) {
+        s->enabled=false; // an enable right behind it is for what is opened next, not for the card still here
         deactivate(s);
         pthread_mutex_lock(&s->seats);
         if (libseat_disable_seat(s->seat)) s->failed=true;
+        if (on) s->enabled=true;
         pthread_mutex_unlock(&s->seats);
     }
     return rc;
@@ -936,7 +958,7 @@ int pxui_drm_power(struct host *s,int on) {
         int status=check_seat(s);
         if (status) return status;
     }
-    pthread_mutex_lock(&s->kms); // no commit of the cursor's beside it
+    claim(s); // no commit of the cursor's beside it
     if (s->seat && submit(s->card.fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) {
         pthread_mutex_unlock(&s->kms);
         return check_seat(s)>0 ? 1 : -1;
@@ -1117,7 +1139,7 @@ static void drop_output(struct host *s) {
     close(fd); s->card.fd=-1;
 }
 static void disconnect(struct host *s) {
-    pthread_mutex_lock(&s->kms);
+    claim(s);
     drop_output(s);
     pthread_mutex_unlock(&s->kms);
 }
@@ -1166,7 +1188,7 @@ static bool setup(struct host *s) {
 static bool connect_output(struct host *s) {
     DIR *dir=opendir("/dev/dri");
     if (!dir) return false;
-    pthread_mutex_lock(&s->kms);
+    claim(s);
     struct dirent *entry;
     while ((entry=readdir(dir))) {
         if (strncmp(entry->d_name,"card",4)) continue;
@@ -1260,7 +1282,10 @@ static bool activate(struct host *s) {
     // Keys held before the switch are gone. The layout stays.
     if (s->keys) xkb_state_update_mask(s->keys,0,0,0,0,0,group);
     pthread_mutex_lock(&s->in);
-    s->input=libinput_udev_create_context(&interface,s,s->udev);
+    // An object of libudev's is for one thread: libinput gets its own, the monitor of the cards stays with the caller.
+    struct udev *udev=udev_new();
+    s->input=udev?libinput_udev_create_context(&interface,s,udev):NULL;
+    if (udev) udev_unref(udev);
     bool ok=s->keys && s->input && !libinput_udev_assign_seat(s->input,libseat_seat_name(s->seat));
     s->lost_input=false;
     pthread_mutex_unlock(&s->in);
@@ -1394,7 +1419,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
 }
 static bool queued(struct host *s) {
     pthread_mutex_lock(&s->in);
-    bool any=s->count>0;
+    bool any=s->count>0 || s->lost_input;
     pthread_mutex_unlock(&s->in);
     return any;
 }
@@ -1422,7 +1447,7 @@ int pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
         return rest(s,pollers,COUNT(pollers),ns)>0 && (pollers[1].revents&(POLLERR|POLLHUP|POLLNVAL));
     }
 #endif
-    if (s->repump || (s->enabled && !s->suspended && !s->input)) return 0;
+    if (s->repump || s->disabling || (s->enabled && !s->suspended && !s->input)) return 0;
     if (s->pending) ns=flip_wait(s,pxui_drm_now(),ns);
     if (queued(s)) return 0;
     struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->card.fd,POLLIN,0},
@@ -1680,13 +1705,15 @@ static void *input_thread(void *data) {
     pthread_mutex_unlock(&s->in);
     return NULL;
 }
-// With every signal blocked, so they reach the caller's threads as before.
+// With signals blocked, so they reach the caller's threads as before, except a crash's own.
 static bool start_threads(struct host *s) {
     s->kick=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
     s->ready=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
     if (s->kick<0 || s->ready<0) return false;
     sigset_t all,old;
     sigfillset(&all);
+    int crashes[]={SIGSEGV,SIGBUS,SIGILL,SIGFPE,SIGTRAP,SIGSYS};
+    for (unsigned i=0;i<COUNT(crashes);i++) sigdelset(&all,crashes[i]);
     pthread_sigmask(SIG_SETMASK,&all,&old);
     s->threads=true;
     bool ok=!pthread_create(&s->reader,NULL,input_thread,s);
@@ -1762,6 +1789,13 @@ static int refuse_all(int fd,struct batch *b,unsigned flags,uint64_t tag) {
     errno=EINVAL;
     return -1;
 }
+// A flip refused twice as busy, as beside a commit of the cursor's.
+static int busy_twice(int fd,struct batch *b,unsigned flags,uint64_t tag) {
+    static int times;
+    (void)fd; (void)b; (void)flags; (void)tag;
+    if (times++<2) { errno=EBUSY; return -1; }
+    return 0;
+}
 int pxui_drm_fake_client(int fd) {
     struct stat st;
     if (fstat(fd,&st)) return 0;
@@ -1781,6 +1815,10 @@ int pxui_drm_fake_client(int fd) {
     if (next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || !s.replaced || !s.pending || !s.started) return 0;
     s.pending=false;
     if (!next_frame(&s,0,-1,NULL,0,&out,NULL,only_modeset) || s.pending) return 0;
+    o->cursor.id=9;
+    if (next_frame(&s,0,-1,NULL,0,&out,NULL,busy_twice) || !s.pending || pthread_mutex_trylock(&s.kms)) return 0;
+    pthread_mutex_unlock(&s.kms);
+    o->cursor.id=0; s.pending=false;
     // A refused first picture: the GPU still gets its fences and VRR, and its first frame gives the memory back.
     s.early[0].buffer.fb=0; s.early[1].buffer.fb=5; s.vrr=true;
     s.started=s.pending=s.basic=s.replaced=false;

@@ -543,6 +543,8 @@ impl Window {
             }
             self.pointer.dispatch(self.logical_input(r), self.limit(), events, raw);
         }
+        // It may be a letter of a password. SAFETY: an exclusive reference to a plain value.
+        unsafe { std::ptr::write_volatile(&mut r, Raw::default()) };
         self.track();
         let first = self.frames.stats.presented > 0 && self.theme.as_mut().is_some_and(|theme| std::mem::take(&mut theme.waits));
         if first || pos != self.pointer.pos || old.generation != next.generation {
