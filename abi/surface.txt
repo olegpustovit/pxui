@@ -4,6 +4,7 @@
 Ui|method|source|status
 UiText|fork|LocalWave|done: pxui_text_fork
 Text|prepare|LocalWave|done: pxui_shaper_prepare
+UiText|set_weight|Valent|done: pxui_text_weight
 UiText|install|LocalWave|done: pxui_text_install; returns worker-owned retirement storage
 PreparedText|drop|LocalWave|done: pxui_prepared_destroy
 RetiredText|drop|LocalWave|done: pxui_prepared_destroy

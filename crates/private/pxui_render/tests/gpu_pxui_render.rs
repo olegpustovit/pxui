@@ -1275,6 +1275,8 @@ fn gpu_processor_paints_the_same_picture() {
     shapes.extend([
         Instance::rect([5.3, 40.2, 60.7, 58.9], [10, 120, 200, 140]).radii([7.5; 4]).border(1.0, [255, 255, 255, 90]).view(3),
         Instance { flags: flags::rect::AREA, ..Instance::rect([4.0, 95.2, 124.0, 95.5], RED) },
+        Instance::mask([100.0, 70.0, 116.0, 86.0], [16.0 / 64.0, 16.0 / 64.0, 24.0 / 64.0, 24.0 / 64.0], [255; 4]).light(Instance::light_extra(24.0, 1.0)),
+        Instance::mask([82.0, 52.0, 98.0, 68.0], [16.0 / 64.0, 16.0 / 64.0, 24.0 / 64.0, 24.0 / 64.0], [170, 200, 190, 220]).light(Instance::light_extra(30.0, 1.0)),
         Instance::rect([0.0, 0.0, 128.0, 96.0], [20, 20, 20, 60]),
         borders([70.0, 74.0, 90.0, 92.0], [5.0, 0.0, 5.0, 0.0], [1.0, 2.0, 3.0, 0.5], [RED, GREEN, BLUE, INK]).0[0],
         Instance::grid([30.0, 50.0, 62.0, 70.0], [31.0, 51.0], 6.0, 1.5, INK),

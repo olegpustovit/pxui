@@ -55,7 +55,7 @@ pub mod flags {
     pub mod mask {
         /// The glyph is on the second fixed mask atlas page (bit 1).
         pub const GLYPH_PAGE_2: u8 = 2;
-        /// Opt-in light-ink stem growth on an explicit mask (bit 4, `Instance::light`).
+        /// The mask's coverage is bent by its ink's luminance (bit 4, `Instance::light`).
         pub const LIGHT: u8 = 16;
     }
     /// Flags of a `kind::IMAGE` (colour glyph or picture) instance.
@@ -369,19 +369,24 @@ impl Instance {
     pub fn mask(rect: [f32; 4], uv: [f32; 4], color: [u8; 4]) -> Self {
         Instance { rect, color, kind: kind::MASK, aux: [unorms(uv[0], uv[1]), unorms(uv[2], uv[3])], ..Self::DEFAULT }
     }
-    /// The `extra` words of a light glyph at `ppem` device pixels and device scale `scale` (both as halves):
-    /// pack once per text, not per glyph.
+    /// The `extra` words that give light ink the stem weight it has in CoreText, for a glyph `ppem` device
+    /// pixels large (as halves: what one step of luminance bends the coverage by, and the most). `weight`
+    /// is 1 for all of it, 0 for none, as in `Ui::set_text_weight`. Pack once per size, not per glyph.
     ///
     /// Allocates: never.
     /// Panics: never.
     ///
     /// ```
     /// use pxui_types::draw::Instance;
-    /// assert_eq!(Instance::light_extra(26.0, 2.0)[1], 0);
+    /// assert_eq!(Instance::light_extra(26.0, 0.0), [0, 0]);
     /// ```
-    pub fn light_extra(ppem: f32, scale: f32) -> [u32; 2] { [halves(ppem, scale), 0] }
-    /// A mask glyph rasterised for CoreText parity; the shader grows its ink by the fill colour's
-    /// luminance level (`flags::mask::LIGHT`, `extra` from [`Instance::light_extra`]).
+    pub fn light_extra(ppem: f32, weight: f32) -> [u32; 2] {
+        // Six times CoreText's further growth in pixels gives its ink on the design's faces (docs/text-weight.md).
+        let most = 6.0 * (0.33 - 0.0062 * ppem).max(0.0) * weight;
+        // Past 1 the curve would leave the range of a coverage.
+        [halves(0.015 * ppem * weight, most.min(1.0)), 0]
+    }
+    /// A mask glyph whose ink gets heavier with the fill colour's luminance, as in CoreText (`flags::mask::LIGHT`, `extra` from [`Instance::light_extra`]).
     ///
     /// Call it on a `mask` instance; it sets `flags::mask::LIGHT` and replaces `extra`.
     /// Allocates: never.
@@ -389,7 +394,7 @@ impl Instance {
     ///
     /// ```
     /// use pxui_types::draw::{flags, Instance};
-    /// let glyph = Instance::mask([0.0; 4], [0.0; 4], [0; 4]).light(Instance::light_extra(26.0, 2.0));
+    /// let glyph = Instance::mask([0.0; 4], [0.0; 4], [0; 4]).light(Instance::light_extra(26.0, 1.0));
     /// assert_ne!(glyph.flags & flags::mask::LIGHT, 0);
     /// ```
     pub fn light(self, extra: [u32; 2]) -> Self { Instance { flags: self.flags | flags::mask::LIGHT, extra, ..self } }

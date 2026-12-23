@@ -58,8 +58,9 @@ nothing may reach outside this repository (no `../../..` paths past the root).
   may reuse the slots when the subpixel bins stay fixed. Plain masks can emit directly from those
   slots with the same coordinates and atlas usage as a fresh walk. Mutable node access invalidates
   reused view and positioned-label node templates. One raster everywhere: Swash unhinted grayscale
-  coverage with nearest quarter-pixel horizontal phases and rounded baselines.
-  Both ink polarities use the same mask and coverage blend. Atlas misses reuse a Swash bitmap.
+  coverage with nearest quarter-pixel horizontal phases and rounded baselines, and the stem weight of
+  CoreText's font smoothing (docs/text-weight.md): the mask holds what dark ink has, the painters bend
+  its coverage for light ink, so recoloured glyphs need no other mask. Atlas misses reuse a Swash bitmap.
   Placement and cache replay share the same math. One set of pixel fixtures for all platforms.
   Positioned labels with a default pose and no transition use the same layout memo, culling and
   painted range as regular line-box labels. Theme swaps still run through the normal paint path.
