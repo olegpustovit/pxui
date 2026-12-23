@@ -30,7 +30,8 @@ float light_extra(vec3 srgb, float ppem) {
 }
 const uint INSTANCE_CLIP = 256u, VIEW_CLIP = 512u, OPAQUE_INTERIOR = 1024u;
 const uint RECT = 0u, MASK = 1u, IMAGE = 2u, SHADOW = 3u, LINE = 4u, ARC = 5u, CURVE = 6u, GRID = 7u, BORDER = 8u, TRIANGLE = 9u;
-const uint INNER = 4u;
+const uint INNER = 4u, PIXELS = 16u;
+const float SLIVER = 1.0 / 256.0;  // of a pixel: too little to see, more than points * scale is off by
 const vec2 CORNERS[6] = vec2[6](vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(0, 1), vec2(1, 0), vec2(1, 1));
 
 vec2 i16x2(uint w) { return vec2(float(int(w << 16) >> 16), float(int(w) >> 16)); }
@@ -50,6 +51,19 @@ void main() {
   float pad = max(1.0, 1.0 / max(va.w * sqrt(abs(vm.x * vm.w - vm.y * vm.z)), 1e-3));
   float width = unpackHalf2x16(I.c.x).x;
   vec4 r = I.rect + (kind == ARC ? vec4(off, 0.0, 0.0) : off.xyxy);
+  float whole = 0.0;
+  if (kind == IMAGE && (flags & PIXELS) != 0u) {
+    // one texel per device pixel, within the pixels its box touches; filtered when the view scales or turns it
+    float s = abs(g[0].w);
+    if (s > 0.0 && va.w == 1.0 && all(equal(vm, vec4(1.0, 0.0, 0.0, 1.0)))) {
+      vec2 size = floor((I.rect.zw - I.rect.xy) * s + 0.5);
+      r.xy = min(floor(r.xy * s + 0.5), ceil(r.zw * s - SLIVER) - size) / s;
+      r.zw = r.xy + size / s;
+      whole = s;
+    } else {
+      flags |= 1u;
+    }
+  }
   vec4 p0 = (kind == ARC || kind == CURVE || kind == TRIANGLE || kind == GRID) ? vec4(uintBitsToFloat(I.c.zw), 0.0, 0.0) : vec4(unpackHalf2x16(I.c.z), unpackHalf2x16(I.c.w));
   if (kind == CURVE || kind == TRIANGLE || kind == GRID) p0.xy += off;
   vec4 p2 = kind == GRID ? vec4(uintBitsToFloat(I.b.xy), 0.0, 0.0) : (kind == RECT || kind == BORDER) ? unpackUnorm4x8(I.b.x) : vec4(unpackHalf2x16(I.b.x), unpackHalf2x16(I.b.y));
@@ -87,6 +101,11 @@ void main() {
   v_radii = vec4(unpackHalf2x16(I.b.z), unpackHalf2x16(I.b.w));
   v_clip = vec4(i16x2(I.a.x), i16x2(I.a.y)) + off.xyxy;
   v_vclip = vclip;
+  if (whole > 0.0) {
+    // no clip leaves part of a pixel
+    v_clip = vec4(floor(v_clip.xy * whole + SLIVER), ceil(v_clip.zw * whole - SLIVER)) / whole;
+    v_vclip = vec4(floor(vclip.xy * whole + SLIVER), ceil(vclip.zw * whole - SLIVER)) / whole;
+  }
   v_color = unpackUnorm4x8(I.a.z);
   v_color2 = unpackUnorm4x8(I.a.w);
   v_p0 = p0;

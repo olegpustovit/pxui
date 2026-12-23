@@ -992,7 +992,7 @@ impl Painter {
         // What each clip's area hides below its topmost cover; unknown when a clip comes without its rectangle.
         let areas: &[[u32; 4]] = match (cull, damage) { (Some((scissors, _)), _) => scissors, (None, None) => &whole, _ => &[] };
         let mut floors = [0; 8];
-        for (floor, &area) in floors.iter_mut().zip(areas) { *floor = self.occluders.floor(area, scale) as usize; }
+        for (floor, &area) in floors.iter_mut().zip(areas) { *floor = self.occluders.floor(area) as usize; }
         let mut bound = None;
         let mut bound_header = None;
         let mut bound_scissor = None;

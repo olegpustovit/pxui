@@ -2026,12 +2026,12 @@ impl DriverDevice for VulkanDevice {
     }
 }
 
-fn create_device(device_live: &Rc<Cell<bool>>, validation: (bool, bool)) -> Result<Box<dyn DriverDevice>, Error> {
+fn create_device(device_live: &Rc<Cell<bool>>, validation: (bool, bool), rays: bool) -> Result<Box<dyn DriverDevice>, Error> {
     const OP: &str = "Ogpu_vulkan.create_device";
     if device_live.get() {
         return Err(fail(OP, ErrorKind::InvalidState, "adapter already owns a live device"));
     }
-    let device = vk::Device::create(validation.0, validation.1).map_err(|failure| of_vk(OP, failure))?;
+    let device = vk::Device::create(validation.0, validation.1, rays).map_err(|failure| of_vk(OP, failure))?;
     device_live.set(true);
     let facts = match device.facts().map_err(|failure| of_vk(OP, failure)) {
         Ok(facts) => facts,
@@ -2065,13 +2065,14 @@ fn adopt_device(native: &NativeDevice, lease: (*mut c_void, extern "C" fn(*mut c
 struct VulkanDriver {
     device_live: Rc<Cell<bool>>,
     validation: (bool, bool),
+    rays: bool,
     adopted: RefCell<Option<Box<dyn DriverDevice>>>,
 }
 
 impl Driver for VulkanDriver {
     fn create_device(&self) -> Result<Box<dyn DriverDevice>, Error> {
         if let Some(device) = self.adopted.borrow_mut().take() { return Ok(device); }
-        create_device(&self.device_live, self.validation)
+        create_device(&self.device_live, self.validation, self.rays)
     }
 }
 
@@ -2080,9 +2081,17 @@ pub fn create() -> Box<dyn Driver> {
     create_with_validation(validation_mode())
 }
 
-/// The same with validation named: (enabled, fatal).
-pub fn create_with_validation(validation: (bool, bool)) -> Box<dyn Driver> {
-    Box::new(VulkanDriver { device_live: Rc::new(Cell::new(false)), validation, adopted: RefCell::new(None) })
+/// The driver for an app that only draws UI: its device has no ray tracing, so NVIDIA's driver leaves its ray tracing and CUDA
+/// libraries out of the process.
+pub fn create_for_ui() -> Box<dyn Driver> {
+    driver(validation_mode(), false)
+}
+
+/// The same as [`create`] with validation named: (enabled, fatal).
+pub fn create_with_validation(validation: (bool, bool)) -> Box<dyn Driver> { driver(validation, true) }
+
+fn driver(validation: (bool, bool), rays: bool) -> Box<dyn Driver> {
+    Box::new(VulkanDriver { device_live: Rc::new(Cell::new(false)), validation, rays, adopted: RefCell::new(None) })
 }
 
 pub fn adopt(mut native: NativeDevice) -> Result<Box<dyn Driver>, Error> {
@@ -2101,7 +2110,7 @@ pub fn adopt(mut native: NativeDevice) -> Result<Box<dyn Driver>, Error> {
         adopt_device(&native, (token, release))
     };
     match result {
-        Ok(device) => Ok(Box::new(VulkanDriver { device_live: Rc::new(Cell::new(true)), validation: (false, false), adopted: RefCell::new(Some(device)) })),
+        Ok(device) => Ok(Box::new(VulkanDriver { device_live: Rc::new(Cell::new(true)), validation: (false, false), rays: false, adopted: RefCell::new(Some(device)) })),
         Err(error) => { release(token); Err(error) }
     }
 }
