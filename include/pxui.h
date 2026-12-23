@@ -666,6 +666,8 @@ int32_t pxui_ui_damage_list(PxuiUi *ui, PxuiDamageList *out);
 /* The pixels of an image changed while the Ui did not (between frames): adds where rects (texels; count 0: the whole image) show to the
    damage list, less what an opaque image above hides. visible (may be NULL): 1 when any of it can be seen. Matches the image's handle. */
 int32_t pxui_ui_damage_image(PxuiUi *ui, const PxuiImage *image, const PxuiRect *rects, size_t count, uint8_t *visible);
+/* alone: 1 when this opaque image is all the last frame shows, texel for pixel with nothing over it, so a host may show it itself. */
+int32_t pxui_ui_image_alone(PxuiUi *ui, const PxuiImage *image, uint8_t *alone);
 /* Enable the compositor contract between frames. The host draws these runs separately. */
 int32_t pxui_ui_set_promotion(PxuiUi *ui, uint8_t enabled);
 /* Returned runs borrow the UI until its next mutation. */

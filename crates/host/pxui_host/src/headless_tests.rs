@@ -138,6 +138,39 @@ pub(crate) fn gpu_covered_windows_cost_no_frame() {
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
 }
 
+/// A window that is all the screen shows can go to the screen itself, and only then.
+pub(crate) fn gpu_a_window_alone_is_known() {
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (128, 128), 2.0).unwrap();
+    let full = picture(&mut graphics, &mut ui, 128, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let clear = picture(&mut graphics, &mut ui, 128, dmabuf::ARGB8888, [0, 0, 128, 128]);
+    let small = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 255, 0, 0]);
+    let [full, clear, small] = [full, clear, small].map(|id| graphics.picture(id).unwrap());
+    let screen = Rect::new(0., 0., 64., 64.);
+    assert!(!ui.image_alone(&full).unwrap(), "nothing drawn yet");
+    let cases: [(&[(Image, Rect)], bool); 7] = [
+        (&[(full, screen)], true),
+        (&[(small, screen), (full, screen)], true),
+        (&[(full, screen), (small, Rect::new(200., 0., 32., 32.))], true),
+        (&[(full, screen), (small, Rect::new(8., 8., 4., 4.))], false),
+        (&[(full, Rect::new(0., 1., 64., 64.))], false),
+        (&[(clear, screen)], false),
+        (&[(small, screen)], false),
+    ];
+    mem_sys::local_reset();
+    for (at, (windows, alone)) in cases.iter().enumerate() {
+        ui.frame(&FrameIn::new(64., 64.).scale(2.), &mut |ui| for (key, &(image, rect)) in windows.iter().enumerate() {
+            let node = ui.node(key as u64, Node::stack().at(rect.x, rect.y).w_px(rect.w).h_px(rect.h));
+            ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., image.width as f32, image.height as f32), [0.; 4], WHITE).unwrap());
+        }).unwrap();
+        let image = if at == 5 { clear } else if at == 6 { small } else { full };
+        let before = mem_sys::local_alloc_count();
+        assert_eq!(ui.image_alone(&image), Ok(*alone), "case {at}");
+        assert_eq!(mem_sys::local_alloc_count(), before);
+        if at < 5 { assert_eq!(ui.image_alone(&small), Ok(false), "case {at}"); }
+    }
+}
+
 /// Two windows side by side and the title bar over them hide a third together; a gap of a pixel shows it again.
 pub(crate) fn gpu_windows_hide_others_together() {
     let mut ui = ui();

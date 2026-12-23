@@ -229,3 +229,15 @@ export!(pub unsafe fn pxui_ui_damage_image(ui: *mut crate::PxuiUi, raw: *const p
     if !visible.is_null() { unsafe { visible.write(seen.into()); } }
     0
 });
+// ABI 2.42: whether this image is all the window shows, pixel for pixel, so that a host may show the image itself instead of a frame.
+export!(pub unsafe fn pxui_ui_image_alone(ui: *mut crate::PxuiUi, raw: *const pxui_types::Image, alone: *mut u8) -> i32 {
+    let Some(state) = (unsafe { crate::get(ui) }) else { return crate::PXUI_ERR_ARGUMENT; };
+    if state.shared().in_frame { return unsafe { crate::state::fail_code(ui, "what a frame shows is known after it", crate::PXUI_ERR_STATE) }; }
+    let Some(record) = (if raw.is_null() || alone.is_null() { None } else { read_desc!(raw, pxui_types::Image).filter(|record| valid(*record)) }) else {
+        return unsafe { crate::fail(ui, "invalid image descriptor") };
+    };
+    let key = handle_key(&record);
+    let is = unsafe { &*state.engine }.image_alone(&|image| raw_image(image).is_some_and(|raw| handle_key(&raw) == key));
+    unsafe { alone.write(is.into()); }
+    0
+});
