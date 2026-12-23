@@ -170,6 +170,8 @@ void mem_sys_pressure_relief(void) { _heapmin(); }
 #include <malloc.h>
 #include <stdio.h>
 #include <string.h>
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <time.h>
@@ -219,7 +221,48 @@ int mem_sys_pressure_poll(void) {
 }
 int mem_sys_phys_footprint(int64_t *out) { return proc_bytes("/proc/self/status", "RssAnon:", out); }
 int mem_sys_peak_footprint(int64_t *out) { return proc_bytes("/proc/self/status", "VmHWM:", out); }
-int mem_sys_instructions(int64_t *out) { (void)out; return 0; }
+
+static int open_instructions(uint64_t pmu) {
+  struct perf_event_attr attr = {0};
+  attr.type = PERF_TYPE_HARDWARE;
+  attr.size = sizeof attr;
+  attr.config = pmu << 32 | PERF_COUNT_HW_INSTRUCTIONS;
+  attr.exclude_kernel = 1;
+  attr.exclude_hv = 1;
+  return (int)syscall(SYS_perf_event_open, &attr, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+}
+/* The calling thread's user-mode instructions since its first call. A CPU with two kinds of core has a counter for each,
+ * and a thread that moves between them adds to both. The counters stay open for the thread's next call. */
+int mem_sys_instructions(int64_t *out) {
+  static _Thread_local int opened, count, counters[2];
+  if (!opened) {
+    static const char *const kinds[] = {"/sys/bus/event_source/devices/cpu_core/type", "/sys/bus/event_source/devices/cpu_atom/type"};
+    int hybrid = 0;
+    opened = 1;
+    for (int i = 0; i < 2; i++) {
+      unsigned pmu = 0;
+      FILE *file = fopen(kinds[i], "re");
+      if (file == NULL) continue;
+      int known = fscanf(file, "%u", &pmu) == 1;
+      fclose(file);
+      hybrid++;
+      if (known && (counters[count] = open_instructions(pmu)) >= 0) count++;
+    }
+    if (hybrid == 0 && (counters[0] = open_instructions(0)) >= 0) count = 1;
+    if (count < hybrid) {
+      /* half a count would read as work that vanished */
+      while (count > 0) close(counters[--count]);
+    }
+  }
+  int64_t total = 0;
+  for (int i = 0; i < count; i++) {
+    int64_t value;
+    if (read(counters[i], &value, sizeof value) != (ssize_t)sizeof value) return 0;
+    total += value;
+  }
+  *out = total;
+  return total > 0;
+}
 int64_t mem_sys_physical_ram(void) {
   long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGE_SIZE);
   return pages > 0 && size > 0 ? (int64_t)pages * size : 0;

@@ -129,9 +129,11 @@ fn direct_frame(d: &mut Direct, index: usize, revision: u64, count: u64) {
 }
 
 /// Retired instructions per forced rebuild, the fewest of `INSTRUCTION_ROUNDS` rounds of `INSTRUCTION_FRAMES` (the process's count, so
-/// the minimum drops what another thread or the kernel added); `None` where the system does not count them (macOS only).
+/// the minimum drops what another thread or the kernel added); `None` off macOS, where the limits were
+/// set: another compiler target retires other counts.
 /// `build(c)` builds the frame of revision `c + 1`.
 fn instructions_per_frame(build: &mut dyn FnMut(u64)) -> Option<f64> {
+    if !cfg!(target_os = "macos") { return None; }
     let mut fewest = f64::MAX;
     for round in 0..INSTRUCTION_ROUNDS {
         let start = mem_sys::instructions()?;
@@ -237,7 +239,7 @@ fn abi_bench_pages() {
                 println!("PXUI abi_bench {MODE} page={name} direct_instructions={id:.0} wrapper_instructions={iw:.0} instruction_ratio={:.5} limit={instruction_limit}", iw / id);
                 if iw > id * instruction_limit { failures.push(format!("{name}: wrapper {MODE} build retires {iw:.0} instructions a frame, over {:.1}% above the direct engine's {id:.0} (plan {:.0}%)", (instruction_limit - 1.0) * 100.0, (plan - 1.0) * 100.0)); }
             }
-            None => println!("PXUI abi_bench {MODE} page={name}: instruction gate skipped (no retired-instruction count on this system)"),
+            None => println!("PXUI abi_bench {MODE} page={name}: instruction gate skipped (its limits are set on macOS)"),
         }
         if !STATIC && (ratio > dynamic_ratio || dynamic_over) { failures.push(format!("{name}: wrapper dynamic build {mw:.2} us against direct {md:.2} us (paired: x{ratio:.4}, {per_thousand:.2} us per 1000 nodes, {delta:.2} us a frame) is over {:.0}% or the per-node gate (plan {:.0}% and {PLAN_DYNAMIC_US_PER_1000_NODES} us per 1000 nodes)", (dynamic_ratio - 1.0) * 100.0, (PLAN_DYNAMIC_RATIO - 1.0) * 100.0)); }
     }
@@ -295,7 +297,7 @@ fn abi_bench_author() {
     let mut counts = [0.0; 3];
     for (kind, slot) in counts.iter_mut().enumerate() { *slot = instructions_per_frame(&mut |c| build(kind as u8, c)).unwrap_or(0.0); }
     let [direct, thin, rebuilt] = counts;
-    if direct == 0.0 { println!("PXUI abi_bench {MODE} page=Author: instruction gate skipped (no retired-instruction count on this system)"); return; }
+    if direct == 0.0 { println!("PXUI abi_bench {MODE} page=Author: instruction gate skipped (its limits are set on macOS)"); return; }
     println!("PXUI abi_bench {MODE} page=Author containers={AUTHOR_ROWS} direct_instructions={direct:.0} shim_instructions={thin:.0} shim_ratio={:.5} rebuilding_instructions={rebuilt:.0} rebuilding_ratio={:.5} limit={GATE_AUTHOR_RATIO}", thin / direct, rebuilt / direct);
     assert!(thin <= direct * GATE_AUTHOR_RATIO, "Author: the thin shim retires {thin:.0} instructions a frame, over {:.0}% above the direct calls' {direct:.0}", (GATE_AUTHOR_RATIO - 1.0) * 100.0);
     // Measured: a 600-byte Node copy is about 0.01% of a container's ~5,000 instructions, so the 1% limit does not catch a helper that only
@@ -420,7 +422,7 @@ fn abi_bench_bodies() {
                 if growth > PLAN_DEFAULT_VS_BEFORE { failures.push(format!("{name}: default bodies retire {ia:.0} instructions, over {:.1}% above the {:.0} before bodies", (PLAN_DEFAULT_VS_BEFORE - 1.0) * 100.0, BEFORE_B1[index])); }
                 if ratio > GATE_OVERRIDDEN_RATIO[index] { failures.push(format!("{name}: overridden bodies retire {ib:.0} instructions against the default's {ia:.0}, over {:.1}%", (GATE_OVERRIDDEN_RATIO[index] - 1.0) * 100.0)); }
             }
-            None => println!("PXUI abi_bench bodies page={name}: instruction gate skipped (no retired-instruction count on this system)"),
+            None => println!("PXUI abi_bench bodies page={name}: instruction gate skipped (its limits are set on macOS)"),
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
