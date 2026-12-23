@@ -4,6 +4,8 @@ use crate::Window;
 pub struct Accessibility {
     bridge: Option<pxui::A11yBridge>,
     enabled: bool,
+    /// What the Ui was last told, so an idle host's turn makes no library call.
+    told: Option<bool>,
     revision: Option<u64>,
 }
 
@@ -14,7 +16,7 @@ impl Accessibility {
             window.set_wake_fd(bridge.fd());
         }
         let enabled = bridge.is_some();
-        Ok(Self { bridge, enabled, revision: None })
+        Ok(Self { bridge, enabled, told: None, revision: None })
     }
 
     pub fn force(&mut self, on: bool) {
@@ -24,15 +26,14 @@ impl Accessibility {
     }
 
     pub fn frame(&mut self, ui: &mut pxui::Ui, surface: u64) {
-        let Some(bridge) = &mut self.bridge else {
-            ui.set_a11y(false);
-            return;
-        };
-        ui.set_a11y(self.enabled);
-        if !self.enabled {
+        if self.told != Some(self.enabled) {
+            ui.set_a11y(self.enabled);
+            self.told = Some(self.enabled);
+        }
+        let Some(bridge) = self.bridge.as_mut().filter(|_| self.enabled) else {
             self.revision = None;
             return;
-        }
+        };
         let tree = ui.output().a11y;
         if self.revision != Some(tree.revision) {
             if bridge.update(surface, &tree) {
@@ -51,7 +52,7 @@ impl Accessibility {
         });
         if !alive {
             ui.set_a11y(false);
-            self.enabled = false;
+            (self.enabled, self.told) = (false, Some(false));
             self.revision = None;
             return;
         }

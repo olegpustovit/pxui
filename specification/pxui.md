@@ -22,7 +22,8 @@ signed-distance fragment stage:
   fills cover exactly the pixels a triangle rectangle covers under the
   top-left rule. A 1-point stroke is a separate band instance whose inner
   test biases the sample point by +10⁻³ toward +x/+y, reproducing the
-  top-left rule on half-integer edges at every integer density. Rounded
+  top-left rule on half-integer edges at every scale. At a fractional one a line or border is the same
+  number of whole pixels wherever it lies. Rounded
   rects, circles, and borders on them use an anti-aliased rounded-box SDF.
 - **Textured.** Glyphs and images sample one texture with nearest filtering; a picture drawn through
   `Paint::image_fit` or `image_nine` carries `flags::image::SMOOTH` and samples linearly (a scaled image has
@@ -38,7 +39,7 @@ signed-distance fragment stage:
 
 PXUI layout, hit bounds, glyph placement and input regions use logical screen
 points directly. The kit has no per-box or per-batch scale or translation;
-physical-pixel snapping uses only the frame's density.
+physical-pixel snapping uses only the frame's exact scale (`Paint::scale`; `density` is it rounded).
 
 A layer is one `pxui_render::Painter::draw` call, plus one per image break; clips
 never split it. The Rays host (`rays_shell::host::scene`) puts each layer in the
@@ -181,7 +182,7 @@ target with `RAYS_UPDATE_FIXTURES=1`.
 Panel position, width, padding, row height, layout, painting, and hit testing
 use Rays logical points. Runtime translates SDL3 logical event
 coordinates into that space; PXUI never multiplies positions by
-`Frame.pixel_scale`, which only selects the glyph density.
+`Frame.pixel_scale`, which only selects the glyph scale and the pixel grid.
 
 A panel with `height` fills its pane; `max_height` caps a content-sized panel.
 Both clip rows to the padded content rectangle.

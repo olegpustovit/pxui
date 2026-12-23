@@ -783,7 +783,7 @@ pub fn styling_backdrop_blur_record() {
 /// Images fit and nine-slice through the painter, and an icon is one glyph of a named font.
 pub fn styling_images_and_icons() {
     let mut ui = new_ui(None);
-    let image = Image { handle: std::rc::Rc::new(7u8), width: 64, height: 32 };
+    let image = Image { handle: std::rc::Rc::new(7u8), width: 64, height: 32, alpha: 0 };
     for k in 0..2 {
         let image = image.clone();
         ui.frame(&at(k as f64, vec![]), &mut |ui| {

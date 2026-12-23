@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 38u)
+#define PXUI_ABI_BUILT ((2u << 16) | 42u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -253,6 +253,9 @@ typedef struct {
     void (*release_owner)(void *owner_token);
 } PxuiGpu;
 typedef struct { uint32_t size; void *vk_command_buffer, *mtl_command_buffer; } PxuiCommands;
+/* format: 0 R8, 1 RGBA8, 2 BGRA8, 3 BGRA8 sRGB, 4 RGBA16F, 5 RGBA32F, 11 RGB10A2 (red lowest), 12 BGR10A2, or'ed with how its alpha reads; neither flag is straight alpha */
+#define PXUI_IMAGE_OPAQUE (1u<<8)
+#define PXUI_IMAGE_PREMULTIPLIED (1u<<9)
 typedef struct { uint32_t size; void *vk_image_view, *mtl_texture; uint32_t width,height,format; } PxuiImage;
 typedef struct PxuiPass PxuiPass;
 typedef int32_t (*PxuiPassRecord)(void *user, const PxuiImage *target);
@@ -660,6 +663,11 @@ int32_t pxui_ui_layer_drawn(PxuiUi *ui, uint64_t layer);
 const PxuiOutput *pxui_ui_output(PxuiUi *ui); /* borrowed from the Ui until its next frame */
 /* Copies the latest damage, including between-frame patches. PxuiDamage and PxuiFrameOut report its bounding box. */
 int32_t pxui_ui_damage_list(PxuiUi *ui, PxuiDamageList *out);
+/* The pixels of an image changed while the Ui did not (between frames): adds where rects (texels; count 0: the whole image) show to the
+   damage list, less what an opaque image above hides. visible (may be NULL): 1 when any of it can be seen. Matches the image's handle. */
+int32_t pxui_ui_damage_image(PxuiUi *ui, const PxuiImage *image, const PxuiRect *rects, size_t count, uint8_t *visible);
+/* alone: 1 when this opaque image is all the last frame shows, texel for pixel with nothing over it, so a host may show it itself. */
+int32_t pxui_ui_image_alone(PxuiUi *ui, const PxuiImage *image, uint8_t *alone);
 /* Enable the compositor contract between frames. The host draws these runs separately. */
 int32_t pxui_ui_set_promotion(PxuiUi *ui, uint8_t enabled);
 /* Returned runs borrow the UI until its next mutation. */
@@ -1048,6 +1056,8 @@ float pxui_paint_scroll_y(PxuiPaint *paint, uint64_t slot);
 PxuiColor pxui_paint_color(PxuiPaint *paint, uint16_t token);
 /* in a PxuiIconDraw call, the word pxui_ui_icon_word gave that icon button; 0 in any other paint callback. */
 uint32_t pxui_paint_icon_word(PxuiPaint *paint);
+/* device pixels per point, exactly and at least 1 (PxuiPaintInfo.density is it rounded): what to round your own edges with; 0 for null. */
+float pxui_paint_scale(PxuiPaint *paint);
 /* text in a label style, resolved as a label body resolves it against the painter's theme (its label look, rows and
    colour tokens). paint_label lays out within width (0: unbounded) and draws; paint_label_chars draws one cached character
    layout at a time, digits on the advance of 0, and returns the width drawn. An invalid style draws nothing and returns 0. */
@@ -1060,6 +1070,9 @@ int32_t pxui_paint_label_spans(PxuiPaint *paint, float x, float y, const PxuiLab
 /* an image drawn by the painter, reporting a refusal: PXUI_ERR_ARGUMENT (nothing drawn) for a null painter or descriptor, an invalid
    descriptor, an unknown fit or a non-finite rectangle; 0 when drawn. */
 int32_t pxui_paint_image(PxuiPaint *paint, const PxuiImage *image, float x, float y, float width, float height, uint32_t fit, PxuiColor tint);
+/* the source texels of an image stretched over rect, with four corner radii (NULL: square). Texels that land one to one on device pixels
+   are copied exactly. Refuses what pxui_paint_image refuses, and an empty or non-finite rect or source. */
+int32_t pxui_paint_image_region(PxuiPaint *paint, const PxuiImage *image, const PxuiRect *rect, const PxuiRect *source, const float *radii, PxuiColor tint);
 /* Shared GPU: the renderer records into the app's command buffers and passes and never submits, waits,
  * presents or destroys what the app created. create takes the lease in gpu->owner_token (also on failure).
  * prepare(commands, frame, completed): frame grows by at least 1 per call; completed (the last frame the app
@@ -1094,6 +1107,9 @@ int32_t pxui_renderer_composite(PxuiRenderer *renderer, const PxuiPass *pass, co
    completed is the host's actual completed serial on the prepare timeline and must not go back.
    Refuses ERR_STATE while a draw of the image exceeds completed. No extra frame; never destroys the app image. */
 int32_t pxui_renderer_forget_image(PxuiRenderer *renderer, const PxuiImage *image, uint64_t completed);
+/* From the next draw on, image samples current with the Ui unchanged (a window's next buffer). image is matched by its handle alone,
+   which may be any unique value; current is a live texture and stays wrapped until forgotten, which is refused while redirected to. */
+int32_t pxui_renderer_redirect_image(PxuiRenderer *renderer, const PxuiImage *image, const PxuiImage *current);
 uint64_t pxui_renderer_draw_calls(PxuiRenderer *renderer);
 uint64_t pxui_renderer_atlas_texture_bytes(PxuiRenderer *renderer); /* allocated texels, does not create pages */
 int32_t pxui_renderer_atlas(PxuiRenderer *renderer, uint32_t kind, PxuiImage *out); /* PXUI_ATLAS_*: mask R8, colour RGBA8; second pages return ERR_STATE until prepared. The texture stays the renderer's. */

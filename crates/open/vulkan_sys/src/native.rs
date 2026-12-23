@@ -207,7 +207,7 @@ struct NativeGeometry { kind:i32,buffer:*mut c_void,offset:u64,stride:u64,count:
 struct NativeAccelSizes { structure:u64,build_scratch:u64,update_scratch:u64 }
 
 unsafe extern "C" {
-    fn rv_device_create(validation: bool, fatal: bool, out: *mut *mut c_void) -> i32;
+    fn rv_device_create(validation: bool, fatal: bool, rays: bool, out: *mut *mut c_void) -> i32;
     fn rv_device_adopt(native: *const NativeHandles, out: *mut *mut c_void) -> i32;
     fn rv_validation_messages() -> i32;
     fn rv_device_facts(device: *mut c_void, out: *mut NativeFacts) -> i32;
@@ -216,6 +216,7 @@ unsafe extern "C" {
     fn rv_texture_adopt_view(device: *mut c_void, view: *mut c_void, descriptor: *const NativeTextureDescriptor, out: *mut *mut c_void) -> i32;
     fn rv_device_memory(device: *mut c_void, held: *mut u64, budget: *mut u64) -> i32;
     fn rv_device_destroy(device: *mut c_void);
+    fn rv_trim(device: *mut c_void);
     fn rv_device_retire(device: *mut c_void, completed: u64) -> i32;
     fn rv_device_release_check(device: *mut c_void) -> i32;
     fn rv_queue_create(device: *mut c_void, out: *mut *mut c_void) -> i32;
@@ -226,10 +227,12 @@ unsafe extern "C" {
     fn rv_queue_duration(queue: *mut c_void, epoch: u64) -> f64;
     fn rv_queue_total_seconds(queue: *mut c_void) -> f64;
     fn rv_queue_destroy(queue: *mut c_void);
+    fn rv_queue_copy_texture(queue: *mut c_void, source: *mut c_void, target: *mut c_void, epoch: *mut u64) -> i32;
     fn rv_commands_begin(queue: *mut c_void, reusable: bool, out: *mut *mut c_void) -> i32;
     fn rv_commands_adopt(queue: *mut c_void, command_buffer: *mut c_void, serial: u64, inside_pass: bool, out: *mut *mut c_void) -> i32;
     fn rv_cmd_invalidate(commands: *mut c_void);
     fn rv_cmd_write_texture(commands: *mut c_void, texture: *mut c_void, bytes: *const c_void, args: *const NativeBlit) -> i32;
+    fn rv_cmd_blit(commands: *mut c_void, source: *mut c_void, target: *mut c_void, rects: *const Rect, count: u32);
     fn rv_commands_native(commands: *mut c_void) -> *mut c_void;
     fn rv_commands_commit(commands: *mut c_void, epoch: *mut u64) -> i32;
     fn rv_commands_abandon(commands: *mut c_void);
@@ -269,6 +272,7 @@ unsafe extern "C" {
     fn rv_render_end(commands:*mut c_void);
     fn rv_render_viewport(commands:*mut c_void,rect:*const NativeRect);
     fn rv_render_scissor(commands:*mut c_void,rect:*const NativeRect);
+    fn rv_render_clear(commands:*mut c_void,rects:*const NativeRect,count:u32,color:*const f32);
     fn rv_render_cull(commands:*mut c_void,mode:i32)->i32;
     fn rv_render_winding(commands:*mut c_void,clockwise:bool);
     fn rv_render_depth(commands:*mut c_void,compare:i32,write:bool)->i32;
@@ -307,8 +311,10 @@ impl Drop for DeviceInner { fn drop(&mut self) { unsafe { rv_device_destroy(self
 #[derive(Clone)]
 pub struct Device { inner: Arc<DeviceInner> }
 impl Device {
-    pub fn create(validation: bool, fatal: bool) -> Result<Self, Error> {
-        let mut raw = std::ptr::null_mut(); Error::status(unsafe { rv_device_create(validation, fatal, &mut raw) })?;
+    /// Gives back upload memory that no submitted work uses, all but a little of it.
+    pub fn trim(&self) { unsafe { rv_trim(self.raw()) } }
+    pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> {
+        let mut raw = std::ptr::null_mut(); Error::status(unsafe { rv_device_create(validation, fatal, rays, &mut raw) })?;
         let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;
         Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()) }) })
     }
@@ -432,7 +438,8 @@ fn format_code(format:ogpu_core::types::TextureFormat)->i32{
         TextureFormat::R8Unorm => 0, TextureFormat::Rgba8Unorm => 1, TextureFormat::Bgra8Unorm => 2,
         TextureFormat::Bgra8UnormSrgb => 3, TextureFormat::Rgba16Float => 4,
         TextureFormat::Rgba32Float => 5, TextureFormat::Depth32Float => 6,
-        TextureFormat::R16Float => 7, TextureFormat::Rg16Float => 8, TextureFormat::R32Float => 9,
+        TextureFormat::R16Float => 7, TextureFormat::Rg16Float => 8, TextureFormat::R32Float => 9, TextureFormat::Rg8Unorm => 10,
+        TextureFormat::Rgb10a2Unorm => 11, TextureFormat::Bgr10a2Unorm => 12, TextureFormat::R16Unorm => 13, TextureFormat::Rg16Unorm => 14,
     }
 }
 fn nonnull(raw:*mut c_void)->Result<NonNull<c_void>,Error>{NonNull::new(raw).ok_or(Error::InvalidHandle)}
@@ -441,6 +448,20 @@ struct QueueInner { raw:NonNull<c_void>,device:Arc<DeviceInner>,_not_sync:Phanto
 impl Drop for QueueInner{fn drop(&mut self){unsafe{rv_queue_destroy(self.raw.as_ptr())}}}
 pub struct Queue{inner:Arc<QueueInner>}
 impl Queue{
+    /// Submit a full same-format 2D copy, with ownership barriers only for the two named images.
+    pub fn copy_texture(&self, source: &Texture, target: &Texture) -> Result<u64, Error> {
+        same(&self.inner.device, &source.device)?;
+        same(&self.inner.device, &target.device)?;
+        let a = source.descriptor;
+        let b = target.descriptor;
+        if source.raw == target.raw || a.format != b.format || a.width != b.width || a.height != b.height
+            || a.depth != 1 || b.depth != 1 || a.samples != 1 || b.samples != 1 {
+            return Err(Error::InvalidInput("copy requires distinct, matching 2D images"));
+        }
+        let mut epoch = 0;
+        Error::status(unsafe { rv_queue_copy_texture(self.inner.raw.as_ptr(), source.raw.as_ptr(), target.raw.as_ptr(), &mut epoch) })?;
+        Ok(epoch)
+    }
     pub fn begin(&self) -> Result<Commands, Error> {
         self.begin_native(false)
     }
@@ -562,6 +583,13 @@ impl Commands{
         same(&self.queue.device,&texture.device)?;let n=texture.write_layout(bytes,args)?;
         Error::status(unsafe{rv_cmd_write_texture(self.raw.as_ptr(),texture.raw.as_ptr(),bytes.as_ptr().cast(),&n)})
     }
+    /// Copies the same-size `rects` (`None`: everything) of `source` into `target`, converting the format. Outside a pass.
+    pub fn blit(&mut self,source:&Texture,target:&Texture,rects:Option<&[Rect]>)->Result<(),Error>{
+        same(&self.queue.device,&source.device)?;same(&self.queue.device,&target.device)?;
+        let (rects,count)=rects.map_or((std::ptr::null(),0),|r|(r.as_ptr(),r.len() as u32));
+        if !rects.is_null()&&count==0{return Ok(());}
+        unsafe{rv_cmd_blit(self.raw.as_ptr(),source.raw.as_ptr(),target.raw.as_ptr(),rects,count)};Ok(())
+    }
     pub fn set_pipeline(&mut self,pipeline:&Pipeline)->Result<(),Error>{same(&self.queue.device,&pipeline.inner.device)?;unsafe{rv_cmd_set_pipeline(self.raw.as_ptr(),pipeline.inner.raw.as_ptr())};Ok(())}
     pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
         same(&self.queue.device, &buffer.device)?;
@@ -607,6 +635,8 @@ impl Commands{
     pub fn render_end(&mut self){unsafe{rv_render_end(self.raw.as_ptr())}}
     pub fn viewport(&mut self,rect:Rect){let r=native_rect(rect);unsafe{rv_render_viewport(self.raw.as_ptr(),&r)}}
     pub fn scissor(&mut self,rect:Rect)->Result<(),Error>{if rect.width<0||rect.height<0{return Err(Error::InvalidInput("negative scissor extent"));}let r=native_rect(rect);unsafe{rv_render_scissor(self.raw.as_ptr(),&r)};Ok(())}
+    /// Fills `rect` of the open pass's first colour attachment, blending nothing.
+    pub fn clear(&mut self,rect:Rect,color:[f32;4])->Result<(),Error>{if rect.width<=0||rect.height<=0{return Err(Error::InvalidInput("empty clear"));}let r=native_rect(rect);unsafe{rv_render_clear(self.raw.as_ptr(),&r,1,color.as_ptr())};Ok(())}
     pub fn cull(&mut self,mode:i32)->Result<(),Error>{Error::status(unsafe{rv_render_cull(self.raw.as_ptr(),mode)})}
     pub fn winding(&mut self,clockwise:bool){unsafe{rv_render_winding(self.raw.as_ptr(),clockwise)}}
     pub fn depth(&mut self,compare:i32,write:bool)->Result<(),Error>{Error::status(unsafe{rv_render_depth(self.raw.as_ptr(),compare,write)})}
@@ -906,6 +936,8 @@ mod linux {
         fn rv_dmabuf_modifiers(device: *mut c_void, format: i32, out: *mut NativeModifier, capacity: u32, count: *mut u32) -> i32;
         fn rv_dmabuf_import(device: *mut c_void, dmabuf: *const NativeDmabuf, render: bool, out: *mut *mut c_void) -> i32;
         fn rv_sync_file_export(device: *mut c_void, fd: *mut i32) -> i32;
+        fn rv_fence_request(device: *mut c_void) -> i32;
+        fn rv_fence_take(device: *mut c_void) -> i32;
         fn rv_sync_file_import(device: *mut c_void, fd: i32) -> i32;
         fn rv_sync_file_wait(fd: i32, timeout_ms: i32, ready: *mut u8) -> i32;
         fn rv_dmabuf_sync_file_export(dmabuf: i32, write: bool, fd: *mut i32) -> i32;
@@ -964,6 +996,12 @@ mod linux {
             let mut fd = -1;
             status(unsafe { rv_sync_file_export(self.raw(), &mut fd) })?;
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+        /// The next commit also signals a sync_file; `take_fence` hands it out after that commit.
+        pub fn fence_next_commit(&self) -> Result<(), Error> { status(unsafe { rv_fence_request(self.raw()) }) }
+        pub fn take_fence(&self) -> Option<OwnedFd> {
+            let fd = unsafe { rv_fence_take(self.raw()) };
+            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
         }
         /// The next submit waits for `fence` on the GPU; without SYNC_FD semaphore import this waits on the CPU now.
         pub fn import_sync_file(&self, fence: OwnedFd) -> Result<(), Error> {

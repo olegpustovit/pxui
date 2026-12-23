@@ -54,7 +54,8 @@ fn error(operation: &'static str, error: sys::Error) -> Error {
 
 pub struct Device(sys::Device);
 impl Device {
-    pub fn create(validation: bool, fatal_validation: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation).map_err(|failure| error("device_create", failure)).map(Self) }
+    pub fn trim(&self) { self.0.trim(); }
+    pub fn create(validation: bool, fatal_validation: bool, rays: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation, rays).map_err(|failure| error("device_create", failure)).map(Self) }
     /// A device over the app's handles: it records into the app's command buffers and never submits.
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> { sys::Device::adopt(native).map_err(|failure| error("device_adopt", failure)).map(Self) }
     pub fn native_handles(&self) -> Result<NativeHandles, Error> { self.0.native_handles().map_err(|failure| error("device_native", failure)) }
@@ -101,6 +102,8 @@ impl Device {
         self.0.import_dmabuf(admitted, dmabuf, render).map_err(|failure| error("dmabuf_import", failure)).map(Texture)
     }
     pub fn export_sync_file(&self) -> Result<std::os::fd::OwnedFd, Error> { self.0.export_sync_file().map_err(|failure| error("sync_file_export", failure)) }
+    pub fn fence_next_commit(&self) -> Result<(), Error> { self.0.fence_next_commit().map_err(|failure| error("fence_next_commit", failure)) }
+    pub fn take_fence(&self) -> Option<std::os::fd::OwnedFd> { self.0.take_fence() }
     pub fn import_sync_file(&self, fence: std::os::fd::OwnedFd) -> Result<(), Error> { self.0.import_sync_file(fence).map_err(|failure| error("sync_file_import", failure)) }
 }
 /// Blocks until `fence` signals or `timeout` passes (`None`: forever); true when it signalled.
@@ -121,6 +124,10 @@ pub fn dmabuf_import_sync_file(dmabuf: std::os::fd::BorrowedFd<'_>, fence: std::
 
 pub struct Queue(sys::Queue);
 impl Queue {
+    /// Copy a same-format 2D image. Imported images outside this copy keep their current ownership.
+    pub fn copy_texture(&self, source: &Texture, target: &Texture) -> Result<u64, Error> {
+        self.0.copy_texture(&source.0, &target.0).map_err(|failure| error("texture_copy", failure))
+    }
     pub fn begin(&self) -> Result<Commands, Error> { self.0.begin().map_err(|failure| error("commands_begin", failure)).map(Commands) }
     pub fn begin_compute_recording(&self) -> Result<ComputeRecording, Error> {
         self.0.begin_compute_recording().map(ComputeRecording).map_err(|failure| error("commands_begin_reusable", failure))
@@ -172,6 +179,7 @@ impl Commands {
     pub fn commit(self) -> Result<u64, Error> { self.0.commit().map_err(|failure| error("commands_commit", failure)) }
     pub fn native(&self) -> *mut std::ffi::c_void { self.0.native() }
     pub fn invalidate(&mut self) { self.0.invalidate() }
+    pub fn blit(&mut self, source: &Texture, target: &Texture, rects: Option<&[Rect]>) -> Result<(), Error> { self.0.blit(&source.0, &target.0, rects).map_err(|failure| error("blit", failure)) }
     pub fn write_texture(&mut self, texture: &Texture, bytes: &[u8], args: BlitDescriptor) -> Result<(), Error> { self.0.write_texture(&texture.0, bytes, args).map_err(|failure| error("texture_write", failure)) }
     pub fn set_pipeline(&mut self, pipeline: &Pipeline) -> Result<(), Error> { self.0.set_pipeline(&pipeline.0).map_err(|failure| error("set_pipeline", failure)) }
     pub fn set_buffer_range(&mut self, index: u32, offset: u64, size: u64, buffer: &Buffer) -> Result<(), Error> {
@@ -200,6 +208,7 @@ impl Commands {
     pub fn render_end(&mut self) { self.0.render_end() }
     pub fn viewport(&mut self, rect: Rect) { self.0.viewport(rect) }
     pub fn scissor(&mut self, rect: Rect) -> Result<(), Error> { self.0.scissor(rect).map_err(|failure| error("render_scissor", failure)) }
+    pub fn clear(&mut self, rect: Rect, color: [f32; 4]) -> Result<(), Error> { self.0.clear(rect, color).map_err(|failure| error("render_clear", failure)) }
     pub fn cull(&mut self, mode: i32) -> Result<(), Error> { self.0.cull(mode).map_err(|failure| error("render_cull", failure)) }
     pub fn winding(&mut self, clockwise: bool) { self.0.winding(clockwise) }
     pub fn depth(&mut self, comparison: i32, write: bool) -> Result<(), Error> { self.0.depth(comparison, write).map_err(|failure| error("render_depth", failure)) }
@@ -352,7 +361,7 @@ mod tests {
     #[test]
     fn gpu_compacted_size_widths_preserve_adjacent_bytes() {
         use ogpu_core::validation::{admit_compacted_size_write, CompactedSizeType};
-        let device = Device::create(true, true).expect("fatal-validation Vulkan device");
+        let device = Device::create(true, true, true).expect("fatal-validation Vulkan device");
         let facts = device.facts().expect("device facts");
         if facts.cpu_device {
             eprintln!("RAYS_TEST_SKIP: OGPU compacted size (Vulkan): BLAS compaction crashes CPU Vulkan (lavapipe)");
@@ -393,7 +402,7 @@ mod tests {
     #[test]
     fn gpu_texture_constructor_consumes_core_admission() {
         use ogpu_core::{types::{StorageMode, TextureFormat, TextureKind, TextureUsage}, validation::{admit_texture, TextureProfile}};
-        let device = Device::create(true, true).expect("fatal-validation Vulkan device");
+        let device = Device::create(true, true, true).expect("fatal-validation Vulkan device");
         let caps = device.facts().unwrap().capabilities();
         let mut profile = TextureProfile::descriptor_2d(TextureFormat::Rgba8Unorm, 1, 1,
             StorageMode::Private, vec![TextureUsage::RenderAttachment], None);

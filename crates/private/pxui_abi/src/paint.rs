@@ -112,6 +112,11 @@ export!(pub unsafe fn pxui_paint_color(p: *mut PxuiPaint, token: u16) -> Rgba {
     unsafe { p.as_ref().and_then(|h| h.paint.as_ref()) }.map_or(Rgba::default(), |paint| paint.color(token))
 });
 
+// Device pixels per point, exactly and at least 1: `PxuiPaintInfo.density` is it rounded. 0 for a null painter.
+export!(pub unsafe fn pxui_paint_scale(p: *mut PxuiPaint) -> f32 {
+    unsafe { p.as_ref().and_then(|h| h.paint.as_ref()) }.map_or(0.0, |paint| pxui_types::shape::Shapes::scale(paint))
+});
+
 // What a paint callback reads once, handed to it with the callback: sizes, clip and theme tokens.
 fn info_of(paint: &EnginePaint) -> PxuiPaintInfo {
     PxuiPaintInfo {

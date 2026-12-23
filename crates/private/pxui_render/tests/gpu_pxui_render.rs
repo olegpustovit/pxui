@@ -222,6 +222,7 @@ fn main() {
         ("gpu_blur_prepared_targets", gpu_blur_prepared_targets),
         ("gpu_backdrop_blur", gpu_backdrop_blur),
         ("gpu_smooth_image", gpu_smooth_image),
+        ("gpu_pixels_image", gpu_pixels_image),
         ("gpu_backdrop_blur_panel", gpu_backdrop_blur_panel),
         ("fit_modes_place_and_crop", fit_modes_place_and_crop),
         ("nine_slice_corners_stay_and_centre_stretches", nine_slice_corners_stay_and_centre_stretches),
@@ -1010,6 +1011,41 @@ fn gpu_smooth_image() {
     finish(device, queue);
 }
 
+/// `flags::image::PIXELS`: a picture of one texel per device pixel at a place between pixels shows its texels
+/// exactly on the nearest whole ones, and touches none beside them.
+fn gpu_pixels_image() {
+    let Some(device) = open() else { return };
+    let queue = ok(be::create_queue(&device));
+    let mut painter = painter(&device);
+    let checker = texture(&device, 4, 4, &[TextureUsage::TextureBinding, TextureUsage::TextureCopyDst]);
+    let texels: Vec<u8> = (0..16).flat_map(|i| if (i % 4 + i / 4) % 2 == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+    ok(be::write_texture(&checker, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: 4, height: 4, depth: 1 }, 16, &texels));
+    let shown = target(&device);
+    let (size, s) = ([W * SCALE, H * SCALE], SCALE as f32);
+    let mut draw = |list: &[Instance]| {
+        painter.begin_frame();
+        pass(&queue, &shown, &mut |encoder| ok(painter.draw(encoder, size, s, list, &[Break { at_instance: 0, texture: Some(checker.clone()) }])));
+        ok(be::read_texture(&shown, (size[0] * 4) as i64))
+    };
+    let empty = draw(&[]);
+    // device pixels: the place asked for, and the whole pixel it is shown from
+    for (place, first) in [(20.0, 20), (20.25, 20), (20.75, 21), (21.375, 21)] {
+        let (a, b) = (place / s, (place + 4.0) / s);
+        let image = Instance { flags: flags::image::PIXELS, ..Instance::image([a, a, b, b], [0.0, 0.0, 1.0, 1.0], [255; 4]) };
+        let mut expected = empty.clone();
+        for y in 0..4 {
+            let to = ((first + y) * size[0] as usize + first) * 4;
+            expected[to..to + 16].copy_from_slice(&texels[y * 16..y * 16 + 16]);
+        }
+        let pixels = draw(&[image]);
+        let wrong = pixels.chunks(4).zip(expected.chunks(4)).position(|(p, e)| p != e);
+        assert!(wrong.is_none(), "at device pixel {place}: pixel {wrong:?} differs");
+    }
+    for texture in [&checker, &shown] { ok(be::destroy_texture(texture)); }
+    drop(painter);
+    finish(device, queue);
+}
+
 /// A translucent source blurs premultiplied: opaque red beside clear keeps its red where it fades
 /// (straight-alpha averaging darkened it towards the clear texels' black), at both downsamples.
 fn gpu_blur_translucent_source() {
@@ -1723,11 +1759,16 @@ fn shared_backdrop_blur_case(prepared: bool, reenter: bool, large: bool) {
         let index=(frame as usize-1)%targets.len();
         let target=&targets[index];
         let clear=[[0.8,0.3,0.1],[0.1,0.7,0.3],[0.3,0.1,0.8]][index];
-        let commands = ok(be::begin_commands(&queue));
+        // A Metal host reopens its pass through adopted commands. A Vulkan host that owns its queue records on with its own.
+        let commands = match host_commands.take() {
+            Some(kept) if cfg!(not(target_os="macos")) => { ok(be::rebegin_commands(&kept)); kept }
+            kept => { host_commands=kept; ok(be::begin_commands(&queue)) }
+        };
         let native=ok(be::native_commands(&commands));
         let native=be::NativeCommands { frame_serial:frame, ..native };
         ok(be::retire(&queue,frame-1));
         let adopted=match host_commands.take() {
+            _ if cfg!(not(target_os="macos"))=>commands.clone(),
             Some(kept) if ok(be::readopt_commands(&kept,native))=>kept,
             _=>ok(be::adopt_commands(&queue,native)),
         };
@@ -1784,7 +1825,7 @@ fn shared_backdrop_blur_case(prepared: bool, reenter: bool, large: bool) {
         assert!(prepared, "an unprepared blur must fail before recording its passes");
         assert_eq!(splits, 2, "each blurred view splits the app pass once");
         ok(be::end_render(&open_pass));
-        be::settle_commands(&adopted);
+        if cfg!(target_os="macos") { be::settle_commands(&adopted); }
         host_commands=Some(adopted);
         let submitted = ok(be::commit(&commands));
         ok(be::complete_through(&queue, submitted.epoch));

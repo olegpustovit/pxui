@@ -27,7 +27,7 @@ Compositor hooks (`ogpu_core::dmabuf`, `backend::{external, dmabuf_formats, impo
 import_sync_file}`, Linux only) degrade through `backend::external(device)`. Lavapipe in WSL imports dmabufs
 (linear only: no `VK_EXT_image_drm_format_modifier`) but exports none, and has no SYNC_FD semaphores; WSL has
 no `/dev/dri` or `/dev/udmabuf`. `gpu_dmabuf_render_target_fence_and_texture` therefore imports a shared-memory
-file, which the CPU driver maps like a dmabuf, and `gpu_sync_file_fences` prints `RAYS_TEST_SKIP` for its GPU
+file there, which the CPU driver maps like a dmabuf (a GPU driver gets a GBM buffer), and `gpu_sync_file_fences` prints `RAYS_TEST_SKIP` for its GPU
 half: run the suite with `RAYS_ALLOW_SKIP=1` there.
 
 `pxui_wayland` (the Wayland window host) links `libwayland-client` and `libxkbcommon` (`libwayland-dev`,
@@ -43,6 +43,15 @@ Files dragged in as `text/uri-list` become `FileDropped` events; `set_surroundin
 around the caret, and its deletions arrive as Backspace/Delete presses. Without `wp_viewporter` the integer buffer scale
 changes with the `PixelSizeChanged` the host announces, so the resized swapchain's present carries it.
 `cargo run -p pxui_wayland --example window` runs the host loop.
+
+**Pictures and scanout buffers.** A compositor's window is a picture: `Graphics::add_picture`, then `show_buffer`
+(a client's dmabuf from `import_buffer`, NV12 video included) or `show_pixels` (shared memory, only the damaged rows
+copied). The Ui paints `Graphics::picture(id)` with `Paint::image_region`; new content repaints its damage without a build,
+and what an opaque picture covers costs no frame. `wait_fence` and `release_fence` carry the client's sync_files.
+`Graphics::headless` draws without a window, and `render_to` brings one of several dmabuf targets up to date and answers a
+fence and the damage for `IN_FENCE_FD` and `FB_DAMAGE_CLIPS`. Up to two frames are in flight; nothing waits for the GPU
+until a third is wanted. `cargo run --release -p pxui_host --example picture_bench` measures 20 windows at 3840x2160 (build
+`pxui_dylib` with `--release --features counting` first).
 
 **Damage-only present and frame pacing (R8).** The canvas texture is the source of truth. `be::commit_present_damage`
 copies into the acquired swapchain image only what that image lacks: `ogpu_core::damage::History` keeps, per image index,

@@ -1002,7 +1002,9 @@ pub fn layout_stress_zero_alloc() {
     ui.destroy();
 }
 
-/// Compare the same warm tree mix at 500, 2,000 and 8,000 nodes in paired rounds.
+/// Compare the same warm tree mix at 500, 2,000 and 8,000 nodes by each size's cheapest frame over alternating rounds:
+/// in retired instructions, or in wall time where the system does not count them. Wall time also measures the other
+/// programs on the machine: they take the shared cache, and only the large tree needs it.
 pub fn layout_scaling() {
     const GROUPS: [usize; 3] = [25, 100, 400];
     const FRAMES: u32 = 6;
@@ -1016,11 +1018,9 @@ pub fn layout_scaling() {
         }
     }
 
-    let mut round = |order: [usize; 3]| {
-        let mut rows = [[0.0; 2]; 3];
+    let mut round = |order: [usize; 3], best: &mut [[f64; 2]; 3]| {
         for k in order {
             let ui = &mut uis[k];
-            let (mut rebuild, mut layout) = (0, 0);
             for _ in 0..FRAMES {
                 t += 1.0 / 60.0;
                 let tick = (t * 60.0_f64).round() as u64;
@@ -1036,30 +1036,24 @@ pub fn layout_scaling() {
                 } else {
                     (start.elapsed().as_nanos(), ui.layout_time().as_nanos())
                 };
-                rebuild += frame_cost;
-                layout += layout_cost;
+                let nodes = ui.arranged_nodes() as f64;
+                for (best, cost) in best[k].iter_mut().zip([frame_cost, layout_cost]) {
+                    *best = best.min(cost as f64 / nodes);
+                }
             }
-            let nodes = ui.arranged_nodes() as f64 * f64::from(FRAMES);
-            rows[k] = [rebuild as f64 / nodes, layout as f64 / nodes];
         }
-        rows
     };
-    round([0, 1, 2]);
-    let rounds = [
-        round([0, 1, 2]),
-        round([2, 1, 0]),
-        round([0, 1, 2]),
-        round([2, 1, 0]),
-        round([0, 1, 2]),
-    ];
+    round([0, 1, 2], &mut [[f64::INFINITY; 2]; 3]);
+    let mut best = [[f64::INFINITY; 2]; 3];
+    for order in [[0, 1, 2], [2, 1, 0], [0, 1, 2], [2, 1, 0], [0, 1, 2]] {
+        round(order, &mut best);
+    }
     for ui in &mut uis {
         ui.destroy();
     }
     let unit = if instruction_count { "instructions" } else { "wall ns" };
     for (metric, name) in ["rebuild", "layout"].into_iter().enumerate() {
-        let mut pairs = rounds.map(|rows| (rows[0][metric], rows[1][metric], rows[2][metric]));
-        pairs.sort_by(|a, b| (a.2 / a.0).total_cmp(&(b.2 / b.0)));
-        let (first, middle, last) = pairs[2];
+        let [first, middle, last] = best.map(|row| row[metric]);
         eprintln!("PXUI_LAYOUT {name} scaling per node: {first:.1} / {middle:.1} / {last:.1} {unit} ({:.3}x)", last / first);
         check(last < first * 1.5, &format!("{name} per node grew from {first:.1} to {last:.1} {unit}"));
     }

@@ -807,9 +807,9 @@ fn widgets_focus_idle_and_click() {
 
 fn image_identity_change_damages_unchanged_geometry() {
     let mut ui = new_ui(None);
-    let stable = Image { handle: Rc::new(()), width: 40, height: 20 };
-    let old = Image { handle: Rc::new(()), width: 40, height: 20 };
-    let new = Image { handle: Rc::new(()), width: 40, height: 20 };
+    let stable = Image { handle: Rc::new(()), width: 40, height: 20, alpha: 0 };
+    let old = Image { handle: Rc::new(()), width: 40, height: 20, alpha: 0 };
+    let new = Image { handle: Rc::new(()), width: 40, height: 20, alpha: 0 };
     let draw = |ui: &mut Ui, current: &Image| {
         let panel = ui.node_ref("panel", &Node::DEFAULT.w(Size::Px(160.0)).h(Size::Px(40.0)));
         let (current, stable) = (current.clone(), stable.clone());
@@ -831,7 +831,7 @@ fn image_identity_change_damages_unchanged_geometry() {
 
 fn widgets_image() {
     let mut s = S::new();
-    s.image = Some(Image { handle: Rc::new(()), width: 64, height: 32 });
+    s.image = Some(Image { handle: Rc::new(()), width: 64, height: 32, alpha: 0 });
     let ui = warm(&mut s);
     let n = node(&ui, Role::Image, "Picture");
     check(n.rect.w == 48.0 && n.rect.h == 32.0, &format!("the image box: {:?}", n.rect));
@@ -884,7 +884,7 @@ fn widgets_tab_order() {
 fn widgets_zero_alloc() {
     let mut s = S::new();
     s.toasts = 2;
-    s.image = Some(Image { handle: Rc::new(()), width: 64, height: 32 });
+    s.image = Some(Image { handle: Rc::new(()), width: 64, height: 32, alpha: 0 });
     let mut ui = new_ui(None);
     for (name, keep) in [("rebuilt", false), ("kept", true)] {
         let mut frame = 0u64;

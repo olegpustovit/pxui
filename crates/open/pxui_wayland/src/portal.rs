@@ -5,10 +5,16 @@
 use crate::{DialogFilter, DialogKind, Error, NO_FILE_DIALOG};
 use input::Event;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::{ErrorKind, Read as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+pub(crate) mod disks;
+pub(crate) mod notifications;
 pub(crate) mod settings;
+pub(crate) mod tray;
 
 #[repr(C)]
 struct RawConn(c_void);
@@ -41,6 +47,16 @@ unsafe extern "C" {
     fn pd_next(m: *mut RawMsg) -> c_int;
     fn pd_recurse(m: *mut RawMsg) -> c_int;
     fn pd_up(m: *mut RawMsg);
+    fn pd_interface(m: *mut RawMsg) -> *const c_char;
+    fn pd_sender(m: *mut RawMsg) -> *const c_char;
+    fn pd_new_reply(call: *mut RawMsg) -> *mut RawMsg;
+    fn pd_new_error(call: *mut RawMsg, name: *const c_char, text: *const c_char) -> *mut RawMsg;
+    fn pd_new_signal(path: *const c_char, iface: *const c_char, member: *const c_char) -> *mut RawMsg;
+    fn pd_address_to(m: *mut RawMsg, name: *const c_char);
+    fn pd_valid_path(path: *const c_char) -> c_int;
+    fn pd_no_reply(m: *mut RawMsg) -> c_int;
+    fn pd_limit(c: *mut RawConn, bytes: i64);
+    fn pd_wait_either(bus: c_int, wake: c_int) -> c_int;
 }
 
 const METHOD_RETURN: i32 = 2;
@@ -110,6 +126,46 @@ impl Conn {
     fn buffered(&self) -> bool {
         unsafe { pd_buffered(self.0.as_ptr()) != 0 }
     }
+    /// Stop reading the bus while messages of this many bytes wait here.
+    fn limit(&self, bytes: i64) { unsafe { pd_limit(self.0.as_ptr(), bytes) } }
+}
+
+/// Whether a path from another program may be called: libdbus ends the process for one that is not valid.
+fn valid_path(path: &str) -> bool {
+    let path = cstr(path);
+    // SAFETY: a NUL-terminated text.
+    unsafe { pd_valid_path(path.as_ptr()) != 0 }
+}
+
+/// Sleeps until the bus has a message or the owner of a service writes to `listen`; false once that has closed it.
+fn sleep(conn: &Conn, listen: &UnixStream) -> Result<bool, String> {
+    // SAFETY: both descriptors stay open while this waits.
+    if unsafe { pd_wait_either(conn.fd(), listen.as_raw_fd()) } == 0 { return Ok(true); }
+    let mut listen = listen;
+    match listen.read(&mut [0; 64]) {
+        Ok(0) => Ok(false),
+        Err(error) if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Err(error.to_string()),
+        _ => Ok(true),
+    }
+}
+
+/// `text` without control characters or ones that reorder the text around them, in at most `limit` bytes. White space
+/// becomes single spaces, or single line breaks with `lines`.
+fn clean(text: &str, limit: usize, lines: bool) -> String {
+    let mut out = String::new();
+    let mut gap = None;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if lines && ch == '\n' { gap = Some('\n'); } else { gap = gap.or(Some(' ')); }
+            continue;
+        }
+        if ch.is_control() || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}') { continue; }
+        let space = gap.take().filter(|_| !out.is_empty());
+        if out.len() + space.map_or(0, char::len_utf8) + ch.len_utf8() > limit { break; }
+        out.extend(space);
+        out.push(ch);
+    }
+    out
 }
 
 impl Drop for Conn {
@@ -128,6 +184,24 @@ impl Msg {
         // SAFETY: NUL-terminated names; NULL only when libdbus is out of memory.
         Msg(NonNull::new(unsafe { pd_new_call(d.as_ptr(), p.as_ptr(), i.as_ptr(), m.as_ptr()) }).expect("libdbus: out of memory"))
     }
+    /// A signal from us, for everyone or the one `address_to` names.
+    fn signal(path: &str, iface: &str, member: &str) -> Msg {
+        let (p, i, m) = (cstr(path), cstr(iface), cstr(member));
+        // SAFETY: as for `call`.
+        Msg(NonNull::new(unsafe { pd_new_signal(p.as_ptr(), i.as_ptr(), m.as_ptr()) }).expect("libdbus: out of memory"))
+    }
+    fn address_to(&mut self, name: &str) {
+        let name = cstr(name);
+        // SAFETY: a live message and a NUL-terminated name, which the shim checks.
+        unsafe { pd_address_to(self.0.as_ptr(), name.as_ptr()) }
+    }
+    // SAFETY (these two): a live call; NULL only when libdbus is out of memory.
+    fn reply(&self) -> Msg { Msg(NonNull::new(unsafe { pd_new_reply(self.0.as_ptr()) }).expect("libdbus: out of memory")) }
+    fn refuse(&self, name: &str, why: &str) -> Msg {
+        let (name, why) = (cstr(name), cstr(why));
+        Msg(NonNull::new(unsafe { pd_new_error(self.0.as_ptr(), name.as_ptr(), why.as_ptr()) }).expect("libdbus: out of memory"))
+    }
+    fn wants_reply(&self) -> bool { unsafe { pd_no_reply(self.0.as_ptr()) == 0 } }
     fn put(&mut self, kind: u8, v: *const c_void, len: usize) -> &mut Msg {
         // SAFETY: a live message; `v` points at a value of `kind` (or `len` text bytes), which the shim copies.
         unsafe { pd_put(self.0.as_ptr(), c_int::from(kind), v, len) };
@@ -135,6 +209,7 @@ impl Msg {
     }
     fn s(&mut self, v: &str) -> &mut Msg { self.put(b's', v.as_ptr().cast(), v.len()) }
     fn u(&mut self, v: u32) -> &mut Msg { self.put(b'u', (&v as *const u32).cast(), 0) }
+    fn i(&mut self, v: i32) -> &mut Msg { self.put(b'i', (&v as *const i32).cast(), 0) }
     fn y(&mut self, v: u8) -> &mut Msg { self.put(b'y', (&v as *const u8).cast(), 0) }
     fn b(&mut self, v: bool) -> &mut Msg { self.put(b'b', (&u32::from(v) as *const u32).cast(), 0) }
     /// Open a container: `b'a'` with the element signature, `b'v'` with the contents', `b'r'`/`b'e'` with "".
@@ -152,6 +227,8 @@ impl Msg {
     fn kind(&self) -> i32 { unsafe { pd_kind(self.0.as_ptr()) } }
     fn path(&self) -> &str { text(unsafe { pd_path(self.0.as_ptr()) }) }
     fn member(&self) -> &str { text(unsafe { pd_member(self.0.as_ptr()) }) }
+    fn interface(&self) -> &str { text(unsafe { pd_interface(self.0.as_ptr()) }) }
+    fn sender(&self) -> &str { text(unsafe { pd_sender(self.0.as_ptr()) }) }
     fn error_name(&self) -> &str { text(unsafe { pd_error_name(self.0.as_ptr()) }) }
     fn reply_serial(&self) -> u32 { unsafe { pd_reply_serial(self.0.as_ptr()) } }
     /// The current argument's type code (0 past the end).
@@ -180,6 +257,10 @@ impl Msg {
         Some(text(p))
     }
     fn read_u32(&mut self) -> Option<u32> { self.get(b'u').map(|v| u32::from_ne_bytes([v[0], v[1], v[2], v[3]])) }
+    fn read_i32(&mut self) -> Option<i32> { self.get(b'i').map(|v| i32::from_ne_bytes([v[0], v[1], v[2], v[3]])) }
+    fn read_bool(&mut self) -> Option<bool> { self.get(b'b').map(|v| v[..4] != [0; 4]) }
+    /// Step past the current argument.
+    fn skip(&mut self) { unsafe { pd_next(self.0.as_ptr()); } }
     /// Step into the current container; false if it is none.
     fn enter(&mut self) -> bool { unsafe { pd_recurse(self.0.as_ptr()) != 0 } }
     /// Leave the container and step past it.

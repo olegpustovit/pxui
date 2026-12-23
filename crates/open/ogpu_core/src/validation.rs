@@ -315,23 +315,21 @@ fn admit_ordinary_kind(capabilities: &Caps, mut descriptor: TextureDescriptor, d
     let operation = OP;
     if matches!(
         descriptor.format,
-        TextureFormat::Bgra8Unorm
-            | TextureFormat::Bgra8UnormSrgb
-            | TextureFormat::Depth32Float
+        TextureFormat::Bgra8UnormSrgb | TextureFormat::Depth32Float
     ) {
         return Err(invalid(
             operation,
-            "OGPU texture descriptors require an RGBA color format",
+            "OGPU texture descriptors require a linear color format",
         ));
     }
-    if descriptor.format != TextureFormat::Rgba8Unorm
+    if !matches!(descriptor.format, TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm)
         && (descriptor.usage.contains(&TextureUsage::RenderAttachment)
             || descriptor.sample_count > 1)
     {
         return Err(error::make(
             operation,
             ErrorKind::Unsupported,
-            "float textures are not render attachments",
+            "only 8-bit RGBA and BGRA textures are render attachments",
         ));
     }
     if descriptor.usage.is_empty() { return Err(invalid(OP, "texture usage is empty")); }

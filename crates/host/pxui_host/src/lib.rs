@@ -63,7 +63,7 @@ pub use pxui_sdl::{DialogFilter, DialogKind, Waker, Window};
 pub use pxui_sdl::Chrome;
 
 #[cfg(target_os = "linux")]
-pub use pxui_wayland::{DialogFilter, DialogKind, Waker, Window};
+pub use pxui_wayland::{CursorShape, DialogFilter, DialogKind, Disk, DiskNews, Disks, Notification, NotificationEnd, Notifications, Tray, TrayItem, TrayMenu, TrayRow, Waker, Window};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod graphics;
@@ -75,10 +75,24 @@ pub use graphics::{MetalSurface, MetalWarmup};
 #[cfg(target_os = "linux")]
 mod graphics_vulkan;
 #[cfg(target_os = "linux")]
-pub use graphics_vulkan::Graphics;
+pub use graphics_vulkan::{CaptureId, CaptureLayer, CaptureReader, Drawn, Graphics, TargetId};
+/// Opens the Vulkan device while the app opens its window and UI; [`Graphics`] then takes it. Keep it until then.
+#[cfg(target_os = "linux")]
+pub use ogpu_vulkan::backend::Warmup as VulkanWarmup;
+#[cfg(target_os = "linux")]
+mod surfaces;
+#[cfg(target_os = "linux")]
+mod video;
+#[cfg(target_os = "linux")]
+pub use surfaces::{BufferId, PictureId, Shown};
+/// DRM formats, modifiers and buffer descriptions.
+#[cfg(target_os = "linux")]
+pub use ogpu_core::dmabuf::{self, Pixels};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod window_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod headless_tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 fn main() { window_tests::main(); }
 #[cfg(all(test, not(any(target_os = "macos", target_os = "linux"))))]

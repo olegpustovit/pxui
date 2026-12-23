@@ -322,6 +322,10 @@ pub trait DriverRenderEncoder {
     fn set_stage_sampler(&self, stage: ShaderStage, index: i64, sampler: &dyn DriverSampler) -> Result<(), Error>;
     fn set_viewport(&self, rect: crate::render_pass::AdmittedViewport) -> Result<(), Error>;
     fn set_scissor(&self, rect: Rect) -> Result<(), Error>;
+    /// Fills `rect` of the first colour attachment, blending nothing.
+    fn clear_rect(&self, _rect: Rect, _color: [f32; 4]) -> Result<(), Error> {
+        Err(error::make("Backend.clear_rect", ErrorKind::Unsupported, "clearing part of a pass is unavailable"))
+    }
     fn set_cull(&self, cull: Cull) -> Result<(), Error>;
     fn set_winding(&self, winding: Winding) -> Result<(), Error>;
     fn set_depth_state(&self, state: Option<DepthState>) -> Result<(), Error>;
@@ -377,6 +381,10 @@ pub trait DriverCommands {
     /// Record a texture upload into this command stream instead of submitting internally.
     fn write_texture(&self, _texture: &dyn DriverResource, _write: &TextureRead, _bytes: &[u8]) -> Result<(), Error> {
         Err(error::make("Backend.write_texture_on", ErrorKind::Unsupported, "command-buffer texture upload is unavailable"))
+    }
+    /// Copies the same-size `rects` (`None`: everything) of `source` into `target`, converting the format.
+    fn blit_texture(&self, _source: &dyn DriverResource, _target: &dyn DriverResource, _rects: Option<&[Rect]>) -> Result<(), Error> {
+        Err(error::make("Backend.blit_texture", ErrorKind::Unsupported, "texture blits are unavailable"))
     }
     fn adopt_render_encoder(&self, _native: NativePass, _target: &DriverRenderTarget) -> Result<Box<dyn DriverRenderEncoder>, Error> {
         Err(error::make("Backend.adopt_render_encoder", ErrorKind::Unsupported, "render-pass adoption is unavailable"))
@@ -452,6 +460,13 @@ pub trait DriverQueue {
     fn export_sync_file(&self) -> Result<std::os::fd::OwnedFd, Error> {
         Err(error::make("Backend.export_sync_file", ErrorKind::Unsupported, "backend has no sync_file fences"))
     }
+    /// The next commit also signals a sync_file, which `take_fence` then hands out once.
+    #[cfg(unix)]
+    fn fence_next_commit(&self) -> Result<(), Error> {
+        Err(error::make("Backend.fence_next_commit", ErrorKind::Unsupported, "backend has no sync_file fences"))
+    }
+    #[cfg(unix)]
+    fn take_fence(&self) -> Option<std::os::fd::OwnedFd> { None }
     /// Makes the next submitted work wait for `fence`.
     #[cfg(unix)]
     fn import_sync_file(&self, _fence: std::os::fd::OwnedFd) -> Result<(), Error> {
@@ -486,6 +501,8 @@ pub trait DriverDevice {
     fn create_queue(&self) -> Result<Box<dyn DriverQueue>, Error>;
     fn create_surface(&self, configuration: &surface::AdmittedConfiguration) -> Result<Box<dyn DriverSurface>, Error>;
     fn destroy_device(&self) -> Result<(), Error>;
+    /// See [`trim`]. A backend that keeps no spare memory has nothing to do.
+    fn trim(&self) {}
     #[cfg(unix)]
     fn external(&self) -> crate::dmabuf::External { crate::dmabuf::External::default() }
     #[cfg(unix)]
@@ -1083,7 +1100,8 @@ pub fn wrap_texture(device: &Device, native: NativeTexture) -> Result<Texture, E
         0 => TextureFormat::R8Unorm, 1 => TextureFormat::Rgba8Unorm, 2 => TextureFormat::Bgra8Unorm,
         3 => TextureFormat::Bgra8UnormSrgb, 4 => TextureFormat::Rgba16Float,
         5 => TextureFormat::Rgba32Float, 6 => TextureFormat::Depth32Float,
-        7 => TextureFormat::R16Float, 8 => TextureFormat::Rg16Float, 9 => TextureFormat::R32Float,
+        7 => TextureFormat::R16Float, 8 => TextureFormat::Rg16Float, 9 => TextureFormat::R32Float, 10 => TextureFormat::Rg8Unorm,
+        11 => TextureFormat::Rgb10a2Unorm, 12 => TextureFormat::Bgr10a2Unorm, 13 => TextureFormat::R16Unorm, 14 => TextureFormat::Rg16Unorm,
         _ => return Err(make_error(OP, ErrorKind::InvalidArgument, "unknown native texture format")),
     };
     if matches!(format, TextureFormat::Depth32Float) {
@@ -1116,6 +1134,9 @@ pub fn create_memoryless_texture(device: &Device, depth: bool, descriptor: Textu
 pub fn external(device: &Device) -> crate::dmabuf::External {
     if device.0.dead.get() { crate::dmabuf::External::default() } else { device.0.raw().external() }
 }
+/// Gives back the memory kept for the uploads of the next frames. Call it once drawing has stopped for a while: spare memory
+/// otherwise goes only as frames go by.
+pub fn trim(device: &Device) { if !device.0.dead.get() { device.0.raw().trim(); } }
 /// The DRM formats and modifiers a compositor can advertise; only formats with a `TextureFormat`.
 #[cfg(unix)]
 pub fn dmabuf_formats(device: &Device) -> Vec<crate::dmabuf::Format> {
@@ -1148,6 +1169,19 @@ pub fn export_sync_file(queue: &Queue) -> Result<std::os::fd::OwnedFd, Error> {
     if q.dead { return Err(make_error("Backend.export_sync_file", ErrorKind::StaleHandle, "queue is destroyed")); }
     q.raw().export_sync_file()
 }
+/// The next commit on this queue also signals a sync_file, with no submit of its own; `take_fence` hands it out after that commit.
+#[cfg(unix)]
+pub fn fence_next_commit(queue: &Queue) -> Result<(), Error> {
+    let q = queue.0.borrow();
+    if q.dead { return Err(make_error("Backend.fence_next_commit", ErrorKind::StaleHandle, "queue is destroyed")); }
+    q.raw().fence_next_commit()
+}
+/// The sync_file of the commit that followed `fence_next_commit`; `None` when there is none or it was taken.
+#[cfg(unix)]
+pub fn take_fence(queue: &Queue) -> Option<std::os::fd::OwnedFd> {
+    let q = queue.0.borrow();
+    if q.dead { None } else { q.raw().take_fence() }
+}
 /// Makes the next submitted work wait for `fence` (a client's acquire fence) on the GPU, or on the CPU
 /// before returning when `external(device).sync_file_import` is false.
 #[cfg(unix)]
@@ -1162,7 +1196,7 @@ pub fn create_queue(device: &Device) -> Result<Queue, Error> {
     live(OP, device)?;
     let raw = device.0.raw().create_queue()?;
     device.0.children.set(device.0.children.get() + 1);
-    let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(Some(raw)), device: device.clone(), dead: false, submitted: 0, completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default(), durations: Vec::new() })));
+    let queue = Queue(Rc::new(RefCell::new(QueueInner { raw: RefCell::new(Some(raw)), device: device.clone(), dead: false, submitted: 0, completed_epoch: 0, external_retirement: Cell::new(false), retired_epoch: Cell::new(0), gpu_timing: GpuTiming::default(), durations: Vec::with_capacity(DURATION_CAPACITY + 1) })));
     device.0.queues.borrow_mut().push(Rc::downgrade(&queue.0));
     Ok(queue)
 }
@@ -1274,6 +1308,20 @@ pub fn write_texture_on(commands: &Commands, texture: &Texture, mip: Option<i64>
     if bytes.len() < required { return Err(make_error(OP, ErrorKind::InvalidArgument, "bytes do not cover the texture region")); }
     commands.0.raw().write_texture(&*texture.resource.0.raw(), &layout, bytes)
 }
+/// Copies the same-size `rects` (`None`: everything) of `source` into `target` outside a pass, converting the format: a retained
+/// canvas into a scanout buffer. `target` is a render attachment (an imported dmabuf, say).
+pub fn blit_texture(commands: &Commands, source: &Texture, target: &Texture, rects: Option<&[Rect]>) -> Result<(), Error> {
+    const OP: &str = "Backend.blit_texture";
+    recording(OP, commands)?;
+    for texture in [source, target] {
+        not_wrapped(OP, texture)?;
+        resource_check(OP, &commands_device(commands), &texture.resource)?;
+    }
+    if !target.texture_descriptor.usage.contains(&TextureUsage::RenderAttachment) {
+        return Err(make_error(OP, ErrorKind::InvalidArgument, "blit target is not a render attachment"));
+    }
+    commands.0.raw().blit_texture(&*source.resource.0.raw(), &*target.resource.0.raw(), rects)
+}
 /// Stable pointer and length of a `create_host_buffer` buffer: create it once, write ranges every frame,
 /// call `flush_host_range` after writing. Valid until the buffer is destroyed; synchronising with GPU reads is the caller's job.
 pub fn host_ptr(buffer: &Buffer) -> Result<(std::ptr::NonNull<u8>, usize), Error> {
@@ -1306,9 +1354,9 @@ fn completed(queue: &Queue, epoch: i64) {
         if let Some(d) = duration {
             q.gpu_timing.gpu_seconds += d;
             q.durations.insert(0, (e, d));
+            q.durations.truncate(DURATION_CAPACITY);
         }
     }
-    q.durations.truncate(DURATION_CAPACITY);
 }
 pub fn complete_through(queue: &Queue, epoch: i64) -> Result<(), Error> {
     if bound_epoch("Backend.complete_through", queue, epoch)? { return Err(make_error("Backend.complete_through", ErrorKind::InvalidArgument, "completion epoch is invalid")); }
@@ -2997,6 +3045,17 @@ pub fn set_scissor(encoder: &RenderEncoder, rect: Rect) -> Result<(), Error> {
         return Err(make_error(OP, ErrorKind::InvalidArgument, "scissor rectangle is outside the render pass"));
     }
     encoder.0.raw().set_scissor(rect)
+}
+/// Fills `rect` of an open pass's first colour attachment, blending nothing: the ground of a repaint that loads the rest.
+pub fn clear_rect(encoder: &RenderEncoder, rect: Rect, color: [f32; 4]) -> Result<(), Error> {
+    const OP: &str = "Backend.clear_rect";
+    open_render(OP, encoder)?;
+    valid_rect(OP, rect)?;
+    let (width, height) = encoder.0.extent.get();
+    if rect.width == 0 || rect.height == 0 || rect.x > width || rect.width > width - rect.x || rect.y > height || rect.height > height - rect.y {
+        return Err(make_error(OP, ErrorKind::InvalidArgument, "clear rectangle is empty or outside the render pass"));
+    }
+    encoder.0.raw().clear_rect(rect, color)
 }
 pub fn set_cull(encoder: &RenderEncoder, cull: Cull) -> Result<(), Error> {
     open_render("Backend.set_cull", encoder)?;

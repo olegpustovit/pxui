@@ -49,6 +49,8 @@ mod touch;
 pub mod gesture;
 mod reorder;
 mod promotion;
+mod images;
+pub use images::{image_pixels, opaque_cover, opaque_image, Pixels, Uncovered};
 use string_pool::{EmptyStrings, Field as StringField};
 
 impl StringField {
@@ -1059,6 +1061,8 @@ pub struct Image {
     pub handle: Rc<dyn Any>,
     pub width: i64,
     pub height: i64,
+    /// `flags::image::PREMULTIPLIED` or `OPAQUE`: how its instances read the texels' alpha
+    pub alpha: u8,
 }
 
 /// One paint layer: the base UI, then a layer per floating root (`key` is its box key; 0 for the
@@ -1458,6 +1462,8 @@ pub struct Ui {
     /// slot for its zone only in such a frame
     drop_zones: i64,
     density: i64,
+    /// Device pixels per point, exactly.
+    pixel_scale: f32,
     kit_row_height: i64,
     /// The kit row exactly (`kit_row_height` is it rounded): the theme's row in a frame, `font_points + 11` (at least 24) between.
     row_points: f32,
@@ -1815,6 +1821,7 @@ impl Ui {
             first_build: 1,
             drop_zones: -1,
             density: 1,
+            pixel_scale: 1.0,
             kit_row_height: 24,
             row_points: 24.0,
             closed_section: NONE,
@@ -2920,6 +2927,8 @@ impl Ui {
 
     /// Integer rendering density shared with Paint (host scale rounded to at least one).
     pub fn density(&self) -> i64 { self.density }
+    /// Device pixels per point, exactly, and at least one: what edges, text and glyphs snap to.
+    pub fn scale(&self) -> f32 { self.pixel_scale.max(1.0) }
 
     pub fn view_size(&self) -> (f32, f32) {
         (self.view_w, self.view_h)
@@ -5581,10 +5590,11 @@ impl Ui {
                 let spans=rich.map_or(&[][..], |r|r.spans(&self.span_arena));
                 let ahead=self.boxes[index].ahead;
                 let deferred=text.queue_counts().0;
+                let scale=self.pixel_scale.max(1.0);
                 let mut natural=if matches!(n.w,Size::Fit) {
                     lay_out_node(text,&stored.text_layout,n.flags,&style,0.0,value,spans,ahead).unwrap().1.w+inset.l+inset.r
                 } else {0.0};
-                if pixel { natural=(natural*self.density as f32).ceil()/self.density as f32; }
+                if pixel { natural=(natural*scale).ceil()/scale; }
                 if matches!(n.w,Size::Fit) {cw=cw.max(natural);}
                 if line_box && matches!(n.h,Size::Fit) {
                     let width=match n.w {
@@ -5978,8 +5988,8 @@ impl Ui {
                     g.velocity = SCROLL_BOUNCE_LAUNCH * arrival / (SCROLL_BOUNCE_B - SCROLL_BOUNCE_A);
                 } else {
                     // on whole device pixels, so text is sharp where the coast ends
-                    let density = self.density as f64;
-                    *self.offset_mut(ax, slot) = ((y * density).round() / density) as f32;
+                    let scale = f64::from(self.scale());
+                    *self.offset_mut(ax, slot) = ((y * scale).round() / scale) as f32;
                     let minimum = if g.mode == 3 { SCROLL_FINGER_MIN_VELOCITY } else { SCROLL_MIN_VELOCITY };
                     if (g.velocity * (-t / tau).exp()).abs() < minimum {
                         self.glides[ax][slot].mode = 0;
@@ -6690,7 +6700,7 @@ fn scroll_travel(overscroll: f64, height: f64) -> f64 {
 #[derive(Default)]
 pub(crate) struct MonoRun {
     generation: u64,
-    key: Option<((f32, f32), f32, Rect, u16, i64, i64, Rgba)>,
+    key: Option<((f32, f32), f32, Rect, u16, i64, u32, Rgba)>,
     evictions: u64,
     fonts: Option<std::sync::Arc<()>>,
     text: String,
@@ -6715,8 +6725,10 @@ pub struct Paint {
     pub theme: Tokens,
     pub font_size: i64,
     pub row_height: i64,
-    /// device pixels per point
+    /// device pixels per point, rounded; `Shapes::scale` is what to snap with
     pub density: i64,
+    /// Device pixels per point, exactly (`density` is it rounded).
+    pub pixel_scale: f32,
     /// the `Ui`'s colour tokens resolved for `theme` (`Ui::color`), transparent past the table
     pub colors: [Rgba; pxui_types::theme::ColorToken::LIMIT],
     /// the root theme's label look, which a `Label`'s unset fields resolve from (`Paint::label`)
@@ -6815,7 +6827,7 @@ impl Paint {
     pub fn chars(&mut self, at: (f32, f32), style: &Style, color: Option<Rgba>, caps: bool, text: &str) -> f32 {
         let (key, zero) = lay_out(&mut self.text, style, 0.0, "0");
         if text.bytes().any(|byte| byte.is_ascii_digit()) {
-            let scale = self.density as f32;
+            let scale = self.scale();
             self.text.prepare_glyphs(key, scale);
             for digit in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "-"] {
                 let (key, _) = lay_out(&mut self.text, style, 0.0, digit);
@@ -7171,8 +7183,24 @@ impl Paint {
         if w > 0.0 && h > 0.0 {
             self.bind(image);
             let (rect, uv) = crate::draw::fit(fit, [image.width as f32, image.height as f32], [x, y, x + w, y + h], [0.0, 0.0, 1.0, 1.0]);
-            self.push(Instance { flags: crate::draw::flags::image::SMOOTH, ..Instance::image(rect, uv, rgba(tint)) });
+            self.push(Instance { flags: crate::draw::flags::image::SMOOTH | image.alpha, ..Instance::image(rect, uv, rgba(tint)) });
         }
+    }
+
+    /// The `source` texels of an image stretched over `rect`, with its own corner radii. When `rect` is as many device pixels
+    /// as `source` has texels, rounded either way at a fractional scale, they are copied exactly, within the pixels `rect`
+    /// touches; any other size filters linearly.
+    pub fn image_region(&mut self, rect: Rect, image: &Image, source: Rect, radii: [f32; 4], tint: Rgba) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || source.w <= 0.0 || source.h <= 0.0 { return; }
+        self.bind(image);
+        // Programs round a fractional size up, down or to the nearest: any of them is this many pixels.
+        let near = |points: f32, texels: f32| (points * self.pixel_scale - texels).abs() < 1.0;
+        let exact = near(rect.w, source.w) && near(rect.h, source.h) && [source.x, source.y, source.w, source.h].iter().all(|v| v.fract() == 0.0);
+        let rect = if exact { Rect::new(rect.x, rect.y, source.w / self.pixel_scale, source.h / self.pixel_scale) } else { rect };
+        let (w, h) = (image.width as f32, image.height as f32);
+        let uv = [source.x / w, source.y / h, (source.x + source.w) / w, (source.y + source.h) / h];
+        let flags = image.alpha | if exact { crate::draw::flags::image::PIXELS } else { crate::draw::flags::image::SMOOTH };
+        self.push(Instance { flags, ..Instance::image([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h], uv, rgba(tint)).radii(radii) });
     }
 
     /// An image as a nine-slice frame (CSS `border-image`): corners `inset` texels in (`[left, top,
@@ -7181,7 +7209,7 @@ impl Paint {
         if w > 0.0 && h > 0.0 {
             self.bind(image);
             for i in crate::draw::nine_slice([x, y, x + w, y + h], [0.0, 0.0, 1.0, 1.0], [image.width as f32, image.height as f32], inset, rgba(tint)) {
-                self.push(Instance { flags: crate::draw::flags::image::SMOOTH, ..i });
+                self.push(Instance { flags: crate::draw::flags::image::SMOOTH | image.alpha, ..i });
             }
         }
     }
@@ -7233,7 +7261,7 @@ impl Paint {
     }
 
     pub(crate) fn retained_mono_run(&mut self, saved: &mut MonoRun, at: (f32, f32), char_w: f32, text: &str, ink: Rgba, colors: &[(usize, usize, Rgba)]) {
-        let key = (at, char_w, self.clip_rect, self.view, self.font_size, self.density, ink);
+        let key = (at, char_w, self.clip_rect, self.view, self.font_size, self.scale().to_bits(), ink);
         let evictions = self.text.evictions();
         if saved.key == Some(key) && saved.evictions == evictions && saved.text == text && saved.colors == colors
             && saved.fonts.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, self.text.font_generation()))
@@ -7314,7 +7342,7 @@ impl Paint {
     }
 
     fn paint_layout(&mut self, at: (f32, f32), below: f32, color: Option<Rgba>, key: u64, m: Metrics, opacity: f32, decorated: bool, growing: bool) -> Metrics {
-        let d = self.density as f32;
+        let d = self.scale();
         let snap = |v: f32| (v * d).round() / d;
         let baseline = snap(at.1 + below);
         let left = snap(at.0);
@@ -7330,14 +7358,14 @@ impl Paint {
         };
         if decorated { t.decorations(key,false,&mut |deco|decoration(deco,layer)); }
         let glyph_paint = pxui_text::GlyphPaint { clip, view, color, opacity, growing };
-        t.draw_at_baseline(key, (left, baseline), self.density, glyph_paint, &mut layer.instances, &mut layer.breaks);
+        t.draw_at_baseline(key, (left, baseline), d, glyph_paint, &mut layer.instances, &mut layer.breaks);
         if decorated { t.decorations(key,true,&mut |deco|decoration(deco,layer)); }
         m
     }
 
     /// Paints a selectable text's highlight; returns where its rectangles are, for `ink_selected`.
     fn text_highlight(&mut self, hit: &std::cell::Cell<Option<TextHit>>, [a, b]: [usize; 2], at: (f32, f32), below: f32, key: u64, opacity: f32) -> std::ops::Range<usize> {
-        let d = self.density as f32;
+        let d = self.scale();
         let snap = |v: f32| (v * d).round() / d;
         let origin = (snap(at.0), snap(at.1 + below) - self.text.glyph_baseline(key));
         hit.set(Some(TextHit { key, origin }));
@@ -7422,8 +7450,8 @@ impl Paint {
     pub(crate) fn styled_selection_fill(&mut self, style: &Style, text: &str, range: (usize, usize), at: (f32, f32), height: f32, color: Rgba) {
         let (key, _) = lay_out(&mut self.text, style, 0.0, text);
         let (clip,clip_radius,view)=self.stamp();
-        let density=self.density as f32;
-        let snap=|value:f32|(value*density-0.5).ceil()/density;
+        let scale=self.scale();
+        let snap=|value:f32|(value*scale-0.5).ceil()/scale;
         let (top,bottom)=(snap(at.1),snap(at.1+height));
         let instances=&mut self.layers[self.layer].instances;
         self.text.selection(key,range.0,range.1,&mut |r| {
@@ -7507,6 +7535,9 @@ impl Shapes for Paint {
     }
     fn density(&self) -> i64 {
         self.density
+    }
+    fn scale(&self) -> f32 {
+        self.pixel_scale.max(1.0)
     }
     fn theme(&self) -> Tokens {
         self.theme
@@ -7970,6 +8001,7 @@ impl Ui {
             font_size: self.font_size,
             row_height: self.kit_row_height,
             density: self.density,
+            pixel_scale: self.pixel_scale,
             colors: self.theme_colors.unwrap_or(self.colors[self.theme.tokens.is_dark() as usize]),
             label_look: self.theme.label.idle,
             selected_ink: self.theme.label.checked.text,
@@ -8451,13 +8483,14 @@ impl Ui {
         if self.counter_at.is_none() { self.phase_counts = None; }
         let (scale_x, scale_y) = frame.pixel_scale;
         let density = 1.max(scale_x.max(scale_y).round() as i64);
+        let pixel_scale = scale_x.max(scale_y) as f32;
         let size = (frame.input.size.0 as f32, frame.input.size.1 as f32);
         self.height_changed = size.1 != self.view_h;
-        if density != self.density || size != (self.view_w, self.view_h) {
+        if density != self.density || pixel_scale != self.pixel_scale || size != (self.view_w, self.view_h) {
             let previous = self.epoch;
             self.epoch += 1;
             self.full_damage = true;
-            if density == self.density {
+            if density == self.density && pixel_scale == self.pixel_scale {
                 for view in &mut self.views[1..] {
                     if view.viewport_independent && view.epoch == previous {
                         view.epoch = self.epoch;
@@ -8466,6 +8499,7 @@ impl Ui {
             }
         }
         self.density = density;
+        self.pixel_scale = pixel_scale;
         if let Some((source, target)) = self.repaint_palette.take() && target == self.epoch {
             self.recolor_views(source);
         }
@@ -9219,6 +9253,8 @@ pub fn cull_bounds(i: &Instance) -> [f32; 4] {
         kind::MASK if i.flags & flags::mask::LIGHT != 0 => 1.0 / half((i.extra[0] >> 16) as u16).max(1.0),
         // These shaders can write to the edge of the padded vertex quad.
         kind::GRID | kind::SHADOW => 1.0,
+        // It may move to the next device pixel.
+        kind::IMAGE if i.flags & flags::image::PIXELS != 0 => 1.0,
         _ => 0.0,
     };
     let edges = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
@@ -9226,7 +9262,7 @@ pub fn cull_bounds(i: &Instance) -> [f32; 4] {
 }
 
 fn geometry_bounds(i: &Instance) -> Rect {
-    use crate::draw::kind;
+    use crate::draw::{flags, kind};
     let [a, b, c, d] = i.rect;
     let span = |x0: f32, y0: f32, x1: f32, y1: f32, grow: f32| Rect::new(x0 - grow, y0 - grow, x1 - x0 + 2.0 * grow, y1 - y0 + 2.0 * grow);
     match i.kind {
@@ -9241,6 +9277,8 @@ fn geometry_bounds(i: &Instance) -> Rect {
             let grow = 3.0 * half(i.extra[1] as u16) + half((i.extra[1] >> 16) as u16).abs();
             span(a.min(a + dx), b.min(b + dy), c.max(c + dx), d.max(d + dy), grow)
         }
+        // It may move to the next device pixel.
+        kind::IMAGE if i.flags & flags::image::PIXELS != 0 => span(a, b, c, d, 1.0),
         _ => Rect::new(a, b, c - a, d - b),
     }
 }

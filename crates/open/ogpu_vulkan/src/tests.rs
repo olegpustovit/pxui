@@ -82,7 +82,7 @@ fn shader_bytes(name: &str) -> Vec<u8> {
 #[test]
 fn gpu_compute_recording_replays_with_updated_uniforms() {
     use crate::vulkan as vk;
-    let device = vk::Device::create(true, true).unwrap();
+    let device = vk::Device::create(true, true, true).unwrap();
     let queue = device.queue().unwrap();
     let module = device.shader(&shader_bytes("scale2")).unwrap();
     let pipeline = vk::Pipeline::compute(&device, &module, "scale2", &[
@@ -1771,8 +1771,6 @@ fn gpu_conformance_render() {
     finish(&device);
 }
 
-/// VK_ERROR_OUT_OF_DEVICE_MEMORY is a typed Capacity error, never a crash. One buffer of twice the
-/// working set cannot fit any heap, so the driver refuses it at once.
 /// A standalone painter's three primitives: offscreen target readback, R8 sub-rectangle write, persistently mapped host buffer.
 #[test]
 fn gpu_painter_primitives() {
@@ -1812,9 +1810,12 @@ fn gpu_painter_primitives() {
     finish(&device);
 }
 
+/// VK_ERROR_OUT_OF_DEVICE_MEMORY is a typed Capacity error, never a crash. No memory may be taken to show it: NVIDIA's driver
+/// serves a buffer the card has no room for from the host's memory, and twice the free budget once ended the desktop session it
+/// ran in. An exbibyte is refused by `create_buffer` before the driver sees it, and no driver has one to give if that ever stops.
 #[test]
 fn gpu_out_of_device_memory_is_capacity() {
-    let raw = match crate::vulkan::Device::create(true,true) {
+    let raw = match crate::vulkan::Device::create(true, true, true) {
         Err(failure) if failure.kind == crate::vulkan::ErrorKind::NoAdapter => {
             eprintln!("RAYS_TEST_SKIP: OGPU conformance (Vulkan): skipped (no device)");
             assert!(std::env::var("RAYS_ALLOW_SKIP").as_deref() == Ok("1"), "missing required GPU/display/audio support; RAYS_ALLOW_SKIP=1 explicitly permits skipping");
@@ -1823,13 +1824,15 @@ fn gpu_out_of_device_memory_is_capacity() {
         Err(failure) => panic!("{failure}"),
         Ok(raw) => raw,
     };
-    let size = 2 * raw.memory().expect("native memory budget").device_local_budget;
-    // This probes physical OOM deliberately beyond Core's logical resource limit.
-    // The safe native allocation API still uses the owning backend's typed error mapper.
-    match raw.buffer(size,crate::vulkan::BufferKind::DeviceLocal) {
+    const SIZE: u64 = 1 << 60;
+    let held = raw.memory().expect("native memory budget").live_bytes;
+    assert!(raw.facts().expect("device facts").device_local_bytes < SIZE);
+    // This is deliberately beyond Core's logical resource limit. The safe native allocation API still uses the owning backend's typed error mapper.
+    match raw.buffer(SIZE,crate::vulkan::BufferKind::DeviceLocal) {
         Err(failure) => assert_eq!(crate::backend::of_vk("Ogpu_vulkan.create_buffer",failure).kind,ErrorKind::Capacity),
-        Ok(resource) => { drop(resource); panic!("a buffer of twice the working set was created"); }
+        Ok(resource) => { drop(resource); panic!("an exbibyte buffer was created"); }
     }
+    assert_eq!(raw.memory().expect("native memory budget").live_bytes, held, "a refused buffer is counted");
     drop(raw);
     assert_eq!(impl_::live_handles(), 0, "out-of-memory test leaked handles");
     assert_eq!(crate::vulkan::Device::validation_messages(), 0, "out-of-memory test: validation messages");
@@ -1864,7 +1867,7 @@ fn gpu_wayland_surface_swapchain_present() {
     use crate::vulkan as vk;
     use ogpu_core::validation::{admit_texture, TextureProfile};
     let Some(token) = wayland_probe_token("OGPU Wayland surface") else { return };
-    let device = vk::Device::create(true, true).expect("fatal-validation Vulkan device");
+    let device = vk::Device::create(true, true, true).expect("fatal-validation Vulkan device");
     let mut window = device.surface(&token, 1, 1, false).expect("VkSurfaceKHR from wl_surface");
     assert_eq!(window.acquire().unwrap(), vk::Acquire::Occluded, "no size asked yet");
     window.set_extent(64, 48);
@@ -1889,7 +1892,7 @@ fn gpu_wayland_damage_present_matches_canvas() {
     use ogpu_core::render_pass::Rect;
     use ogpu_core::validation::{admit_texture, TextureProfile};
     let Some(token) = wayland_probe_token("OGPU Wayland damage present") else { return };
-    let device = vk::Device::create(true, true).expect("fatal-validation Vulkan device");
+    let device = vk::Device::create(true, true, true).expect("fatal-validation Vulkan device");
     // Unthrottled (MAILBOX): the bare surface has no role, so the compositor sends no frame callbacks for FIFO to wait on.
     let mut window = device.surface(&token, 1, 1, true).expect("VkSurfaceKHR from wl_surface");
     window.set_full_present(false);
@@ -1963,8 +1966,13 @@ fn dmabuf_device() -> Option<(Device, ogpu_core::dmabuf::External)> {
     Some((device, external))
 }
 
-/// The linux-dmabuf format table: every listed modifier is importable somehow, linear RGBA8 is both
-/// texture and render target, and without VK_EXT_image_drm_format_modifier only linear is listed.
+#[cfg(target_os = "linux")]
+#[path = "../../../../tools/t/gbm.rs"]
+mod gbm;
+
+/// The linux-dmabuf format table: every listed modifier is importable somehow, RGBA8 is a texture when linear and
+/// both texture and render target in some layout (NVIDIA renders to its own only), and without
+/// VK_EXT_image_drm_format_modifier only linear is listed.
 #[cfg(target_os = "linux")]
 #[test]
 fn gpu_dmabuf_format_table() {
@@ -1981,8 +1989,8 @@ fn gpu_dmabuf_format_table() {
         }
     }
     let abgr = formats.iter().find(|f| f.fourcc == dmabuf::ABGR8888).expect("ABGR8888 is listed");
-    require(abgr.modifiers.iter().any(|m| m.modifier == dmabuf::MOD_LINEAR && m.texture && m.render && m.max_width >= 4),
-        "linear ABGR8888 imports as texture and render target");
+    require(abgr.modifiers.iter().any(|m| m.modifier == dmabuf::MOD_LINEAR && m.texture), "linear ABGR8888 imports as a texture");
+    require(abgr.modifiers.iter().any(|m| m.texture && m.render && m.max_width >= 4), "ABGR8888 imports as texture and render target");
     finish(&device);
 }
 
@@ -1997,15 +2005,19 @@ fn gpu_dmabuf_render_target_fence_and_texture() {
     const SIZE: usize = 64;
     const ROW: usize = SIZE * 4;
     let Some((device, external)) = dmabuf_device() else { return };
-    // The buffer: shared memory in a file. Without GBM, a DRM node or /dev/udmabuf (WSL has none) and with
-    // lavapipe exporting no dmabufs, this is what the CPU driver imports as one: it maps the fd.
-    // ponytail: GPU drivers need a real dmabuf; allocate through /dev/udmabuf or GBM when this runs on hardware.
+    // The buffer: GBM's, in a layout the device renders to. A CPU driver has neither GBM nor a render node (WSL); lavapipe
+    // imports shared memory in a file as one: it maps the fd.
+    let layouts: Vec<u64> = be::dmabuf_formats(&device).iter().filter(|f| f.fourcc == dmabuf::ABGR8888).flat_map(|f| &f.modifiers)
+        .filter(|m| m.texture && m.render && m.planes == 1).map(|m| m.modifier).collect();
+    let real = if be::capabilities(&device).cpu_device { None } else { gbm::allocate(SIZE as u32, SIZE as u32, dmabuf::ABGR8888, &layouts) };
     let path = std::env::temp_dir().join(format!("rays-dmabuf-{}", std::process::id()));
     let memory = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).expect("buffer file");
     std::fs::remove_file(&path).unwrap();
     memory.set_len((ROW * SIZE) as u64).unwrap();
-    let planes = [Plane { fd: memory.as_fd(), offset: 0, stride: ROW as u32 }];
-    let shape = Dmabuf { width: SIZE as u32, height: SIZE as u32, fourcc: dmabuf::ABGR8888, modifier: dmabuf::MOD_LINEAR, planes: &planes };
+    let planes = [real.as_ref().map_or(Plane { fd: memory.as_fd(), offset: 0, stride: ROW as u32 }, |b| Plane { fd: b.fd.as_fd(), offset: b.offset, stride: b.stride })];
+    let modifier = real.as_ref().map_or(dmabuf::MOD_LINEAR, |b| b.modifier);
+    let (width, height, fourcc) = real.as_ref().map_or((SIZE as u32, SIZE as u32, dmabuf::ABGR8888), |b| (b.width, b.height, b.fourcc));
+    let shape = Dmabuf { width, height, fourcc, modifier, planes: &planes };
     let target = match be::import_dmabuf(&device, &shape, true) {
         Ok(target) => target,
         Err(failure) if failure.kind == ErrorKind::Io => {
@@ -2016,7 +2028,7 @@ fn gpu_dmabuf_render_target_fence_and_texture() {
         }
         Err(failure) => die(failure),
     };
-    refused(be::import_dmabuf(&device, &Dmabuf { modifier: 0x0100_0000_0000_0001, ..shape }, true).err(), ErrorKind::Unsupported,
+    refused(be::import_dmabuf(&device, &Dmabuf { modifier: 0x0bad_0000_0000_0001, ..shape }, true).err(), ErrorKind::Unsupported,
         "an unlisted modifier was imported");
 
     let queue = be::create_queue(&device).unwrap_or_else(|failure| die(failure));
@@ -2082,7 +2094,7 @@ fn gpu_dmabuf_render_target_fence_and_texture() {
     be::end_render(&encoder).unwrap_or_else(|failure| die(failure));
     poll_epoch(&queue, be::commit(&commands).unwrap_or_else(|failure| die(failure)));
 
-    // Blue everywhere but one red quadrant: the buffer's memory, read straight from the fd, then each view
+    // Blue everywhere but one red quadrant: the buffer's memory where the CPU can read it straight from the fd, then each view
     // read back (the sampled copy may be flipped vertically).
     let check = |label: &str, pixels: &[u8]| {
         let red: Vec<(usize, usize)> = (0..SIZE * SIZE).filter(|i| pixels[i * 4..i * 4 + 4] == [255, 0, 0, 255]).map(|i| (i % SIZE, i / SIZE)).collect();
@@ -2091,9 +2103,11 @@ fn gpu_dmabuf_render_target_fence_and_texture() {
         require(red.len() == SIZE * SIZE / 4 && blue == SIZE * SIZE * 3 / 4 && half(&|p| p.0) && half(&|p| p.1),
             &format!("{label}: {} red and {blue} blue pixels, expected one red quadrant", red.len()));
     };
-    let mut mapped = vec![0; ROW * SIZE];
-    memory.read_exact_at(&mut mapped, 0).unwrap();
-    check("dmabuf memory", &mapped);
+    if real.is_none() {
+        let mut mapped = vec![0; ROW * SIZE];
+        memory.read_exact_at(&mut mapped, 0).unwrap();
+        check("dmabuf memory", &mapped);
+    }
     for (label, view) in [("render target", &target), ("texture import", &texture), ("sampled copy", &copy)] {
         check(label, &be::read_texture(view, ROW as i64).unwrap_or_else(|failure| die(failure)));
     }
@@ -2151,4 +2165,49 @@ fn gpu_sync_file_fences() {
     be::destroy_texture(&target).unwrap_or_else(|failure| die(failure));
     be::destroy_queue(&queue).unwrap_or_else(|failure| die(failure));
     finish(&device);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_dmabuf_copy_only_transfers_named_images() {
+    use crate::vulkan as vk;
+    use ogpu_core::{dmabuf::{self, Dmabuf, Plane}, types::StorageMode, validation::{TextureProfile, admit_texture}};
+    use std::os::fd::AsFd;
+
+    let Some((device, _)) = dmabuf_device() else { return };
+    let layouts: Vec<_> = be::dmabuf_formats(&device).iter()
+        .filter(|f| f.fourcc == dmabuf::ABGR8888)
+        .flat_map(|f| &f.modifiers)
+        .filter(|m| m.texture && m.render && m.planes == 1)
+        .map(|m| m.modifier).collect();
+    let Some(buffer) = gbm::allocate(64, 64, dmabuf::ABGR8888, &layouts) else {
+        eprintln!("RAYS_TEST_SKIP: no GBM render device for real dma-buf test");
+        assert_eq!(std::env::var("RAYS_ALLOW_SKIP").as_deref(), Ok("1"));
+        finish(&device);
+        return;
+    };
+    let unused = gbm::allocate(64, 64, dmabuf::ABGR8888, &layouts).expect("second dma-buf");
+    finish(&device);
+    let device = vk::Device::create(true, true, true).unwrap();
+    let caps = device.facts().unwrap().capabilities();
+    let admit = |usage| admit_texture(&caps, TextureProfile::descriptor_2d(TextureFormat::Rgba8Unorm, 64, 64, StorageMode::Private, usage, None)).unwrap();
+    let import = |buffer: &gbm::Buffer| {
+        let planes = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+        device.import_dmabuf(&admit(vec![TextureUsage::RenderAttachment, TextureUsage::TextureCopySrc]), &Dmabuf { width: 64, height: 64, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &planes }, true).unwrap()
+    };
+    let target = import(&buffer);
+    let untouched = import(&unused);
+    let source = device.texture(&admit(vec![TextureUsage::TextureCopyDst, TextureUsage::TextureCopySrc])).unwrap();
+    let source_pixels = [31u8, 63, 127, 255].repeat(64 * 64);
+    source.write(&source_pixels, vk::BlitDescriptor { buffer_offset: 0, bytes_per_row: 256, texel_bytes: 4, mip_level: 0, x: 0, y: 0, z: 0, width: 64, height: 64, depth: 1 }).unwrap();
+    let queue = device.queue().unwrap();
+    for _ in 0..3 {
+        let epoch = queue.copy_texture(&source, &target).unwrap();
+        queue.wait(epoch).unwrap();
+    }
+    let mut actual = vec![0; source_pixels.len()];
+    target.read(&mut actual, 256, 4).unwrap();
+    assert_eq!(actual, source_pixels);
+    drop(untouched);
+    assert_eq!(vk::Device::validation_messages(), 0);
 }

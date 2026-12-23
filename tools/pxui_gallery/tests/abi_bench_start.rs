@@ -48,11 +48,15 @@ fn launch(exe: &std::path::Path) -> (f64, f64, f64, f64) {
     std::thread::sleep(Duration::from_millis(100));
     let ps = Command::new("ps").args(["-o", "rss=", "-p", &child.id().to_string()]).output().expect("ps");
     let rss = String::from_utf8_lossy(&ps.stdout).trim().parse::<f64>().expect("an rss in KiB");
-    // the private (dirty) footprint where the system reports it (macOS `footprint`); elsewhere the resident size stands for it
+    // the private (dirty) footprint where the system reports it (macOS `footprint`, Linux `smaps_rollup`); elsewhere the resident size
+    // stands for it
     let footprint = Command::new("footprint").args(["-f", "bytes", &child.id().to_string()]).output().ok().and_then(|out| {
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let at = text.find("Footprint: ")? + "Footprint: ".len();
         text[at..].split_whitespace().next()?.parse::<f64>().ok()
+    }).or_else(|| {
+        let text = std::fs::read_to_string(format!("/proc/{}/smaps_rollup", child.id())).ok()?;
+        text.lines().find_map(|line| line.strip_prefix("Private_Dirty:"))?.split_whitespace().next()?.parse::<f64>().ok().map(|kib| kib * 1024.0)
     });
     let _ = child.kill();
     let _ = child.wait();
@@ -101,7 +105,9 @@ fn median_interval(values: &mut [f64]) -> (f64, f64, f64) {
 
 fn abi_bench_start() {
     if !slow() { return; }
-    let dir = std::env::current_exe().expect("exe").ancestors().nth(2).expect("target dir").to_path_buf();
+    // target/<profile>, which both link modes share; Cargo 1.100 puts this test in its build/<package>/<hash>/out
+    let exe = std::env::current_exe().expect("exe");
+    let dir = exe.ancestors().find(|path| path.ends_with("build") || path.ends_with("deps")).and_then(std::path::Path::parent).expect("target dir").to_path_buf();
     let own = std::path::PathBuf::from(env!("CARGO_BIN_EXE_pxui_gallery"));
     let copy = dir.join("abi_bench_static_gallery");
     if STATIC { std::fs::copy(&own, &copy).expect("keep the static gallery"); }

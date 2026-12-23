@@ -15,6 +15,8 @@ use std::{
 mod key;
 
 pub type Error = &'static str;
+/// Presentation interrupted by seat loss. Pump again to receive focus and output changes.
+pub const SESSION_CHANGED: Error = "DRM session changed";
 /// Window size in logical points and drawable size in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
@@ -31,6 +33,8 @@ pub struct FrameStats {
     pub refresh_ns: u64,
     pub flags: u32,
     pub clock: u32,
+    /// Flips to a client's own buffer: frames that nobody composited.
+    pub direct: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +43,13 @@ pub enum CursorShape {
     HorizontalResize,
     VerticalResize,
     Text,
+    Grab,
+    Grabbing,
+    NwseResize,
+    NeswResize,
+    Hidden,
+    /// The last `Window::set_cursor_picture`; the default arrow before the first.
+    Picture,
 }
 /// The fd is a new reference. Import each index once per output generation.
 #[derive(Debug)]
@@ -77,46 +88,14 @@ struct Raw {
     utf32: u32,
     mods: [u32; 4],
     steps: [i32; 2],
+    text: u32,
 }
 
-/// One seat event. Motion keeps accelerated deltas, unaccelerated deltas and screen coordinates together.
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum Input {
-    Key {
-        time: u32,
-        key: u32,
-        pressed: bool,
-        modifiers: [u32; 4],
-    },
-    Motion {
-        time_us: u64,
-        position: (f64, f64),
-        delta: (f64, f64),
-        unaccelerated: (f64, f64),
-    },
-    Button {
-        time: u32,
-        button: u32,
-        pressed: bool,
-    },
-    Scroll {
-        time: u32,
-        dx: f64,
-        dy: f64,
-        discrete120: (i32, i32),
-        axis: Axis,
-        stop: bool,
-    },
-}
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum Axis {
-    Wheel,
-    Finger,
-    Continuous,
-}
+pub use input::seat::{Axis, Input};
 
 // The window owns the opaque pointer. Native calls borrow it synchronously on the opening thread.
 unsafe extern "C" {
+    fn pxui_drm_switch(host: *mut c_void, vt: i32) -> i32;
     fn pxui_drm_now() -> u64;
     fn pxui_drm_vrr(host: *mut c_void, on: i32) -> i32;
     fn pxui_drm_open() -> *mut c_void;
@@ -126,6 +105,7 @@ unsafe extern "C" {
     fn pxui_drm_next(host: *mut c_void, event: *mut Raw) -> i32;
     fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64);
     fn pxui_drm_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
+    fn pxui_drm_picture(host: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, w: i32, h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn pxui_drm_export(
         host: *mut c_void,
         index: u32,
@@ -145,13 +125,33 @@ unsafe extern "C" {
 }
 
 #[derive(Default)]
-struct Pointer {
+struct Seat {
+    modifiers: [u32; 4],
     pos: (f64, f64),
     motion: (f64, f64),
     touching: bool,
     relative: bool,
 }
-impl Pointer {
+impl Seat {
+    fn dispatch(
+        &mut self,
+        r: Raw,
+        size: (i64, i64),
+        events: &mut Vec<Event>,
+        raw: &mut dyn FnMut(usize, Input, Option<char>),
+    ) {
+        let event = self.event(r, size, events);
+        raw(
+            events.len(),
+            event,
+            char::from_u32(r.text).filter(|c| !c.is_control()),
+        );
+        // Forward the key with its previous state, then any change to the modifiers or group.
+        if r.kind == 1 && self.modifiers != r.mods {
+            self.modifiers = r.mods;
+            raw(events.len(), Input::Modifiers(r.mods), None);
+        }
+    }
     fn event(&mut self, r: Raw, size: (i64, i64), events: &mut Vec<Event>) -> Input {
         let time = (r.us / 1000) as u32;
         let pressed = r.down != 0;
@@ -167,7 +167,7 @@ impl Pointer {
                     time,
                     key: r.code,
                     pressed,
-                    modifiers: r.mods,
+                    modifiers: self.modifiers,
                 }
             }
             2 | 3 => {
@@ -280,6 +280,7 @@ struct Frames {
     back: u32,
     requested: bool,
     pending: bool,
+    blanked: bool,
     pacing: Pacing,
     vrr: bool,
 }
@@ -289,6 +290,7 @@ impl Frames {
             self.stats.discarded += u64::from(self.pending);
             self.pending = false;
             self.requested = false;
+            self.blanked = false;
             self.back = 0;
             self.pacing = Pacing::default();
             self.vrr = false;
@@ -308,7 +310,7 @@ impl Frames {
         self.state = next;
     }
     fn ready(&self) -> bool {
-        self.state.active != 0 && !self.requested && !self.pending
+        self.state.active != 0 && !self.blanked && !self.requested && !self.pending
     }
 }
 
@@ -335,7 +337,13 @@ struct Client {
     overlay: u32,
 }
 
+/// Called on connector acquisition with the mode in pixels, physical dimensions in mm
+/// (zero if unavailable) and the raw EDID, or an empty slice when unknown.
+pub type ScaleSelector = fn((u32, u32), (u32, u32), &[u8]) -> f64;
+
 pub struct Window {
+    scale120: u32,
+    select_scale: Option<ScaleSelector>,
     host: *mut c_void,
     started: Instant,
     wake: Waker,
@@ -343,8 +351,10 @@ pub struct Window {
     extra: i32,
     watch: i32,
     frames: Frames,
-    pointer: Pointer,
+    pointer: Seat,
     cursor: CursorShape,
+    lost_focus: bool,
+    cursor_picture: bool,
 }
 impl Drop for Window {
     fn drop(&mut self) {
@@ -364,25 +374,40 @@ impl Window {
         _hidden: bool,
         _high_density: bool,
     ) -> Result<Self, Error> {
+        Self::create(pxui_drm_open)
+    }
+    /// A synthetic 4K connector backed by renderD128. No seat, VT or primary node is opened.
+    #[cfg(feature = "test-device")]
+    pub fn test_device() -> Result<Self, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_test_device() -> *mut c_void;
+        }
+        Self::create(pxui_drm_test_device)
+    }
+    fn create(open: unsafe extern "C" fn() -> *mut c_void) -> Result<Self, Error> {
         let (sender, receiver) = UnixDatagram::pair().map_err(|_| "wake pair")?;
         sender.set_nonblocking(true).map_err(|_| "wake sender")?;
         receiver
             .set_nonblocking(true)
             .map_err(|_| "wake receiver")?;
-        let host = unsafe { pxui_drm_open() };
+        let host = unsafe { open() };
         if host.is_null() {
             return Err("open seat, input or atomic output");
         }
         let mut window = Self {
             host,
             started: Instant::now(),
+            scale120: 120,
+            select_scale: None,
             wake: Waker(Arc::new(sender)),
             receiver,
             extra: -1,
             watch: -1,
             frames: Frames::default(),
-            pointer: Pointer::default(),
+            pointer: Seat::default(),
             cursor: CursorShape::Default,
+            lost_focus: false,
+            cursor_picture: false,
         };
         window.refresh()?;
         Ok(window)
@@ -407,7 +432,11 @@ impl Window {
         if unsafe { pxui_drm_pump(self.live()?, &mut next) } != 0 {
             return Err("seat dispatch");
         }
+        let acquired = next.active != 0 && next.generation != self.frames.state.generation;
         self.frames.update(next);
+        if acquired && let Some(select) = self.select_scale {
+            self.reselect_scale(&mut { select })?;
+        }
         Ok(())
     }
     pub fn pump(&mut self, events: &mut Vec<Event>) -> bool {
@@ -420,6 +449,14 @@ impl Window {
         events: &mut Vec<Event>,
         raw: &mut dyn FnMut(usize, Input),
     ) -> bool {
+        self.pump_with_text(events, &mut |end, event, _| raw(end, event))
+    }
+    /// As pump_with, also lending the printable xkb character for each key press without an owned string.
+    pub fn pump_with_text(
+        &mut self,
+        events: &mut Vec<Event>,
+        raw: &mut dyn FnMut(usize, Input, Option<char>),
+    ) -> bool {
         if events.capacity() - events.len() < 4 {
             events.reserve(256);
         }
@@ -429,33 +466,135 @@ impl Window {
             return false;
         }
         let next = self.frames.state;
-        if old.active != next.active || old.generation != next.generation {
-            if old.active != 0 {
+        let lost = std::mem::take(&mut self.lost_focus);
+        if lost || old.active != next.active || old.generation != next.generation {
+            if lost || old.active != 0 {
                 events.push(Event::FocusLost);
             }
             if next.active != 0 {
                 events.push(Event::FocusGained);
                 events.push(Event::Resized(self.size()));
-                events.push(Event::PixelSizeChanged(self.size()));
+                events.push(Event::PixelSizeChanged(self.extent().drawable));
             }
             self.pointer.touching = false;
+            // Keys held elsewhere are gone. The layout stays.
+            self.pointer.modifiers = [0, 0, 0, self.pointer.modifiers[3]];
         }
         let mut r = Raw::default();
         let pos = self.pointer.pos;
         // At most one portable event per raw packet. Leave a burst in libinput until the next pump.
-        while events.len() < events.capacity() && unsafe { pxui_drm_next(self.host, &mut r) } != 0 {
-            let event = self.pointer.event(r, self.size(), events);
-            raw(events.len(), event);
+        // Untranslated packets also consume a slot in the caller's seat queue.
+        for _ in events.len()..events.capacity() {
+            if unsafe { pxui_drm_next(self.host, &mut r) } == 0 {
+                break;
+            }
+            self.pointer.dispatch(self.logical_input(r), self.size(), events, raw);
         }
         if pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
         }
         true
     }
+    /// Replace the seat's comma-separated XKB layouts and options. Empty options disable layout shortcuts.
+    /// A held key returns Ok(false): retry after processing its release. On success take_keymap has new text.
+    /// Map compilation and serialization allocate only on a settings change.
+    pub fn set_keymap(&mut self, layouts: &str, options: &str) -> Result<bool, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_keymap(host: *mut c_void, layouts: *const u8, options: *const u8, mods: *mut u32) -> i32;
+        }
+        let mut names = [0; 256];
+        let mut opts = [0; 1024];
+        if layouts.is_empty() || layouts.len() >= names.len() || layouts.contains('\0')
+            || options.len() >= opts.len() || options.contains('\0') {
+            return Err("invalid XKB names");
+        }
+        names[..layouts.len()].copy_from_slice(layouts.as_bytes());
+        opts[..options.len()].copy_from_slice(options.as_bytes());
+        // Both arrays are terminated and live through the synchronous xkbcommon call.
+        match unsafe { pxui_drm_keymap(self.live()?, names.as_ptr(), opts.as_ptr(), self.pointer.modifiers.as_mut_ptr()) } {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err("could not compile XKB map"),
+        }
+    }
+    /// Set libinput speed (-1 to 1) and natural scrolling for current and future pointers.
+    /// Devices without a given option keep their defaults. The settings survive seat suspension.
+    pub fn set_pointer(&mut self, speed: f64, natural: bool) -> Result<(), Error> {
+        unsafe extern "C" {
+            fn pxui_drm_pointer(host: *mut c_void, speed: f64, natural: i32) -> i32;
+        }
+        if unsafe { pxui_drm_pointer(self.live()?, speed, natural.into()) } != 0 {
+            return Err("libinput pointer settings rejected");
+        }
+        Ok(())
+    }
+    /// The seat's XKB text, once per map, excluding the terminating zero. Layout changes travel as modifiers.
+    pub fn take_keymap(&mut self) -> Option<&[u8]> {
+        unsafe extern "C" {
+            fn pxui_drm_take_keymap(host: *mut c_void) -> *const std::ffi::c_char;
+        }
+        let map = unsafe { pxui_drm_take_keymap(self.live().ok()?) };
+        // The borrow prevents replacement or close while the serialized text is in use.
+        if map.is_null() {
+            None
+        } else {
+            Some(unsafe { std::ffi::CStr::from_ptr(map) }.to_bytes())
+        }
+    }
+    /// The seat's modifiers and layout group as of the last pump.
+    pub fn modifiers(&self) -> input::seat::Modifiers {
+        self.pointer.modifiers
+    }
+    /// Switches the keyboard to a layout of the keymap.
+    pub fn set_layout(&mut self, group: u32) {
+        unsafe extern "C" {
+            fn pxui_drm_set_layout(host: *mut c_void, group: u32, mods: *mut u32);
+        }
+        if let Ok(host) = self.live() {
+            unsafe { pxui_drm_set_layout(host, group, self.pointer.modifiers.as_mut_ptr()) };
+        }
+    }
+    /// Ask the seat manager to change VT. Keep pumping until it reports the session disabled.
+    pub fn switch_session(&mut self, vt: u8) -> Result<(), Error> {
+        if unsafe { pxui_drm_switch(self.live()?, vt.into()) } != 0 {
+            return Err("seat switch failed");
+        }
+        Ok(())
+    }
+    /// True for an internal laptop or tablet panel, independent of lid position.
+    pub fn internal_panel(&self) -> bool {
+        unsafe extern "C" {
+            fn pxui_drm_internal(host: *mut c_void) -> i32;
+        }
+        !self.host.is_null() && unsafe { pxui_drm_internal(self.host) != 0 }
+    }
+    /// Keep receiving input while blanked. A false result defers the change until a
+    /// modeset or pending flip completes. Pump and retry on the next ready frame.
+    pub fn set_monitor_power(&mut self, on: bool) -> Result<bool, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_power(host: *mut c_void, on: i32) -> i32;
+        }
+        let host = self.live()?;
+        if self.frames.blanked != on {
+            return Ok(true);
+        }
+        if self.frames.requested || self.frames.pending || self.frames.state.active == 0 {
+            return Ok(false);
+        }
+        match unsafe { pxui_drm_power(host, i32::from(on)) } {
+            0 => {
+                self.frames.blanked = !on;
+                Ok(true)
+            }
+            1 => Ok(false),
+            _ => Err("atomic monitor power change failed"),
+        }
+    }
     /// Forward PrepareForSleep notifications. Pump after waking and reimport on generation change.
     pub fn set_suspended(&mut self, suspended: bool) -> Result<(), Error> {
         unsafe { pxui_drm_suspend(self.live()?, i32::from(suspended)) };
         if suspended {
+            self.lost_focus |= self.frames.state.active != 0;
             self.frames.update(Snapshot {
                 generation: self.generation(),
                 ..Default::default()
@@ -474,11 +613,32 @@ impl Window {
     }
     pub fn set_cursor(&mut self, shape: CursorShape) -> Result<(), Error> {
         self.cursor = shape;
-        let (x, y) = self.pointer.pos;
-        if unsafe { pxui_drm_cursor(self.live()?, shape as u32, x as i32, y as i32) } != 0 {
+        let (x, y) = self.cursor_pixels();
+        let shown = if shape == CursorShape::Picture && !self.cursor_picture { CursorShape::Default } else { shape };
+        if unsafe { pxui_drm_cursor(self.live()?, shown as u32, x, y) } != 0 {
             return Err("cursor plane unavailable");
         }
         Ok(())
+    }
+    /// The picture `CursorShape::Picture` shows, replacing the last one at once if it is on screen. `pixels` are
+    /// premultiplied ARGB8888 rows `stride` bytes apart, `size` of them at most 256 each way; it covers `logical`
+    /// points with the pointer at `hotspot` in them. Fails when that is more than the cursor plane holds. Allocates
+    /// nothing: the plane's buffers come with the output.
+    pub fn set_cursor_picture(&mut self, pixels: &[u8], stride: usize, size: (u32, u32), logical: (i32, i32), hotspot: (i32, i32)) -> Result<(), Error> {
+        let host = self.live()?;
+        let row = size.0 as usize * 4;
+        let bytes = (size.1 as usize).saturating_sub(1) * stride + row;
+        if size.0 == 0 || size.1 == 0 || size.0 > 256 || size.1 > 256 || stride < row || pixels.len() < bytes || logical.0 < 1 || logical.1 < 1 {
+            return Err("the cursor picture is empty, too large or short of pixels");
+        }
+        let device = |points: i32| (f64::from(points) * self.scale()).round() as i32;
+        // SAFETY: a live host; the rows read lie inside `pixels`, checked above, and the call keeps no pointer.
+        let failed = unsafe { pxui_drm_picture(host, pixels.as_ptr(), stride, size.0 as i32, size.1 as i32, device(logical.0), device(logical.1), device(hotspot.0), device(hotspot.1)) };
+        if failed != 0 {
+            return Err("the cursor plane cannot hold the picture");
+        }
+        self.cursor_picture = true;
+        if self.cursor == CursorShape::Picture { self.set_cursor(CursorShape::Picture) } else { Ok(()) }
     }
     pub fn waker(&self) -> Waker {
         self.wake.clone()
@@ -543,18 +703,67 @@ impl Window {
     pub fn back_index(&self) -> u32 {
         self.frames.back
     }
+    /// Select logical density before presenting. Re-evaluated on hotplug and resume.
+    pub fn set_scale_selector(&mut self, select: ScaleSelector) -> Result<(), Error> {
+        self.live()?;
+        if self.frames.stats.requests != 0 {
+            return Err("select output scale before the first frame");
+        }
+        self.select_scale = Some(select);
+        self.reselect_scale(&mut { select })?;
+        Ok(())
+    }
+    /// Re-evaluate the current output using its physical pixels, millimetres and EDID.
+    /// Call between flips on a live output. Returns whether to resize graphics and rebuild the UI.
+    /// The selector is borrowed only for this call. No Rust allocation.
+    pub fn reselect_scale(&mut self, select: &mut dyn FnMut((u32, u32), (u32, u32), &[u8]) -> f64) -> Result<bool, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_monitor(host: *mut c_void, mm: *mut u32, edid: *mut u8, capacity: u32) -> u32;
+            fn pxui_drm_rescale(host: *mut c_void, scale120: u32) -> i32;
+        }
+        self.live()?;
+        if !self.frame_ready() { return Err("scale change requires an active output between flips"); }
+        let mut mm = [0; 2];
+        let mut edid = [0; 4096];
+        let n = unsafe { pxui_drm_monitor(self.host, mm.as_mut_ptr(), edid.as_mut_ptr(), edid.len() as u32) };
+        let s = self.frames.state;
+        let scale = select((s.width, s.height), (mm[0], mm[1]), &edid[..n as usize]);
+        let next = ((scale * 120.).round() as u32).clamp(120, 480);
+        let old = self.scale120;
+        // New outputs need the cursor rasters even at an unchanged scale.
+        if unsafe { pxui_drm_rescale(self.host, next) } != 0 { return Err("could not resize cursor plane"); }
+        self.scale120 = next;
+        let ratio = f64::from(old) / f64::from(next);
+        let (w, h) = self.size();
+        self.pointer.pos.0 = (self.pointer.pos.0 * ratio).min((w - 1).max(0) as f64);
+        self.pointer.pos.1 = (self.pointer.pos.1 * ratio).min((h - 1).max(0) as f64);
+        let _ = self.set_cursor(self.cursor);
+        Ok(old != next)
+    }
+    fn logical_input(&self, mut r: Raw) -> Raw {
+        // libinput accelerated deltas are in logical units. Absolute devices report mode
+        // pixels. Never rescale unaccelerated deltas sent to a relative-pointer client.
+        if r.kind == 3 {
+            r.x /= self.scale();
+            r.y /= self.scale();
+        }
+        r
+    }
+    fn cursor_pixels(&self) -> (i32, i32) {
+        let (x, y) = self.pointer.pos;
+        ((x * self.scale()).round() as i32, (y * self.scale()).round() as i32)
+    }
     pub fn size(&self) -> (i64, i64) {
         let s = self.frames.state;
-        (s.width.into(), s.height.into())
+        let points = |px| (f64::from(px) / self.scale()).round() as i64;
+        (points(s.width), points(s.height))
     }
     pub fn extent(&self) -> Extent {
-        Extent {
-            logical: self.size(),
-            drawable: self.size(),
-        }
+        let s = self.frames.state;
+        Extent { logical: self.size(), drawable: (s.width.into(), s.height.into()) }
     }
     pub fn scale(&self) -> f64 {
-        1.
+        f64::from(self.scale120) / 120.
     }
     pub fn unit(&self) -> f64 {
         1.
@@ -571,7 +780,7 @@ impl Window {
     }
     pub fn visible(&mut self) -> Result<bool, Error> {
         self.live()?;
-        Ok(self.frames.state.active != 0)
+        Ok(self.frames.state.active != 0 && !self.frames.blanked)
     }
     pub fn export(&self, index: u32) -> Result<Dmabuf, Error> {
         let (mut stride, mut offset, mut modifier) = (0, 0, 0);
@@ -676,7 +885,7 @@ impl Window {
         let mut clips = [DrmClip::default(); damage::MAX_RECTS];
         let count = damage::drm_clips(
             damage.filter(|d| d.len() <= damage::MAX_RECTS),
-            self.size(),
+            self.extent().drawable,
             &mut clips,
         );
         let mut out = -1;
@@ -692,12 +901,17 @@ impl Window {
             )
         };
         let fd = (out >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out) });
+        if rc == 1 {
+            self.frames.requested = true;
+            return Err(SESSION_CHANGED);
+        }
         if rc != 0 {
             return Err("atomic commit");
         }
         self.frames.direct = client.is_some_and(|c| c.overlay == 0);
         self.frames.pending = true;
         self.frames.stats.requests += 1;
+        self.frames.stats.direct += u64::from(self.frames.direct);
         Ok(fd)
     }
 }
@@ -714,6 +928,125 @@ mod tests {
         type Pump = fn(&mut pxui_wayland::Window, &mut Vec<Event>) -> bool;
         std::hint::black_box(pxui_wayland::Window::pump as Pump);
         std::hint::black_box(Window::pump as fn(&mut Window, &mut Vec<Event>) -> bool);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn runtime_seat_and_scale() {
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        assert!(screen.take_keymap().is_some());
+        assert!(screen.set_keymap("us,ru", "grp:alt_shift_toggle").unwrap());
+        assert!(std::str::from_utf8(screen.take_keymap().unwrap()).unwrap().contains("Russian"));
+        assert!(screen.take_keymap().is_none());
+        screen.set_layout(1);
+        assert_eq!(screen.modifiers()[3], 1);
+        assert!(screen.set_keymap("us", "").unwrap());
+        assert_eq!(screen.modifiers()[3], 0);
+        assert!(screen.set_keymap("bad\0map", "").is_err());
+        screen.pointer.pos = (1920., 1080.);
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        mem_sys::local_reset();
+        assert!(screen.reselect_scale(&mut |_, _, _| 2.).is_err());
+        assert!(screen.pump(&mut events));
+        for scale in [1.5, 2., 1.] {
+            assert!(screen.reselect_scale(&mut |_, _, _| scale).unwrap());
+            assert_eq!(screen.scale(), scale);
+            assert_eq!(screen.cursor_pixels(), (1920, 1080));
+        }
+        assert!(screen.set_pointer(-1., true).is_ok());
+        assert!(screen.set_pointer(1., false).is_ok());
+        assert!(screen.set_pointer(1.1, false).is_err());
+        assert!(screen.set_pointer(f64::NAN, true).is_err());
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn scaled_output_input_and_hotplug() {
+        for (select, size) in [
+            ((|_, _, _| 1.5) as ScaleSelector, (2560, 1440)),
+            ((|_, _, _| 2.) as ScaleSelector, (1920, 1080)),
+        ] {
+            let mut screen = Window::test_device().unwrap();
+            screen.set_scale_selector(select).unwrap();
+            let mut events = Vec::with_capacity(16);
+            mem_sys::local_reset();
+            assert_eq!(screen.extent(), Extent { logical: size, drawable: (3840, 2160) });
+            let raw = screen.logical_input(Raw { kind: 3, x: 1920., y: 1080., ..Default::default() });
+            screen.pointer.event(raw, screen.size(), &mut events);
+            assert_eq!(screen.pointer.pos, (size.0 as f64 / 2., size.1 as f64 / 2.));
+            assert_eq!(screen.cursor_pixels(), (1920, 1080));
+            let raw = screen.logical_input(Raw { kind: 2, x: 20., y: 20., dx: 9., dy: 8., ..Default::default() });
+            let event = screen.pointer.event(raw, screen.size(), &mut events);
+            assert!(matches!(event, Input::Motion { unaccelerated: (9., 8.), .. }));
+            assert_eq!(screen.cursor_pixels().0, 1920 + (20. * screen.scale()) as i32);
+            screen.set_suspended(true).unwrap();
+            screen.set_suspended(false).unwrap();
+            assert!(screen.pump(&mut events));
+            assert_eq!(screen.size(), size);
+            assert!(events.iter().any(|e| matches!(e, Event::PixelSizeChanged((3840, 2160)))));
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+        }
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn idle_power_preserves_scanout_and_suspend_releases_focus() {
+        unsafe extern "C" {
+            fn pxui_drm_allocations() -> u64;
+        }
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        let generation = screen.generation();
+        assert!(!screen.set_monitor_power(false).unwrap());
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        assert!(!screen.set_monitor_power(false).unwrap());
+        assert!(screen.pump(&mut events));
+        let back = screen.back_index();
+        let before = unsafe { pxui_drm_allocations() };
+        mem_sys::local_reset();
+        for _ in 0..1000 {
+            assert!(screen.set_monitor_power(false).unwrap());
+            assert!(screen.pump(&mut events));
+            assert!(!screen.visible().unwrap() && !screen.frame_ready());
+            assert!(screen.present(None, None).is_err());
+            assert!(screen.set_monitor_power(true).unwrap());
+            assert!(screen.visible().unwrap() && screen.frame_ready());
+            assert_eq!(screen.back_index(), back);
+        }
+        assert!(events.is_empty());
+        assert_eq!(screen.frame_stats().presented, 1);
+        assert_eq!(screen.generation(), generation);
+        assert_eq!(unsafe { pxui_drm_allocations() }, before);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        screen.set_suspended(true).unwrap();
+        assert!(screen.pump(&mut events));
+        assert!(matches!(events.as_slice(), [Event::FocusLost]));
+        screen.set_suspended(false).unwrap();
+        assert!(screen.pump(&mut events));
+        assert!(matches!(events[1], Event::FocusGained));
+        assert_ne!(screen.generation(), generation);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn session_loss_between_render_and_submit() {
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        let generation = screen.generation();
+        screen.request_frame();
+        // Inject a pause below Window, as if it arrived from libseat while rendering.
+        unsafe { pxui_drm_suspend(screen.host, 1) };
+        assert_eq!(screen.present(None, None).unwrap_err(), SESSION_CHANGED);
+        assert!(!screen.frame_ready());
+        assert!(screen.pump(&mut events));
+        assert!(matches!(events.first(), Some(Event::FocusLost)));
+        events.clear();
+        screen.set_suspended(false).unwrap();
+        assert!(screen.pump(&mut events));
+        assert!(matches!(events.first(), Some(Event::FocusGained)));
+        assert_ne!(screen.generation(), generation);
+        assert_eq!(screen.frame_stats().requests, 0);
+        assert!(screen.frame_ready());
     }
     #[test]
     fn deadline_tracks_render_and_jitter() {
@@ -757,6 +1090,69 @@ mod tests {
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
     #[test]
+    fn modifiers_follow_the_key_at_the_same_translation_boundary() {
+        let mut seat = Seat::default();
+        let mut events = Vec::with_capacity(2);
+        let mut packets = [None; 3];
+        let mut n = 0;
+        mem_sys::local_reset();
+        for code in [42, 30] {
+            seat.dispatch(
+                Raw {
+                    kind: 1,
+                    code,
+                    down: 1,
+                    mods: [1, 0, 0, 0],
+                    ..Raw::default()
+                },
+                (1, 1),
+                &mut events,
+                &mut |end, event, _| {
+                    packets[n] = Some((end, event));
+                    n += 1;
+                },
+            );
+        }
+        assert!(matches!(
+            packets[0],
+            Some((
+                1,
+                Input::Key {
+                    key: 42,
+                    modifiers: [0, 0, 0, 0],
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(packets[1], Some((1, Input::Modifiers([1, 0, 0, 0]))));
+        assert!(matches!(
+            packets[2],
+            Some((
+                2,
+                Input::Key {
+                    key: 30,
+                    modifiers: [1, 0, 0, 0],
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    #[test]
+    fn keyboard_group_and_shift() {
+        unsafe extern "C" {
+            fn pxui_drm_test_layout() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_layout() }, 1);
+    }
+    #[test]
+    fn cursor_pictures() {
+        unsafe extern "C" {
+            fn pxui_drm_test_picture() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_picture() }, 1);
+    }
+    #[test]
     fn mode_and_plane_selection() {
         assert_eq!(unsafe { pxui_drm_choices() }, 1);
     }
@@ -779,7 +1175,7 @@ mod tests {
         }
         let (writer, reader) = UnixDatagram::pair().unwrap();
         let mut events = Vec::with_capacity(8);
-        let mut ptr = Pointer::default();
+        let mut ptr = Seat::default();
         let mut frames = Frames::default();
         let mut snapshot = Snapshot {
             active: 1,
@@ -928,15 +1324,22 @@ pub fn probe(card: Option<BorrowedFd<'_>>) -> Result<Dmabuf, Error> {
         fourcc: ogpu_core::dmabuf::XRGB8888,
     })
 }
-/// Holds the diagnostic VT in graphics mode until its supervisor drops the guard.
+/// Restores a foreground text VT when the guard drops.
 pub struct Console(*mut c_void);
 unsafe extern "C" {
-    fn pxui_drm_console() -> *mut c_void;
+    fn pxui_drm_console(supervised: i32) -> *mut c_void;
     fn pxui_drm_restore(guard: *mut c_void);
 }
 impl Console {
+    /// Guard a direct text-console launch without masking signals. Display-manager sessions
+    /// without a foreground text VT rely on the seat manager for VT modes.
+    pub fn session() -> Option<Self> {
+        let mode = unsafe { pxui_drm_console(0) };
+        (!mode.is_null()).then(|| Self(mode))
+    }
+    /// A diagnostic supervisor holds the guard and blocks termination signals until restoration.
     pub fn acquire() -> Result<Self, Error> {
-        let mode = unsafe { pxui_drm_console() };
+        let mode = unsafe { pxui_drm_console(1) };
         if mode.is_null() {
             Err("requires a foreground Linux text console")
         } else {

@@ -12,6 +12,9 @@ use pxui_types::{draw::Fit, ffi::PxuiSizeDesc, geom::{Rect, Rgba}, Image, PxuiBo
 library!(lib {
     fn pxui_ui_image(ui: *mut PxuiUi, key: Str, name: Str, image: *const Image, fit: u32, width: PxuiSizeDesc, height: PxuiSizeDesc, out: *mut PxuiBox) -> i32;
     fn pxui_paint_image(paint: *mut RawPaint, image: *const Image, x: f32, y: f32, width: f32, height: f32, fit: u32, tint: Rgba) -> i32;
+    fn pxui_paint_image_region(paint: *mut RawPaint, image: *const Image, rect: *const Rect, source: *const Rect, radii: *const f32, tint: Rgba) -> i32;
+    fn pxui_ui_damage_image(ui: *mut PxuiUi, image: *const Image, rects: *const Rect, count: usize, visible: *mut u8) -> i32;
+    fn pxui_ui_image_alone(ui: *mut PxuiUi, image: *const Image, alone: *mut u8) -> i32;
 });
 
 #[inline]
@@ -109,9 +112,73 @@ impl Ui {
         let rc = unsafe { lib::pxui_ui_image(self.0.as_ptr(), crate::as_text(key.label(&mut id_label)), as_str(name), image, fit(style.fit), size(style.w), size(style.h), &mut out) };
         if rc == 0 { Ok(out) } else { Err(Error::from_code(rc)) }
     }
+
+    /// Reports new pixels in an image while the Ui stays as it is: only where they show is redrawn, and nothing is built.
+    ///
+    /// `rects` are the changed texels; an empty slice means the whole image. The image is matched by its handle, wherever it is
+    /// painted. Returns whether any of it can be seen: what an opaque image painted above hides (`Image::FORMAT_OPAQUE`) costs no
+    /// redraw. Call between frames.
+    /// Allocates: never.
+    /// Panics: never; refusals are the errors below.
+    /// Errors: `Error::InvalidInput` for an invalid image or a rect that is not finite, `Error::State` inside a frame.
+    ///
+    /// ```
+    /// use pxui::{Image, ImageStyle, Rect};
+    /// let image = { let mut record = Image::default(); record.mtl_texture = std::ptr::dangling_mut(); record.width = 8; record.height = 8; record.format = Image::FORMAT_RGBA8; record };
+    /// let mut ui = pxui::doc::frames(1, &mut |ui| { ui.image("art", "Art", &image, &ImageStyle::DEFAULT.w_px(80.0).h_px(80.0)).unwrap(); });
+    /// assert_eq!(ui.damage_image(&image, &[Rect::new(0.0, 0.0, 1.0, 1.0)]), Ok(true));
+    /// ```
+    pub fn damage_image(&mut self, image: &Image, rects: &[Rect]) -> Result<bool, Error> {
+        let mut visible = 0;
+        let rc = unsafe { lib::pxui_ui_damage_image(self.0.as_ptr(), image, rects.as_ptr(), rects.len(), &mut visible) };
+        if rc == 0 { Ok(visible != 0) } else { Err(Error::from_code(rc)) }
+    }
+
+    /// Whether this opaque image is all the window shows, texel for pixel from corner to corner with nothing over it. A compositor
+    /// can then put a program's buffer on the screen itself and draw no frame. Call between frames.
+    /// Allocates: never.
+    /// Panics: never; refusals are the errors below.
+    /// Errors: `Error::InvalidInput` for an invalid image, `Error::State` inside a frame.
+    ///
+    /// ```
+    /// use pxui::{Image, ImageStyle};
+    /// let image = { let mut record = Image::default(); record.mtl_texture = std::ptr::dangling_mut(); record.width = 8; record.height = 8; record.format = Image::FORMAT_RGBA8; record };
+    /// let mut ui = pxui::doc::frames(1, &mut |ui| { ui.image("art", "Art", &image, &ImageStyle::DEFAULT.w_px(80.0).h_px(80.0)).unwrap(); });
+    /// assert_eq!(ui.image_alone(&image), Ok(false));
+    /// ```
+    pub fn image_alone(&mut self, image: &Image) -> Result<bool, Error> {
+        let mut alone = 0;
+        let rc = unsafe { lib::pxui_ui_image_alone(self.0.as_ptr(), image, &mut alone) };
+        if rc == 0 { Ok(alone != 0) } else { Err(Error::from_code(rc)) }
+    }
 }
 
 impl Paint<'_> {
+    /// Paints the `source` texels of an image over `rect` (logical points) with corner `radii` (top left, top right, bottom right,
+    /// bottom left), multiplied by `tint`: a window showing part of its buffer.
+    ///
+    /// Texels that land one to one on device pixels are copied exactly; any other size filters linearly.
+    /// Allocates: never on a warm frame.
+    /// Panics: never; refusals are the errors below.
+    /// Errors: `Error::InvalidInput` (nothing drawn) for an invalid image, or a `rect` or `source` that is empty or not finite.
+    ///
+    /// ```
+    /// use pxui::{Image, Rect, Rgba};
+    /// let image = { let mut record = Image::default(); record.mtl_texture = std::ptr::dangling_mut(); record.width = 8; record.height = 4; record.format = Image::FORMAT_BGRA8 | Image::FORMAT_PREMULTIPLIED; record };
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let node = ui.node("window", pxui::Node::DEFAULT.w_px(40.0).h_px(40.0));
+    ///     ui.canvas(&node, move |paint, rect| {
+    ///         paint.image_region(rect, &image, Rect::new(2.0, 1.0, 4.0, 2.0), [8.0; 4], Rgba::rgb(255, 255, 255)).unwrap();
+    ///         assert!(paint.image_region(rect, &image, Rect::default(), [0.0; 4], Rgba::rgb(255, 255, 255)).is_err());
+    ///     });
+    /// });
+    /// ```
+    #[inline]
+    pub fn image_region(&mut self, rect: Rect, image: &Image, source: Rect, radii: [f32; 4], tint: Rgba) -> Result<(), Error> {
+        let rc = unsafe { lib::pxui_paint_image_region(self.raw(), image, &rect, &source, radii.as_ptr(), tint) };
+        if rc == 0 { Ok(()) } else { Err(Error::from_code(rc)) }
+    }
+
     /// Paints a host-owned GPU image into `rect` (logical points) as CSS `object-fit` places it, its texels multiplied by the style's tint.
     ///
     /// `Fit::Cover` and `Fit::Contain` keep the aspect ratio; `Fit::None` keeps the pixel size; opaque white leaves the texels

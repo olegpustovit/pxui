@@ -399,6 +399,7 @@ dependencies = [
  "font_sys",
  "mem_sys",
  "pxui_types",
+ "skrifa",
  "swash",
 ]
 
@@ -413,6 +414,7 @@ dependencies = [
  "cc",
  "file_access_sys",
  "input",
+ "mem_sys",
  "native_layer_token_sys",
  "ogpu_core",
  "ogpu_vulkan",

@@ -128,6 +128,73 @@ impl Ui {
     }
 }
 
+/// Split only at decimal boundaries. The words retain their kerning and shaping.
+fn counter_runs(mut text: &str, run: &mut dyn FnMut(bool, &str)) {
+    while let Some(first) = text.as_bytes().first() {
+        let digits = first.is_ascii_digit();
+        let end = text.bytes().position(|b| b.is_ascii_digit() != digits).unwrap_or(text.len());
+        run(digits, &text[..end]);
+        text = &text[end..];
+    }
+}
+
+impl Ui {
+    /// Measures the natural width in points of a single-line counter drawn by `counter_at`.
+    ///
+    /// Use a left-aligned style. ASCII digits take the advance of zero. Words between
+    /// numbers are shaped together. An invalid style returns an error.
+    /// Allocates: on a cache miss for a word or zero in this style.
+    /// Panics: never.
+    ///
+    /// ```
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     let width = ui.counter_width("Volume 50%", pxui::Label::BODY).unwrap();
+    ///     assert_eq!(width, ui.counter_width("Volume 11%", pxui::Label::BODY).unwrap());
+    /// });
+    /// ```
+    pub fn counter_width(&mut self, text: &str, style: Label) -> Result<f32, crate::Error> {
+        let mut service = self.text_service();
+        let mut width = Ok(0.0);
+        counter_runs(text, &mut |digits, run| {
+            width = width.and_then(|x| {
+                let m = service.measure(if digits { "0" } else { run }, style, None)?;
+                Ok(x + if digits { m.width * run.len() as f32 } else { m.width })
+            });
+        });
+        width
+    }
+
+    /// Places a changing number such as a clock or a percentage with a caption in one accessible label.
+    ///
+    /// Draws from the top left of the rectangle in parent points, with the same advances as `counter_width`.
+    /// For short left-to-right text with ASCII numbers. The rectangle clips overflow without wrapping
+    /// or ellipsis. Use `label_at` for bidirectional text. Text over 128 bytes returns InvalidInput.
+    /// Allocates: on first use of the digits or each intervening string in this style, or when node storage grows.
+    /// Identity: the key resolves under the parent as in `Ui::node`.
+    /// Panics: for a reserved prefix in an authored key.
+    ///
+    /// ```
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     let rect = pxui::Rect::new(0.0, 0.0, 100.0, 24.0);
+    ///     ui.counter_at("power".into(), rect, "Battery 83%", pxui::Label::BODY).unwrap();
+    /// });
+    /// ```
+    #[track_caller]
+    pub fn counter_at(&mut self, key: crate::Key, rect: crate::Rect, text: &str, style: Label) -> Result<Handle, crate::Error> {
+        if text.len() > CAPACITY { return Err(crate::Error::InvalidInput); }
+        let node = self.node(key, crate::Node::stack().at(rect.x, rect.y).w_px(rect.w).h_px(rect.h).role(crate::Role::Label).flags(crate::ui::Flags::CLIP));
+        self.a11y_name(&node, text);
+        let shown = Stack::new(format_args!("{text}"));
+        self.canvas(&node, move |paint, rect| {
+            let mut at = crate::Point::new(rect.x, rect.y);
+            counter_runs(shown.as_str(), &mut |digits, run| {
+                at.x += if digits { paint.text_chars(at, style, run) } else { paint.text(at, style, 0.0, run).width };
+            });
+        });
+        Ok(node)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Label, Stack};
@@ -318,6 +385,32 @@ mod tests {
         assert_eq!(first.len(), 2);
         assert_ne!(first[0], first[1]);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn positioned_counter_reuses_words_and_all_digits() {
+        mem_sys::set_peer(crate::library_counter);
+        let mut ui = crate::Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        let mut layouts = 0;
+        for n in 0..800 {
+            // Hold one value past cache eviction, then change even the unseen digits.
+            let level = if n < 20 { n % 2 } else if n < 700 { 100 } else { n % 100 };
+            let text = Stack::new(format_args!("Volume {level}%"));
+            let text = text.as_str();
+            mem_sys::local_reset();
+            ui.frame(&FrameIn::new(200.0, 100.0), &mut |ui| {
+                let width = ui.counter_width(text, Label::BODY).unwrap();
+                let rect = crate::Rect::new(0.0, 0.0, width.ceil(), 24.0);
+                ui.counter_at("volume".into(), rect, text, Label::BODY).unwrap();
+            }).unwrap();
+            if n == 20 { layouts = ui.text_layout_count(); }
+            if n > 20 {
+assert_eq!(mem_sys::local_alloc_count(), 0, "frame {n}");
+                assert_eq!(ui.text_layout_count(), layouts);
+                assert!(ui.a11y_nodes().iter().any(|node| ui.a11y_name_of(node) == text));
+            }
+        }
     }
 
     /// A stopwatch (every frame a new value) and a 120 fps clock (frame counter as m:ss.ff) shape nothing and allocate nothing once warm.

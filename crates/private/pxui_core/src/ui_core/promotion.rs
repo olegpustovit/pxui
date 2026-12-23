@@ -276,7 +276,7 @@ impl Ui {
         let clip_aligned = [clip.x, clip.y, clip.x + clip.w, clip.y + clip.h]
             .into_iter()
             .all(pixel_aligned);
-        if !matches!(self.density, 1 | 2)
+        if !matches!(self.scale(), 1.0 | 2.0)
             || !x_fixed
             || !(top_fixed || bottom_fixed)
             || !separated_edges

@@ -60,7 +60,7 @@ pub(crate) fn shape(buffer:&mut cosmic_text::Buffer,fonts:&mut FontSystem,system
     changed
 }
 
-#[cfg(all(test,target_os="macos"))]
+#[cfg(all(test,any(target_os="macos",target_os="linux")))]
 mod tests {
     use crate::{Text,Style,AtlasKind,PRAGMASEVKA};
 

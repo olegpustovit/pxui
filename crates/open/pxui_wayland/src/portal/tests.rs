@@ -7,9 +7,6 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
-    fn pd_new_reply(call: *mut RawMsg) -> *mut RawMsg;
-    fn pd_new_signal(path: *const c_char, iface: *const c_char, member: *const c_char) -> *mut RawMsg;
-    fn pd_sender(m: *mut RawMsg) -> *const c_char;
     fn pd_wait(c: *mut RawConn, timeout_ms: c_int, connected: *mut c_int) -> *mut RawMsg;
 }
 
@@ -41,9 +38,11 @@ impl Drop for Daemon {
     }
 }
 
+/// A bus without the installed services: `--session` would offer to start the machine's own portal.
 fn private_bus() -> Option<(Daemon, String)> {
     let mut child = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+        .arg(concat!("--config-file=", env!("CARGO_MANIFEST_DIR"), "/src/portal/test-bus.conf"))
+        .args(["--nofork", "--nopidfile", "--print-address=1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -327,4 +326,393 @@ fn fake_portal() {
     }
     answered.sort();
     assert_eq!(answered, ids, "a portal that leaves the bus fails its open dialogs, the accepted one too (NameOwnerChanged)");
+}
+
+fn notify(client: &Conn, app: &str, replaces: u32, summary: &str, body: &str, actions: &[&str], urgency: u8, timeout: i32) -> u32 {
+    let mut call = Msg::call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify");
+    call.s(app).u(replaces).s("icon").s(summary).s(body).open(b'a', "s");
+    for action in actions { call.s(action); }
+    call.close().open(b'a', "{sv}");
+    option(&mut call, "sound-name", "s", &mut |m| { m.s("bell"); });
+    option(&mut call, "urgency", "y", &mut |m| { m.y(urgency); });
+    call.close().put(b'i', (&timeout as *const i32).cast(), 0);
+    client.call(call, 2000).unwrap().read_u32().unwrap()
+}
+
+/// The next signal to `client`: its member, the id, and the reason or the action's key.
+fn heard(client: &Conn) -> (String, u32, String) {
+    loop {
+        let mut connected = 0;
+        // SAFETY: a live connection; the message is ours.
+        let mut m = Msg(NonNull::new(unsafe { pd_wait(client.0.as_ptr(), 2000, &mut connected) }).expect("a signal"));
+        if m.kind() != SIGNAL || m.path() != "/org/freedesktop/Notifications" { continue; }
+        let (member, id) = (m.member().to_owned(), m.read_u32().unwrap());
+        return (member, id, if m.arg() == b'u' { m.read_u32().unwrap().to_string() } else { m.read_str().unwrap().to_owned() });
+    }
+}
+
+#[test]
+fn notifications_are_bounded_cleaned_and_answered() {
+    use super::notifications::{NotificationEnd, Notifications};
+    let Some((daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland notifications: no dbus-daemon to serve on");
+        return;
+    };
+    let (sender, woken) = std::sync::mpsc::channel();
+    let wake = move || { let sender = sender.clone(); Box::new(move || { let _ = sender.send(()); }) as Box<dyn Fn() + Send> };
+    let service = Notifications::serve("PxOS", "1", Some(&address), wake()).unwrap();
+    let client = Conn::open(&address).unwrap();
+    let ask = |member: &str| {
+        let call = || Msg::call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", member);
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match client.call(call(), 2000) {
+                Err(error) if error.contains("was not provided") && Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+                answer => return answer,
+            }
+        }
+    };
+    let mut capabilities = ask("GetCapabilities").unwrap();
+    assert!(capabilities.enter());
+    assert_eq!((capabilities.read_str().map(str::to_owned), capabilities.read_str().map(str::to_owned), capabilities.arg()), (Some("actions".into()), Some("body".into()), 0));
+    assert_eq!(ask("GetServerInformation").unwrap().read_str(), Some("PxOS"));
+    assert!(ask("Notify").is_err() && ask("Bogus").is_err());
+    assert!(service.take().is_none());
+
+    let first = notify(&client, "mail\n", 0, "\u{202e}New\tletter\u{7}", "From  <b>Ada</b>\n\n Hello", &["default", "Open", "later", "Later", "x", ""], 1, 2500);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    let list = service.take().unwrap();
+    assert_eq!((list.len(), list[0].id, list[0].app.as_str(), list[0].summary.as_str(), list[0].body.as_str()), (1, first, "mail", "New letter", "From <b>Ada</b>\nHello"));
+    assert_eq!((list[0].default_action, list[0].actions.as_slice(), list[0].timeout, list[0].critical), (true, &["Later".to_owned()][..], Some(2500), false));
+
+    assert_eq!(notify(&client, "mail", first, "Two letters", &"é".repeat(1000), &["later", "Later"], 2, -1), first);
+    let list = service.take().unwrap();
+    assert_eq!((list.len(), list[0].body.len(), list[0].timeout, list[0].critical), (1, 480, None, true));
+    // Another program cannot write over it, and an unknown id is its own.
+    let other = Conn::open(&address).unwrap();
+    assert_ne!(notify(&other, "evil", first, "Not mail", "", &[], 0, 0), first);
+    assert_eq!(notify(&other, "volume", 9991, "50 %", "", &[], 0, 0), 9991);
+    assert_eq!(notify(&other, "volume", 9991, "60 %", "", &[], 0, 0), 9991);
+    assert_eq!(service.take().unwrap().iter().map(|n| n.summary.as_str()).collect::<Vec<_>>(), ["Two letters", "Not mail", "60 %"]);
+
+    service.end(first, NotificationEnd::Action(0));
+    assert_eq!(heard(&client), ("ActionInvoked".into(), first, "later".into()));
+    assert_eq!(heard(&client), ("NotificationClosed".into(), first, "2".into()));
+    service.end(first, NotificationEnd::Expired);
+    let last = notify(&client, "mail", 0, "Third", "", &[], 1, 0);
+    service.end(last, NotificationEnd::Expired);
+    assert_eq!(heard(&client), ("NotificationClosed".into(), last, "1".into()));
+    let mut close = Msg::call("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "CloseNotification");
+    close.u(9991);
+    client.call(close, 2000).unwrap();
+    assert_eq!(service.take().unwrap().len(), 1);
+
+    // One program's flood keeps its three newest and counts the rest; a critical one stays.
+    let flood = Conn::open(&address).unwrap();
+    let critical = notify(&flood, "flood", 0, "Disk full", "", &[], 2, 1);
+    for index in 0..500 { notify(&flood, "flood", 0, &index.to_string(), "", &[], 1, 0); }
+    let list = service.take().unwrap();
+    assert_eq!(list.iter().map(|n| n.summary.as_str()).collect::<Vec<_>>(), ["Not mail", "Disk full", "498", "499"]);
+    assert_eq!((list[1].id, list[2].collapsed, list[3].collapsed), (critical, 0, 498));
+    // Many names together stay within the total, and never push a critical one out.
+    for index in 0..50 { notify(&flood, &format!("app {index}"), 0, "x", "", &[], 1, 0); }
+    let list = service.take().unwrap();
+    assert!(list.len() == 8 && list.iter().any(|n| n.id == critical));
+
+    let second = Notifications::serve("Other", "1", Some(&address), wake()).unwrap();
+    while woken.recv_timeout(Duration::from_secs(2)).is_ok() { if let Some(why) = second.take_failure() { assert_eq!(why, "another program already shows them"); break; } }
+    drop(second);
+    drop(daemon);
+    let end = Instant::now() + Duration::from_secs(5);
+    while service.take_failure().is_none_or(|why| why != "the session bus closed") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+}
+
+/// What a program with a tray item answers to one call, or to none.
+fn tray_program(program: &Conn, title: &str, serve: &mut dyn FnMut(&mut Msg) -> bool) {
+    let mut call = next_call(program);
+    let mut reply = call.reply();
+    match call.member() {
+        "GetAll" => {
+            reply.open(b'a', "{sv}");
+            option(&mut reply, "Id", "s", &mut |m| { m.s("chrome_status_icon_1"); });
+            option(&mut reply, "Title", "s", &mut |m| { m.s(title); });
+            option(&mut reply, "Status", "s", &mut |m| { m.s("Active"); });
+            option(&mut reply, "ItemIsMenu", "b", &mut |m| { m.b(false); });
+            option(&mut reply, "Menu", "o", &mut |m| { m.put(b'o', "/Menu".as_ptr().cast(), 5); });
+            option(&mut reply, "ToolTip", "(sa(iiay)ss)", &mut |m| {
+                m.open(b'r', "").s("icon").open(b'a', "(iiay)").open(b'r', "").i(1).i(1).open(b'a', "y").y(9).close().close().close().s("Safe\n1").s("Locked").close();
+            });
+            reply.close();
+        }
+        "GetLayout" => {
+            let parent = call.read_i32().unwrap();
+            assert_eq!(call.read_i32(), Some(1));
+            reply.u(7).open(b'r', "").i(parent).open(b'a', "{sv}").close().open(b'a', "v");
+            let mut row = |id: i32, properties: &[(&str, &str)]| {
+                reply.open(b'v', "(ia{sv}av)").open(b'r', "").i(id).open(b'a', "{sv}");
+                for (key, value) in properties {
+                    match *value {
+                        "true" | "false" => option(&mut reply, key, "b", &mut |m| { m.b(*value == "true"); }),
+                        "1" => option(&mut reply, key, "i", &mut |m| { m.i(1); }),
+                        text => option(&mut reply, key, "s", &mut |m| { m.s(text); }),
+                    }
+                }
+                reply.close().open(b'a', "v").close().close().close();
+            };
+            if parent == 0 {
+                row(1, &[("type", "separator")]);
+                row(2, &[("label", "_Lock a__b"), ("enabled", "true")]);
+                row(3, &[("label", "Hidden"), ("visible", "false")]);
+                row(4, &[("type", "separator")]);
+                row(5, &[("label", "Off"), ("enabled", "false")]);
+                row(6, &[("label", "On"), ("toggle-state", "1")]);
+                row(7, &[("label", "More"), ("children-display", "submenu")]);
+            } else {
+                row(8, &[("label", "Quit")]);
+            }
+            reply.close().close();
+        }
+        "AboutToShow" => { reply.b(false); }
+        _ => if !serve(&mut call) { return; },
+    }
+    program.send(reply).unwrap();
+}
+
+#[test]
+fn the_tray_names_programs_and_reads_their_menus() {
+    use super::tray::{Tray, TrayItem, TrayRow};
+    let Some((daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland tray: no dbus-daemon to serve on");
+        return;
+    };
+    let (sender, woken) = std::sync::mpsc::channel();
+    let wake = move || { let sender = sender.clone(); Box::new(move || { let _ = sender.send(()); }) as Box<dyn Fn() + Send> };
+    let tray = Tray::serve(Some(&address), wake()).unwrap();
+    let watcher = |member: &str| Msg::call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", member);
+    let program = Conn::open(&address).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let get = |name: &str| {
+        let mut call = Msg::call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.freedesktop.DBus.Properties", "Get");
+        call.s("org.kde.StatusNotifierWatcher").s(name);
+        call
+    };
+    let mut host = loop {
+        match program.call(get("IsStatusNotifierHostRegistered"), 2000) {
+            Ok(host) => break host,
+            Err(error) => assert!(error.contains("was not provided") && Instant::now() < end, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(host.enter() && host.read_bool() == Some(true));
+    let mut register = watcher("RegisterStatusNotifierItem");
+    register.s("/Item");
+    program.call(register, 2000).unwrap();
+    tray_program(&program, "", &mut |_| false);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    let item = tray.take().unwrap().remove(0);
+    assert_eq!(item, TrayItem { id: item.id, name: "Safe 1".into(), passive: false, opens: true });
+
+    // A menu, one level at a time.
+    let menu = |parent| {
+        tray.open(item.id, parent);
+        for _ in 0..2 { tray_program(&program, "", &mut |_| false); }
+        woken.recv_timeout(Duration::from_secs(2)).unwrap();
+        tray.take_menu().unwrap()
+    };
+    let row = |id, label: &str| TrayRow { id, label: label.into(), ..TrayRow::default() };
+    assert_eq!(menu(0).rows, [row(2, "Lock a_b"), TrayRow { checked: true, gap: true, ..row(6, "On") }, TrayRow { submenu: true, ..row(7, "More") }]);
+    assert_eq!((menu(7).parent, menu(7).rows), (7, vec![row(8, "Quit")]));
+    let mut heard = Vec::new();
+    tray.click(item.id, 8);
+    tray.activate(item.id);
+    for _ in 0..2 {
+        tray_program(&program, "", &mut |call| { heard.push((call.path().to_owned(), call.member().to_owned(), call.read_i32())); true });
+    }
+    assert_eq!(heard, [("/Menu".into(), "Event".into(), Some(8)), ("/Item".into(), "Activate".into(), Some(0))]);
+
+    // Pictures wake nobody; a new name does.
+    let signal = |member: &str| program.send(Msg::signal("/Item", "org.kde.StatusNotifierItem", member)).unwrap();
+    for _ in 0..100 { signal("NewIcon"); }
+    signal("NewTitle");
+    tray_program(&program, "Safe 2", &mut |_| false);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(tray.take().unwrap()[0].name, "Safe 2");
+    assert!(woken.recv_timeout(Duration::from_millis(100)).is_err() && tray.take().is_none());
+
+    // One program cannot fill it, and one that leaves is gone.
+    for index in 0..20 {
+        let mut register = watcher("RegisterStatusNotifierItem");
+        register.s(&format!("/Item{index}"));
+        assert_eq!(program.call(register, 2000).is_ok(), index < 7);
+    }
+    let second = Tray::serve(Some(&address), wake()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while second.take_failure().is_none_or(|why| why != "another program already shows it") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    drop(program);
+    while tray.take().is_none_or(|items| !items.is_empty()) { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    drop(daemon);
+}
+
+/// Paths come from programs: libdbus ends the process when a call is built with one that is not valid. A menu at such a
+/// path is no menu, and opening it still answers.
+#[test]
+fn the_tray_refuses_paths_that_are_not_valid() {
+    use super::tray::Tray;
+    let Some((daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland tray: no dbus-daemon to serve on");
+        return;
+    };
+    let (sender, woken) = std::sync::mpsc::channel();
+    let tray = Tray::serve(Some(&address), Box::new(move || { let _ = sender.send(()); })).unwrap();
+    let program = Conn::open(&address).unwrap();
+    let register = |path: &str| {
+        let mut call = Msg::call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem");
+        call.s(path);
+        program.call(call, 2000)
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    while let Err(error) = register("/bad path") {
+        if !error.contains("was not provided") { assert!(error.contains("object path"), "{error}"); break; }
+        assert!(Instant::now() < end, "{error}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for path in ["/", "/a//b", "/a/", "/a',member='x"] { assert_eq!(register(path).is_ok(), path == "/", "{path}"); }
+
+    // The path of a menu comes as any string too.
+    let call = next_call(&program);
+    assert_eq!((call.path(), call.member()), ("/", "GetAll"));
+    let mut reply = call.reply();
+    reply.open(b'a', "{sv}");
+    option(&mut reply, "Title", "s", &mut |m| { m.s("Bad menu"); });
+    option(&mut reply, "Menu", "s", &mut |m| { m.s("/bad menu"); });
+    reply.close();
+    program.send(reply).unwrap();
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    let item = tray.take().unwrap().remove(0);
+    tray.open(item.id, 0);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(tray.take_menu().unwrap().rows.is_empty());
+    assert_eq!(tray.take_failure(), None);
+    drop(daemon);
+}
+
+/// A disk service with one drive of two parts, the system's own disk and a loop image.
+struct Udisks { conn: Conn, mounted: bool, held: bool, calls: Vec<(String, String)> }
+
+impl Udisks {
+    /// Answers calls until `stop` says so.
+    fn serve(&mut self, stop: &mut dyn FnMut(&Udisks) -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !stop(self) {
+            assert!(Instant::now() < end, "{:?}", self.calls);
+            let Ok(Some(call)) = self.conn.pop() else { std::thread::sleep(Duration::from_millis(1)); continue };
+            if call.kind() != 1 { continue; }
+            let path = call.path().rsplit('/').next().unwrap().to_owned();
+            let mut reply = call.reply();
+            match (call.member(), path.as_str()) {
+                ("GetManagedObjects", _) => self.objects(&mut reply),
+                ("Mount", "sdb2") => reply = call.refuse("org.freedesktop.UDisks2.Error.Failed", "wrong fs type,\n bad option"),
+                ("Mount", _) => { self.mounted = true; reply.s("/run/media/me/STICK"); }
+                ("Unmount", _) if self.calls.iter().all(|(member, _)| member != "Unmount") => reply = call.refuse("org.freedesktop.UDisks2.Error.DeviceBusy", "target is busy"),
+                ("Unmount", _) => self.mounted = false,
+                ("PowerOff", _) if self.held => reply = call.refuse("org.freedesktop.UDisks2.Error.DeviceBusy", "/dev/sdb3 is mounted"),
+                _ => {}
+            }
+            self.calls.push((call.member().to_owned(), path));
+            self.conn.send(reply).unwrap();
+            if matches!(call.member(), "Mount" | "Unmount") {
+                self.conn.send(Msg::signal(&format!("{UDISKS_ROOT}/block_devices/sdb1"), "org.freedesktop.DBus.Properties", "PropertiesChanged")).unwrap();
+            }
+        }
+    }
+
+    fn objects(&self, m: &mut Msg) {
+        m.open(b'a', "{oa{sa{sv}}}");
+        for (name, drive, label, usage, system, at) in [("sda1", "ssd", "root", "filesystem", true, "/"), ("sda2", "ssd", "Old", "filesystem", true, ""),
+            ("sdb", "stick", "", "", false, ""), ("sdb1", "stick", "STICK\n1", "filesystem", false, if self.mounted { "/run/media/me/STICK" } else { "" }), ("sdb2", "stick", "", "filesystem", false, ""),
+            ("sdc1", "card", "CARD", "filesystem", false, ""), ("sdc2", "card", "Data", "filesystem", false, "/data")] {
+            let path = format!("{UDISKS_ROOT}/block_devices/{name}");
+            m.open(b'e', "").put(b'o', path.as_ptr().cast(), path.len()).open(b'a', "{sa{sv}}");
+            m.open(b'e', "").s("org.freedesktop.UDisks2.Block").open(b'a', "{sv}");
+            let drive = format!("{UDISKS_ROOT}/drives/{drive}");
+            option(m, "Drive", "o", &mut |m| { m.put(b'o', drive.as_ptr().cast(), drive.len()); });
+            option(m, "IdLabel", "s", &mut |m| { m.s(label); });
+            option(m, "IdUsage", "s", &mut |m| { m.s(usage); });
+            option(m, "Size", "t", &mut |m| { m.put(b't', (&16_000_000_000_u64 as *const u64).cast(), 0); });
+            option(m, "HintSystem", "b", &mut |m| { m.b(system); });
+            m.close().close();
+            m.open(b'e', "").s("org.freedesktop.UDisks2.Filesystem").open(b'a', "{sv}");
+            option(m, "MountPoints", "aay", &mut |m| {
+                m.open(b'a', "ay");
+                if !at.is_empty() { m.open(b'a', "y"); for byte in at.bytes().chain([0]) { m.y(byte); } m.close(); }
+                m.close();
+            });
+            m.close().close().close().close();
+        }
+        for (name, model, off) in [("ssd", "Internal", false), ("stick", "Ultra Fit", true), ("card", "Reader", false)] {
+            let path = format!("{UDISKS_ROOT}/drives/{name}");
+            m.open(b'e', "").put(b'o', path.as_ptr().cast(), path.len()).open(b'a', "{sa{sv}}").open(b'e', "").s("org.freedesktop.UDisks2.Drive").open(b'a', "{sv}");
+            option(m, "Model", "s", &mut |m| { m.s(model); });
+            option(m, "CanPowerOff", "b", &mut |m| { m.b(off); });
+            m.close().close().close().close();
+        }
+        m.close();
+    }
+}
+
+const UDISKS_ROOT: &str = "/org/freedesktop/UDisks2";
+
+#[test]
+fn disks_are_listed_opened_and_ejected() {
+    use super::disks::{DiskNews, Disks};
+    let Some((daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland disks: no dbus-daemon to serve on");
+        return;
+    };
+    let disks = Disks::watch(Some(&address), Box::new(|| {})).unwrap();
+    // The service may start later than we do.
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(disks.take(), None);
+    let mut service = Udisks { conn: Conn::open(&address).unwrap(), mounted: false, held: false, calls: Vec::new() };
+    let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+    request.s("org.freedesktop.UDisks2").u(4);
+    service.conn.call(request, 2000).unwrap();
+
+    let mut list = Vec::new();
+    service.serve(&mut |_| disks.take().map(|new| list = new).is_some());
+    let shown: Vec<_> = list.iter().map(|disk| (disk.name.as_str(), disk.bytes, disk.at.is_some(), disk.removable)).collect();
+    assert_eq!(shown, [("Old", 16_000_000_000, false, false), ("STICK 1", 16_000_000_000, false, true), ("Ultra Fit", 16_000_000_000, false, true), ("CARD", 16_000_000_000, false, true)]);
+    let (stick, broken) = (list[1].clone(), list[2].clone());
+
+    let news = |service: &mut Udisks| { let mut news = None; service.serve(&mut |_| { news = disks.take_news(); news.is_some() }); news.unwrap() };
+    disks.open(&broken.id);
+    assert_eq!(news(&mut service), DiskNews::Failed { disk: broken, ejecting: false, busy: false, reason: "wrong fs type, bad option".into() });
+    disks.open(&stick.id);
+    assert_eq!(news(&mut service), DiskNews::Opened { disk: stick.clone(), at: "/run/media/me/STICK".into() });
+    service.serve(&mut |_| disks.take().map(|new| list = new).is_some());
+    assert_eq!(list[1].at.as_deref(), Some(std::path::Path::new("/run/media/me/STICK")));
+
+    // A program uses it the first time. Then the whole drive is let go, also when another part of it was meant.
+    disks.eject(&list[1].id);
+    let DiskNews::Failed { ejecting: true, busy: true, .. } = news(&mut service) else { panic!() };
+    service.calls.clear();
+    service.calls.push(("Unmount".into(), String::new()));
+    disks.eject(&list[2].id);
+    let DiskNews::Ejected { disk } = news(&mut service) else { panic!() };
+    assert_eq!(disk.name, "Ultra Fit");
+    service.calls.retain(|(member, _)| member != "GetManagedObjects");
+    assert_eq!(service.calls[1..], [("Unmount".to_owned(), "sdb1".to_owned()), ("PowerOff".to_owned(), "stick".to_owned())]);
+
+    // Another part of the drive is in use where the list does not show it: it cannot be pulled out.
+    service.held = true;
+    disks.eject(&list[1].id);
+    let DiskNews::Failed { ejecting: true, busy: true, reason, .. } = news(&mut service) else { panic!("said to be safe to pull out") };
+    assert_eq!(reason, "/dev/sdb3 is mounted");
+    // Nor can one that has no way to be let go, where nothing else would say so.
+    disks.eject(&list[3].id);
+    let DiskNews::Failed { ejecting: true, busy: true, .. } = news(&mut service) else { panic!("said to be safe to pull out") };
+    drop(service);
+    drop(daemon);
+    let end = Instant::now() + Duration::from_secs(5);
+    while disks.take_failure().is_none() { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
 }

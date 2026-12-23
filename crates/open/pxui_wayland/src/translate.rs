@@ -1,6 +1,6 @@
 //! The pure half of the host: Wayland's raw input facts become `input` events with pxui_sdl's conventions
 //! (logical points, SDL's key naming, wheel y positive away from the user, trackpad deltas in points).
-use input::{Event, Key, MouseButton, ScrollPhase};
+use input::{Event, Key, MouseButton, ScrollPhase, seat::{Axis, Input}};
 
 /// The key an xkb event names. `sym` is the key's unshifted keysym and `utf32` its character (0 if none), as SDL
 /// names a key by its unshifted keycode; `evdev` is the scancode, the fallback for letters and digits on non-Latin
@@ -214,6 +214,60 @@ impl Scroll {
     }
 }
 
+/// The seat events behind the translated ones. A wl_pointer frame's axis events become one `Scroll`.
+#[derive(Default)]
+pub(crate) struct Seat {
+    modifiers: [u32; 4],
+    scroll: [f64; 2],
+    steps: [i32; 2],
+    axis: Axis,
+    stop: bool,
+    scrolled: bool,
+    time: u32,
+}
+
+impl Seat {
+    /// `pointer` is the position before this event.
+    pub(crate) fn event(&mut self, raw: &crate::RawEvent, pointer: (f64, f64)) -> Option<Input> {
+        let time = raw.time;
+        let vertical = usize::from(raw.a == AXIS_VERTICAL);
+        match raw.kind {
+            crate::KEY => return Some(Input::Key { time, key: raw.b as u32, pressed: raw.a != 0, modifiers: self.modifiers }),
+            crate::MODIFIERS => {
+                self.modifiers = [raw.a as u32, raw.b as u32, raw.c as u32, raw.d as u32];
+                return Some(Input::Modifiers(self.modifiers));
+            }
+            crate::MOTION => {
+                let delta = (raw.x - pointer.0, raw.y - pointer.1);
+                return Some(Input::Motion { time_us: u64::from(time) * 1000, position: (raw.x, raw.y), delta, unaccelerated: delta });
+            }
+            crate::RELATIVE => {
+                let delta = (raw.x, raw.y);
+                return Some(Input::Motion { time_us: u64::from(time) * 1000, position: pointer, delta, unaccelerated: delta });
+            }
+            crate::BUTTON => return Some(Input::Button { time, button: raw.a as u32, pressed: raw.b != 0 }),
+            crate::AXIS => { self.scroll[vertical] += raw.x; self.time = time; }
+            crate::AXIS_DISCRETE => self.steps[vertical] += raw.b,
+            crate::AXIS_SOURCE => {
+                // wheel tilt (3) counts in steps as a wheel does
+                self.axis = match raw.a { SOURCE_FINGER => Axis::Finger, 2 => Axis::Continuous, _ => Axis::Wheel };
+                return None;
+            }
+            crate::AXIS_STOP => { self.stop = true; self.time = time; }
+            crate::FRAME => {
+                let [dx, dy] = std::mem::take(&mut self.scroll);
+                let [sx, sy] = std::mem::take(&mut self.steps);
+                let (axis, stop) = (std::mem::take(&mut self.axis), std::mem::take(&mut self.stop));
+                return std::mem::take(&mut self.scrolled)
+                    .then_some(Input::Scroll { time: self.time, dx, dy, discrete120: (sx, sy), axis, stop });
+            }
+            _ => return None,
+        }
+        self.scrolled = true;
+        None
+    }
+}
+
 /// Client-side key repeat (Wayland sends one press): `rate` repeats a second after `delay` milliseconds.
 pub struct Repeat {
     pub rate: i32,
@@ -259,6 +313,25 @@ impl Default for Repeat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seat_events_keep_codes_clocks_and_one_scroll_a_frame() {
+        let raw = |kind, a, b, time, x, y| crate::RawEvent { kind, a, b, c: 0, d: 0, e: 0, time, x, y, text: std::ptr::null_mut() };
+        let mut seat = Seat::default();
+        assert_eq!(seat.event(&raw(crate::MODIFIERS, 1, 0, 0, 0., 0.), (0., 0.)), Some(Input::Modifiers([1, 0, 0, 0])));
+        assert_eq!(seat.event(&raw(crate::KEY, 1, 30, 7, 0., 0.), (0., 0.)),
+            Some(Input::Key { time: 7, key: 30, pressed: true, modifiers: [1, 0, 0, 0] }));
+        assert_eq!(seat.event(&raw(crate::MOTION, 0, 0, 8, 12.5, 4.), (10., 5.)),
+            Some(Input::Motion { time_us: 8000, position: (12.5, 4.), delta: (2.5, -1.), unaccelerated: (2.5, -1.) }));
+        assert_eq!(seat.event(&raw(crate::BUTTON, 0x113, 1, 9, 0., 0.), (0., 0.)), Some(Input::Button { time: 9, button: 0x113, pressed: true }));
+        for part in [raw(crate::AXIS_SOURCE, SOURCE_FINGER, 0, 0, 0., 0.), raw(crate::AXIS, 0, 0, 10, 3., 0.), raw(crate::AXIS, 1, 0, 10, -2., 0.)] {
+            assert_eq!(seat.event(&part, (0., 0.)), None);
+        }
+        let frame = raw(crate::FRAME, 0, 0, 0, 0., 0.);
+        assert_eq!(seat.event(&frame, (0., 0.)),
+            Some(Input::Scroll { time: 10, dx: -2., dy: 3., discrete120: (0, 0), axis: Axis::Finger, stop: false }));
+        assert_eq!(seat.event(&frame, (0., 0.)), None, "a frame without axis events is no scroll");
+    }
 
     #[test]
     fn keysyms_name_keys_as_sdl_does() {

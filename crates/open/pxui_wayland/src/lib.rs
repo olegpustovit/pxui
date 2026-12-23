@@ -11,7 +11,7 @@
 use native_layer_token_sys::WaylandLayer;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::ErrorKind;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -19,8 +19,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod portal;
+pub use portal::disks::{Disk, DiskNews, Disks};
+pub use portal::notifications::{Notification, NotificationEnd, Notifications};
+pub use portal::tray::{Tray, TrayItem, TrayMenu, TrayRow};
 pub mod translate;
 
+pub use input::seat::{Axis, Input};
 pub use native_layer_token_sys::portable::Token;
 
 pub type Error = String;
@@ -59,6 +63,20 @@ pub enum CursorShape {
     HorizontalResize,
     VerticalResize,
     Text,
+    /// Something here can be dragged (the open hand).
+    Grab,
+    /// It is being dragged (the closed hand).
+    Grabbing,
+    /// The top left or bottom right corner.
+    NwseResize,
+    /// The top right or bottom left corner.
+    NeswResize,
+    /// No cursor over this window.
+    Hidden,
+    /// Any `wp_cursor_shape_device_v1.shape` code, as a compositor's own client asked for it.
+    Native(u32),
+    /// The last `Window::set_cursor_picture`; the default arrow before the first.
+    Picture,
 }
 
 /// Which optional protocols the compositor offered, for logs and tests.
@@ -106,10 +124,11 @@ pub fn configure_native_process() -> Result<(), Error> {
     Ok(())
 }
 
-fn clipboard_set(raw: *mut c_void, text: &str) -> Result<(), Error> {
-    let text = CString::new(text).map_err(|_| "clipboard text contains a NUL byte".to_owned())?;
-    // SAFETY: a live window; the shim copies the text.
-    match unsafe { rw_clipboard_set(raw, text.as_ptr()) } {
+fn clipboard_set(raw: *mut c_void, bytes: &[u8], image: Option<&str>) -> Result<(), Error> {
+    if image.is_none() && bytes.contains(&0) { return Err("clipboard text contains a NUL byte".to_owned()); }
+    let image = image.map(CString::new).transpose().map_err(|_| "an image type contains a NUL byte".to_owned())?;
+    // SAFETY: a live window; the shim copies the bytes and the type.
+    match unsafe { rw_clipboard_set(raw, bytes.as_ptr().cast(), bytes.len(), image.as_ref().map_or(std::ptr::null(), |i| i.as_ptr())) } {
         0 => Ok(()),
         1 => Err("the compositor offers no wl_data_device_manager".to_owned()),
         _ => Err("out of memory".to_owned()),
@@ -162,6 +181,7 @@ const DRAG_END: i32 = 17;
 const DROP: i32 = 18;
 const DELETE: i32 = 19;
 const PASTE_MEDIA: i32 = 20;
+const MODIFIERS: i32 = 21;
 
 unsafe extern "C" {
     fn rw_open(title: *const c_char, width: i32, height: i32, error: *mut i32) -> *mut c_void;
@@ -172,6 +192,10 @@ unsafe extern "C" {
     fn rw_state(window: *mut c_void, width: *mut i32, height: *mut i32, scale120: *mut i32, rate: *mut i32, delay: *mut i32);
     fn rw_dispatch(window: *mut c_void, timeout_ms: i32, worker_fd: i32) -> i32;
     fn rw_set_wake_fd(window: *mut c_void, fd: i32);
+    fn rw_set_watch_fd(window: *mut c_void, fd: i32);
+    fn rw_take_keymap(window: *mut c_void, text: *mut *const c_char) -> usize;
+    fn rw_set_fullscreen(window: *mut c_void, enabled: i32);
+    fn rw_inhibit_shortcuts(window: *mut c_void, enabled: i32) -> i32;
     fn rw_buffer_scale(window: *mut c_void, scale: i32);
     fn rw_set_portal_fd(window: *mut c_void, fd: i32);
     fn rw_exported_handle(window: *mut c_void) -> *const c_char;
@@ -180,9 +204,15 @@ unsafe extern "C" {
     fn rw_resize(window: *mut c_void, width: i32, height: i32);
     fn rw_set_resizable(window: *mut c_void, enabled: i32);
     fn rw_set_cursor(window: *mut c_void, shape: i32) -> i32;
+    fn rw_set_cursor_picture(window: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, logical_w: i32, logical_h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
-    fn rw_clipboard_set(window: *mut c_void, text: *const c_char) -> i32;
+    fn rw_clipboard_set(window: *mut c_void, bytes: *const c_char, len: usize, mime: *const c_char) -> i32;
+    fn rw_forward_selection(window: *mut c_void, mimes: *const c_char) -> i32;
+    fn rw_take_request(window: *mut c_void, mime: *mut *mut c_char) -> i32;
+    fn rw_take_selection(window: *mut c_void, mimes: *mut *const c_char) -> i32;
+    fn rw_receive_selection(window: *mut c_void, mime: *const c_char, fd: i32);
+    fn rw_clipboard_has_text(window: *mut c_void) -> i32;
     fn rw_request_paste(window: *mut c_void, media: i32) -> i32;
     fn rw_clipboard_get(window: *mut c_void, timeout_ms: i32) -> *mut c_char;
     fn rw_set_relative(window: *mut c_void, enabled: i32) -> i32;
@@ -258,11 +288,13 @@ pub struct Window {
     scale120: i32,
     pointer: (f64, f64),
     scroll: translate::Scroll,
+    seat: translate::Seat,
     modifiers: input::Modifiers,
     repeat: translate::Repeat,
     text_input: bool,
     pasted_media: Option<file_access_sys::ClipboardMedia>,
     cursor_shape: Option<CursorShape>,
+    cursor_picture: bool,
     visible: bool,
     /// Opened hidden and not yet `show`n. A Wayland surface maps at its first present, so this is the caller's
     /// promise to present only after `show`, as Rays does.
@@ -331,11 +363,13 @@ impl Window {
             scale120: 120,
             pointer: (0.0, 0.0),
             scroll: translate::Scroll::default(),
+            seat: translate::Seat::default(),
             modifiers: input::Modifiers::default(),
             repeat: translate::Repeat::new(),
             text_input: false,
             pasted_media: None,
             cursor_shape: None,
+            cursor_picture: false,
             visible: true,
             hidden,
             relative: None,
@@ -371,6 +405,13 @@ impl Window {
     /// Appends the events that arrived (positions in logical points) without blocking, and says whether the
     /// window is still open: false once the compositor asked to close it or the connection was lost.
     pub fn pump(&mut self, events: &mut Vec<input::Event>) -> bool {
+        self.pump_with(events, &mut |_, _| {})
+    }
+
+    /// As `pump`, also handing over each seat event as the compositor sent it, with the length `events` had once it was
+    /// translated: the events past the previous length are its translation (none for a key or button PXUI does not name,
+    /// or for relative motion). A key repeat this window makes has no seat event.
+    pub fn pump_with(&mut self, events: &mut Vec<input::Event>, seat: &mut dyn FnMut(usize, Input)) -> bool {
         self.pasted_media = None;
         let Ok(raw) = self.live() else { return false };
         // SAFETY: a live window.
@@ -401,7 +442,9 @@ impl Window {
                 unsafe { rw_event_free(event.text) };
                 copied
             };
+            let native = self.seat.event(&event, self.pointer);
             open &= self.translate(&event, text, now, events);
+            if let Some(native) = native { seat(events.len(), native); }
         }
         if let Some(portal) = &mut self.portal {
             portal.pump(events);
@@ -524,6 +567,42 @@ impl Window {
             // SAFETY: a live window; the shim only polls the descriptor.
             unsafe { rw_set_wake_fd(raw, fd) };
         }
+    }
+
+    /// Also wake `wait` when `fd` is readable: the app's own descriptor, such as a compositor's client socket. -1 stops.
+    /// `wait` does not read it, so the caller serves it before waiting again.
+    /// Allocates: never.
+    pub fn set_watch_fd(&mut self, fd: i32) {
+        if let Ok(raw) = self.live() {
+            // SAFETY: a live window; the shim only polls the descriptor.
+            unsafe { rw_set_watch_fd(raw, fd) };
+        }
+    }
+
+    /// The compositor's keymap (XKB text, without a terminating zero) when the last `pump` brought a new one: what a
+    /// compositor hands its own clients so that the evdev codes of `pump_with` mean the same to them.
+    /// Allocates: never.
+    pub fn take_keymap(&mut self) -> Option<&[u8]> {
+        let mut text = std::ptr::null();
+        // SAFETY: a live window; the shim keeps the text until a later dispatch, which needs the window again.
+        unsafe {
+            let length = rw_take_keymap(self.live().ok()?, &mut text);
+            (length > 0).then(|| std::slice::from_raw_parts(text.cast(), length))
+        }
+    }
+
+    /// Asks the compositor to leave its own shortcuts (Super and Alt+Tab included) to this window while it has the
+    /// keyboard. The user may still refuse. False when the compositor has no keyboard-shortcuts-inhibit protocol.
+    pub fn inhibit_shortcuts(&mut self, enabled: bool) -> Result<bool, Error> {
+        // SAFETY: a live window.
+        Ok(unsafe { rw_inhibit_shortcuts(self.live()?, i32::from(enabled)) } != 0)
+    }
+
+    /// Asks the compositor to cover the output with the window, or to restore it. A later `pump` announces the size.
+    pub fn set_fullscreen(&mut self, enabled: bool) -> Result<(), Error> {
+        // SAFETY: a live window.
+        unsafe { rw_set_fullscreen(self.live()?, i32::from(enabled)) };
+        Ok(())
     }
 
     /// Sleeps until an event arrives, a key repeat is due or `deadline` (seconds on the `time` clock) passes;
@@ -660,10 +739,39 @@ impl Window {
             CursorShape::Text => 9,
             CursorShape::HorizontalResize => 26,
             CursorShape::VerticalResize => 27,
+            CursorShape::Grab => 16,
+            CursorShape::Grabbing => 17,
+            CursorShape::NeswResize => 28,
+            CursorShape::NwseResize => 29,
+            CursorShape::Hidden => 0,
+            CursorShape::Picture => if self.cursor_picture { -1 } else { 1 },
+            CursorShape::Native(code) => i32::try_from(code).ok().filter(|code| (1..=34).contains(code)).unwrap_or(1),
         };
         // SAFETY: a live window.
         unsafe { rw_set_cursor(raw, native) };
         self.cursor_shape = Some(shape);
+        Ok(())
+    }
+
+    /// The picture `CursorShape::Picture` shows, replacing the last one at once if it is on screen. `pixels` are
+    /// premultiplied ARGB8888 rows `stride` bytes apart, `size` of them at most 256 each way; it covers `logical`
+    /// points with the pointer at `hotspot` in them. The first picture makes the buffers; later ones allocate nothing.
+    pub fn set_cursor_picture(&mut self, pixels: &[u8], stride: usize, size: (u32, u32), logical: (i32, i32), hotspot: (i32, i32)) -> Result<(), Error> {
+        let raw = self.live()?;
+        let row = size.0 as usize * 4;
+        let bytes = (size.1 as usize).saturating_sub(1) * stride + row;
+        if size.0 == 0 || size.1 == 0 || size.0 > 256 || size.1 > 256 || stride < row || pixels.len() < bytes || logical.0 < 1 || logical.1 < 1 {
+            return Err("the cursor picture is empty, too large or short of pixels".into());
+        }
+        // SAFETY: a live window; the rows read lie inside `pixels`, checked above, and the call keeps no pointer.
+        let failed = unsafe { rw_set_cursor_picture(raw, pixels.as_ptr(), stride, size.0 as i32, size.1 as i32, logical.0, logical.1, hotspot.0, hotspot.1) };
+        if failed != 0 {
+            return Err("the compositor offers no shared memory for a cursor".into());
+        }
+        if !self.cursor_picture && self.cursor_shape == Some(CursorShape::Picture) {
+            self.cursor_shape = None; // the arrow stood in for it
+        }
+        self.cursor_picture = true;
         Ok(())
     }
 
@@ -711,7 +819,54 @@ impl Window {
 
     /// Offers `text` as the clipboard selection. Fails without a data device.
     pub fn clipboard_set_text(&mut self, text: &str) -> Result<(), Error> {
-        clipboard_set(self.live()?, text)
+        clipboard_set(self.live()?, text.as_bytes(), None)
+    }
+
+    /// Offers an encoded image as the clipboard selection, of the type `mime` ("image/png").
+    pub fn clipboard_set_image(&mut self, mime: &str, bytes: &[u8]) -> Result<(), Error> {
+        clipboard_set(self.live()?, bytes, Some(mime))
+    }
+
+    /// The clipboard's types when it changed since the last call: another client copied, or this window did. For a host of
+    /// other programs, which passes them on; a selection it forwards itself is not reported.
+    pub fn take_selection(&mut self) -> Option<Vec<String>> {
+        let raw = self.live().ok()?;
+        let mut mimes = std::ptr::null();
+        // SAFETY: a live window; the types are copied before the next call into the shim.
+        if unsafe { rw_take_selection(raw, &mut mimes) } == 0 { return None; }
+        let mimes = unsafe { CStr::from_ptr(mimes) }.to_string_lossy();
+        Some(mimes.lines().map(str::to_owned).collect())
+    }
+
+    /// Has the clipboard's owner write it as `mime` into `fd`, which closes at the end. Nothing is written when the
+    /// clipboard is empty or is one this window forwards.
+    pub fn receive_selection(&mut self, mime: &str, fd: OwnedFd) {
+        let (Ok(raw), Ok(mime)) = (self.live(), CString::new(mime)) else { return };
+        // SAFETY: a live window; the shim takes the descriptor.
+        unsafe { rw_receive_selection(raw, mime.as_ptr(), fd.into_raw_fd()) }
+    }
+
+    /// Offers a hosted program's clipboard to the other clients. What they read arrives through
+    /// `take_selection_request`. No types withdraw it.
+    pub fn forward_selection(&mut self, mimes: &[String]) -> Result<(), Error> {
+        let mimes = CString::new(mimes.join("\n")).map_err(|_| "a clipboard type contains a NUL byte".to_owned())?;
+        // SAFETY: a live window; the shim copies the types.
+        match unsafe { rw_forward_selection(self.live()?, mimes.as_ptr()) } {
+            0 => Ok(()),
+            _ => Err("the compositor offers no wl_data_device_manager".to_owned()),
+        }
+    }
+
+    /// The oldest unanswered read of the forwarded selection: write it as that type into the descriptor.
+    pub fn take_selection_request(&mut self) -> Option<(String, OwnedFd)> {
+        let raw = self.live().ok()?;
+        let mut mime = std::ptr::null_mut();
+        // SAFETY: a live window; the shim hands over the descriptor and the type.
+        let fd = unsafe { rw_take_request(raw, &mut mime) };
+        if fd < 0 { return None; }
+        let copied = unsafe { CStr::from_ptr(mime) }.to_string_lossy().into_owned();
+        unsafe { rw_event_free(mime) };
+        Some((copied, unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     /// The clipboard's text read synchronously through this window's seat, waiting at most a second for the
@@ -725,6 +880,14 @@ impl Window {
         let copied = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
         unsafe { rw_event_free(text) };
         Ok(copied)
+    }
+
+    /// Whether the clipboard holds text a paste would deliver, without reading it. A window without keyboard focus
+    /// only knows its own text.
+    /// Allocates: never.
+    pub fn clipboard_has_text(&self) -> bool {
+        // SAFETY: a live window.
+        self.raw.is_some_and(|raw| unsafe { rw_clipboard_has_text(raw.as_ptr()) } != 0)
     }
 
     /// Asks for the clipboard's text: exactly one `Event::Paste` arrives with a later `pump` (empty when the

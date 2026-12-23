@@ -360,7 +360,8 @@ impl DriverResource for TextureResource {
             types::TextureFormat::Bgra8Unorm => 2, types::TextureFormat::Bgra8UnormSrgb => 3,
             types::TextureFormat::Rgba16Float => 4, types::TextureFormat::Rgba32Float => 5,
             types::TextureFormat::Depth32Float => 6,
-            types::TextureFormat::R16Float => 7, types::TextureFormat::Rg16Float => 8, types::TextureFormat::R32Float => 9,
+            types::TextureFormat::R16Float => 7, types::TextureFormat::Rg16Float => 8, types::TextureFormat::R32Float => 9, types::TextureFormat::Rg8Unorm => 10,
+            types::TextureFormat::Rgb10a2Unorm => 11, types::TextureFormat::Bgr10a2Unorm => 12, types::TextureFormat::R16Unorm => 13, types::TextureFormat::Rg16Unorm => 14,
         };
         Ok(NativeTexture { size: std::mem::size_of::<NativeTexture>() as u32,
             vk_image_view: self.entry.texture.native_view(), width: self.profile.descriptor.width as u32,
@@ -1393,6 +1394,11 @@ impl DriverRenderEncoder for Render {
             c.scissor(vk::Rect { x: rect.x as i32, y: rect.y as i32, width: rect.width as i32, height: rect.height as i32 })
         })
     }
+    fn clear_rect(&self, rect: Rect, color: [f32; 4]) -> Result<(), Error> {
+        self.cmds.run(QUEUE_OP, &mut |c| {
+            c.clear(vk::Rect { x: rect.x as i32, y: rect.y as i32, width: rect.width as i32, height: rect.height as i32 }, color)
+        })
+    }
     fn set_cull(&self, cull: Cull) -> Result<(), Error> {
         let mode = match cull {
             Cull::CullNone => 0,
@@ -1567,6 +1573,21 @@ impl DriverCommands for CommandsHandle {
             z: region.z as i32, width: region.width as u32, height: region.height as u32, depth: region.depth as u32 };
         self.cmds.run(OP, &mut |commands| commands.write_texture(&texture.texture, bytes, args))
     }
+    fn blit_texture(&self, source: &dyn DriverResource, target: &dyn DriverResource, rects: Option<&[ogpu_core::render_pass::Rect]>) -> Result<(), Error> {
+        const OP: &str = "Ogpu_vulkan.blit_texture";
+        let (source, target) = (texture_entry(OP, source)?, texture_entry(OP, target)?);
+        self.cmds.run(OP, &mut |commands| {
+            let Some(rects) = rects else { return commands.blit(&source.texture, &target.texture, None); };
+            for rects in rects.chunks(16) {
+                let mut native = [vk::Rect { x: 0, y: 0, width: 0, height: 0 }; 16];
+                for (to, r) in native.iter_mut().zip(rects) {
+                    *to = vk::Rect { x: r.x as i32, y: r.y as i32, width: r.width as i32, height: r.height as i32 };
+                }
+                commands.blit(&source.texture, &target.texture, Some(&native[..rects.len()]))?;
+            }
+            Ok(())
+        })
+    }
     fn native_commands(&self) -> Result<NativeCommands, Error> {
         let commands = self.cmds.commands.borrow();
         let Some(commands) = commands.as_ref() else { return Err(fail(QUEUE_OP, ErrorKind::InvalidState, "commands are finished")); };
@@ -1732,6 +1753,15 @@ impl DriverQueue for NativeQueue {
         self.dev.device(OP)?.export_sync_file().map_err(|failure| of_vk(OP, failure))
     }
     #[cfg(target_os = "linux")]
+    fn fence_next_commit(&self) -> Result<(), Error> {
+        const OP: &str = "Ogpu_vulkan.fence_next_commit";
+        self.dev.device(OP)?.fence_next_commit().map_err(|failure| of_vk(OP, failure))
+    }
+    #[cfg(target_os = "linux")]
+    fn take_fence(&self) -> Option<std::os::fd::OwnedFd> {
+        self.dev.device("Ogpu_vulkan.take_fence").ok()?.take_fence()
+    }
+    #[cfg(target_os = "linux")]
     fn import_sync_file(&self, fence: std::os::fd::OwnedFd) -> Result<(), Error> {
         const OP: &str = "Ogpu_vulkan.import_sync_file";
         self.dev.device(OP)?.import_sync_file(fence).map_err(|failure| of_vk(OP, failure))
@@ -1881,7 +1911,8 @@ impl DriverDevice for VulkanDevice {
         let format = match native.format { 0 => types::TextureFormat::R8Unorm, 1 => types::TextureFormat::Rgba8Unorm,
             2 => types::TextureFormat::Bgra8Unorm, 3 => types::TextureFormat::Bgra8UnormSrgb,
             4 => types::TextureFormat::Rgba16Float, 5 => types::TextureFormat::Rgba32Float,
-            7 => types::TextureFormat::R16Float, 8 => types::TextureFormat::Rg16Float, 9 => types::TextureFormat::R32Float,
+            7 => types::TextureFormat::R16Float, 8 => types::TextureFormat::Rg16Float, 9 => types::TextureFormat::R32Float, 10 => types::TextureFormat::Rg8Unorm,
+            11 => types::TextureFormat::Rgb10a2Unorm, 12 => types::TextureFormat::Bgr10a2Unorm, 13 => types::TextureFormat::R16Unorm, 14 => types::TextureFormat::Rg16Unorm,
             _ => return Err(fail(OP, ErrorKind::InvalidArgument, "unsupported shared texture format")) };
         if native.vk_image_view.is_null() || native.width == 0 || native.height == 0 {
             return Err(fail(OP, ErrorKind::InvalidArgument, "shared image view or dimensions are invalid"));
@@ -1966,6 +1997,7 @@ impl DriverDevice for VulkanDevice {
     fn external(&self) -> ogpu_core::dmabuf::External {
         self.dev.device("Ogpu_vulkan.external").map_or_else(|_| Default::default(), |device| device.external())
     }
+    fn trim(&self) { if let Ok(device) = self.dev.device("Ogpu_vulkan.trim") { device.trim(); } }
     #[cfg(target_os = "linux")]
     fn dmabuf_formats(&self) -> Vec<ogpu_core::dmabuf::Format> {
         self.dev.device("Ogpu_vulkan.dmabuf_formats").ok().and_then(|device| device.dmabuf_formats().ok()).unwrap_or_default()
@@ -1997,12 +2029,16 @@ impl DriverDevice for VulkanDevice {
     }
 }
 
-fn create_device(device_live: &Rc<Cell<bool>>, validation: (bool, bool)) -> Result<Box<dyn DriverDevice>, Error> {
+fn create_device(device_live: &Rc<Cell<bool>>, validation: (bool, bool), rays: bool) -> Result<Box<dyn DriverDevice>, Error> {
     const OP: &str = "Ogpu_vulkan.create_device";
     if device_live.get() {
         return Err(fail(OP, ErrorKind::InvalidState, "adapter already owns a live device"));
     }
-    let device = vk::Device::create(validation.0, validation.1).map_err(|failure| of_vk(OP, failure))?;
+    let warm = if rays { None } else { take_warm() };
+    let device = match warm {
+        Some(device) => device,
+        None => vk::Device::create(validation.0, validation.1, rays).map_err(|failure| of_vk(OP, failure))?,
+    };
     device_live.set(true);
     let facts = match device.facts().map_err(|failure| of_vk(OP, failure)) {
         Ok(facts) => facts,
@@ -2036,13 +2072,14 @@ fn adopt_device(native: &NativeDevice, lease: (*mut c_void, extern "C" fn(*mut c
 struct VulkanDriver {
     device_live: Rc<Cell<bool>>,
     validation: (bool, bool),
+    rays: bool,
     adopted: RefCell<Option<Box<dyn DriverDevice>>>,
 }
 
 impl Driver for VulkanDriver {
     fn create_device(&self) -> Result<Box<dyn DriverDevice>, Error> {
         if let Some(device) = self.adopted.borrow_mut().take() { return Ok(device); }
-        create_device(&self.device_live, self.validation)
+        create_device(&self.device_live, self.validation, self.rays)
     }
 }
 
@@ -2051,9 +2088,46 @@ pub fn create() -> Box<dyn Driver> {
     create_with_validation(validation_mode())
 }
 
-/// The same with validation named: (enabled, fatal).
-pub fn create_with_validation(validation: (bool, bool)) -> Box<dyn Driver> {
-    Box::new(VulkanDriver { device_live: Rc::new(Cell::new(false)), validation, adopted: RefCell::new(None) })
+/// The driver for an app that only draws UI: its device has no ray tracing, so NVIDIA's driver leaves its ray tracing and CUDA
+/// libraries out of the process.
+pub fn create_for_ui() -> Box<dyn Driver> {
+    driver(validation_mode(), false)
+}
+
+type Opening = std::thread::JoinHandle<Result<vk::Device, vk::Error>>;
+static WARM: std::sync::Mutex<Option<Opening>> = std::sync::Mutex::new(None);
+
+/// The device a [`Warmup`] opened, once it is open. None if there is none or it failed: the caller opens its own and reports why.
+fn take_warm() -> Option<vk::Device> {
+    let opening = WARM.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    opening.join().ok()?.ok()
+}
+
+/// A device for [`create_for_ui`] being opened on another thread, which loading the driver makes slow. The next UI device on any
+/// thread takes it. Dropping this waits for the thread and closes a device nobody took, so the process never ends inside the driver.
+pub struct Warmup(());
+
+impl Warmup {
+    /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
+    pub fn start() -> Option<Self> {
+        let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
+        if warm.is_some() { return None; }
+        let (validation, fatal) = validation_mode();
+        *warm = Some(std::thread::Builder::new().name("vulkan-open".into())
+            .spawn(move || vk::Device::create(validation, fatal, false)).ok()?);
+        Some(Self(()))
+    }
+}
+
+impl Drop for Warmup {
+    fn drop(&mut self) { drop(take_warm()); }
+}
+
+/// The same as [`create`] with validation named: (enabled, fatal).
+pub fn create_with_validation(validation: (bool, bool)) -> Box<dyn Driver> { driver(validation, true) }
+
+fn driver(validation: (bool, bool), rays: bool) -> Box<dyn Driver> {
+    Box::new(VulkanDriver { device_live: Rc::new(Cell::new(false)), validation, rays, adopted: RefCell::new(None) })
 }
 
 pub fn adopt(mut native: NativeDevice) -> Result<Box<dyn Driver>, Error> {
@@ -2072,7 +2146,7 @@ pub fn adopt(mut native: NativeDevice) -> Result<Box<dyn Driver>, Error> {
         adopt_device(&native, (token, release))
     };
     match result {
-        Ok(device) => Ok(Box::new(VulkanDriver { device_live: Rc::new(Cell::new(true)), validation: (false, false), adopted: RefCell::new(Some(device)) })),
+        Ok(device) => Ok(Box::new(VulkanDriver { device_live: Rc::new(Cell::new(true)), validation: (false, false), rays: false, adopted: RefCell::new(Some(device)) })),
         Err(error) => { release(token); Err(error) }
     }
 }
