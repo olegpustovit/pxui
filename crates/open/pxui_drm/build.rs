@@ -31,6 +31,7 @@ fn main() {
     }
     build
         .file("src/shim.c")
+        .file("src/svg.c")
         .warnings_into_errors(true)
         .compile("pxui_drm_shim");
     for lib in libs {
