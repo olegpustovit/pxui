@@ -1073,6 +1073,42 @@ fn linux_host_uploads_exact_rgba_reuses_warm_frames() {
 
 
 #[cfg(target_os = "linux")]
+fn window_graphics_opened_late_draw_everything() {
+    use crate::{Graphics, Window};
+    use pxui::{Fill, FrameIn, Node, Rgba, Ui};
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    let mut window = Window::open_with("PXUI late graphics", 160, 100, false, false, false).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let build = |ui: &mut Ui, size: (i64, i64), x: f32| {
+        ui.frame(&FrameIn::new(size.0 as f32, size.1 as f32), &mut |ui| {
+            for (at, x) in [0., x].into_iter().enumerate() {
+                let node = ui.node(at as u64, Node::stack().at(x, at as f32 * 32.).w_px(16.).h_px(16.));
+                ui.canvas(&node, |paint, rect| paint.fill(rect, Fill::new(Rgba::rgb(200, 90, 40))));
+            }
+        }).unwrap();
+    };
+    let mut events = Vec::with_capacity(input::EVENT_RESERVE);
+    while !window.frame_ready() { assert!(window.pump(&mut events)); window.wait(Some(window.time() + 0.01)); }
+    let extent = window.extent();
+    build(&mut ui, extent.logical, 0.);
+    let (size, scale) = ((extent.drawable.0 as u32, extent.drawable.1 as u32), window.scale() as f32);
+    assert!(window.present_pixels(&mut |pixels, stride| ui.draw_pixels(pixels, stride, size, scale).unwrap()).unwrap());
+    build(&mut ui, extent.logical, 32.);
+    assert_eq!(ui.damage_list().full, 0, "the second frame changes a part");
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    while !window.frame_ready() { assert!(window.pump(&mut events)); window.wait(Some(window.time() + 0.01)); }
+    assert!(graphics.draw(&mut window, &ui, None).unwrap());
+    assert!(graphics.verify_canvas(&ui, scale).unwrap(), "the first frame lacks what the painted picture showed");
+    let mut again = false;
+    assert!(!window.present_pixels(&mut |_, _| again = true).unwrap() && !again, "the graphics have the window now");
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "linux")]
 fn window_vulkan_presents_without_warm_allocations() {
     use crate::{Graphics, Window};
     use pxui::{FrameIn, Ui};
@@ -1214,6 +1250,7 @@ pub(crate) fn main() {
         ("gpu_ten_bit_dmabufs_show", crate::headless_tests::gpu_ten_bit_dmabufs_show),
         ("gpu_twenty_windows_draw_without_warm_allocations", crate::headless_tests::gpu_twenty_windows_draw_without_warm_allocations),
         ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
+        ("window_graphics_opened_late_draw_everything", window_graphics_opened_late_draw_everything),
         ("window_vulkan_presents_without_warm_allocations", window_vulkan_presents_without_warm_allocations),
         ("linux_worker_waker_wakes_idle_window_with_zero_warm_allocations", linux_worker_waker_wakes_idle_window_with_zero_warm_allocations),
     ]);

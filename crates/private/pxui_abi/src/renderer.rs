@@ -701,3 +701,27 @@ export!(pub unsafe fn pxui_renderer_atlas_texture_bytes(renderer:*mut PxuiRender
 export!(pub unsafe fn pxui_renderer_draw_calls(renderer:*mut PxuiRenderer) -> u64 {
     unsafe { renderer.as_ref() }.map_or(0, |r| r.painter.draw_calls())
 });
+
+// ABI 2.43: the last frame painted by the processor, for what an app shows before its GPU is ready. The frame stays undrawn: a
+// renderer's first frame shows all of it. "pixels" are rows of "stride" bytes, four bytes a pixel, blue first; the target is opaque.
+// A picture that only the GPU has is left out.
+export!(pub unsafe fn pxui_ui_draw_pixels(ui:*mut PxuiUi, pixels:*mut u8, stride:usize, width:u32, height:u32, scale:f32) -> i32 {
+    let Some(state)=(unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    if state.shared().in_frame { return unsafe { fail_code(ui, "a frame is drawn after it", PXUI_ERR_STATE) }; }
+    let bytes=(height as usize).checked_mul(stride).filter(|bytes| *bytes<=isize::MAX as usize);
+    let (Some(bytes),true)=(bytes, !pixels.is_null() && width!=0 && height!=0 && width<=16384 && height<=16384 && stride>=width as usize*4 && scale.is_finite() && scale>0.0) else {
+        return unsafe { fail(ui, "invalid pixels") };
+    };
+    let engine=unsafe { &mut *state.engine };
+    let ground=engine.theme().tokens.panel;
+    let engine=&*engine;
+    let atlases=TextKind::ALL.map(|kind| { let (width,height)=engine.text_ref().atlas_size(kind); pxui_render::cpu::Texels { bytes:engine.text_ref().atlas_rows(kind).1, width, height } });
+    let out=engine.output();
+    let mut layers=[pxui_render::cpu::Layer::default(); pxui_types::MAX_LAYERS];
+    for (to,layer) in layers.iter_mut().zip(out.draw) { *to=pxui_render::cpu::Layer { instances:&layer.instances, breaks:&layer.breaks, images:&[] }; }
+    let mut views=vec![View::IDENTITY; out.views.iter().map(|(index,_)| usize::from(*index)+1).max().unwrap_or(1)];
+    for (index,v) in out.views { views[usize::from(*index)]=View { offset:v.offset,opacity:v.opacity,clip:v.clip,scale:v.scale,transform:v.transform,pivot:v.pivot }; }
+    let scene=pxui_render::cpu::Scene { layers:&layers[..out.draw.len()], views:&views, blurs:out.blurs, atlases, ground:[ground.r,ground.g,ground.b], scale };
+    pxui_render::cpu::paint(&scene, [width,height], stride, unsafe { core::slice::from_raw_parts_mut(pixels,bytes) });
+    0
+});

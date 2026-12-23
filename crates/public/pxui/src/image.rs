@@ -15,6 +15,7 @@ library!(lib {
     fn pxui_paint_image_region(paint: *mut RawPaint, image: *const Image, rect: *const Rect, source: *const Rect, radii: *const f32, tint: Rgba) -> i32;
     fn pxui_ui_damage_image(ui: *mut PxuiUi, image: *const Image, rects: *const Rect, count: usize, visible: *mut u8) -> i32;
     fn pxui_ui_image_alone(ui: *mut PxuiUi, image: *const Image, alone: *mut u8) -> i32;
+    fn pxui_ui_draw_pixels(ui: *mut PxuiUi, pixels: *mut u8, stride: usize, width: u32, height: u32, scale: f32) -> i32;
 });
 
 #[inline]
@@ -150,6 +151,25 @@ impl Ui {
         let mut alone = 0;
         let rc = unsafe { lib::pxui_ui_image_alone(self.0.as_ptr(), image, &mut alone) };
         if rc == 0 { Ok(alone != 0) } else { Err(Error::from_code(rc)) }
+    }
+
+    /// Paints the last frame with the processor, before the GPU is ready. The rows of pixels are "stride" bytes long with four bytes a
+    /// pixel, blue first, and may be write-combined memory. The frame still counts as undrawn: a renderer's first frame shows it all.
+    /// Pictures that only the GPU has are left out.
+    /// Allocates: working memory while it paints.
+    /// Panics: never; refusals are the errors below.
+    /// Errors: Error::InvalidInput when the pixels do not hold width by height, Error::State inside a frame.
+    ///
+    /// ```
+    /// let mut ui = pxui::doc::frames(1, &mut |ui| { ui.label("Ready"); });
+    /// let mut pixels = vec![0; 64 * 32 * 4];
+    /// assert_eq!(ui.draw_pixels(&mut pixels, 64 * 4, (64, 32), 1.0), Ok(()));
+    /// assert_eq!(pixels[3], 255);
+    /// ```
+    pub fn draw_pixels(&mut self, pixels: &mut [u8], stride: usize, size: (u32, u32), scale: f32) -> Result<(), Error> {
+        if stride.checked_mul(size.1 as usize).is_none_or(|bytes| bytes > pixels.len()) { return Err(Error::InvalidInput); }
+        let rc = unsafe { lib::pxui_ui_draw_pixels(self.0.as_ptr(), pixels.as_mut_ptr(), stride, size.0, size.1, scale) };
+        if rc == 0 { Ok(()) } else { Err(Error::from_code(rc)) }
     }
 }
 

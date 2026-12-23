@@ -172,3 +172,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.40 | Added `pxui_paint_scale`, the exact device pixels per point. Shapes, text and glyphs snap with it instead of the rounded `PxuiPaintInfo.density`, so they are on whole pixels at a fractional scale; whole scales are unchanged. |
 | 2.41 | Added the ten-bit `PxuiImage.format` codes 11 (RGB10A2) and 12 (BGR10A2). |
 | 2.42 | Added `pxui_ui_image_alone`: whether a host may show one image itself instead of a frame. |
+| 2.43 | Added `pxui_ui_draw_pixels`: the last frame painted by the processor, to show before the GPU is ready. |

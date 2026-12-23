@@ -2107,7 +2107,11 @@ fn take_warm() -> Option<vk::Device> {
 /// thread takes it. Drop this after that device: the thread lives until then. NVIDIA's driver takes 10 ms to forget a thread, and when one
 /// that used it ends while another is in vkDestroyDevice, both can wait for each other forever (620.85.02). Dropping it closes a device
 /// nobody took, so the process never ends inside the driver.
-pub struct Warmup(Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>);
+pub struct Warmup { thread: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>, opened: std::sync::Arc<Opened> }
+
+/// Whether the opening ended, and who waits for it.
+#[derive(Default)]
+struct Opened(std::sync::Mutex<(bool, Option<Box<dyn FnOnce() + Send>>)>);
 
 impl Warmup {
     /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
@@ -2121,19 +2125,34 @@ impl Warmup {
         let (validation, fatal) = validation_mode();
         let (opened, opening) = std::sync::mpsc::sync_channel(1);
         let (end, ended) = std::sync::mpsc::channel();
+        let ready = std::sync::Arc::new(Opened::default());
+        let tell = ready.clone();
         let thread = std::thread::Builder::new().name("vulkan-open".into()).spawn(move || {
             let _ = opened.send(vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()));
+            let waiting = { let mut state = tell.0.lock().unwrap_or_else(|e| e.into_inner()); state.0 = true; state.1.take() };
+            if let Some(wake) = waiting { wake(); }
             let _ = ended.recv();
         }).ok()?;
         *warm = Some(opening);
-        Some(Self(Some((end, thread))))
+        Some(Self { thread: Some((end, thread)), opened: ready })
+    }
+
+    /// Whether the next UI device can be had without waiting for the driver, or the opening failed.
+    pub fn ready(&self) -> bool { self.opened.0.lock().unwrap_or_else(|e| e.into_inner()).0 }
+
+    /// Calls `wake` once, on the opening thread, when `ready` turns true; at once if it is.
+    pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) {
+        let mut state = self.opened.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.0 { state.1 = Some(wake); return; }
+        drop(state);
+        wake();
     }
 }
 
 impl Drop for Warmup {
     fn drop(&mut self) {
         drop(take_warm());
-        if let Some((end, thread)) = self.0.take() { drop(end); let _ = thread.join(); }
+        if let Some((end, thread)) = self.thread.take() { drop(end); let _ = thread.join(); }
     }
 }
 
