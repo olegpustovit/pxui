@@ -2,6 +2,7 @@
 #[path = "../../t/run.rs"]
 mod run;
 
+#[cfg(target_os = "linux")]
 fn linux_gallery_host_spike() {
     use pxui_host::{Events, Graphics, Platform, Window};
     use pxui::{FrameIn, Ui};
@@ -57,5 +58,8 @@ fn linux_gallery_host_spike() {
 }
 
 fn main() {
-    run::run(&[("linux_gallery_host_spike", linux_gallery_host_spike)]);
+    run::run(&[
+        #[cfg(target_os = "linux")]
+        ("linux_gallery_host_spike", linux_gallery_host_spike),
+    ]);
 }
