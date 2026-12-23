@@ -1380,9 +1380,15 @@ void rw_state(rw *w, int32_t *width, int32_t *height, int32_t *scale120, int32_t
  * connection is lost. Safe beside the Vulkan WSI, which reads its own queue on the same display. */
 int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   struct wl_display *d = w->display;
-  if (w->failed || wl_display_dispatch_pending(d) < 0) return -1;
-  while (wl_display_prepare_read(d) != 0)
-    if (wl_display_dispatch_pending(d) < 0) return -1;
+  if (w->failed) return -1;
+  /* The graphics driver reads the socket for its own queue and puts our events here. Whoever waits for one must come back for it. */
+  int handled = 0;
+  do {
+    int events = wl_display_dispatch_pending(d);
+    if (events < 0) return -1;
+    handled += events;
+  } while (wl_display_prepare_read(d) != 0);
+  if (handled) timeout_ms = 0;
   if (wl_display_flush(d) < 0 && errno != EAGAIN) { wl_display_cancel_read(d); return -1; }
   struct pollfd fds[7 + MAX_WRITES];
   int count = 0;
