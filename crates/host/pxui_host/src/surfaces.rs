@@ -123,6 +123,11 @@ impl Surfaces {
     /// Whether a frame should end in a fence for the buffers it reads.
     pub(crate) fn shares(&self) -> bool { self.pictures.iter().any(|p| p.video.is_some() || p.buffer.is_some() && !p.copied) }
 
+    /// Each picture's image with that of the buffer it shows.
+    fn shown(&self) -> Vec<(Image, Image)> {
+        self.pictures.iter().filter_map(|p| Some((p.image, self.buffers[p.buffer?].as_ref()?.image))).collect()
+    }
+
     fn add(&mut self, buffer: Buffer) -> usize {
         match self.buffers.iter().position(Option::is_none) {
             Some(at) => { self.buffers[at] = Some(buffer); at }
@@ -157,6 +162,33 @@ fn texture(device: &be::Device, format: TextureFormat, (width, height): (u32, u3
 }
 
 impl Graphics {
+    /// The device this draws with, for a second renderer that draws another Ui, such as a capture of part of the screen. That
+    /// renderer paints pictures too once they are lent to it. Close it before these graphics.
+    /// Allocates: never.
+    pub fn device(&self) -> be::Device { self.device.clone() }
+
+    /// Lets `renderer`, on this same device, paint what the pictures show now. Call before it prepares a frame, and
+    /// [`Graphics::return_pictures`] when the GPU has finished that frame.
+    /// Allocates: a list of the pictures.
+    pub fn lend_pictures(&self, renderer: &mut pxui::Renderer) -> Result<(), Error> {
+        for (image, current) in self.surfaces.shown() { renderer.redirect_image(&image, &current)?; }
+        Ok(())
+    }
+
+    /// Takes the pictures back, so that buffers may go. `completed` is the last serial that `renderer` has finished. After an
+    /// error that renderer must not be used again.
+    /// Allocates: a list of the pictures.
+    pub fn return_pictures(&self, renderer: &mut pxui::Renderer, completed: u64) -> Result<(), Error> {
+        let shown = self.surfaces.shown();
+        for (image, _) in &shown { renderer.forget_image(image, completed)?; }
+        for (at, (_, current)) in shown.iter().enumerate() {
+            // Two pictures may show one buffer.
+            if shown[..at].iter().any(|(_, earlier)| earlier.vk_image_view == current.vk_image_view) { continue; }
+            renderer.forget_image(current, completed)?;
+        }
+        Ok(())
+    }
+
     /// The DRM formats and modifiers [`Graphics::import_buffer`] and [`Graphics::add_target`] accept (`Modifier::texture` and
     /// `Modifier::render`): what a compositor advertises to its clients and picks its own buffers from.
     /// [`dmabuf::NV12`] and [`dmabuf::P010`] have two planes (`Modifier::planes`) and only show.

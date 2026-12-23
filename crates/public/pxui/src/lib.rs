@@ -307,6 +307,8 @@ impl Renderer {
     /// `completed` is the host's completed GPU serial on the prepare() timeline; it must not go back.
     /// Refuses while any draw of the image remains incomplete. No additional frame is needed.
     ///
+    /// An image that was redirected stops being so, and its own texture may then be forgotten too.
+    ///
     /// Errors: InvalidInput for an unknown image or a `completed` that goes back; State while a draw of the image is incomplete.
     /// Allocates: never.
     /// Panics: never.

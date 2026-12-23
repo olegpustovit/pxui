@@ -249,7 +249,7 @@ export!(pub unsafe fn pxui_renderer_prepare(renderer:*mut PxuiRenderer, commands
     0
 });
 
-// The host forgets an evicted native resource before destroying/reusing its handle.
+// The host forgets an evicted native resource before destroying/reusing its handle. Forgetting a redirected image ends its redirect.
 export!(pub unsafe fn pxui_renderer_forget_image(renderer:*mut PxuiRenderer, raw:*const pxui_types::Image, completed:u64) -> i32 {
     if renderer.is_null() { return PXUI_ERR_ARGUMENT; }
     let renderer=unsafe { &mut *renderer };
@@ -257,6 +257,7 @@ export!(pub unsafe fn pxui_renderer_forget_image(renderer:*mut PxuiRenderer, raw
     if !crate::image::valid(raw) { return renderer.fail(PXUI_ERR_ARGUMENT,"invalid image descriptor"); }
     if completed<renderer.completed { return renderer.fail(PXUI_ERR_ARGUMENT,"completed must not go back"); }
     let key=crate::image::image_key(&raw);
+    if let Some(entry)=renderer.redirects.remove(&crate::image::handle_key(&raw)).and_then(|current|renderer.textures.get_mut(&current)) { entry.shown-=1; }
     if renderer.textures.get(&key).into_iter().chain(renderer.blur_sources.get(&key)).any(|entry|entry.used>completed) {
         return renderer.fail(PXUI_ERR_STATE,"image still has an incomplete GPU frame");
     }
