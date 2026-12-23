@@ -301,6 +301,7 @@ struct host {
 #ifdef PXUI_DRM_TEST_DEVICE
     uint64_t pace, vblank; // ns between simulated refreshes, 0 for a flip that completes at the next pump, and the one a flip waits for
     int script; // a FIFO of input lines, or -1
+    unsigned board; // the kind of keyboard its keys come from
     bool log;
     int refuse;
     uint32_t dumped;
@@ -627,7 +628,8 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
 // No seat or card. Export real render-node buffers and acknowledge each commit on the next pump, or
 // at the next refresh when PXUI_DRM_TEST_HZ gives a rate.
 // PXUI_DRM_TEST_INPUT names a FIFO of input lines: "k CODE DOWN", "b BUTTON DOWN", "m X Y" in pixels,
-// "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them), and
+// "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them),
+// "d KIND 0" for the keyboard the next keys are from (0 a PC's, 1 Apple's, 2 a remapper's), and
 // "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0".
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
@@ -1129,7 +1131,15 @@ struct raw {
     uint32_t kind,code,down,sym,utf32,mods[4];
     int32_t steps[2];
     uint32_t text;
+    uint32_t board; // input::seat::Keyboard, of a key
 };
+/* Which kind of keyboard a key comes from. A remapper such as Toshy types on a virtual keyboard of its own. */
+static uint32_t board(struct libinput_device *dev) {
+    const char *name=libinput_device_get_name(dev);
+    unsigned vendor=libinput_device_get_id_vendor(dev);
+    if (!strncmp(name,"XWayKeyz (virtual)",18)) return 2;
+    return vendor==0x05ac || vendor==0x004c || !strncmp(name,"Apple",5);
+}
 static void modifiers(struct host *s,uint32_t *mods) {
     mods[0]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_DEPRESSED);
     mods[1]=xkb_state_serialize_mods(s->keys,XKB_STATE_MODS_LATCHED);
@@ -1266,6 +1276,7 @@ static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
         r->code=libinput_event_keyboard_get_key(k);
         r->down=libinput_event_keyboard_get_key_state(k)==LIBINPUT_KEY_STATE_PRESSED;
         if (libinput_event_keyboard_get_seat_key_count(k)!=r->down) return false;
+        r->board=board(libinput_event_get_device(e));
         keyboard(s,r);
         return true;
     }
@@ -1308,12 +1319,13 @@ int pxui_drm_next(struct host *s,struct raw *r) {
         line[n]=0;
         if (!n || sscanf(line,"%c %lf %lf",&kind,&a,&b)!=3) return 0;
         if (kind=='r') { s->refuse=(int)a; return pxui_drm_next(s,r); }
+        if (kind=='d') { s->board=(unsigned)a; return pxui_drm_next(s,r); }
         *r=(struct raw){.us=pxui_drm_now()/1000};
         if (kind=='m') { r->kind=3; r->x=a; r->y=b; return 1; }
         if (kind=='w') { r->kind=5; r->steps[0]=(int)a; r->steps[1]=(int)b; r->x=a/8; r->y=b/8; return 1; }
         if (kind=='s') { r->kind=6; r->x=a; r->y=b; return 1; }
         r->kind=kind=='k'?1:4; r->code=a; r->down=b!=0;
-        if (r->kind==1) keyboard(s,r);
+        if (r->kind==1) { r->board=s->board; keyboard(s,r); }
         return 1;
     }
 #endif
