@@ -109,6 +109,7 @@ static void installNotificationDelegate(void) {
 void pxui_sdl3_app_hooks_install(void) {
     if (!NSThread.isMainThread) return;
     @autoreleasepool {
+        pxui_sdl3_keys_install();
         NSApplication *app = [NSApplication sharedApplication];
         id<NSApplicationDelegate> delegate = app.delegate;
         if (delegate != nil) {

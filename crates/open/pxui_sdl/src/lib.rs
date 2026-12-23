@@ -579,6 +579,8 @@ impl Window {
         if self.waker.state.pending.load(Ordering::Acquire) || router::pending(self.id) {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        let _ = router::seen(); // a wait on the wrong thread fails by itself
         Some(deadline.map_or(i32::MAX, |at| ((at - self.time()).max(0.0) * 1000.0).ceil().min(f64::from(i32::MAX)) as i32))
     }
 

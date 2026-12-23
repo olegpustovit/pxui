@@ -16,7 +16,7 @@ use std::{cell::{Cell, RefCell}, ffi::c_void, rc::{Rc, Weak}, sync::Arc};
 pub const NATIVE_VULKAN: u32 = 1;
 pub const NATIVE_METAL: u32 = 2;
 pub const NATIVE_MOCK: u32 = 3;
-/// In `NativeTexture::mtl_texture` on Vulkan: `vk_image_view` only names an image that a renderer redirects to a texture.
+/// As a device number (`NativeTexture`): the handle only names an image that a renderer redirects to a texture.
 pub const NO_DEVICE: *mut c_void = std::ptr::without_provenance_mut(usize::MAX);
 
 /// Native handles exported by OGPU for an app-owned device shared with a second OGPU copy.
@@ -72,8 +72,9 @@ pub struct NativePass {
 /// samples it runs, as every OGPU image is. The wrapper only samples it: reads, writes, copies and present
 /// are refused, and destroying the wrapper leaves the app's object alone.
 ///
-/// On Vulkan `mtl_texture` is not a pointer: OGPU puts the number of the texture's device there, as in `NativeDevice::mtl_device`.
-/// A number is never used again, unlike a view's handle, so `wrap_texture` refuses (`CrossDevice`) what another device left
+/// The other API's field is not a pointer: OGPU puts the number of the texture's device there. On Vulkan that is `mtl_texture`, as
+/// in `NativeDevice::mtl_device`; on Metal `vk_image_view`, as in `NativeDevice::device`.
+/// A number is never used again, unlike a handle, so `wrap_texture` refuses (`CrossDevice`) what another device left
 /// behind, open or closed. Null, from an app with textures of its own, is not checked. [`NO_DEVICE`] is no texture at all.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

@@ -945,6 +945,14 @@ pub fn wait_event_timeout(timeout_ms: i32) -> bool {
     unsafe { ffi::pxui_sdl3_wait_event_timeout(timeout_ms.max(0)) }
 }
 
+/// Tells the bridge that everything polled so far has reached the app. A key that follows a press the app has not seen waits in
+/// AppKit's queue, because the press may open a text field, and SDL makes a key's text only with text input on.
+#[cfg(target_os = "macos")]
+pub fn presses_seen() {
+    // SAFETY: sets flags of the main thread, on which every host pumps events.
+    unsafe { ffi::pxui_sdl3_presses_seen() }
+}
+
 /// Thread-safe while the caller retains the SDL events subsystem.
 pub fn wake() -> bool {
     // SAFETY: the bridge supplies its own initialized event; SDL_PushEvent is thread-safe.
@@ -1044,6 +1052,12 @@ mod ffi {
         pub fn pxui_sdl3_event_free(event: *mut super::RawEvent);
         pub fn pxui_sdl3_wait_event_timeout(timeout_ms: c_int) -> bool;
         pub fn pxui_sdl3_wake() -> bool;
+        #[cfg(target_os = "macos")]
+        pub fn pxui_sdl3_presses_seen();
+        #[cfg(all(target_os = "macos", feature = "test-util"))]
+        pub fn pxui_sdl3_test_key_window(window: u32, key: bool);
+        #[cfg(all(target_os = "macos", feature = "test-util"))]
+        pub fn pxui_sdl3_test_post_input(window: u32, kind: c_int, code: u16, text: *const c_char);
         pub fn pxui_sdl3_set_live_resize_callback(callback: Option<extern "C" fn(u32)>);
         #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_polling_event_queue() -> bool;

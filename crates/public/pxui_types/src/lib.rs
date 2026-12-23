@@ -962,10 +962,10 @@ impl Default for Pass {
 pub struct Image {
     /// Size of this record in bytes.
     pub size: u32,
-    /// Vulkan image view sampled by the renderer.
+    /// Vulkan image view sampled by the renderer. With Metal it is null, or the number of the device that made the texture, when both
+    /// come from OGPU's `native_texture` and the renderer's `Gpu` from `native_leased`: images of another device then show nothing.
     pub vk_image_view: *mut core::ffi::c_void,
-    /// Metal texture sampled by the renderer. With Vulkan it is null, or the number of the device that made the view, when both come
-    /// from OGPU's `native_texture` and the renderer's `Gpu` from `native_leased`: images of another device then show nothing.
+    /// Metal texture sampled by the renderer. With Vulkan it is null or the device's number, in the same way.
     pub mtl_texture: *mut core::ffi::c_void,
     /// Native texture width in pixels.
     pub width: u32,

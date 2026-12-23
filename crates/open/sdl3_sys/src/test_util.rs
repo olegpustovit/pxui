@@ -118,6 +118,21 @@ pub fn dialog_finish_huge(id: i32) -> bool {
     unsafe { super::ffi::pxui_sdl3_test_dialog_finish_huge(id) }
 }
 
+/// Gives SDL's keyboard focus to SDL window `window`, or takes it away, without touching the desktop's.
+#[cfg(target_os = "macos")]
+pub fn key_window(window: u32, key: bool) {
+    // SAFETY: posts one AppKit notification about a window, or about none for a stale id.
+    unsafe { super::ffi::pxui_sdl3_test_key_window(window, key) }
+}
+
+/// Queues one AppKit event for SDL window `window`: 0 the right button down in its middle, 1 up, 2 a key down, 3 its repeat, 4 up.
+/// `code` and `text` are the key's virtual code and characters.
+#[cfg(target_os = "macos")]
+pub fn post_input(window: u32, kind: i32, code: u16, text: &std::ffi::CStr) {
+    // SAFETY: the helper copies the text into the event it posts.
+    unsafe { super::ffi::pxui_sdl3_test_post_input(window, kind, code, text.as_ptr()) }
+}
+
 pub fn post_scroll(points: i32, phase: i32) {
     // SAFETY: the helper posts one native trackpad event; it is a no-op off macOS.
     unsafe { super::ffi::pxui_sdl3_test_post_scroll(points, phase) }

@@ -369,6 +369,57 @@ fn occluded_window_skips_gpu_and_redraws_on_exposure() {
     window.destroy().unwrap();
 }
 
+/// New graphics draw a Ui that still shows an image of closed ones: it shows nothing, and what is below it is there.
+#[cfg(target_os = "macos")]
+fn window_images_of_closed_graphics_show_nothing() {
+    use crate::Window;
+    use pxui::images::Want;
+    use pxui::{FrameIn, Image, Node, Rect, Rgba, Ui};
+    let mut window = Window::open_with("PXUI closed graphics", 64, 32, false, true, false).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let upload = |graphics: &mut Graphics, color: [u8; 4]| {
+        let epoch = graphics.images().epoch();
+        assert!(graphics.upload_image(Want::new(1, 64).unwrap(), epoch, 1, Some((4, 4, &color.repeat(16)))).unwrap());
+        graphics.images().get(1, "", 64., None).unwrap()
+    };
+    let show = |ui: &mut Ui, images: &[(Image, Rect)]| {
+        ui.frame(&FrameIn::new(64., 32.), &mut |ui: &mut Ui| {
+            for (at, (image, rect)) in images.iter().enumerate() {
+                let image = *image;
+                let node = ui.node(at as u64, Node::stack().at(rect.x, rect.y).w_px(rect.w).h_px(rect.h));
+                ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., 4., 4.), [0.; 4], Rgba::rgb(255, 255, 255)).unwrap());
+            }
+        }).unwrap();
+    };
+    // The middle of the left and of the right half.
+    let halves = |graphics: &mut Graphics, window: &mut Window, ui: &Ui| {
+        let (width, height, pixels) = graphics.screenshot(window, ui).unwrap();
+        [1, 3].map(|quarter| <[u8; 4]>::try_from(&pixels[((height / 2 * width + quarter * width / 4) * 4) as usize..][..4]).unwrap())
+    };
+    let (left, right, all) = (Rect::new(0., 0., 32., 32.), Rect::new(32., 0., 32., 32.), Rect::new(0., 0., 64., 32.));
+
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    show(&mut ui, &[]);
+    let [empty, _] = halves(&mut graphics, &mut window, &ui);
+    let old = upload(&mut graphics, [255, 0, 0, 255]);
+    show(&mut ui, &[(old, left)]);
+    assert_eq!(halves(&mut graphics, &mut window, &ui), [[255, 0, 0, 255], empty]);
+    graphics.close().unwrap();
+
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    // The frame the closed graphics drew last.
+    assert_eq!(halves(&mut graphics, &mut window, &ui), [empty; 2]);
+    let new = upload(&mut graphics, [0, 0, 255, 255]);
+    for _ in 0..3 {
+        show(&mut ui, &[(new, all), (old, left)]);
+        assert_eq!(halves(&mut graphics, &mut window, &ui), [[0, 0, 255, 255]; 2]);
+        show(&mut ui, &[(old, left), (new, right)]);
+        assert_eq!(halves(&mut graphics, &mut window, &ui), [empty, [0, 0, 255, 255]]);
+    }
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn release_keepalive() {}
 
@@ -745,6 +796,38 @@ fn framework_platform_applies_focused_ime_reuses_warm_frames_and_rejects_dead_wi
     assert!(platform.apply(&mut window, &ui).is_err());
 }
 
+/// Tab and a letter read at once, as after a slow frame: the letter is typed in the field that Tab reaches.
+#[cfg(target_os = "macos")]
+fn window_a_letter_read_with_the_key_before_it_reaches_the_field() {
+    use pxui::{FrameIn, Ui};
+    use pxui_sdl::test_util::{key_window, post_input};
+    let mut window = crate::Window::open_with("PXUI late letter", 160, 60, false, true, true).unwrap();
+    pxui_sdl::test_order_front(&window.token().unwrap(), false);
+    let mut platform = crate::Platform::default();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let (mut events, mut encoded, mut value) = (Vec::new(), crate::Events::default(), String::new());
+    let mut frame = |window: &mut crate::Window| {
+        events.clear();
+        assert!(platform.pump(window, &mut events).unwrap());
+        let input = FrameIn::new(160., 60.).time(window.time()).events(encoded.encode(&events));
+        ui.frame(&input, &mut |ui: &mut Ui| {
+            let typed = ui.text_field("Name", &value, &pxui::TextField::DEFAULT).changed.map(str::to_owned);
+            if let Some(typed) = typed { value = typed; }
+        }).unwrap();
+        platform.apply(window, &ui).unwrap();
+        value.clone()
+    };
+    key_window(window.id(), true);
+    assert_eq!(frame(&mut window), "");
+    for (code, text) in [(48, c"\t"), (0, c"a"), (11, c"b")] {
+        post_input(window.id(), 2, code, text);
+        post_input(window.id(), 4, code, text);
+    }
+    assert_eq!([frame(&mut window), frame(&mut window)], ["", "ab"]);
+    key_window(window.id(), false);
+    window.destroy().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 fn voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged() {
     use pxui::{FrameIn, Ui};
@@ -1069,6 +1152,8 @@ pub(crate) fn main() {
         ("window_voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged",voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged),
         ("window_framework_host_constructor_refusals_release_devices_and_queues",framework_host_constructor_refusals_release_devices_and_queues),
         ("window_framework_host_damage_redraws_only_the_change_and_keeps_the_rest",framework_host_damage_redraws_only_the_change_and_keeps_the_rest),
+        ("window_a_letter_read_with_the_key_before_it_reaches_the_field",window_a_letter_read_with_the_key_before_it_reaches_the_field),
+        ("window_images_of_closed_graphics_show_nothing",window_images_of_closed_graphics_show_nothing),
         ("window_partial_equals_full",partial_equals_full),
         ("window_display_link_presents_promoted_layers",window_display_link_presents_promoted_layers),
         ("window_occluded_window_skips_gpu_and_redraws_on_exposure",occluded_window_skips_gpu_and_redraws_on_exposure),

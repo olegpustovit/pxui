@@ -135,8 +135,17 @@ pub(crate) fn unregister(window: u32) {
     });
 }
 
+/// Once every window has taken its events, the system may give the keys it kept back (`sdl3::event::presses_seen`).
+#[cfg(target_os = "macos")]
+pub(crate) fn seen() -> Result<(), sdl3::Error> {
+    let taken = ROUTER.with(|router| router.borrow().routes.iter().all(|route| route.queue.is_empty()));
+    if taken { sdl3::event::presses_seen() } else { Ok(()) }
+}
+
 /// Drains SDL into the per-window queues. A poll failure keeps the queues for the next poll.
 pub(crate) fn poll() -> Result<(), sdl3::Error> {
+    #[cfg(target_os = "macos")]
+    seen()?;
     // the queue is drained outside the borrow: SDL's live-resize callback may run app code meanwhile
     let mut polled = ROUTER.with(|router| std::mem::take(&mut router.borrow_mut().polled));
     let result = sdl3::event::poll_coalesced_into(&mut polled);

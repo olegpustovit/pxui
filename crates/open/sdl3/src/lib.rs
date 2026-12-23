@@ -747,6 +747,15 @@ pub mod event {
         Ok(())
     }
 
+    /// Call it before a poll or a wait, once the app has everything polled before. On macOS a key right after a press the app has not
+    /// seen then stays with the system until the next call: the press may open a text field, and a key has text only with text input on.
+    #[cfg(target_os = "macos")]
+    pub fn presses_seen() -> std::result::Result<(), Error> {
+        before_main("SDL3.Event.presses_seen")?;
+        sys::presses_seen();
+        Ok(())
+    }
+
     pub fn wait(timeout_ms: i32) -> std::result::Result<bool, Error> {
         const OPERATION: &str = "SDL3.Event.wait";
         before_main(OPERATION)?;

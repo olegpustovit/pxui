@@ -41,6 +41,8 @@ const PENDING_PRESENTATION_CAPACITY: usize = 3;
 /// One device's driver state: the token tables and everything the driver objects share.
 struct Dev {
     device: Device,
+    /// The device's number in its handles (`NativeTexture`); null when an app's own device came without one.
+    number: *mut std::ffi::c_void,
     t: Rc<Tables>,
     /// Queues made and not yet destroyed.
     queues: Cell<i64>,
@@ -154,7 +156,7 @@ fn create_mapped_buffer(dev: &Rc<Dev>, descriptor: &AdmittedBuffer) -> Result<Dr
     })
 }
 
-struct MetalTexture { value: Texture, id: i64 }
+struct MetalTexture { number: *mut std::ffi::c_void, value: Texture, id: i64 }
 impl DriverResource for MetalTexture {
     fn token(&self) -> Token { self.id }
     fn as_any(&self) -> &dyn std::any::Any { self }
@@ -187,7 +189,7 @@ impl DriverResource for MetalTexture {
             ogpu_core::types::TextureFormat::Rgb10a2Unorm => 11, ogpu_core::types::TextureFormat::Bgr10a2Unorm => 12, ogpu_core::types::TextureFormat::R16Unorm => 13, ogpu_core::types::TextureFormat::Rg16Unorm => 14,
         };
         Ok(ogpu_core::backend::NativeTexture { size: std::mem::size_of::<ogpu_core::backend::NativeTexture>() as u32,
-            mtl_texture: self.value.metal().native_ptr()?, width: descriptor.width as u32, height: descriptor.height as u32, format, ..Default::default() })
+            vk_image_view: self.number, mtl_texture: self.value.metal().native_ptr()?, width: descriptor.width as u32, height: descriptor.height as u32, format })
     }
     fn destroy(&self) -> Result<(), Error> {
         self.value.destroy()
@@ -196,7 +198,7 @@ impl DriverResource for MetalTexture {
 fn create_texture(dev: &Rc<Dev>, descriptor: &AdmittedTexture) -> Result<Box<dyn DriverResource>, Error> {
     let value = texture::create(&dev.device, descriptor)?;
     let id = dev.t.token();
-    Ok(Box::new(MetalTexture { value, id }))
+    Ok(Box::new(MetalTexture { number: dev.number, value, id }))
 }
 
 fn max_threads(pipeline: &Pipeline) -> i64 {
@@ -983,6 +985,7 @@ impl DriverDevice for MetalDevice {
         let mut native = ogpu_core::backend::NativeDevice::default();
         native.size = std::mem::size_of::<ogpu_core::backend::NativeDevice>() as u32;
         native.backend = ogpu_core::backend::NATIVE_METAL;
+        native.device = self.dev.number;
         native.mtl_device = self.mtl_device;
         if let Some(queue) = self.dev.adopted_queue.borrow().as_ref() {
             native.queue = queue.metal().native_ptr()?;
@@ -992,6 +995,10 @@ impl DriverDevice for MetalDevice {
     fn wrap_texture(&self, native: ogpu_core::backend::NativeTexture) -> Result<Box<dyn DriverResource>, Error> {
         if native.size < std::mem::size_of::<ogpu_core::backend::NativeTexture>() as u32 || native.mtl_texture.is_null() || native.width == 0 || native.height == 0 {
             return Err(fail("Ogpu_metal.Backend.wrap_texture", ErrorKind::InvalidArgument, "invalid native Metal texture descriptor"));
+        }
+        let (from, own) = (native.vk_image_view, self.dev.number);
+        if from == ogpu_core::backend::NO_DEVICE || !from.is_null() && !own.is_null() && from != own {
+            return Err(fail("Ogpu_metal.Backend.wrap_texture", ErrorKind::CrossDevice, "native texture belongs to another device"));
         }
         let format = match native.format {
             0 => ogpu_core::types::TextureFormat::R8Unorm, 1 => ogpu_core::types::TextureFormat::Rgba8Unorm,
@@ -1007,7 +1014,7 @@ impl DriverDevice for MetalDevice {
         let admitted = ogpu_core::validation::admit_texture(&self.caps,ogpu_core::validation::TextureProfile::ordinary(&self.caps,descriptor,false,false))?;
         let value = native::Texture::adopt_raw(self.dev.device.metal(), native.mtl_texture, admitted)?;
         let id = self.dev.t.token();
-        Ok(Box::new(MetalTexture { value: Texture::from_native(self.dev.device.clone(), value), id }))
+        Ok(Box::new(MetalTexture { number: self.dev.number, value: Texture::from_native(self.dev.device.clone(), value), id }))
     }
     fn allocated_size(&self) -> i64 {
         metal_allocated(&self.dev.device)
@@ -1084,7 +1091,7 @@ impl Driver for MetalDriver {
             let handle = native_device.handle().clone();
             let caps = native_device.capabilities();
             device_live.set(true);
-            let dev = Rc::new(Dev { device: native_device, t: Rc::new(Tables::new()), queues: Cell::new(0), cleanup_error: RefCell::new(None), device_live: device_live.clone(), adopted_queue: RefCell::new(Some(queue)), ctx_spare: RefCell::new(Vec::with_capacity(2)), _owner: Some(adopted.owner) });
+            let dev = Rc::new(Dev { device: native_device, number: adopted.descriptor.device, t: Rc::new(Tables::new()), queues: Cell::new(0), cleanup_error: RefCell::new(None), device_live: device_live.clone(), adopted_queue: RefCell::new(Some(queue)), ctx_spare: RefCell::new(Vec::with_capacity(2)), _owner: Some(adopted.owner) });
             if let Err(e) = dev.t.create_depth_states(&dev.device) { let _ = destroy_device(&dev); return Err(e); }
             return Ok(Box::new(MetalDevice { dev, handle, caps, mtl_device: adopted.descriptor.mtl_device }));
         }
@@ -1094,6 +1101,7 @@ impl Driver for MetalDriver {
         let caps = device.capabilities();
         let dev = Rc::new(Dev {
             device,
+            number: std::ptr::without_provenance_mut(handle::device_id(&handle) as usize),
             t: Rc::new(Tables::new()),
             queues: Cell::new(0),
             cleanup_error: RefCell::new(None),
