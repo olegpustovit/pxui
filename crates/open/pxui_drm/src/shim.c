@@ -577,7 +577,8 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
 // No seat or card. Export real render-node buffers and acknowledge each commit on the next pump, or
 // at the next refresh when PXUI_DRM_TEST_HZ gives a rate.
 // PXUI_DRM_TEST_INPUT names a FIFO of input lines: "k CODE DOWN", "b BUTTON DOWN", "m X Y" in pixels,
-// "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them), and
+// "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them),
+// "d KIND 0" for the keyboard the next keys are from (0 a PC's, 1 Apple's, 2 a remapper's), and
 // "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0".
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 struct host *pxui_drm_test_device(void) {
