@@ -78,6 +78,8 @@ struct Shared {
     menu: Option<TrayMenu>,
     wishes: Vec<Wish>,
     failure: Option<String>,
+    /// The newest item's id. The next bus goes on from it, so a late wish never means another program.
+    last: u32,
 }
 
 /// The tray of a desktop. Dropping it gives the name back.
@@ -174,7 +176,6 @@ struct Service {
     shared: Arc<Mutex<Shared>>,
     wake: Rc<dyn Fn() + Send>,
     items: Vec<Item>,
-    last: u32,
     /// Calls without an answer yet: the serial, the item and what was asked.
     asked: Vec<(u32, u32, Ask)>,
 }
@@ -192,7 +193,7 @@ fn run(conn: Conn, next: bool, listen: &UnixStream, shared: &Arc<Mutex<Shared>>,
         Some(2) => { lock(shared).failure = Some(TAKEN.to_owned()); wake(); }
         _ => return Err(TAKEN.to_owned()),
     }
-    let mut service = Service { conn, shared: shared.clone(), wake: wake.clone(), items: Vec::new(), last: 0, asked: Vec::new() };
+    let mut service = Service { conn, shared: shared.clone(), wake: wake.clone(), items: Vec::new(), asked: Vec::new() };
     loop {
         // Taken before the loop, which would hold the lock that an answer needs.
         let wishes = std::mem::take(&mut lock(shared).wishes);
@@ -303,13 +304,17 @@ impl Service {
         }
         let own = self.items.iter().filter(|item| item.bus == bus).count();
         if self.items.len() >= ITEMS || own >= ITEMS_PER_PROGRAM { return Err("too many tray items"); }
-        self.last = self.last.wrapping_add(1).max(1);
-        let item = Item { shown: TrayItem { id: self.last, ..TrayItem::default() }, bus, path, menu: None, tooltip: false, known: false };
+        let id = {
+            let mut shared = lock(&self.shared);
+            shared.last = shared.last.wrapping_add(1).max(1);
+            shared.last
+        };
+        let item = Item { shown: TrayItem { id, ..TrayItem::default() }, bus, path, menu: None, tooltip: false, known: false };
         if own == 0 && self.conn.add_match(&owner_rule(&item.bus)).is_err() { return Err("no such program"); }
         for member in ["NewTitle", "NewStatus", "NewMenu"] { let _ = self.conn.add_match(&item.rule(member)); }
         self.announce("StatusNotifierItemRegistered", &item);
         self.items.push(item);
-        self.read(self.last);
+        self.read(id);
         Ok(())
     }
 

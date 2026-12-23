@@ -577,7 +577,8 @@ fn a_desktops_services_follow_the_bus() {
     let tray = Tray::serve_next(Some(&address), Box::new(|| {})).unwrap();
     let end = Instant::now() + Duration::from_secs(20);
     let wait = |what: &mut dyn FnMut() -> bool| while !what() { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); };
-    for round in 0..2 {
+    let mut ids = Vec::new();
+    for round in 0..3 {
         wait(&mut || notices.take_failure().is_some());
         wait(&mut || tray.take_failure().is_some());
         let Ok(daemon) = bus() else {
@@ -594,10 +595,18 @@ fn a_desktops_services_follow_the_bus() {
         let program = Conn::open(&address).unwrap();
         notify(&program, "mail", 0, &format!("Round {round}"), "", &[], 1, 0);
         assert_eq!(notices.take().unwrap().len(), 1);
-        std::thread::sleep(Duration::from_millis(1100));
+        let mut register = Msg::call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem");
+        register.s("/Item");
+        program.call(register, 2000).unwrap();
+        tray_program(&program, "Mail", &mut |_| false);
+        wait(&mut || tray.take().is_some_and(|items| { ids.extend(items.iter().map(|item| item.id)); !items.is_empty() }));
+        // The first bus closes at once, and that is no reason to give up either.
+        if round > 0 { std::thread::sleep(Duration::from_millis(1100)); }
         drop(daemon);
         wait(&mut || notices.take().is_some_and(|list| list.is_empty()));
+        wait(&mut || tray.take().is_some_and(|items| items.is_empty()));
     }
+    assert_eq!(ids, [1, 2, 3], "an item of one bus is never one of the next");
     // Dropping them while they wait ends their threads.
     drop((notices, tray));
     let _ = std::fs::remove_dir_all(&folder);
