@@ -746,7 +746,7 @@ fn widgets_toast_and_search() {
     let field = node(&ui, Role::TextField, "Search");
     click(&mut ui, &mut s, 2.0, centre(&field));
     for (i, c) in "abc".chars().enumerate() {
-        ui.frame(&at(3.0 + i as f64 * 0.1, vec![Event::TextInput(c.to_string())]), &mut |ui| all(ui, &mut s));
+        ui.frame(&at(3.0 + i as f64 * 0.1, vec![Event::TextInput(c.to_string().into())]), &mut |ui| all(ui, &mut s));
     }
     check(s.search == "abc", &format!("typing searches: {:?}", s.search));
     check(ui.output().a11y.value_text(&node(&ui, Role::TextField, "Search")) == "abc", "the query in the tree");

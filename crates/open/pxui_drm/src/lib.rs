@@ -985,6 +985,31 @@ mod tests {
         assert!(screen.set_pointer(f64::NAN, true).is_err());
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
+    /// The simulated screen reports the pace PXUI_DRM_TEST_HZ gives it, and shows its frames at that pace.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn simulated_refresh_is_the_pace() {
+        for (rate, period) in [(None, 16_666_667), (Some("144"), 6_944_444), (Some("60"), 16_666_666)] {
+            // SAFETY: every test runs in a process of its own, with no other thread.
+            unsafe {
+                match rate { Some(rate) => std::env::set_var("PXUI_DRM_TEST_HZ", rate), None => std::env::remove_var("PXUI_DRM_TEST_HZ") }
+            }
+            let mut screen = Window::test_device().unwrap();
+            assert_eq!(screen.frame_stats().refresh_ns, period, "{rate:?}");
+            let (mut events, mut shown) = (Vec::with_capacity(16), Vec::new());
+            for frame in 1..=3 {
+                screen.request_frame();
+                screen.present(None, None).unwrap();
+                while screen.frame_stats().presented < frame {
+                    assert!(screen.pump(&mut events));
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                shown.push(screen.frame_stats().presented_ns);
+            }
+            assert_eq!(screen.frame_stats().refresh_ns, period, "{rate:?}");
+            assert!(rate.is_none() || shown.iter().all(|at| at % period == 0), "{rate:?}: {shown:?}");
+        }
+    }
     /// Painted pictures alternate between two buffers, the first frame replaces them, and then there are none.
     #[cfg(feature = "test-device")]
     #[test]

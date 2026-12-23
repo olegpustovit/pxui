@@ -220,9 +220,9 @@ impl Event {
             POINTER_RELEASED => Event::PointerReleased(MouseButton::from_code(e.code)?, (e.x, e.y)),
             POINTER_CANCELLED => Event::PointerCancelled(MouseButton::from_code(e.code)?),
             SCROLLED => Event::Scrolled((e.x, e.y)),
-            TEXT_INPUT => Event::TextInput(s?.to_owned()),
+            TEXT_INPUT => Event::TextInput(s?.into()),
             PASTE => Event::Paste(s?.to_owned()),
-            TEXT_EDITING => Event::TextEditing { text: s?.to_owned(), start: e.x as i64, length: e.y as i64 },
+            TEXT_EDITING => Event::TextEditing { text: s?.into(), start: e.x as i64, length: e.y as i64 },
             FILES_DROPPED => {
                 if !e.x.is_finite() || !e.y.is_finite() {return None;}
                 if e.code == 2 {

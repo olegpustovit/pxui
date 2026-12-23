@@ -91,9 +91,9 @@ pub fn translate(event: SdlEvent) -> Option<Event> {
             let value = key(raw);
             Some(if down { Event::KeyPressed(value) } else { Event::KeyReleased(value) })
         }
-        SdlEvent::TextInput(text) => Some(Event::TextInput(text)),
+        SdlEvent::TextInput(text) => Some(Event::TextInput(text.into())),
         SdlEvent::TextEditing { text, start, length } => Some(Event::TextEditing {
-            text,
+            text: text.into(),
             start: i64::from(start),
             length: i64::from(length),
         }),

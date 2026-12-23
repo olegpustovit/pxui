@@ -957,6 +957,7 @@ fn paint_text_edit_ref(paint:&mut Paint,size:Option<i64>,right:bool,inset:f32,ma
         None => (paint.theme.tint(), None),
     };
     let composing = !composition.is_empty();
+    if !composing { paint.text.rekey_edited(pxui_text::content_key(&style, 0.0, text, &[])); }
     let (start,end) = if composing {(caret.min(anchor),caret.max(anchor))} else {(caret,caret)};
     let before = &text[..start];
     let after = &text[end..];
@@ -1066,19 +1067,19 @@ impl Ui {
     /// focused text. The result is the new value on the frames that change it.
     /// A text field keyed and named `text` with the default traits: the new text when it changed.
     pub fn text_field(&mut self, text: &str, value: &str) -> Option<String> {
-        text_field_body(self, text, text, value, pxui_types::TextTraits::default(), 0, false, None)
+        text_field_body(self, text, text, value, pxui_types::TextTraits::default(), 0, false, None).then(|| self.returned.clone())
     }
 
     /// A text field keyed by `key` and named `name` to a screen reader (unnamed when `name` is empty) with the traits `options`: the new text
-    /// when it changed.
-    pub fn text_field_keyed(&mut self, key: &str, name: &str, value: &str, options: pxui_types::TextTraits, focus: u8, secure: bool) -> Option<String> {
-        text_field_body(self, key, name, value, options, focus, secure, None)
+    /// when it changed, borrowed until the next call on the Ui.
+    pub fn text_field_keyed(&mut self, key: &str, name: &str, value: &str, options: pxui_types::TextTraits, focus: u8, secure: bool) -> Option<&str> {
+        text_field_body(self, key, name, value, options, focus, secure, None).then_some(self.returned.as_str())
     }
 
     /// A borderless single-line field. Reject an invalid font or line before building the row.
     #[allow(clippy::too_many_arguments)]
     pub fn text_field_styled(&mut self, key: &str, name: &str, value: &str, options: pxui_types::TextTraits, focus: u8, secure: bool,
-        label: &pxui_types::text::LabelFields, placeholder: &str, placeholder_color: u16) -> Result<Option<String>, &'static str> {
+        label: &pxui_types::text::LabelFields, placeholder: &str, placeholder_color: u16) -> Result<Option<&str>, &'static str> {
         let ink = label.color.map(|token| self.color(token.0));
         let mut line = resolve_label(label, &self.theme().label.idle, self.font_size(), self.row_height(), ink).ok_or("invalid text field typography")?;
         let style = &mut line.style;
@@ -1091,7 +1092,7 @@ impl Ui {
         style.ellipsis = pxui_text::Ellipsis::None;
         style.max_lines = 1;
         let bare = (line, placeholder, self.color(placeholder_color));
-        Ok(text_field_body(self, key, name, value, options, focus, secure, Some(bare)))
+        Ok(text_field_body(self, key, name, value, options, focus, secure, Some(bare)).then_some(self.returned.as_str()))
     }
 }
 
@@ -1164,6 +1165,10 @@ impl Ui {
         let e = self.area_entry(key);
         if e.messages.as_slice() != messages { e.messages = Rc::new(messages.to_vec()); e.rows = None; }
         if e.rows.as_ref().is_some_and(|r| Rc::ptr_eq(r, rows) || **r == **rows) { return Rc::clone(&e.notes); }
+        if messages.is_empty() && e.notes.is_empty() {
+            e.rows = Some(Rc::clone(rows));
+            return Rc::clone(&e.notes);
+        }
         let mut found: Notes = Vec::new();
         for (line, span, message) in messages {
             let mut last: Option<usize> = None;
@@ -1310,7 +1315,7 @@ impl Ui {
     /// An unchanged text costs no walk: the handle keeps the rows of the last few texts it laid
     /// out, least recently used first out past `set_text_panes` (8 by default: the panes on screen).
     pub fn text_rows(&mut self, cols: Option<usize>, text: &str) -> Rows {
-        if let Some(k) = self.text_rows_seen.iter().position(|(c, t, _)| *c == cols && &**t == text) {
+        if let Some(k) = self.text_rows_seen.iter().position(|(c, t, _)| *c == cols && t.as_str() == text) {
             self.text_rows_seen[..=k].rotate_right(1);
             return self.text_rows_seen[0].2.clone();
         }
@@ -1318,14 +1323,25 @@ impl Ui {
     }
 
     fn build_text_rows(&mut self, cols: Option<usize>, text: &str) -> Rows {
-        let mut rows = Vec::new();
-        push_text_rows(&mut rows, cols, text, 0, 0);
-        self.cache_text_rows(cols, text, rows)
+        let (known, mut rows) = self.spare_text_rows();
+        push_text_rows(Rc::make_mut(&mut rows), cols, text, 0, 0);
+        self.cache_text_rows(cols, text, known, rows)
     }
 
-    fn cache_text_rows(&mut self, cols: Option<usize>, text: &str, rows: Vec<(usize, usize, usize)>) -> Rows {
-        let rows = Rc::new(rows);
-        self.text_rows_seen.insert(0, (cols, Rc::from(text), rows.clone()));
+    /// Empty storage for a text and its rows: that of the text used longest ago, which leaves the full cache, when nothing else holds it.
+    fn spare_text_rows(&mut self) -> (Rc<String>, Rows) {
+        let old = if self.text_rows_seen.len() >= self.text_panes { self.text_rows_seen.pop() } else { None };
+        let (_, mut text, mut rows) = old.unwrap_or_default();
+        match (Rc::get_mut(&mut text), Rc::get_mut(&mut rows)) {
+            (Some(text), Some(rows)) => { text.clear(); rows.clear(); }
+            _ => return Default::default(),
+        }
+        (text, rows)
+    }
+
+    fn cache_text_rows(&mut self, cols: Option<usize>, text: &str, mut known: Rc<String>, rows: Rows) -> Rows {
+        Rc::make_mut(&mut known).push_str(text);
+        self.text_rows_seen.insert(0, (cols, known, rows.clone()));
         self.text_rows_seen.truncate(self.text_panes);
         rows
     }
@@ -1344,7 +1360,7 @@ impl Ui {
         }
         let mut lines = None;
         if let Some(k) = self.text_rows_seen.iter().position(|(cols, known, rows)| {
-            if &**known != text { return false; }
+            if known.as_str() != text { return false; }
             let count = rows[rows.len() - 1].2 + 1;
             lines = Some(count);
             *cols == area_cols(cfg, count)
@@ -1362,7 +1378,7 @@ impl Ui {
         if cols != area_cols(cfg, old_lines) {
             return self.text_rows(cols, text);
         }
-        if let Some(k) = self.text_rows_seen.iter().position(|(c, t, _)| *c == cols && &**t == text) {
+        if let Some(k) = self.text_rows_seen.iter().position(|(c, t, _)| *c == cols && t.as_str() == text) {
             self.text_rows_seen[..=k].rotate_right(1);
             return self.text_rows_seen[0].2.clone();
         }
@@ -1374,20 +1390,22 @@ impl Ui {
         let shift = |byte: usize| byte - (diff.end - diff.start) + diff.inserted;
         let start = rows[first].0;
         let end = shift(rows[last - 1].1);
-        let mut next = Vec::with_capacity(rows.len() + lines.saturating_sub(old_lines));
+        let (known, mut updated) = self.spare_text_rows();
+        let next = Rc::make_mut(&mut updated);
+        next.reserve(rows.len() + lines.saturating_sub(old_lines));
         next.extend_from_slice(&rows[..first]);
-        push_text_rows(&mut next, cols, &text[start..end], start, first_line);
+        push_text_rows(next, cols, &text[start..end], start, first_line);
         // ponytail: stored absolute offsets still shift each following row. Use a segmented
         // index if copying its entries dominates real large-document edits.
         next.extend(rows[last..].iter().map(|&(a, b, line)| {
             (shift(a), shift(b), line + lines - old_lines)
         }));
-        self.cache_text_rows(cols, text, next)
+        self.cache_text_rows(cols, text, known, updated)
     }
 
     /// A language's colours for a text, kept like its rows: one list a pane on screen. A theme is
     /// part of the colours. Least recently used first out past `set_text_panes`.
-    pub fn text_colors(&mut self, language: &Language, text: &Rc<str>, range: std::ops::Range<usize>) -> Rc<Vec<(i64, i64, Rgba)>> {
+    pub fn text_colors(&mut self, language: &Language, text: &Rc<String>, range: std::ops::Range<usize>) -> Rc<Vec<(i64, i64, Rgba)>> {
         let theme = self.tokens();
         let range = language.colorize_range.as_ref().map(|_| range);
         if let Some(k) = self.text_colors_seen.iter().position(|(seen, known, r, _)| *seen == theme && *r == range && (Rc::ptr_eq(known, text) || known == text)) {
@@ -1543,7 +1561,7 @@ struct AreaPaint {
     errors: Rc<Vec<i64>>,
     notes: Rc<Notes>,
     char_w: f32,
-    final_text: Rc<str>,
+    final_text: Rc<String>,
     rows: Rows,
     count: usize,
     focused: bool,
@@ -1573,7 +1591,7 @@ fn decimal(buf: &mut [u8; 20], mut n: usize) -> &str {
 impl AreaPaint {
     fn paint(&self, paint: &mut Paint, Rect { x: bx, y: by, w: bw, h: bh }: Rect) {
         let theme = self.theme;
-        let final_text = &*self.final_text;
+        let final_text = self.final_text.as_str();
         let rows = &self.rows;
         let row = self.row;
         let char_w = self.char_w;
@@ -1886,7 +1904,7 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
     let suggest = this.box_fmt(format_args!("{}-suggest", label), BoxOpts::default().w(Size::Px(0.0)).h(Size::Px(0.0)).at((0.0, 0.0)));
     let scrub = this.box_fmt(format_args!("{}-scrub", label), BoxOpts::default().w(Size::Px(0.0)).h(Size::Px(0.0)).at((0.0, 0.0)));
     this.leave(saved);
-    let signal = this.signal_owned(&body);
+    let signal = this.signal(&body);
     // the I-beam over text; a number under the pointer asks for the scrub cursor further down,
     // and the last request wins
     if signal.hovered {
@@ -2034,7 +2052,7 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
     };
     if editing {
         let caret0 = edit.caret;
-        let keys = this.key_events(&body);
+        let keys = this.take_key_events(&body);
         let mut after = &keys[..];
         let page = 1.max((bh / row) as i64 - 1);
         let mut typed = None;
@@ -2106,6 +2124,7 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
         this.end_group_on_move(&edit);
         this.finish_text_change(&edit);
         this.handle_keys(&body, after, false, cfg, page, &language, &suggest, open, &items, shown, &mut st, &mut edit);
+        this.keep_key_events(&body, keys);
         // a dragged number: the literal at the press follows the pointer (the caret sits after it)
         this.apply_scrub(&scrubbing, &o.on_scrub, &suggest, &o.on_scrub_edit, &mut edit);
         // typing opens the popup on the token at the caret (the selection starts over); a popup
@@ -2160,7 +2179,7 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
             f((a as i64, b as i64));
         }
     }
-    if focused && moved && (signal.pressed || signal.dragging || !this.key_events(&body).is_empty()) {
+    if focused && moved && (signal.pressed || signal.dragging || !this.key_events_ref(&body).is_empty()) {
         if let Some(f) = &o.on_caret_move {
             f(edit.caret as i64);
         }
@@ -2192,7 +2211,7 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
         this.update_area_rows(cfg, text, rows, displayed, diff)
     };
     let final_text = this.text_rows_seen.iter().find(|(_, _, cached)| Rc::ptr_eq(cached, &rows))
-        .map_or_else(|| Rc::<str>::from(displayed), |(_, text, _)| Rc::clone(text));
+        .map_or_else(|| Rc::new(displayed.to_owned()), |(_, text, _)| Rc::clone(text));
     let count = rows.len();
     this.a11y_value(&body, &final_text, (0, 0));
     let notes = this.area_notes(area_key, &o.messages, &rows);
@@ -2864,8 +2883,9 @@ fn mask_into(mask: &mut String, text: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Whether the text changed (the new one is in `returned`).
 fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: pxui_types::TextTraits, focus: u8, secure: bool,
-    bare: Option<(LabelText, &str, Rgba)>) -> Option<String> {
+    bare: Option<(LabelText, &str, Rgba)>) -> bool {
     // the control, its hit shape and its text sit `space(2)` in from the row's ends at any density (until the body's own editor part has
     // been laid out)
     let side = this.space(2) as i64;
@@ -2936,11 +2956,16 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
     } else {
         None
     };
-    let changed = match signal.a11y_value.filter(|_| !secure) {
-        Some(v) => Some(cfmt::g(v, 6)),
-        None => edit.as_ref().filter(|e| e.text != value).map(|e| e.text.clone()),
-    };
-    let value = changed.as_deref().unwrap_or(value);
+    let mut new = std::mem::take(&mut this.returned);
+    let changed = signal.a11y_value.is_some() && !secure || edit.as_ref().is_some_and(|e| e.text != value);
+    if changed {
+        new.clear();
+        match signal.a11y_value.filter(|_| !secure) {
+            Some(v) => new.push_str(&cfmt::g(v, 6)),
+            None => new.push_str(edit.as_ref().map_or("", |e| &e.text)),
+        }
+    }
+    let value = if changed { new.as_str() } else { value };
     let chars = |at: usize| value[..value.floor_char_boundary(at)].chars().count() as u32;
     use crate::a11y::state::{EDITABLE, SECURE};
     this.set_role(&row, Role::TextField, EDITABLE | if secure { SECURE } else { 0 });
@@ -3016,6 +3041,7 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
         if secure { this.edit_work.clear(); }
     }
     if let Some(mask) = mask { this.edit_mask = mask; }
+    this.returned = new;
     changed
 }
 

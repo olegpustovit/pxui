@@ -1,6 +1,6 @@
 //! The pure half of the host: Wayland's raw input facts become `input` events with pxui_sdl's conventions
 //! (logical points, SDL's key naming, wheel y positive away from the user, trackpad deltas in points).
-use input::{Event, Key, MouseButton, ScrollPhase, seat::{Axis, Input}};
+use input::{Event, EventText, Key, MouseButton, ScrollPhase, seat::{Axis, Input}};
 
 /// The key an xkb event names. `sym` is the key's unshifted keysym and `utf32` its character (0 if none), as SDL
 /// names a key by its unshifted keycode; `evdev` is the scancode, the fallback for letters and digits on non-Latin
@@ -313,14 +313,14 @@ impl Seat {
 pub struct Repeat {
     pub rate: i32,
     pub delay: i32,
-    held: Option<(i32, Key, Option<String>, f64)>,
+    held: Option<(i32, Key, Option<EventText>, f64)>,
 }
 
 impl Repeat {
     pub fn new() -> Repeat {
         Repeat { rate: 25, delay: 600, held: None }
     }
-    pub fn press(&mut self, code: i32, key: Key, text: Option<String>, repeats: bool, now: f64) {
+    pub fn press(&mut self, code: i32, key: Key, text: Option<EventText>, repeats: bool, now: f64) {
         self.held = (repeats && self.rate > 0).then(|| (code, key, text, now + f64::from(self.delay) / 1000.0));
     }
     pub fn release(&mut self, code: i32) {
@@ -337,7 +337,7 @@ impl Repeat {
     }
     /// The key (and its text) to press again if a repeat is due. A host that fell behind gets one repeat,
     /// not a burst.
-    pub fn due(&mut self, now: f64) -> Option<(Key, Option<String>)> {
+    pub fn due(&mut self, now: f64) -> Option<(Key, Option<EventText>)> {
         let interval = 1.0 / f64::from(self.rate.max(1));
         let held = self.held.as_mut().filter(|held| now >= held.3)?;
         held.3 = if held.3 + interval > now { held.3 + interval } else { now + interval };
