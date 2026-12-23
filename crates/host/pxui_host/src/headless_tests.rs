@@ -569,9 +569,14 @@ fn video_shows_in_rgb(fourcc: u32, codes: [u32; 2], memory: [u32; 2]) {
 }
 
 /// The chosen window is hidden by blue. Copying that window must still show red and its green child.
-pub(crate) fn gpu_private_capture() {
+pub(crate) fn gpu_private_capture() { for scanout in [false, true] { private_capture(scanout); } }
+
+fn private_capture(scanout: bool) {
     let mut scene = ui();
-    let mut host = Graphics::headless(&mut scene, (64, 64), 1.0).unwrap();
+    let mut host = if scanout { Graphics::scanout(&mut scene, (64, 64), 1.0) } else { Graphics::headless(&mut scene, (64, 64), 1.0) }.unwrap();
+    let screens: Vec<gbm::Buffer> = (0..2).filter_map(|_| buffer(&host, (64, 64), dmabuf::XRGB8888)).collect();
+    if screens.len() < 2 { return; }
+    let screens: Vec<TargetId> = screens.iter().map(|b| target(&mut host, b)).collect();
     let Some(output) = buffer(&host, (64,64), dmabuf::XRGB8888) else {return};
     let window = buffer(&host, (32,32), dmabuf::XRGB8888).unwrap();
     let mut add = |b: &gbm::Buffer| host.add_capture(&Dmabuf { width:b.width,height:b.height,fourcc:b.fourcc,modifier:b.modifier,
@@ -579,7 +584,14 @@ pub(crate) fn gpu_private_capture() {
     let (screen, chosen) = (add(&output),add(&window));
     let [red,green,blue] = [[0,0,255,0],[0,255,0,0],[255,0,0,0]].map(|color|picture(&mut host,&mut scene,16,dmabuf::XRGB8888,color));
     desk(&mut scene,(64.,64.),&[(host.picture(blue).unwrap(), Rect::new(0.,0.,64.,64.))]);
-    host.render(&scene).unwrap();
+    if scanout {
+        // The picture is of the target drawn last, whichever that is.
+        host.render_to(&scene, screens[0]).unwrap();
+        desk(&mut scene,(64.,64.),&[(host.picture(red).unwrap(), Rect::new(0.,0.,64.,64.))]);
+        host.render_to(&scene, screens[1]).unwrap();
+        desk(&mut scene,(64.,64.),&[(host.picture(blue).unwrap(), Rect::new(0.,0.,64.,64.))]);
+        host.render_to(&scene, screens[0]).unwrap();
+    } else { host.render(&scene).unwrap(); }
     let layers = [(red,[0.,0.,32.,32.]),(green,[-8.,0.,16.,12.])].map(|(picture,dest)|crate::CaptureLayer{picture,dest,source:[0.,0.,16.,16.]});
     for _ in 0..20 { host.capture_to(screen,None).unwrap(); host.capture_to(chosen,Some(&layers)).unwrap(); }
     let start = std::time::Instant::now();
