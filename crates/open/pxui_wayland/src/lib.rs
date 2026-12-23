@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod portal;
+pub use portal::notifications::{Notification, NotificationEnd, Notifications};
 pub mod translate;
 
 pub use input::seat::{Axis, Input};

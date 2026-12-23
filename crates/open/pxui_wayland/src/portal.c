@@ -70,6 +70,14 @@ int pd_wait_settings(int bus, int stop) {
   return ready > 0 && !fds[1].revents && fds[0].revents;
 }
 
+/* Sleep until the bus or `wake` is readable; nonzero when `wake` is. */
+int pd_wait_either(int bus, int wake) {
+  struct pollfd fds[] = {{.fd = bus, .events = POLLIN}, {.fd = wake, .events = POLLIN}};
+  int ready;
+  do { ready = poll(fds, 2, -1); } while (ready < 0 && errno == EINTR);
+  return ready < 0 || fds[1].revents;
+}
+
 const char *pd_unique_name(DBusConnection *c) { return dbus_bus_get_unique_name(c); }
 
 int pd_add_match(DBusConnection *c, const char *rule, char *err, size_t errlen) {
@@ -87,6 +95,14 @@ pd_msg *pd_new_signal(const char *path, const char *iface, const char *member) {
   return wrap(dbus_message_new_signal(path, iface, member), 0);
 }
 pd_msg *pd_new_reply(pd_msg *call) { return wrap(dbus_message_new_method_return(call->m), 0); }
+pd_msg *pd_new_error(pd_msg *call, const char *name, const char *text) { return wrap(dbus_message_new_error(call->m, name, text), 0); }
+/* Only the bus name `name` receives the signal. */
+void pd_address_to(pd_msg *x, const char *name) {
+  if (!dbus_validate_bus_name(name, NULL) || !dbus_message_set_destination(x->m, name)) x->failed = 1;
+}
+int pd_no_reply(pd_msg *x) { return dbus_message_get_no_reply(x->m); }
+/* Stop reading the bus while messages of this many bytes wait here. */
+void pd_limit(DBusConnection *c, int64_t bytes) { dbus_connection_set_max_received_size(c, (long)bytes); }
 
 void pd_free(pd_msg *x) {
   if (!x) return;
