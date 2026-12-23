@@ -206,6 +206,66 @@ fn import(graphics: &mut Graphics, buffer: &gbm::Buffer) -> BufferId {
     graphics.import_buffer(&Dmabuf { width: buffer.width, height: buffer.height, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &planes }).unwrap()
 }
 
+/// Fills, borders and lines at fractional scales have no half-covered pixels, a line is as thick on every side of a box, and a glyph
+/// is the one a whole scale draws at the same size in pixels.
+pub(crate) fn gpu_fractional_scales_draw_whole_pixels() {
+    use pxui::{ui::Look, Label, Point, Stroke};
+    const POINTS: f32 = 160.; // whole pixels at every scale below
+    const PAPER: Rgba = Rgba::rgb(0, 0, 255);
+    const INK: Rgba = Rgba::rgb(255, 0, 0);
+    let side = |scale: f32| (POINTS * scale).round() as usize;
+    let draw = |scale: f32, build: &mut dyn FnMut(&mut Ui)| {
+        let mut ui = ui();
+        let mut graphics = Graphics::headless(&mut ui, (side(scale) as u32, side(scale) as u32), scale).unwrap();
+        ui.frame(&FrameIn::new(POINTS, POINTS).scale(scale), build).unwrap();
+        assert!(graphics.render(&ui).unwrap());
+        graphics.read_canvas().unwrap().2.to_vec()
+    };
+    for scale in [1.25f32, 1.5, 1.65, 2.] {
+        for (at, width) in [(7., 1.), (10.3, 1.), (8., 2.), (9.55, 2.)] {
+            let pixels = draw(scale, &mut |ui| {
+                let root = ui.node("paper", Node::stack().w_px(POINTS).h_px(POINTS));
+                ui.canvas(&root, move |paint, rect| { assert_eq!(paint.scale(), scale); paint.fill(rect, Fill::new(PAPER)) });
+                ui.node("box", Node::stack().at(at, at).w_px(41.).h_px(50.).look(Look::NONE.border(INK, width)));
+                let lines = ui.node("lines", Node::stack().at(at + 60., at).w_px(30.).h_px(60.));
+                ui.canvas(&lines, move |paint, r| for i in 0..6 {
+                    let y = r.y + 3.3 + i as f32 * 7.;
+                    paint.line((r.x, y), (r.x + r.w, y), Stroke::new(INK).width(width));
+                });
+            });
+            let mixed = pixels.chunks_exact(4).position(|p| [[255u8, 0, 0], [0, 0, 255]].iter().all(|c| (0..3).any(|i| p[i].abs_diff(c[i]) > 2)));
+            assert!(mixed.is_none(), "{:?} at {:?}, scale {scale}, {at}, {width}", mixed.map(|i| &pixels[i * 4..][..4]), mixed.map(|i| (i % side(scale), i / side(scale))));
+            // The lengths of the red runs across the box, down the box and down the lines.
+            let runs = |start: usize, step: usize| {
+                let mut runs = Vec::new();
+                let mut red = 0;
+                for at in 0..side(scale) {
+                    if pixels[(start + at * step) * 4] > 250 { red += 1; } else if red > 0 { runs.push(std::mem::take(&mut red)); }
+                }
+                runs
+            };
+            let (row, down) = (((at + 25.) * scale) as usize * side(scale), side(scale));
+            let whole = (width * scale - 0.5).ceil() as usize;
+            assert_eq!(runs(row, 1)[..2], [whole; 2], "{scale}, {at}, {width}");
+            assert_eq!(runs(((at + 20.) * scale) as usize, down), [whole; 2], "{scale}, {at}, {width}");
+            assert_eq!(runs(((at + 75.) * scale) as usize, down), [whole; 6], "{scale}, {at}, {width}");
+        }
+        let glyph = |scale: f32, size: f32| draw(scale, &mut |ui| {
+            let node = ui.node("text", Node::stack().at(20. / scale, 20. / scale).w_px(100.).h_px(100.));
+            ui.canvas(&node, move |paint, r| { paint.text(Point::new(r.x, r.y), Label::BODY.size(size), 0., "R"); });
+        });
+        let (scaled, whole) = (glyph(scale, 24.), glyph(1., 24. * scale));
+        assert!(scaled.chunks_exact(4).any(|p| p[..3] != scaled[..3]), "a glyph");
+        // The baseline may round to the next pixel; the shape is the same.
+        let ink = |pixels: &[u8], side: usize| {
+            let paper = &pixels[..4];
+            let rows = pixels.chunks_exact(side * 4).filter(|row| row.chunks_exact(4).any(|p| p != paper));
+            rows.flat_map(|row| row[..100 * 4].to_vec()).collect::<Vec<u8>>()
+        };
+        assert!(ink(&scaled, side(scale)) == ink(&whole, side(1.)), "another glyph at {scale}");
+    }
+}
+
 /// A client (its own device, headless Graphics drawing into GBM buffers) and the compositor that shows those buffers.
 pub(crate) fn gpu_client_dmabufs_show_and_release_by_fence() {
     let mut client_ui = ui();

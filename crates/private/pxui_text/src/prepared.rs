@@ -194,15 +194,15 @@ mod tests {
         let mut fresh = Vec::new();
         let mut reused = Vec::new();
         let mut breaks = Vec::new();
-        text.draw_at_baseline(key, (0.0, 12.0), 2, paint, &mut fresh, &mut breaks);
+        text.draw_at_baseline(key, (0.0, 12.0), 2.0, paint, &mut fresh, &mut breaks);
         assert!(!fresh.is_empty());
         assert!(text.entries[&key].glyphs.is_empty());
-        text.draw_at_baseline(key, (0.0, 12.0), 2, paint, &mut reused, &mut breaks);
+        text.draw_at_baseline(key, (0.0, 12.0), 2.0, paint, &mut reused, &mut breaks);
         assert_eq!(fresh, reused);
         assert!(text.entries[&key].cached);
         let walks = text.glyph_walks();
         reused.clear();
-        text.draw_at_baseline(key, (0.0, 12.0), 2, paint, &mut reused, &mut breaks);
+        text.draw_at_baseline(key, (0.0, 12.0), 2.0, paint, &mut reused, &mut breaks);
         assert_eq!(fresh, reused);
         assert_eq!(text.glyph_walks(), walks);
     }

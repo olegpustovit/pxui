@@ -19,6 +19,7 @@ library!(lib {
     fn pxui_paint_scroll_y(p: *mut RawPaint, slot: u64) -> f32;
     fn pxui_paint_color(p: *mut RawPaint, token: u16) -> Rgba;
     fn pxui_paint_icon_word(p: *mut RawPaint) -> u32;
+    fn pxui_paint_scale(p: *mut RawPaint) -> f32;
 });
 
 /// The painter a canvas callback draws with (`Ui::canvas`, `canvas_over`, an `Icon::Draw`): shapes, text and images in points, in call
@@ -44,6 +45,7 @@ struct Writer {
     clip: Rect,
     theme: Tokens,
     density: i64,
+    scale: f32,
 }
 
 impl Writer {
@@ -71,7 +73,7 @@ fn refused(what: &str, rc: i32) { if rc != 0 { panic!("pxui: {what} refused ({rc
 impl<'a> Paint<'a> {
     unsafe fn from_raw(raw: *mut RawPaint, info: &PxuiPaintInfo) -> Option<Self> {
         let raw = NonNull::new(raw)?;
-        let w = Writer { raw, span: Span::EMPTY, open: false, clip: info.clip, theme: info.theme.into(), density: info.density };
+        let w = Writer { raw, span: Span::EMPTY, open: false, clip: info.clip, theme: info.theme.into(), density: info.density, scale: unsafe { lib::pxui_paint_scale(raw.as_ptr()) } };
         Some(Paint { w, _borrow: PhantomData, clip_radius: info.clip_radius, rtl: info.rtl != 0,
             ink: Cell::new((u16::MAX, Rgba::CLEAR)), capture_palette: info.reserved[0] != 0 })
     }
@@ -145,7 +147,7 @@ impl<'a> Paint<'a> {
     /// });
     /// ```
     #[inline] pub fn tokens(&self) -> Tokens { self.w.theme }
-    /// Device pixels per point of the surface being painted (1 or more).
+    /// Device pixels per point of the surface being painted, rounded to a whole number (1 or more): [`Paint::scale`] is exact.
     ///
     /// Allocates: never.
     /// Panics: never.
@@ -157,6 +159,19 @@ impl<'a> Paint<'a> {
     /// });
     /// ```
     #[inline] pub fn density(&self) -> f32 { self.w.density as f32 }
+    /// Device pixels per point of the surface being painted, exactly (1 or more): 1.25 on a screen scaled to 125 %. A canvas that puts
+    /// its own edges on whole pixels rounds with it; fills, strokes and text already do.
+    ///
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let node = ui.node("canvas", pxui::Node::DEFAULT.w_px(40.0).h_px(40.0));
+    ///     ui.canvas(&node, |paint, _| assert_eq!(paint.scale().round(), paint.density()));
+    /// });
+    /// ```
+    #[inline] pub fn scale(&self) -> f32 { self.w.scale }
     /// Whether the node paints right to left (its layout direction), so a canvas can mirror what it draws.
     ///
     /// Allocates: never.
@@ -603,6 +618,7 @@ impl Shapes for Writer {
         }
     }
     #[inline] fn density(&self) -> i64 { self.density }
+    #[inline] fn scale(&self) -> f32 { self.scale }
     #[inline] fn theme(&self) -> Tokens { self.theme }
     #[inline] fn clip_rect(&self) -> Rect { self.clip }
     #[inline]

@@ -1,6 +1,6 @@
 //! The shapes a painter draws without text: rectangles, strokes, lines, circles, dot grids, chevrons, brackets, dashes and
 //! flags, built into 64-byte instances. One definition: the engine's `Paint` and the wrapper's span writer both implement
-//! `Shapes` (a push, the display density, the theme tokens and the clip) and get every shape from it, so the instances
+//! `Shapes` (a push, the display scale, the theme tokens and the clip) and get every shape from it, so the instances
 //! they produce are the same bytes.
 use crate::draw::Instance;
 use crate::geom::{Rgba, Rect};
@@ -102,8 +102,11 @@ pub const MAX_DASHES: i64 = 4096;
 pub trait Shapes {
     /// Appends `instance` under the current clip and view.
     fn push(&mut self, instance: Instance);
-    /// Device pixels per point.
+    /// Device pixels per point, rounded to a whole number.
     fn density(&self) -> i64;
+    /// Device pixels per point, exactly: what edges snap with. Without a better answer, `density`.
+    #[inline]
+    fn scale(&self) -> f32 { self.density() as f32 }
     /// The theme tokens flags and other themed shapes read.
     fn theme(&self) -> Tokens;
     /// The clip rectangle shapes are cut to.
@@ -114,8 +117,15 @@ pub trait Shapes {
     /// An edge at `v` points as the rasteriser covers pixel centres (`a <= centre < b`): snapped
     /// to the pixel grid, so hard-edged fills keep the pixels a triangle rectangle covers.
     fn snap(&self, v: f32) -> f32 {
-        let d = self.density() as f32;
+        let d = self.scale();
         (v * d - 0.5).ceil() / d
+    }
+
+    /// The whole pixels a line of `width` points gets at a fractional scale, in points: the same wherever the line lies, and at
+    /// least one. None at a whole scale, where whole points need no such rule.
+    fn even(&self, width: f32) -> Option<f32> {
+        let d = self.scale();
+        (d.fract() != 0.0 && width > 0.0).then(|| (width * d - 0.5).ceil().max(1.0) / d)
     }
 
     /// A snapped rectangle from corners `(x0, y0)` to `(x1, y1)`; drawn only when it keeps at least one pixel.
@@ -133,6 +143,13 @@ pub trait Shapes {
             self.frame_w(x, y, w, h, width, color);
             return;
         }
+        let (x, y, w, h, width) = match self.even(width) {
+            Some(even) => {
+                let (left, top) = (self.snap(x), self.snap(y));
+                (left, top, self.snap(x + w) - left, self.snap(y + h) - top, even)
+            }
+            None => (x, y, w, h, width),
+        };
         if sides & TOP != 0 {
             self.fill(x, y, w, width, color);
         }
@@ -170,11 +187,15 @@ pub trait Shapes {
         let half = width / 2.0;
         let c = rgba(color);
         let o = [self.snap(x - half), self.snap(y - half), self.snap(x + w + half), self.snap(y + h + half)];
-        let i = [self.snap(x + half), self.snap(y + half), self.snap(x + w - half), self.snap(y + h - half)];
+        let even = self.even(width);
+        let i = match even {
+            Some(even) => [o[0] + even, o[1] + even, o[2] - even, o[3] - even],
+            None => [self.snap(x + half), self.snap(y + half), self.snap(x + w - half), self.snap(y + h - half)],
+        };
         if o[2] <= o[0] || o[3] <= o[1] {
             return;
         }
-        let sides = [i[0] - o[0], i[1] - o[1], o[2] - i[2], o[3] - i[3]];
+        let sides = even.map_or([i[0] - o[0], i[1] - o[1], o[2] - i[2], o[3] - i[3]], |even| [even; 4]);
         if i[2] <= i[0] || i[3] <= i[1] {
             self.push(Instance::rect(o, c));
         } else if sides.iter().all(|side| *side == sides[0]) {
@@ -224,10 +245,13 @@ pub trait Shapes {
         let (x0, y0) = from;
         let (x1, y1) = to;
         let half = width / 2.0;
+        let even = self.even(width);
         if x0 == x1 {
-            self.fill(x0 - half, y0.min(y1), width, (y1 - y0).abs(), color);
+            let (x, width) = even.map_or((x0 - half, width), |even| (self.snap(x0 - half), even));
+            self.fill(x, y0.min(y1), width, (y1 - y0).abs(), color);
         } else if y0 == y1 {
-            self.fill(x0.min(x1), y0 - half, (x1 - x0).abs(), width, color);
+            let (y, width) = even.map_or((y0 - half, width), |even| (self.snap(y0 - half), even));
+            self.fill(x0.min(x1), y, (x1 - x0).abs(), width, color);
         } else {
             self.push(Instance::line([x0, y0], [x1, y1], width, rgba(color)));
         }

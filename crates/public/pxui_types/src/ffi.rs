@@ -1754,7 +1754,7 @@ pub struct PxuiPaintInfo {
     pub font_size: i64,
     /// Row height in logical points.
     pub row_height: i64,
-    /// Theme density multiplier.
+    /// Device pixels per point, rounded to a whole number. `pxui_paint_scale` is the exact one to snap with.
     pub density: i64,
     /// Clip region in logical points.
     pub clip: Rect,

@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 39u)
+#define PXUI_ABI_BUILT ((2u << 16) | 40u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1054,6 +1054,8 @@ float pxui_paint_scroll_y(PxuiPaint *paint, uint64_t slot);
 PxuiColor pxui_paint_color(PxuiPaint *paint, uint16_t token);
 /* in a PxuiIconDraw call, the word pxui_ui_icon_word gave that icon button; 0 in any other paint callback. */
 uint32_t pxui_paint_icon_word(PxuiPaint *paint);
+/* device pixels per point, exactly and at least 1 (PxuiPaintInfo.density is it rounded): what to round your own edges with; 0 for null. */
+float pxui_paint_scale(PxuiPaint *paint);
 /* text in a label style, resolved as a label body resolves it against the painter's theme (its label look, rows and
    colour tokens). paint_label lays out within width (0: unbounded) and draws; paint_label_chars draws one cached character
    layout at a time, digits on the advance of 0, and returns the width drawn. An invalid style draws nothing and returns 0. */

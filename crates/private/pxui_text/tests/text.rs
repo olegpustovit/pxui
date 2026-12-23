@@ -782,7 +782,7 @@ fn integral_origins_draw_the_same_quads_as_a_walk() {
             actual.clear();
             expected.clear();
             let before = mem_sys::local_alloc_count();
-            cached.draw_at_baseline(1, at, density, draw, &mut actual, &mut breaks);
+            cached.draw_at_baseline(1, at, density as f32, draw, &mut actual, &mut breaks);
             if i == 1 {
                 assert_eq!(mem_sys::local_alloc_count(), before);
             }
@@ -818,9 +818,9 @@ fn wrapped_root_text_only_emits_glyphs_near_the_vertical_clip() {
         for baseline in [-72.0, 18.0] {
             let at = (1.0, baseline);
             actual.clear();
-            text.draw_at_baseline(1, at, density, paint, &mut actual, &mut breaks);
+            text.draw_at_baseline(1, at, density as f32, paint, &mut actual, &mut breaks);
             reference.clear();
-            text.draw_at_baseline(1, at, density, GlyphPaint { view: 1, ..paint }, &mut reference, &mut breaks);
+            text.draw_at_baseline(1, at, density as f32, GlyphPaint { view: 1, ..paint }, &mut reference, &mut breaks);
             assert!(!actual.is_empty() && actual.len() < reference.len());
             let margin = 1.0 / density as f32;
             reference.retain(|i| i.rect[3] > 10.0 - margin && i.rect[1] < 54.0 + margin);
@@ -828,7 +828,7 @@ fn wrapped_root_text_only_emits_glyphs_near_the_vertical_clip() {
             assert_eq!(actual, reference);
             actual.clear();
             mem_sys::local_reset();
-            text.draw_at_baseline(1, at, density, paint, &mut actual, &mut breaks);
+            text.draw_at_baseline(1, at, density as f32, paint, &mut actual, &mut breaks);
             assert_eq!(mem_sys::local_alloc_count(), 0);
             assert_eq!(actual, reference);
         }
