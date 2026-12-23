@@ -146,6 +146,8 @@ struct Device {
   VkPhysicalDeviceProperties properties{};
   bool budget{}, swapchain{}, ray_tracing{}, incremental{};
   bool borrowed_device{}, owns_pipeline_cache{true};
+  // How many `Device`s use this VkDevice, each with queues of its own; null when it has only this one. The last destroys it.
+  std::atomic<int> *users{};
   // Borrowed devices retire by the app's frame serials instead of `ticks`: work recorded into the app's
   // command buffer of frame `adopted_serial` is free once the app reports `retired` >= that serial.
   uint64_t adopted_serial{}, retired{}, features{};
@@ -295,13 +297,28 @@ int family_with(Device *d, VkQueueFlags want, VkQueueFlags refuse) {
     if ((families[i].queueFlags & want) == want && !(families[i].queueFlags & refuse)) return static_cast<int>(i);
   return -1;
 }
+// vkDeviceWaitIdle takes every queue of the VkDevice, also the one another thread submits to. Each user waits for its own.
+void wait_idle(Device *d) {
+  if (!d->users) { vkDeviceWaitIdle(d->device); return; }
+  std::lock_guard<std::recursive_mutex> main(d->qlock); std::lock_guard<std::mutex> transfer(d->xlock);
+  vkQueueWaitIdle(d->main_queue);
+  if (d->transfer_queue != d->main_queue) vkQueueWaitIdle(d->transfer_queue);
+}
+// Whether nobody else uses the VkDevice, so that it can go.
+bool last_user(Device *d) {
+  if (!d->users) return true;
+  bool last = d->users->fetch_sub(1) == 1;
+  if (last) delete d->users;
+  d->users = nullptr;
+  return last;
+}
 void leave_device() {
   validation_silent = true;
   while (exit_devices) {
     Device *d = exit_devices;
     exit_devices = d->next_live;
-    vkDeviceWaitIdle(d->device);
-    vkDestroyDevice(d->device, nullptr);
+    wait_idle(d);
+    if (last_user(d)) vkDestroyDevice(d->device, nullptr);
   }
   if (process_instance) {
     if (process_messenger) vkDestroyDebugUtilsMessengerEXT(process_instance, process_messenger, nullptr);
@@ -441,9 +458,47 @@ Drivers needed_drivers(const Machine &m) {
   return drivers;
 }
 #endif
+// What each user of a VkDevice has for itself, once its handles and queues are set.
+VkResult open_device(Device *d, const char *cache) {
+  VkResult r = create_allocator(d); if (r != VK_SUCCESS) return r;
+  VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+#ifdef __linux__
+  if (cache) d->cache_file = strdup(cache);
+  std::vector<uint8_t> kept = cache_read(d);
+  ci.initialDataSize = d->cache_bytes = kept.size(); ci.pInitialData = kept.data();
+  if (vkCreatePipelineCache(d->device, &ci, nullptr, &d->pipeline_cache) != VK_SUCCESS) { ci.initialDataSize = d->cache_bytes = 0; ci.pInitialData = nullptr; }
+  if (!d->pipeline_cache)
+#endif
+  vkCreatePipelineCache(d->device, &ci, nullptr, &d->pipeline_cache);
+  VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO}; ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+  VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; si.pNext = &ti; vkCreateSemaphore(d->device, &si, nullptr, &d->ticks);
+  VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; pi.queueFamilyIndex = d->transfer_family;
+  vkCreateCommandPool(d->device, &pi, nullptr, &d->transfer_pool);
+  VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ca.commandPool = d->transfer_pool; ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ca.commandBufferCount = 1;
+  vkAllocateCommandBuffers(d->device, &ca, &d->transfer_cb);
+  VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; vkCreateFence(d->device, &fence, nullptr, &d->transfer_fence);
+  return VK_SUCCESS;
+}
+// Another user of `first`'s VkDevice, with the queue `index` of its main family for everything it submits. Null if it cannot start.
+Device *second_device(Device *first, uint32_t index) {
+  auto *d = new (std::nothrow) Device();
+  if (!d) return nullptr;
+  d->instance = first->instance; d->physical = first->physical; d->device = first->device; d->properties = first->properties;
+  d->main_family = d->transfer_family = first->main_family; d->features = first->features;
+  d->budget = first->budget; d->swapchain = first->swapchain; d->incremental = first->incremental;
+  d->ray_tracing = first->ray_tracing; d->accel_properties = first->accel_properties; d->accel_properties.pNext = nullptr;
+  d->dmabuf = first->dmabuf; d->modifiers = first->modifiers; d->foreign = first->foreign; d->dmabuf_sync = first->dmabuf_sync;
+  d->sync_export = first->sync_export; d->sync_import = first->sync_import;
+  vkGetDeviceQueue(d->device, d->main_family, index, &d->main_queue); d->transfer_queue = d->main_queue;
+  if (open_device(d, nullptr) != VK_SUCCESS) { delete d; return nullptr; }
+  d->users = first->users; d->users->fetch_add(1);
+  return d;
+}
 // `rays`: enable ray tracing where the GPU has it. NVIDIA's driver then loads its ray tracing and CUDA libraries, tens of megabytes.
 // `cache`: a file that keeps compiled pipelines for the next process, or null.
-int create_device(bool validation, bool fatal, bool rays, const char *cache, Device **out) {
+// `second`: where to put a second `Device` for another thread, or null to make one. It shares the VkDevice and submits to a queue of
+// its own; it stays null when the family has no queue left for it.
+int create_device(bool validation, bool fatal, bool rays, const char *cache, Device **out, Device **second) {
   std::lock_guard<std::mutex> global(process_mutex);
   validation_fatal = fatal;
   VkResult r = volkInitialize();
@@ -580,10 +635,12 @@ int create_device(bool validation, bool fatal, bool rays, const char *cache, Dev
   VkQueueFamilyProperties families[16]; uint32_t family_count = 16;
   vkGetPhysicalDeviceQueueFamilyProperties(d->physical, &family_count, families);
   bool one_queue = shared && families[main_family].queueCount < 2;
-  float priorities[2] = {1.f, 1.f};
+  float priorities[3] = {1.f, 1.f, 1.f};
   VkDeviceQueueCreateInfo queues[2]{};
   queues[0] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; queues[0].queueFamilyIndex = d->main_family;
-  queues[0].queueCount = shared && !one_queue ? 2 : 1; queues[0].pQueuePriorities = priorities;
+  uint32_t own_queues = shared && !one_queue ? 2 : 1;
+  bool spare = second && families[main_family].queueCount > own_queues;
+  queues[0].queueCount = own_queues + (spare ? 1 : 0); queues[0].pQueuePriorities = priorities;
   queues[1] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; queues[1].queueFamilyIndex = d->transfer_family;
   queues[1].queueCount = 1; queues[1].pQueuePriorities = priorities;
   VkPhysicalDeviceRobustness2FeaturesEXT robustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT}; robustness.nullDescriptor = VK_TRUE;
@@ -623,24 +680,10 @@ int create_device(bool validation, bool fatal, bool rays, const char *cache, Dev
   // Enabled above or creation failed; the budget extension only when present.
   d->features = RV_DYNAMIC_RENDERING | RV_SYNCHRONIZATION2 | RV_TIMELINE_SEMAPHORE | RV_PUSH_DESCRIPTOR | RV_BUFFER_DEVICE_ADDRESS |
       RV_NULL_DESCRIPTOR | (d->budget ? RV_MEMORY_BUDGET : 0);
-  r = create_allocator(d); if (r != VK_SUCCESS) { vkDestroyDevice(d->device, nullptr); delete d; return r; }
-  VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-#ifdef __linux__
-  if (cache) d->cache_file = strdup(cache);
-  std::vector<uint8_t> kept = cache_read(d);
-  ci.initialDataSize = d->cache_bytes = kept.size(); ci.pInitialData = kept.data();
-  if (vkCreatePipelineCache(d->device, &ci, nullptr, &d->pipeline_cache) != VK_SUCCESS) { ci.initialDataSize = d->cache_bytes = 0; ci.pInitialData = nullptr; }
-  if (!d->pipeline_cache)
-#endif
-  vkCreatePipelineCache(d->device, &ci, nullptr, &d->pipeline_cache);
-  VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO}; ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-  VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; si.pNext = &ti; vkCreateSemaphore(d->device, &si, nullptr, &d->ticks);
-  VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; pi.queueFamilyIndex = d->transfer_family;
-  vkCreateCommandPool(d->device, &pi, nullptr, &d->transfer_pool);
-  VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ca.commandPool = d->transfer_pool; ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ca.commandBufferCount = 1;
-  vkAllocateCommandBuffers(d->device, &ca, &d->transfer_cb);
-  VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; vkCreateFence(d->device, &fence, nullptr, &d->transfer_fence);
-  if (validation) { static bool registered = false; if (!registered) { atexit(leave_device); registered = true; } d->next_live = exit_devices; exit_devices = d; }
+  r = open_device(d, cache); if (r != VK_SUCCESS) { vkDestroyDevice(d->device, nullptr); delete d; return r; }
+  if (spare) if (auto *users = new (std::nothrow) std::atomic<int>(1)) { d->users = users; *second = second_device(d, own_queues); }
+  if (validation) { static bool registered = false; if (!registered) { atexit(leave_device); registered = true; } d->next_live = exit_devices; exit_devices = d;
+    if (spare && *second) { (*second)->next_live = exit_devices; exit_devices = *second; } }
   *out = d; return VK_SUCCESS;
 }
 void defer(Device *d, void (*destroy)(Device *, void *), void *payload) {
@@ -649,7 +692,7 @@ void defer(Device *d, void (*destroy)(Device *, void *), void *payload) {
   if (g) d->spare_garbage = g->next; else g = new (std::nothrow) Garbage;
   if (!g) {
     // no node to queue it on: wait until nothing can use it, then destroy it now (no leak)
-    vkDeviceWaitIdle(d->device);
+    wait_idle(d);
     destroy(d, payload);
     return;
   }
@@ -942,7 +985,7 @@ VkResult staged_write(Buffer *b, VkDeviceSize offset, const void *src, VkDeviceS
 
 extern "C" {
 struct rv_facts { uint64_t max_buffer, max_texture_1d, max_texture_2d, max_texture_3d, max_texture_cube, max_array_layers, device_local_bytes; uint32_t sample_counts, color_sample_counts, depth_sample_counts, max_invocations, api_version, ray_tracing, cpu_device, standard_sample_positions; };
-int32_t rv_device_create(bool validation, bool fatal, bool rays, const char *cache, void **out) { return create_device(validation, fatal, rays, cache, reinterpret_cast<Device **>(out)); }
+int32_t rv_device_create(bool validation, bool fatal, bool rays, const char *cache, void **out, void **second) { return create_device(validation, fatal, rays, cache, reinterpret_cast<Device **>(out), reinterpret_cast<Device **>(second)); }
 #ifdef __linux__
 // For tests: the driver files needed_drivers opens on the machine below the folder root, one a line in out. env has lines of
 // NAME=value. A file with "wrong" in its path does not open.
@@ -1037,7 +1080,7 @@ void rv_trim(void *device) {
 void rv_device_destroy(void *handle) {
   auto *d = static_cast<Device *>(handle);
   { std::lock_guard<std::mutex> lock(process_mutex); for (Device **at = &exit_devices; *at; at = &(*at)->next_live) if (*at == d) { *at = d->next_live; break; } }
-  if (!d->borrowed_device) vkDeviceWaitIdle(d->device);
+  if (!d->borrowed_device) wait_idle(d);
 #ifdef __linux__
   cache_write(d);
 #endif
@@ -1060,7 +1103,7 @@ void rv_device_destroy(void *handle) {
   if (d->tlas_translator) destroy_pipeline_now(d, d->tlas_translator);
   if (d->owns_pipeline_cache) vkDestroyPipelineCache(d->device, d->pipeline_cache, nullptr);
   vmaDestroyAllocator(d->allocator);
-  if (!d->borrowed_device) vkDestroyDevice(d->device, nullptr);
+  if (!d->borrowed_device && last_user(d)) vkDestroyDevice(d->device, nullptr);
   delete d;
 }
 int32_t rv_queue_create(void *device, void **out) { VkResult e{}; Queue *q = queue_new(static_cast<Device *>(device), &e); if (!q) return e; *out = q; return VK_SUCCESS; }

@@ -207,7 +207,7 @@ struct NativeGeometry { kind:i32,buffer:*mut c_void,offset:u64,stride:u64,count:
 struct NativeAccelSizes { structure:u64,build_scratch:u64,update_scratch:u64 }
 
 unsafe extern "C" {
-    fn rv_device_create(validation: bool, fatal: bool, rays: bool, cache: *const std::ffi::c_char, out: *mut *mut c_void) -> i32;
+    fn rv_device_create(validation: bool, fatal: bool, rays: bool, cache: *const std::ffi::c_char, out: *mut *mut c_void, second: *mut *mut c_void) -> i32;
     fn rv_device_adopt(native: *const NativeHandles, out: *mut *mut c_void) -> i32;
     fn rv_validation_messages() -> i32;
     fn rv_device_facts(device: *mut c_void, out: *mut NativeFacts) -> i32;
@@ -318,15 +318,26 @@ impl Device {
     /// trimmed or dropped with pipelines the file lacks. One that is missing, damaged or another driver's counts as empty.
     pub fn create_with_cache(validation: bool, fatal: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<Self, Error> {
         let mut raw = std::ptr::null_mut();
-        Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw) })?;
+        Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw, std::ptr::null_mut()) })?;
+        Self::created(raw)
+    }
+    /// The same, and a second device for another thread, which takes far less time and memory than opening the driver twice. The
+    /// two share the driver's device and nothing else: each has a queue, memory and objects of its own, and objects of one do not
+    /// work with the other. The driver's device closes with the last of them. None if the GPU has only one such queue, as
+    /// Intel's and AMD's do: open another device then.
+    pub fn create_two(validation: bool, fatal: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<(Self, Option<Self>), Error> {
+        let (mut raw, mut second) = (std::ptr::null_mut(), std::ptr::null_mut());
+        Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw, &mut second) })?;
+        Ok((Self::created(raw)?, Self::created(second).ok()))
+    }
+    fn created(raw: *mut c_void) -> Result<Self, Error> {
         let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;
         Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()) }) })
     }
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> {
         let mut raw = std::ptr::null_mut();
         Error::status(unsafe { rv_device_adopt(&native, &mut raw) })?;
-        let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;
-        Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()) }) })
+        Self::created(raw)
     }
     pub fn validation_messages() -> u32 { unsafe { rv_validation_messages().max(0) as u32 } }
     pub fn facts(&self) -> Result<DeviceFacts, Error> {

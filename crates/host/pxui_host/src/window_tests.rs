@@ -1323,6 +1323,8 @@ pub(crate) fn main() {
         ("gpu_resized_pictures_reuse_their_texture", crate::headless_tests::gpu_resized_pictures_reuse_their_texture),
         ("gpu_device_opened_ahead_is_used", crate::headless_tests::gpu_device_opened_ahead_is_used),
         #[cfg(target_os = "linux")]
+        ("gpu_device_opened_ahead_for_two_threads", crate::headless_tests::gpu_device_opened_ahead_for_two_threads),
+        #[cfg(target_os = "linux")]
         ("gpu_pipelines_are_kept_in_a_file", crate::headless_tests::gpu_pipelines_are_kept_in_a_file),
         #[cfg(target_os = "linux")]
         ("gpu_damaged_pipeline_file_is_replaced", crate::headless_tests::gpu_damaged_pipeline_file_is_replaced),

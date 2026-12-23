@@ -2111,9 +2111,9 @@ fn take_warm(of: Option<std::thread::ThreadId>) -> Option<vk::Device> {
 /// nobody took, so the process never ends inside the driver.
 pub struct Warmup { thread: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>, opened: std::sync::Arc<Opened> }
 
-/// Whether the opening ended, and who waits for it.
+/// Whether the opening ended, who waits for it, and the device for another thread.
 #[derive(Default)]
-struct Opened(std::sync::Mutex<(bool, Option<Box<dyn FnOnce() + Send>>)>);
+struct Opened(std::sync::Mutex<(bool, Option<Box<dyn FnOnce() + Send>>, Option<vk::Device>)>);
 
 impl Warmup {
     /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
@@ -2121,7 +2121,13 @@ impl Warmup {
 
     /// The same with a file that keeps the compiled pipelines for the next process, on Linux; its folder must exist.
     /// `Graphics::trim` writes it when it lacks some.
-    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> {
+    pub fn start_with_cache(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, false) }
+
+    /// The same with a second device for another thread, which [`Warmup::take_second`] gives. Opening it here costs next to nothing;
+    /// NVIDIA's driver would take 100 ms for one of its own, and hold up the UI's thread meanwhile.
+    pub fn start_for_two(cache: Option<std::ffi::CString>) -> Option<Self> { Self::open(cache, true) }
+
+    fn open(cache: Option<std::ffi::CString>, two: bool) -> Option<Self> {
         let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
         if warm.is_some() { return None; }
         let (validation, fatal) = validation_mode();
@@ -2130,8 +2136,13 @@ impl Warmup {
         let ready = std::sync::Arc::new(Opened::default());
         let tell = ready.clone();
         let thread = std::thread::Builder::new().name("vulkan-open".into()).spawn(move || {
-            let _ = opened.send(vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()));
-            let waiting = { let mut state = tell.0.lock().unwrap_or_else(|e| e.into_inner()); state.0 = true; state.1.take() };
+            let (first, second) = if two {
+                match vk::Device::create_two(validation, fatal, false, cache.as_deref()) { Ok((first, second)) => (Ok(first), second), Err(error) => (Err(error), None) }
+            } else {
+                (vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()), None)
+            };
+            let _ = opened.send(first);
+            let waiting = { let mut state = tell.0.lock().unwrap_or_else(|e| e.into_inner()); state.0 = true; state.2 = second; state.1.take() };
             if let Some(wake) = waiting { wake(); }
             let _ = ended.recv();
         }).ok()?;
@@ -2141,6 +2152,12 @@ impl Warmup {
 
     /// Whether the next UI device can be had without waiting for the driver, or the opening failed.
     pub fn ready(&self) -> bool { self.opened.0.lock().unwrap_or_else(|e| e.into_inner()).0 }
+
+    /// The device for another thread, once `ready` is true. It shares the UI's driver device and has a queue, memory and objects of
+    /// its own (see [`vk::Device::create_two`]). None without [`Warmup::start_for_two`], or if the GPU has no second queue: open one
+    /// with [`vk::Device::create`] then. The driver's device closes with the last of the two, and no thread that used either may
+    /// be ending at that moment: join the other thread first.
+    pub fn take_second(&self) -> Option<vk::Device> { self.opened.0.lock().unwrap_or_else(|e| e.into_inner()).2.take() }
 
     /// Calls `wake` once, on the opening thread, when `ready` turns true; at once if it is.
     pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) {
@@ -2155,6 +2172,7 @@ impl Drop for Warmup {
     fn drop(&mut self) {
         let Some((end, thread)) = self.thread.take() else { return };
         drop(take_warm(Some(thread.thread().id())));
+        drop(self.take_second());
         drop(end);
         let _ = thread.join();
     }

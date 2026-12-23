@@ -118,6 +118,76 @@ fn gpu_compute_recording_replays_with_updated_uniforms() {
     device.release_check().unwrap();
 }
 
+/// Dispatches, uploads and reads back on this device alone, and drops objects the GPU has just used.
+fn work_alone(device: &crate::vulkan::Device, seed: u32, rounds: u32) {
+    use crate::vulkan as vk;
+    let queue = device.queue().unwrap();
+    let module = device.shader(&shader_bytes("scale2")).unwrap();
+    let pipeline = vk::Pipeline::compute(device, &module, "scale2", &[
+        vk::Binding { binding: 0, kind: 1 },
+        vk::Binding { binding: 1, kind: 0 },
+    ]).unwrap();
+    for round in 0..rounds {
+        let mut values = device.buffer(1 << 16, vk::BufferKind::DeviceLocal).unwrap();
+        let mut bias = device.buffer(4, vk::BufferKind::Shared).unwrap();
+        let start = seed + round;
+        values.write(0, &start.to_le_bytes().repeat(1 << 14)).unwrap();
+        bias.write(0, &seed.to_le_bytes()).unwrap();
+        let mut commands = queue.begin_compute_recording().unwrap();
+        commands.set_pipeline(&pipeline).unwrap();
+        commands.set_buffer_range(0, 0, 8, &values).unwrap();
+        commands.set_buffer(1, 0, &bias).unwrap();
+        commands.dispatch(1, 1, 1);
+        let recording = commands.finish();
+        queue.wait(recording.submit().unwrap()).unwrap();
+        let mut bytes = [0; 12];
+        values.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes[..4], (2 * start + seed).to_le_bytes());
+        assert_eq!(bytes[4..8], (2 * start + seed).to_le_bytes());
+        assert_eq!(bytes[8..], start.to_le_bytes());
+    }
+}
+
+/// Two threads use one driver device at once, each through its own queue, and whichever goes first leaves the other working.
+#[test]
+fn gpu_two_threads_share_a_driver_device() {
+    use crate::vulkan as vk;
+    for first_goes_first in [true, false] {
+        let (first, second) = vk::Device::create_two(true, true, true, None).unwrap();
+        let native = first.native_handles().unwrap();
+        let Some(second) = second else {
+            eprintln!("skip: this GPU has one queue of the kind the UI needs");
+            work_alone(&first, 5, 3);
+            return;
+        };
+        let other = second.native_handles().unwrap();
+        assert_eq!(native.device, other.device);
+        assert_ne!(native.queue, other.queue);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            work_alone(&second, 1000, 200);
+            if first_goes_first {
+                wait.recv().unwrap();
+                work_alone(&second, 3000, 20);
+            }
+            second.release_check().unwrap();
+        });
+        work_alone(&first, 2000, 200);
+        first.release_check().unwrap();
+        if first_goes_first {
+            drop(first);
+            go.send(()).unwrap();
+            thread.join().unwrap();
+        } else {
+            thread.join().unwrap();
+            work_alone(&first, 4000, 20);
+        }
+    }
+    // Asked for one, there is one.
+    let one = vk::Device::create(true, true, true).unwrap();
+    work_alone(&one, 7, 3);
+}
+
 #[test]
 fn gpu_compute_storage_range_keeps_neighbouring_storage() {
     let Some(device) = open() else { return };

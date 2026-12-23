@@ -132,6 +132,40 @@ pub(crate) fn gpu_device_opened_ahead_is_used() {
     assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
 }
 
+/// Another thread copies on the second device while the UI draws on the first.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_device_opened_ahead_for_two_threads() {
+    let warmup = crate::VulkanWarmup::start_for_two(None).unwrap();
+    let (send, opened) = std::sync::mpsc::channel();
+    warmup.when_ready(Box::new(move || send.send(()).unwrap()));
+    opened.recv().unwrap();
+    let Some(second) = warmup.take_second() else { eprintln!("skip: one queue"); return };
+    assert!(warmup.take_second().is_none());
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let thread = std::thread::spawn(move || {
+        for round in 0..100u8 {
+            let mut buffer = second.buffer(4096, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
+            buffer.write(0, &[round; 4096]).unwrap();
+            let mut read = [0; 4096];
+            buffer.read(0, &mut read).unwrap();
+            assert_eq!(read, [round; 4096]);
+        }
+    });
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let image = graphics.picture(window).unwrap();
+    for size in 32..96 {
+        desk(&mut ui, (64., 64.), &[(image.clone(), Rect::new(0., 0., size as f32, size as f32))]);
+        graphics.render(&ui).unwrap();
+    }
+    assert_eq!(pixel(&mut graphics, 16, 16), [255, 0, 0, 255]);
+    thread.join().unwrap();
+    drop(graphics);
+    drop(warmup);
+    // Nobody takes this one's second device.
+    drop(crate::VulkanWarmup::start_for_two(None).expect("the first pair is gone"));
+}
+
 /// Draws once on a device that keeps its pipelines in `file`; the file's bytes afterwards.
 #[cfg(target_os = "linux")]
 fn draw_with_pipelines(file: &std::path::Path) -> Vec<u8> {

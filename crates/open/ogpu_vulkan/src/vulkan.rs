@@ -59,6 +59,11 @@ impl Device {
     pub fn create_with_cache(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<Self, Error> {
         sys::Device::create_with_cache(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(Self)
     }
+    /// The same, and a second device over the same driver device for another thread, with a queue of its own. None if the GPU has no
+    /// queue left for it. See [`sys::Device::create_two`].
+    pub fn create_two(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<(Self, Option<Self>), Error> {
+        sys::Device::create_two(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(|(first, second)| (Self(first), second.map(Self)))
+    }
     /// A device over the app's handles: it records into the app's command buffers and never submits.
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> { sys::Device::adopt(native).map_err(|failure| error("device_adopt", failure)).map(Self) }
     pub fn native_handles(&self) -> Result<NativeHandles, Error> { self.0.native_handles().map_err(|failure| error("device_native", failure)) }
