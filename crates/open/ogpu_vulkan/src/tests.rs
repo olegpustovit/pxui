@@ -148,6 +148,12 @@ fn work_alone(device: &crate::vulkan::Device, seed: u32, rounds: u32) {
     }
 }
 
+#[test]
+fn gpu_a_device_without_ray_tracing_is_valid() {
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    work_alone(&device, 3, 3);
+}
+
 /// Two threads use one driver device at once, each through its own queue, and whichever goes first leaves the other working.
 #[test]
 fn gpu_two_threads_share_a_driver_device() {

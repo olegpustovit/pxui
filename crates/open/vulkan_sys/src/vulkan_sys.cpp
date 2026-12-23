@@ -720,6 +720,8 @@ void drain_garbage(Device *d) {
     Chunk *c = *k; *k = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c; break;
   }
 }
+// Structures are built from any buffer, but the flag is only valid with ray tracing enabled.
+VkBufferUsageFlags ray_input(Device *d) { return d->ray_tracing ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0; }
 Chunk *chunk_new(Device *d, VkDeviceSize size) {
   {
     std::lock_guard<std::recursive_mutex> lock(d->qlock);
@@ -732,7 +734,7 @@ Chunk *chunk_new(Device *d, VkDeviceSize size) {
   c->size = (size + CHUNK_BYTES - 1) / CHUNK_BYTES * CHUNK_BYTES;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = c->size;
   bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | ray_input(d);
   // Host memory: a plain AUTO takes the small window into a discrete card's own memory, which the CPU writes several times slower.
   VmaAllocationCreateInfo ai{}; ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
   if (c->size > CHUNK_BYTES) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;  // it goes back to the system, see drain_garbage
@@ -1210,7 +1212,7 @@ static int32_t create_buffer(void *device, uint64_t size, int32_t kind, VkDevice
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = size;
   bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | ray_input(d);
   bi.sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE; bi.queueFamilyIndexCount = concurrent ? 2 : 0; bi.pQueueFamilyIndices = families;
   // No buffer larger than the card's memory: NVIDIA takes seconds to find that out from the host's.
   if (kind != 0 && size > d->local_bytes) { delete b; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
