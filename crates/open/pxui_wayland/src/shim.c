@@ -510,6 +510,17 @@ static void keyboard_leave(void *data, struct wl_keyboard *k, uint32_t serial, s
   (void)k; (void)serial; (void)s;
   push_kind(data, RW_FOCUS, 0, 0, 0, 0, 0);
 }
+/* The keysym that names a key for shortcuts: its unshifted one. A layout of another script, Russian for one, borrows the
+   letter from a Latin layout beside it, so that shortcuts stay on their keys. */
+static xkb_keysym_t shortcut_symbol(struct xkb_keymap *map, xkb_keycode_t code, xkb_layout_index_t layout) {
+  const xkb_keysym_t *syms = NULL;
+  xkb_keysym_t sym = XKB_KEY_NoSymbol;
+  if (layout != XKB_LAYOUT_INVALID && xkb_keymap_key_get_syms_by_level(map, code, layout, 0, &syms) > 0) sym = syms[0];
+  if (xkb_keysym_to_utf32(sym) < 0x250) return sym;
+  for (xkb_layout_index_t other = 0; other < xkb_keymap_num_layouts_for_key(map, code); other++)
+    if (xkb_keymap_key_get_syms_by_level(map, code, other, 0, &syms) > 0 && xkb_keysym_to_utf32(syms[0]) - 0x21u < 0x5e) return syms[0];
+  return sym;
+}
 static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
   rw *w = data;
   (void)k;
@@ -517,11 +528,8 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
   if (!w->xkb_state) return;
   xkb_keycode_t code = key + 8;
   int down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
-  /* The unshifted symbol names the key (as SDL's keycode does); the shifted text is what it types. */
-  const xkb_keysym_t *syms = NULL;
-  xkb_layout_index_t layout = xkb_state_key_get_layout(w->xkb_state, code);
-  int n = layout == XKB_LAYOUT_INVALID ? 0 : xkb_keymap_key_get_syms_by_level(w->keymap, code, layout, 0, &syms);
-  xkb_keysym_t sym = n > 0 ? syms[0] : XKB_KEY_NoSymbol;
+  /* The symbol names the key (as SDL's keycode does); the shifted text is what it types. */
+  xkb_keysym_t sym = shortcut_symbol(w->keymap, code, xkb_state_key_get_layout(w->xkb_state, code));
   char text[64] = "";
   if (down) xkb_state_key_get_utf8(w->xkb_state, code, text, sizeof text);
   int mods = 0;

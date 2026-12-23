@@ -925,10 +925,20 @@ static void modifiers(struct host *s,uint32_t *mods) {
 }
 // xkbcommon resolves XKB_DEFAULT_RULES, MODEL, LAYOUT, VARIANT and OPTIONS when names are NULL.
 // Keep the level-zero shortcut key separate from the character produced with Shift/Caps/group.
+/* The keysym that names a key for shortcuts: its unshifted one. A layout of another script, Russian for one, borrows the
+   letter from a Latin layout beside it, so that shortcuts stay on their keys. */
+static xkb_keysym_t shortcut_symbol(struct xkb_keymap *map, xkb_keycode_t code, xkb_layout_index_t layout) {
+  const xkb_keysym_t *syms = NULL;
+  xkb_keysym_t sym = XKB_KEY_NoSymbol;
+  if (layout != XKB_LAYOUT_INVALID && xkb_keymap_key_get_syms_by_level(map, code, layout, 0, &syms) > 0) sym = syms[0];
+  if (xkb_keysym_to_utf32(sym) < 0x250) return sym;
+  for (xkb_layout_index_t other = 0; other < xkb_keymap_num_layouts_for_key(map, code); other++)
+    if (xkb_keymap_key_get_syms_by_level(map, code, other, 0, &syms) > 0 && xkb_keysym_to_utf32(syms[0]) - 0x21u < 0x5e) return syms[0];
+  return sym;
+}
 static void keyboard(struct host *s,struct raw *r) {
     unsigned key=r->code+8;
-    const xkb_keysym_t *syms;
-    if (xkb_keymap_key_get_syms_by_level(s->map,key,xkb_state_key_get_layout(s->keys,key),0,&syms)>0) r->sym=syms[0];
+    r->sym=shortcut_symbol(s->map,key,xkb_state_key_get_layout(s->keys,key));
     r->utf32=xkb_keysym_to_utf32(r->sym);
     if (r->down && xkb_state_mod_names_are_active(s->keys,XKB_STATE_MODS_EFFECTIVE,
         XKB_STATE_MATCH_ANY|XKB_STATE_MATCH_NON_EXCLUSIVE,XKB_MOD_NAME_CTRL,XKB_MOD_NAME_ALT,XKB_MOD_NAME_LOGO,NULL)==0)
@@ -966,7 +976,7 @@ int pxui_drm_test_layout(void) {
     }
     if (s.map) xkb_keymap_unref(s.map);
     xkb_context_unref(s.ctx);
-    return !first[3] && bad[3]==9 && chosen[0].text=='a' && chosen[6].text==0x444 && keys[0].text=='a' && !keys[1].text && keys[6].mods[3]==1 && keys[6].text==0x444 && keys[9].text==0x424;
+    return !first[3] && bad[3]==9 && chosen[0].text=='a' && chosen[6].text==0x444 && chosen[6].sym=='a' && keys[0].text=='a' && !keys[1].text && keys[6].mods[3]==1 && keys[6].text==0x444 && keys[9].text==0x424;
 }
 static bool translate(struct host *s,struct libinput_event *e,struct raw *r) {
     enum libinput_event_type type=libinput_event_get_type(e);
