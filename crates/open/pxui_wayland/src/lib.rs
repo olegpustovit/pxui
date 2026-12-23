@@ -237,6 +237,8 @@ unsafe extern "C" {
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
     fn rw_clipboard_set_formats(window: *mut c_void, formats: *const ClipboardFormat, count: usize) -> i32;
     fn rw_clipboard_set(window: *mut c_void, bytes: *const c_char, len: usize, mime: *const c_char) -> i32;
+    fn rw_start_uri_drag(window: *mut c_void, bytes: *const c_char, len: usize) -> i32;
+    fn rw_take_uri_drag_result(window: *mut c_void) -> i32;
     fn rw_forward_selection(window: *mut c_void, mimes: *const c_char) -> i32;
     fn rw_take_request(window: *mut c_void, mime: *mut *mut c_char) -> i32;
     fn rw_take_selection(window: *mut c_void, mimes: *mut *const c_char) -> i32;
@@ -1041,6 +1043,22 @@ impl Window {
     /// Offers `text` as the clipboard selection. Fails without a data device.
     pub fn clipboard_set_text(&mut self, text: &str) -> Result<(), Error> {
         clipboard_set(self.live()?, text.as_bytes(), None)
+    }
+
+    /// Offers a copy of the URI under the current left-button grab.
+    pub fn start_uri_drag(&mut self, uri: &str) -> bool {
+        self.live().is_ok_and(|window| {
+            // SAFETY: the live window copies these bytes before returning.
+            unsafe { rw_start_uri_drag(window, uri.as_ptr().cast(), uri.len()) != 0 }
+        })
+    }
+
+    /// Reports whether the outgoing drag was accepted. Poll after processing window events.
+    pub fn take_uri_drag_result(&mut self) -> Option<bool> {
+        let window = self.live().ok()?;
+        // SAFETY: the window is live and confined to this event thread.
+        let result = unsafe { rw_take_uri_drag_result(window) };
+        (result != 0).then_some(result > 0)
     }
 
     /// Offers an encoded image as the clipboard selection, of the type `mime` ("image/png").

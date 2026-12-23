@@ -608,6 +608,18 @@ impl Window {
         self.view.layer().map_err(fail)
     }
 
+    /// Offers a copy of the URI while the left button is held over this window.
+    #[cfg(target_os = "macos")]
+    pub fn start_uri_drag(&mut self, uri: &str) -> bool {
+        self.token().is_ok_and(|layer| sdl3::chrome::start_uri_drag(&layer, uri))
+    }
+
+    /// Reports whether the outgoing drag was accepted. Poll after processing window events.
+    #[cfg(target_os = "macos")]
+    pub fn take_uri_drag_result(&mut self) -> Option<bool> {
+        sdl3::chrome::take_uri_drag_result(&self.token().ok()?)
+    }
+
     /// Drawable pixels per logical point as the display reports it.
     pub fn pixel_density(&self) -> Result<f64, Error> {
         Ok(self.handle.pixel_density().map_err(fail)? as f64 * self.unit)
