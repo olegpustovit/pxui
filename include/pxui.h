@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 49u)
+#define PXUI_ABI_BUILT ((2u << 16) | 48u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1395,8 +1395,6 @@ int32_t pxui_shaper_measure(PxuiShaper *shaper, uint64_t key, PxuiStr value, con
    Explicit-font constructors remain deterministic. No provider: PXUI_ERR_STATE. */
 int32_t pxui_shaper_system_fonts(PxuiShaper *shaper);
 int32_t pxui_text_system_fonts(PxuiUi *ui);
-/* How much of the stem weight that macOS gives text the glyphs get: 0 the bare outline to 1 (the default). */
-int32_t pxui_text_weight(PxuiUi *ui, float weight);
 /* abi-layout begin: generated from the Rust types by `PXUI_LAYOUT_WRITE=1 cargo t -p pxui_types abi_layout_rows`; do not edit */
 PXUI_STATIC_ASSERT(sizeof(PxuiPoint) == 8 && offsetof(PxuiPoint, x) == 0 && offsetof(PxuiPoint, y) == 4, "Point layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiPoint) == 8 && offsetof(PxuiPoint, x) == 0 && offsetof(PxuiPoint, y) == 4, "PxuiPoint layout");

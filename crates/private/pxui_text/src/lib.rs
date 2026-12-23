@@ -1826,8 +1826,8 @@ impl Text {
         e.cached_translates_x = translates_x;
     }
 
-    /// How much of CoreText's stem weight glyphs get: 1 all of it, 0 the bare outline. Whoever keeps
-    /// drawn glyphs draws them again after a change.
+    /// How much of CoreText's stem weight glyphs get: 1 all of it, which text always has, 0 the bare outline for the tests
+    /// that measure it. Whoever keeps drawn glyphs draws them again after a change.
     pub fn set_weight(&mut self, weight: f32) {
         if self.g.weight == weight { return; }
         self.g.weight = weight;

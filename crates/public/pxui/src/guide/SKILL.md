@@ -468,6 +468,8 @@ assert_eq!(searches, 1);
   `Label::font(n)` selects the family of the n-th file (0 the first) and `Label::weight(w)` the face of that family whose
   weight is nearest among the registered files: register a family's Regular, Medium, SemiBold and Bold files and choose
   between them with `weight` alone.
+- **Text already has the weight of macOS**, its font smoothing, on every platform. There is nothing to switch on or off, and no
+  heavier face to choose to make up for thin text.
 - **Colours are tokens, never literals in a style.** The kit's own colours are `Tokens` (`panel`, `foreground`, `accent`,
   ...) given to `ThemeHandle::from_tokens`; the app's palette is numbered `ColorToken`s filled with
   `ThemeHandle::set_color`. A label takes `Label::color(token)`, a look `Rgba::token(token)`, a canvas resolves one with

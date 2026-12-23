@@ -371,7 +371,7 @@ impl Instance {
     }
     /// The `extra` words that give light ink the stem weight it has in CoreText, for a glyph `ppem` device
     /// pixels large (as halves: what white bends the coverage by, and the most; other inks bend it by their linear luminance). `weight`
-    /// is 1 for all of it, 0 for none, as in `Ui::set_text_weight`. Pack once per size, not per glyph.
+    /// is 1 for all of it, as every text has it, and 0 for none. Pack once per size, not per glyph.
     ///
     /// Allocates: never.
     /// Panics: never.

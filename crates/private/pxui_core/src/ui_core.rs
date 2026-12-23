@@ -2977,7 +2977,8 @@ impl Ui {
         self.text.as_mut().expect("Ui: text is out while painting")
     }
 
-    /// How much of CoreText's stem weight text gets, 0 to 1 (the default). A change draws everything again.
+    /// How much of CoreText's stem weight text gets: 1, always. Only the tests that measure it draw the bare outline (0), so no
+    /// export leads here (docs/text-weight.md). A change draws everything again.
     pub fn set_text_weight(&mut self, weight: f32) {
         if self.text_mut().weight() == weight { return; }
         self.text_mut().set_weight(weight);

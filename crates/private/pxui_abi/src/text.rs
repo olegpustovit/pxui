@@ -282,15 +282,6 @@ export!(pub unsafe fn pxui_text_system_fonts(ui:*mut PxuiUi)->i32 {
     0
 });
 
-// ABI 2.49: how much of CoreText's stem weight text gets, 0 to 1.
-export!(pub unsafe fn pxui_text_weight(ui: *mut PxuiUi, weight: f32) -> i32 {
-    let Some(state) = (unsafe { crate::state::get(ui) }) else { return PXUI_ERR_ARGUMENT };
-    if state.shared().in_frame { return unsafe { crate::state::fail_code(ui, "a text weight is set between frames", crate::PXUI_ERR_STATE) }; }
-    if !(0.0..=1.0).contains(&weight) { return unsafe { crate::state::fail_code(ui, "a text weight is 0 to 1", PXUI_ERR_ARGUMENT) }; }
-    unsafe { &mut *state.engine }.set_text_weight(weight);
-    0
-});
-
 export!(object failing(u32::MAX) pub unsafe fn pxui_shaper_add_font(shaper: *mut PxuiShaper, font: Str) -> u32 {
     let (Some(shaper), Some(font)) = (unsafe { shaper.as_mut() }, unsafe { font_slice(font) }) else { return u32::MAX; };
     shaper.text.add_font(font).and_then(|index| u32::try_from(index).ok()).unwrap_or(u32::MAX)

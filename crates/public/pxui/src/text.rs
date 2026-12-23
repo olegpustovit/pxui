@@ -54,7 +54,6 @@ library!(lib {
     fn pxui_prepared_destroy(record:*mut PxuiPreparedText);
     fn pxui_shaper_system_fonts(shaper:*mut PxuiShaper)->i32;
     fn pxui_text_system_fonts(ui:*mut PxuiUi)->i32;
-    fn pxui_text_weight(ui: *mut PxuiUi, weight: f32) -> i32;
     fn pxui_shaper_measure(shaper:*mut PxuiShaper,key:u64,value:Str,style:*const PxuiTextStyle,max_width:f32,spans:*const TextSpans,out:*mut TextMetrics)->i32;
     fn pxui_ui_label_at(ui: *mut PxuiUi, key: pxui_types::Str, rect: pxui_types::geom::Rect, text: pxui_types::Str, style: *const pxui_types::ffi::PxuiLabelStyle, out: *mut pxui_types::PxuiBox) -> i32;
     fn pxui_ui_label(ui:*mut PxuiUi,text:Str,style:*const pxui_types::ffi::PxuiLabelStyle,label_box:*const pxui_types::ffi::PxuiLabelBox,out:*mut crate::PxuiBox)->i32;
@@ -726,22 +725,6 @@ impl UiText<'_> {
     pub fn enable_system_fonts(&mut self)->Result<(),Error> {
         let rc=unsafe { lib::pxui_text_system_fonts(self.ui()?) };
         if rc==0 { Ok(()) } else { Err(Error::from_code(rc)) }
-    }
-    /// How much of the stem weight that macOS gives text the glyphs get: 1 (the default) is all of it, 0 the bare outline.
-    /// Light ink gets more of it than dark ink. Advances, line breaks and carets do not depend on it; pixel fonts and
-    /// colour glyphs stay as they are. A change draws everything again in the next frame.
-    /// Allocates: glyphs are drawn into the atlas again as they are next shown.
-    /// Panics: never.
-    /// Errors: `Error::State` inside a frame, `Error::InvalidInput` for a value outside 0 to 1.
-    ///
-    /// ```
-    /// let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
-    /// ui.text_service().set_weight(0.5).unwrap();
-    /// assert!(ui.text_service().set_weight(2.0).is_err());
-    /// ```
-    pub fn set_weight(&mut self, weight: f32) -> Result<(), Error> {
-        let rc = unsafe { lib::pxui_text_weight(self.ui()?, weight) };
-        if rc == 0 { Ok(()) } else { Err(Error::from_code(rc)) }
     }
     /// Between frames, clones the `Ui`'s font database into a `Text` for a worker, with a bounded cache for delivering layouts back.
     /// The fork keeps this `Ui`'s font identities, so what it prepares installs here. Move it to the worker thread.

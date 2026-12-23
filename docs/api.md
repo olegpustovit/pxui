@@ -1543,7 +1543,6 @@ pxui::UiText::measure_spans fn (&mut self, value: &str, style: Label, max_width:
 pxui::UiText::quads fn (&mut self, value: &str, style: Label, max_width: Option<f32>, origin: Point, scale: f32, out: &mut Vec<TextGlyph>) -> Result<usize, Error> @U1b.3
 -pxui::UiText::rasterize_rgba fn (&mut self, value: &str, style: &Label, max_width: f32, scale: f32, color: [u8; 4], out: &mut Vec<u8>) -> Result<(u32, u32), Error> @U1b.3
 pxui::UiText::rasterize_rgba fn (&mut self, value: &str, style: Label, max_width: Option<f32>, scale: f32, color: [u8; 4], out: &mut Vec<u8>) -> Result<(u32, u32), Error> @U1b.3
-pxui::UiText::set_weight fn (&mut self, weight: f32) -> Result<(), Error> @HEAD
 -pxui::UiText::width fn (&mut self, value: &str, style: &Label, max_width: f32) -> Result<f32, Error> @U1b.3
 pxui::UiText::width fn (&mut self, value: &str, style: Label, max_width: Option<f32>) -> Result<f32, Error> @U1b.3
 pxui::ValidFn type <'a>= dyn Fn(&str) -> bool + 'a @HEAD
