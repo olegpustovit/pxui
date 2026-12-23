@@ -477,9 +477,11 @@ impl Window {
         match raw.kind {
             KEY => {
                 let key = translate::key(raw.b as u32, raw.c as u32, raw.x as u32);
+                // Behind another press its text comes in any case: that one may be a shortcut to a text field.
+                let wanted = self.text_input || events.iter().any(|event| matches!(event, Event::KeyPressed(_)));
                 self.modifiers.key(key, raw.e as u8, raw.a != 0, events);
                 if raw.a != 0 {
-                    let typed = translate::typed(&text, raw.e).filter(|_| self.text_input).map(str::to_owned);
+                    let typed = translate::typed(&text, raw.e).filter(|_| wanted).map(str::to_owned);
                     if let Some(typed) = &typed {
                         events.push(Event::TextInput(typed.clone()));
                     }
@@ -807,7 +809,8 @@ impl Window {
 
     /// Text input runs only while a text field has focus: `Some((region, cursor))` (logical points, `cursor` an
     /// x offset into the region) starts it and places the input method's caret there, `None` stops it. Typed
-    /// text arrives as TextInput, the input method's composition as TextEditing and its result as TextInput.
+    /// text arrives as TextInput, the input method's composition as TextEditing and its result as TextInput. A key read
+    /// together with a press before it brings its text also without a text field: that press may focus one.
     pub fn set_text_input(&mut self, area: Option<((i64, i64, i64, i64), i64)>) -> Result<(), Error> {
         self.set_text_input_with_privacy(area, false)
     }
