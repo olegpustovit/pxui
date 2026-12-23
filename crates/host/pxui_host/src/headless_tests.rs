@@ -76,6 +76,48 @@ pub(crate) fn gpu_shared_memory_shows_opaque_and_premultiplied_pixels() {
     assert_ne!(next, opaque, "the Ui still paints the old slot");
 }
 
+/// A window being resized keeps its texture for many sizes, and what an earlier size left in it never shows.
+pub(crate) fn gpu_resized_pictures_reuse_their_texture() {
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (96, 96), 1.0).unwrap();
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    assert_eq!(graphics.picture(window).unwrap().width, 64, "a window that keeps its size wastes nothing");
+    let mut rebuilds = 0;
+    for size in [66, 80, 70, 33] {
+        let green = solid(size, [0, 200, 0, 0]);
+        rebuilds += u32::from(graphics.show_pixels(&mut ui, window, &pixels(size, dmabuf::XRGB8888, &green), &[]).unwrap().rebuild);
+        let image = graphics.picture(window).unwrap();
+        // Drawn half as large again: every edge pixel is filtered with what lies beyond the window's own texels.
+        let to = size as f32 * 1.5;
+        ui.frame(&FrameIn::new(96., 96.), &mut |ui| {
+            let node = ui.node("window", Node::stack().at(0., 0.).w_px(to).h_px(to));
+            ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., size as f32, size as f32), [0.; 4], WHITE).unwrap());
+        }).unwrap();
+        graphics.render(&ui).unwrap();
+        let edge = (to as usize - 1).min(95);
+        for at in [(0, 0), (edge, 0), (0, edge), (edge, edge)] { assert_eq!(pixel(&mut graphics, at.0, at.1), [0, 200, 0, 255], "size {size} at {at:?}"); }
+        // The next size meets another colour beyond its edge.
+        graphics.show_pixels(&mut ui, window, &pixels(size, dmabuf::XRGB8888, &solid(size, [0, 0, 255, 0])), &[]).unwrap();
+    }
+    assert_eq!(rebuilds, 1);
+}
+
+/// A device opened ahead draws like any other; one that nobody takes closes with its guard.
+pub(crate) fn gpu_device_opened_ahead_is_used() {
+    drop(crate::VulkanWarmup::start().unwrap());
+    let warmup = crate::VulkanWarmup::start().expect("the unused one is gone");
+    assert!(crate::VulkanWarmup::start().is_none(), "one at a time");
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let another = crate::VulkanWarmup::start().expect("the graphics took the first");
+    drop((warmup, another));
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let image = graphics.picture(window).unwrap();
+    desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
+}
+
 pub(crate) fn gpu_covered_windows_cost_no_frame() {
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();

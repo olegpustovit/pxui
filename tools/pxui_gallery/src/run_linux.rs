@@ -73,7 +73,9 @@ pub fn run() {
     } else {
         apply_theme(&mut ui, &s, &mut dusk, &theme_path);
     }
-    ui.set_promotion(std::env::var_os("PXUI_NO_LAYERS").as_deref() != Some(std::ffi::OsStr::new("1")));
+    // A hidden window has no surface: its frames are drawn into the canvas, as on macOS, and the canvas is all there is to draw into.
+    if hidden { graphics.set_no_layers(&mut ui, true); }
+    ui.set_promotion(!hidden && std::env::var_os("PXUI_NO_LAYERS").as_deref() != Some(std::ffi::OsStr::new("1")));
     s.image = Some(graphics.image_rgba8(100, 60, &gpu::test_card(100, 60)).unwrap_or_else(|e| { eprintln!("pxui_gallery: {e}"); std::process::exit(1) }));
     bodies.art = s.image;
     let mut platform = Platform::default();
@@ -187,8 +189,8 @@ pub fn run() {
         if animating {
             for h in &s.busy { ui.busy_step(h, now); }
         }
-        let wanted = ui.draw_revision() != drawn_revision && (built || stepped || animating || deferred);
-        if wanted && (built || stepped || animating) && invited && graphics.draw(&mut win, &ui, None).unwrap_or(false) {
+        let wanted = (built || stepped || animating || deferred) && ui.draw_revision() != drawn_revision;
+        if wanted && (built || stepped || animating) && invited && if hidden { graphics.render(&ui) } else { graphics.draw(&mut win, &ui, None) }.unwrap_or(false) {
             drawn_revision = ui.draw_revision();
             deferred = false;
             draws += 1;

@@ -167,6 +167,7 @@ int64_t mem_sys_physical_ram(void) {
 void mem_sys_pressure_relief(void) { _heapmin(); }
 
 #elif defined(__linux__)
+#include <linux/perf_event.h>
 #include <malloc.h>
 #include <stdio.h>
 #include <string.h>

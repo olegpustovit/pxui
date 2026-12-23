@@ -182,7 +182,19 @@ fn civil_date(days_since_epoch: i64) -> (i64, u32, u32) {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if let (Some(paths), Ok(exe)) = (env::var_os("LD_LIBRARY_PATH"), env::current_exe()) {
+        // SAFETY: no thread has started yet.
+        if let Some(paths) = exe.parent().and_then(|own| without_own_build(&paths, own)) { unsafe { env::set_var("LD_LIBRARY_PATH", paths) }; }
+    }
     process::exit(pxui_checkout().unwrap_or_else(run));
+}
+
+/// `cargo run` puts this runner's own build directory (`target/debug`) into `LD_LIBRARY_PATH`, which Linux searches before an
+/// executable's RUNPATH: a release test would load the debug `libpxui`. The tests find theirs without it.
+#[cfg(target_os = "linux")]
+fn without_own_build(paths: &std::ffi::OsStr, own: &Path) -> Option<OsString> {
+    env::join_paths(env::split_paths(paths).filter(|path| !path.starts_with(own))).ok()
 }
 
 /// Rays embeds PXUI as the `pxui/` checkout, outside its workspace, so cargo cannot test those packages
@@ -2204,6 +2216,13 @@ fn main() {
             .unwrap()
             .is_some());
         fs::remove_dir_all(target_dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tests_do_not_inherit_the_runners_own_libraries() {
+        let paths = std::ffi::OsStr::new("/w/target/debug/deps:/w/target/debug:/w/target/release:/rust/lib");
+        assert_eq!(without_own_build(paths, Path::new("/w/target/debug")).unwrap(), "/w/target/release:/rust/lib");
     }
 
     #[test]
