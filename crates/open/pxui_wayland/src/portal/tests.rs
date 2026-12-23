@@ -2,6 +2,7 @@
 //! on a private `dbus-daemon` that owns org.freedesktop.portal.Desktop, reads each FileChooser call and emits
 //! the request's Response (open, several, save, a folder, cancel, a failed answer), and the portal-absent error.
 use super::*;
+use super::dialogs::FileDialogs;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -101,6 +102,9 @@ fn a_bus_that_says_nothing_has_a_time_limit_and_holds_up_no_other() {
     let began = Instant::now();
     drop((super::tray::Tray::serve(Some(&silent), Box::new(|| {})).unwrap(), super::disks::Disks::watch(Some(&silent), Box::new(|| {})).unwrap(),
         super::notifications::Notifications::serve("test", "1", Some(&silent), Box::new(|| {})).unwrap()));
+    let dialogs = FileDialogs::serve(Some(&silent), Box::new(|| {})).unwrap();
+    dialogs.show(&[], None, DialogKind::OpenFile).unwrap();
+    drop(dialogs);
     assert!(began.elapsed() < Duration::from_secs(5));
     let Some((_daemon, address)) = private_bus() else {
         println!("RAYS_TEST_SKIP: pxui_wayland bus limits: no dbus-daemon");
@@ -290,6 +294,11 @@ fn serve(fake: &Conn, code: u32, uris: &[&str]) -> Seen {
     seen
 }
 
+fn ask(portal: &mut Portal, parent: &str, filters: &[DialogFilter], location: Option<&str>, kind: DialogKind) -> Result<i64, String> {
+    let id = next_dialog();
+    portal.show(id, parent, filters, location, kind).map(|()| id)
+}
+
 /// Pumps until the portal delivers a dialog's outcome.
 fn answer(portal: &mut Portal) -> (i64, Result<Vec<String>, String>) {
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -326,50 +335,50 @@ fn fake_portal() {
         ("All".to_owned(), vec![(0, "*".to_owned())]),
     ];
 
-    let id = portal.show("wayland:exported", &images, Some("/tmp/"), DialogKind::OpenFile).expect("open");
+    let id = ask(&mut portal, "wayland:exported", &images, Some("/tmp/"), DialogKind::OpenFile).expect("open");
     let seen = serve(&fake, 0, &["file:///tmp/a%20b.png"]);
     assert_eq!((seen.member.as_str(), seen.parent.as_str(), seen.title.as_str()), ("OpenFile", "wayland:exported", "Open File"));
     assert_eq!(seen.token, format!("pxui_dialog{id}"));
     assert_eq!((seen.multiple, seen.directory, &seen.filters, seen.folder.as_slice()), (false, false, &image_globs, &b"/tmp/\0"[..]));
     assert_eq!(answer(&mut portal), (id, Ok(vec!["/tmp/a b.png".to_owned()])));
 
-    let id = portal.show("", &images, None, DialogKind::OpenFiles).expect("open several");
+    let id = ask(&mut portal, "", &images, None, DialogKind::OpenFiles).expect("open several");
     let seen = serve(&fake, 0, &["file:///tmp/one.png", "file:///tmp/caf%C3%A9.jpg"]);
     assert!(seen.multiple && !seen.directory && seen.folder.is_empty() && seen.parent.is_empty());
     assert_eq!(answer(&mut portal), (id, Ok(vec!["/tmp/one.png".to_owned(), "/tmp/café.jpg".to_owned()])));
 
-    let id = portal.show("", &images[..1], Some("/nowhere/out.png"), DialogKind::SaveFile).expect("save");
+    let id = ask(&mut portal, "", &images[..1], Some("/nowhere/out.png"), DialogKind::SaveFile).expect("save");
     let seen = serve(&fake, 0, &["file:///nowhere/renamed.png"]);
     assert_eq!((seen.member.as_str(), seen.name.as_str(), seen.folder.as_slice()), ("SaveFile", "out.png", &b"/nowhere\0"[..]));
     assert_eq!(answer(&mut portal), (id, Ok(vec!["/nowhere/renamed.png".to_owned()])));
 
-    let id = portal.show("", &images, None, DialogKind::OpenFolder).expect("folder");
+    let id = ask(&mut portal, "", &images, None, DialogKind::OpenFolder).expect("folder");
     let seen = serve(&fake, 0, &["file:///home"]);
     assert!(seen.directory && !seen.multiple && seen.filters.is_empty(), "a folder dialog has no file filters: {seen:?}");
     assert_eq!(answer(&mut portal), (id, Ok(vec!["/home".to_owned()])));
 
-    let id = portal.show("", &[], None, DialogKind::OpenFile).expect("cancelled");
+    let id = ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("cancelled");
     serve(&fake, 1, &[]);
     assert_eq!(answer(&mut portal), (id, Ok(Vec::new())), "a cancel chooses nothing");
 
-    let id = portal.show("", &[], None, DialogKind::OpenFile).expect("ended");
+    let id = ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("ended");
     serve(&fake, 2, &[]);
     assert!(matches!(answer(&mut portal), (got, Err(_)) if got == id), "a dialog that ended otherwise is an error");
 
-    let id = portal.show("", &[], None, DialogKind::OpenFile).expect("not UTF-8");
+    let id = ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("not UTF-8");
     serve(&fake, 0, &["file:///latin1/caf%E9"]);
     assert!(matches!(answer(&mut portal), (got, Err(e)) if got == id && e.contains("not UTF-8")));
 
     // one dialog the portal accepted (its call answered, no Response yet) and seven unanswered calls
-    let accepted = portal.show("", &[], None, DialogKind::OpenFile).expect("accepted");
+    let accepted = ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("accepted");
     serve(&fake, u32::MAX, &[]);
     let mut events = Vec::new();
     portal.pump(&mut events);
     assert!(events.is_empty(), "an accepted dialog has no answer yet");
-    let mut ids: Vec<i64> = (1..MAX_OPEN).map(|_| portal.show("", &[], None, DialogKind::OpenFile).expect("eight at once")).collect();
+    let mut ids: Vec<i64> = (1..MAX_OPEN).map(|_| ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("eight at once")).collect();
     ids.push(accepted);
     ids.sort();
-    assert!(portal.show("", &[], None, DialogKind::OpenFile).is_err(), "a ninth open dialog is an error");
+    assert!(ask(&mut portal, "", &[], None, DialogKind::OpenFile).is_err(), "a ninth open dialog is an error");
     drop(fake);
     let mut answered = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -384,6 +393,87 @@ fn fake_portal() {
     }
     answered.sort();
     assert_eq!(answered, ids, "a portal that leaves the bus fails its open dialogs, the accepted one too (NameOwnerChanged)");
+}
+
+fn own_portal(fake: &Conn) {
+    let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+    request.s(DESKTOP).u(4);
+    assert_eq!(fake.call(request, 1000).unwrap().read_u32(), Some(1));
+}
+
+/// Waits until this many programs are on the bus, `watcher` among them.
+fn programs(watcher: &Conn, wanted: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut names = watcher.call(Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "ListNames"), 1000).unwrap();
+        assert!(names.enter());
+        let mut found = 0;
+        while let Some(name) = names.read_str() { found += usize::from(name.starts_with(':')); }
+        if found == wanted { return; }
+        assert!(Instant::now() < deadline, "{found} programs on the bus instead of {wanted}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn file_dialogs_need_no_window() {
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland file dialogs: no dbus-daemon to run a fake portal on");
+        return;
+    };
+    let (sender, woken) = std::sync::mpsc::channel();
+    let dialogs = FileDialogs::serve(Some(&address), Box::new(move || { let _ = sender.send(()); })).unwrap();
+    let answer = || {
+        woken.recv_timeout(Duration::from_secs(3)).expect("no wake for an answer");
+        dialogs.take().expect("an answer after the wake")
+    };
+    let watcher = Conn::open(&address).unwrap();
+    let id = dialogs.show(&[], None, DialogKind::OpenFile).unwrap();
+    assert_eq!(answer(), (id, Err(NO_FILE_DIALOG.to_owned())), "no portal");
+    programs(&watcher, 1);
+
+    let fake = Conn::open(&address).unwrap();
+    own_portal(&fake);
+    let images = [DialogFilter { name: "Images".into(), pattern: "png".into() }];
+    let id = dialogs.show(&images, Some("/nowhere/out.png"), DialogKind::SaveFile).unwrap();
+    let seen = serve(&fake, 0, &["file:///nowhere/a%20b.png"]);
+    assert_eq!((seen.member.as_str(), seen.parent.as_str(), seen.name.as_str(), seen.folder.as_slice()), ("SaveFile", "", "out.png", &b"/nowhere\0"[..]));
+    assert_eq!(seen.filters, [("Images".to_owned(), vec![(0, "*.[pP][nN][gG]".to_owned())])]);
+    assert_eq!(answer(), (id, Ok(vec!["/nowhere/a b.png".to_owned()])));
+    let id = dialogs.show(&[], None, DialogKind::OpenFolder).unwrap();
+    assert!(serve(&fake, 1, &[]).directory);
+    assert_eq!(answer(), (id, Ok(Vec::new())), "a cancel chooses nothing");
+    let id = dialogs.show(&[], Some("/a\0b/"), DialogKind::OpenFile).unwrap();
+    serve(&fake, 0, &["https://example.test/x"]);
+    assert!(matches!(answer(), (got, Err(_)) if got == id));
+
+    // Between dialogs it is not on the bus, so nothing there wakes it.
+    programs(&watcher, 2);
+    drop(fake);
+    programs(&watcher, 1);
+    assert!(woken.recv_timeout(Duration::from_millis(100)).is_err() && dialogs.take().is_none());
+
+    let fake = Conn::open(&address).unwrap();
+    own_portal(&fake);
+    let mut ids: Vec<i64> = (0..MAX_OPEN).map(|_| dialogs.show(&[], None, DialogKind::OpenFile).unwrap()).collect();
+    assert!(dialogs.show(&[], None, DialogKind::OpenFile).is_err(), "a ninth open dialog is an error");
+    ids.iter().for_each(|_| { serve(&fake, u32::MAX, &[]); });
+    programs(&watcher, 3);
+    drop(fake);
+    while !ids.is_empty() {
+        let (id, result) = dialogs.take().unwrap_or_else(|| answer());
+        assert!(result.is_err_and(|error| error.contains("exited")));
+        ids.retain(|open| *open != id);
+    }
+    programs(&watcher, 1);
+
+    let fake = Conn::open(&address).unwrap();
+    own_portal(&fake);
+    dialogs.show(&[], None, DialogKind::OpenFile).unwrap();
+    serve(&fake, u32::MAX, &[]);
+    programs(&watcher, 3);
+    drop(dialogs);
+    programs(&watcher, 2);
 }
 
 fn notify(client: &Conn, app: &str, replaces: u32, summary: &str, body: &str, actions: &[&str], urgency: u8, timeout: i32) -> u32 {

@@ -61,9 +61,13 @@ pub use accessibility::Accessibility;
 pub use pxui_sdl::{DialogFilter, DialogKind, Waker, Window};
 #[cfg(all(feature = "sdl", target_os = "macos"))]
 pub use pxui_sdl::Chrome;
+#[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
+mod file_dialogs;
+#[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
+pub use file_dialogs::FileDialogs;
 
 #[cfg(target_os = "linux")]
-pub use pxui_wayland::{CursorShape, DialogFilter, DialogKind, Disk, DiskNews, Disks, Notification, NotificationEnd, Notifications, Tray, TrayItem, TrayMenu, TrayRow, Waker, Window, keep_drivers_off_the_bus};
+pub use pxui_wayland::{CursorShape, DialogFilter, DialogKind, Disk, DiskNews, Disks, FileDialogs, Notification, NotificationEnd, Notifications, Tray, TrayItem, TrayMenu, TrayRow, Waker, Window, keep_drivers_off_the_bus};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod graphics;

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod portal;
+pub use portal::dialogs::FileDialogs;
 pub use portal::disks::{Disk, DiskNews, Disks};
 pub use portal::notifications::{Notification, NotificationEnd, Notifications};
 pub use portal::tray::{Tray, TrayItem, TrayMenu, TrayRow};
@@ -1274,7 +1275,8 @@ impl Window {
         // SAFETY: a live window; the handle string is copied before anything else touches the window.
         let handle = unsafe { rw_exported_handle(raw) };
         let parent = if handle.is_null() { String::new() } else { format!("wayland:{}", unsafe { CStr::from_ptr(handle) }.to_string_lossy()) };
-        let id = portal.show(&parent, filters, default_location, kind)?;
+        let id = portal::next_dialog();
+        portal.show(id, &parent, filters, default_location, kind)?;
         // SAFETY: a live window; the shim only polls the descriptor, which the portal keeps open with the window.
         unsafe { rw_set_portal_fd(raw, portal.fd()) };
         Ok(id)
