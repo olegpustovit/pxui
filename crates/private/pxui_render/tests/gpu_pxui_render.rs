@@ -7,7 +7,7 @@ use ogpu_core::error::{self, Error};
 use ogpu_core::pipeline::{ColorFormat, DepthFormat};
 use ogpu_core::render_pass::{Load, Store};
 use ogpu_core::types::{Extent, Origin, TextureDescriptor, TextureFormat, TextureUsage};
-use pxui_core::draw::{borders, fit, nine_slice, Fit};
+use pxui_core::draw::{borders, fit, kind, nine_slice, Fit};
 use pxui_core::ui_core::{cull_bounds, CullRun, Layer};
 use pxui_render::{flags, ramp, AtlasKind, Blurred, Break, Instance, Painter, View};
 
@@ -200,6 +200,7 @@ fn main() {
         ("gpu_shared_atlas_initialization_bounds_scratch", gpu_shared_atlas_initialization_bounds_scratch),
         ("gpu_second_atlas_pages_sample_in_one_draw", gpu_second_atlas_pages_sample_in_one_draw),
         ("shared_second_atlas_activates_after_prepare_without_replacing_first_page", shared_second_atlas_activates_after_prepare_without_replacing_first_page),
+        ("shared_second_atlas_keeps_visible_glyphs_after_activation", shared_second_atlas_keeps_visible_glyphs_after_activation),
         ("shared_system_preferences_change_native_pixels_without_warm_allocations", shared_system_preferences_change_native_pixels_without_warm_allocations),
         ("shared_public_view_controls_keep_native_draws_and_instances", shared_public_view_controls_keep_native_draws_and_instances),
         ("shared_view_changes_between_scissored_draws", shared_view_changes_between_scissored_draws),
@@ -1458,6 +1459,57 @@ fn shared_second_atlas_activates_after_prepare_without_replacing_first_page() {
     drop(renderer);
     ok(be::destroy_texture(&target));
     finish(device,queue);
+}
+
+fn shared_second_atlas_keeps_visible_glyphs_after_activation() {
+    let Some(device) = open() else { return };
+    let queue = ok(be::create_queue(&device));
+    let target = texture(&device, 640, 600, &[TextureUsage::RenderAttachment, TextureUsage::TextureCopySrc]);
+    let mut ui = pxui::Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut renderer = shared_renderer(&device, &ui);
+    let mut theme = pxui::ThemeHandle::default();
+    let ink = pxui::theme::ColorToken(0);
+    theme.set_color(ink, pxui::geom::Rgba::rgb(0, 0, 0));
+    ui.set_theme(&theme).unwrap();
+    let style = pxui::Label::BODY.size(600.0).color(ink);
+    let mut second_pixel_count = None;
+    for frame in 1..=6 {
+        let text = if frame == 1 { "A" } else { "ABCDEF" };
+        let input = pxui::FrameIn::new(320.0, 300.0).scale(2.0).time(frame as f64 / 60.0);
+        mem_sys::local_reset();
+        ui.frame(&input, &mut |ui| {
+            let view = ui.view_of("title", &text, |ui| {
+                let canvas = ui.node("text", pxui::Node::DEFAULT.w_px(320.0).h_px(300.0));
+                ui.canvas(&canvas, move |paint, _| {
+                    paint.text(pxui::Point::new(0.0, 0.0), style, 0.0, text);
+                });
+            });
+            // Rasterize at full density so the second page is needed, then fit the text on screen.
+            ui.set_view(&view, &pxui::ViewTransform::DEFAULT.about(0.125, [1.0, 0.0, 0.0, 1.0], (0.0, 0.0)));
+        }).unwrap();
+        let allocations = mem_sys::local_alloc_count();
+        let second = ui.layers().flat_map(|layer| layer.instances.iter())
+            .find(|glyph| glyph.kind == kind::MASK && glyph.flags & flags::mask::GLYPH_PAGE_2 != 0).copied();
+        assert_eq!(second.is_some(), frame > 1);
+        let draw_allocations = shared_app_frame(&queue, &target, &mut renderer, frame, frame - 1);
+        if frame >= 4 {
+            assert_eq!((allocations, draw_allocations), (0, 0));
+            assert!(ui.repaint_at().is_none());
+        }
+        if let Some(glyph) = second {
+            let pixels = ok(be::read_texture(&target, 640 * 4));
+            let [x0, y0, x1, y1] = glyph.rect.map(|coord| (coord * 0.25).round() as usize);
+            assert!(x0 < x1 && x1 <= 640 && y0 < y1 && y1 <= 600);
+            let ink = pixels.chunks_exact(640 * 4).skip(y0).take(y1 - y0)
+                .map(|row| row[x0 * 4..x1 * 4].chunks_exact(4).filter(|pixel| pixel[0] < 100).count())
+                .sum::<usize>();
+            assert!(ink > 0, "second-page glyph disappeared on frame {frame}");
+            assert_eq!(ink, *second_pixel_count.get_or_insert(ink));
+        }
+    }
+    drop(renderer);
+    ok(be::destroy_texture(&target));
+    finish(device, queue);
 }
 
 fn shared_system_preferences_change_native_pixels_without_warm_allocations() {
