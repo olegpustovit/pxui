@@ -1061,6 +1061,7 @@ mod ffi {
         pub fn pxui_sdl3_test_push_numeric_trace() -> bool;
         #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_push_window_event(window: u32, kind: c_int) -> bool;
+        #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_text_input_active(window: u32) -> bool;
         #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_touch_mouse_emulation_disabled() -> bool;
