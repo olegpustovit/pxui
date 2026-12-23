@@ -161,7 +161,7 @@ impl Ui {
     /// Errors: Error::InvalidInput when the pixels do not hold width by height, Error::State inside a frame.
     ///
     /// ```
-    /// let mut ui = pxui::doc::frames(1, &mut |ui| { ui.label("Ready"); });
+    /// let mut ui = pxui::doc::frames(1, &mut |ui| { ui.label("Ready", pxui::Label::DEFAULT); });
     /// let mut pixels = vec![0; 64 * 32 * 4];
     /// assert_eq!(ui.draw_pixels(&mut pixels, 64 * 4, (64, 32), 1.0), Ok(()));
     /// assert_eq!(pixels[3], 255);
