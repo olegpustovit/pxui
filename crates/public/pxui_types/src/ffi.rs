@@ -1588,6 +1588,39 @@ pub struct PxuiSignal {
     pub keys: Strided<Event>,
 }
 
+/// What `pxui_ui_travel` reports for one box: how far the wheel or the fingers on a trackpad moved its content this frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PxuiTravel {
+    /// Size of this record in bytes.
+    pub size: u32,
+    /// Bit flags: `PRECISE`, `TOUCHED`, `LIFTED`, `MOMENTUM`.
+    pub flags: u32,
+    /// Travel in logical points as the content moves: right and down positive.
+    pub delta: [f32; 2],
+}
+
+impl PxuiTravel {
+    /// The travel is a trackpad's, in the fingers' points; without it, wheel steps times the box's scroll step.
+    pub const PRECISE: u32 = 1;
+    /// The fingers touched the trackpad this frame.
+    pub const TOUCHED: u32 = 2;
+    /// The fingers lifted this frame.
+    pub const LIFTED: u32 = 4;
+    /// Some of the travel is the system's momentum after a lift.
+    pub const MOMENTUM: u32 = 8;
+}
+
+impl Default for PxuiTravel {
+    fn default() -> Self {
+        Self {
+            size: core::mem::size_of::<Self>() as u32,
+            flags: 0,
+            delta: [0.0; 2],
+        }
+    }
+}
+
 /// Result of a behavior-only scrubber; flag bits are preview, commit and held, respectively.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -3489,6 +3522,7 @@ pub(crate) mod layout {
         check("PxuiMenuRow", size_of::<PxuiMenuRow>(), align_of::<PxuiMenuRow>(), &[("size", core::mem::offset_of!(PxuiMenuRow, size)), ("enabled", core::mem::offset_of!(PxuiMenuRow, enabled)), ("danger", core::mem::offset_of!(PxuiMenuRow, danger)), ("checked", core::mem::offset_of!(PxuiMenuRow, checked)), ("selected", core::mem::offset_of!(PxuiMenuRow, selected)), ("has_swatch", core::mem::offset_of!(PxuiMenuRow, has_swatch)), ("has_id", core::mem::offset_of!(PxuiMenuRow, has_id)), ("reserved", core::mem::offset_of!(PxuiMenuRow, reserved)), ("swatch", core::mem::offset_of!(PxuiMenuRow, swatch)), ("id", core::mem::offset_of!(PxuiMenuRow, id)), ("text", core::mem::offset_of!(PxuiMenuRow, text)), ("shortcut", core::mem::offset_of!(PxuiMenuRow, shortcut)), ("submenu", core::mem::offset_of!(PxuiMenuRow, submenu))]);
         check("PxuiMenuOptions", size_of::<PxuiMenuOptions>(), align_of::<PxuiMenuOptions>(), &[("size", core::mem::offset_of!(PxuiMenuOptions, size)), ("variant", core::mem::offset_of!(PxuiMenuOptions, variant)), ("reserved", core::mem::offset_of!(PxuiMenuOptions, reserved)), ("row_h", core::mem::offset_of!(PxuiMenuOptions, row_h)), ("max_rows", core::mem::offset_of!(PxuiMenuOptions, max_rows)), ("padding", core::mem::offset_of!(PxuiMenuOptions, padding)), ("has_name", core::mem::offset_of!(PxuiMenuOptions, has_name)), ("focus_on_click", core::mem::offset_of!(PxuiMenuOptions, focus_on_click)), ("reserved2", core::mem::offset_of!(PxuiMenuOptions, reserved2)), ("name", core::mem::offset_of!(PxuiMenuOptions, name)), ("max_h", core::mem::offset_of!(PxuiMenuOptions, max_h)), ("reserved3", core::mem::offset_of!(PxuiMenuOptions, reserved3))]);
         check("PxuiMenuContext", size_of::<PxuiMenuContext>(), align_of::<PxuiMenuContext>(), &[("size", core::mem::offset_of!(PxuiMenuContext, size)), ("flags", core::mem::offset_of!(PxuiMenuContext, flags)), ("placement", core::mem::offset_of!(PxuiMenuContext, placement)), ("reserved", core::mem::offset_of!(PxuiMenuContext, reserved)), ("bounds", core::mem::offset_of!(PxuiMenuContext, bounds)), ("clearance", core::mem::offset_of!(PxuiMenuContext, clearance)), ("margin", core::mem::offset_of!(PxuiMenuContext, margin)), ("group_gap", core::mem::offset_of!(PxuiMenuContext, group_gap)), ("shift", core::mem::offset_of!(PxuiMenuContext, shift)), ("input_from", core::mem::offset_of!(PxuiMenuContext, input_from)), ("reserved2", core::mem::offset_of!(PxuiMenuContext, reserved2)), ("opened_at", core::mem::offset_of!(PxuiMenuContext, opened_at)), ("closed_at", core::mem::offset_of!(PxuiMenuContext, closed_at)), ("enter", core::mem::offset_of!(PxuiMenuContext, enter)), ("leave", core::mem::offset_of!(PxuiMenuContext, leave))]);
+        check("PxuiTravel", size_of::<PxuiTravel>(), align_of::<PxuiTravel>(), &[("size", core::mem::offset_of!(PxuiTravel, size)), ("flags", core::mem::offset_of!(PxuiTravel, flags)), ("delta", core::mem::offset_of!(PxuiTravel, delta))]);
         check("PxuiDiagnostics", size_of::<PxuiDiagnostics>(), align_of::<PxuiDiagnostics>(), &[("size", core::mem::offset_of!(PxuiDiagnostics, size)), ("timing", core::mem::offset_of!(PxuiDiagnostics, timing)), ("has_text_layouts", core::mem::offset_of!(PxuiDiagnostics, has_text_layouts)), ("has_cpu", core::mem::offset_of!(PxuiDiagnostics, has_cpu)), ("reserved", core::mem::offset_of!(PxuiDiagnostics, reserved)), ("rebuilt_prefix", core::mem::offset_of!(PxuiDiagnostics, rebuilt_prefix)), ("calls", core::mem::offset_of!(PxuiDiagnostics, calls)), ("text_layouts", core::mem::offset_of!(PxuiDiagnostics, text_layouts)), ("rebuilt", core::mem::offset_of!(PxuiDiagnostics, rebuilt)), ("phase_nanos", core::mem::offset_of!(PxuiDiagnostics, phase_nanos)), ("phase_cpu_nanos", core::mem::offset_of!(PxuiDiagnostics, phase_cpu_nanos))]);
         check("Slice", size_of::<Slice<u32>>(), align_of::<Slice<u32>>(), &[("ptr", core::mem::offset_of!(Slice<u32>, ptr)), ("len", core::mem::offset_of!(Slice<u32>, len))]);
         check("Strided", size_of::<Strided<u32>>(), align_of::<Strided<u32>>(), &[("ptr", core::mem::offset_of!(Strided<u32>, ptr)), ("len", core::mem::offset_of!(Strided<u32>, len)), ("stride", core::mem::offset_of!(Strided<u32>, stride))]);

@@ -171,7 +171,13 @@ impl SlotTable {
 
 // ------------------------------------------------------------- boxes
 
-const HIT_FLAGS: Flags = Flags::CLICKABLE.or(Flags::FOCUSABLE).or(Flags::SCROLL).or(Flags::SCROLL_X).or(Flags::BLOCKING).or(Flags::CAPTURE_UNCLAIMED);
+const HIT_FLAGS: Flags = Flags::CLICKABLE
+    .or(Flags::FOCUSABLE)
+    .or(Flags::SCROLL)
+    .or(Flags::SCROLL_X)
+    .or(Flags::BLOCKING)
+    .or(Flags::CAPTURE_UNCLAIMED)
+    .or(Flags::GESTURES);
 // Selectable text takes primary drags and context presses on an existing selection.
 const SELECT_TEXT: Flags = Flags(1 << 22);
 
@@ -1046,6 +1052,12 @@ pub struct Accumulator {
     pub(crate) scroll_finger: bool,
     /// product of this frame's pinch factors
     pub pinch: f64,
+    /// the fingers' travel on a trackpad this frame, the system's momentum included, as the content moves: right and down positive
+    pub travel: (f32, f32),
+    /// an unphased wheel's steps this frame as the content moves (`travel`'s sign), not yet in points
+    pub travel_steps: (f32, f32),
+    /// `Travel` bits: what the trackpad gesture did this frame
+    pub travel_bits: u8,
     pub keys: Vec<(Event, Vec<Key>)>,
     pub press_keys: Vec<Key>,
 }
@@ -1508,6 +1520,8 @@ pub struct Ui {
     gesture_key: i64,
     /// the fingers have not moved since they touched
     gesture_resting: bool,
+    /// the box the fingers last lifted from: where the system's momentum of that gesture is reported
+    coast_key: i64,
     gesture_time: f64,
     /// the fingers' release velocity, down and sideways
     gesture_velocity: (f64, f64),
@@ -1857,6 +1871,7 @@ impl Ui {
             window_ground: None,
             gesture_key: 0,
             gesture_resting: false,
+            coast_key: 0,
             gesture_time: f64::NAN,
             gesture_velocity: (0.0, 0.0),
             touches: touch::Touches::EMPTY,
@@ -3161,6 +3176,9 @@ impl Ui {
                     scroll_x: 0.0,
                     scroll_y_steps: 0.0,
                     pinch: 1.0,
+                    travel: (0.0, 0.0),
+                    travel_steps: (0.0, 0.0),
+                    travel_bits: 0,
                     keys,
                     scroll_wheel: 0.0,
                     scroll_wheel_x: 0.0,
@@ -3281,14 +3299,14 @@ impl Ui {
     /// over it that is not its own content (a field inside a scrolling panel lets the panel
     /// scroll; a menu over it does not).
     fn scroll_target(&mut self, point: (f32, f32)) -> i64 {
-        self.scroll_target_flags(point, Flags::SCROLL | Flags::SCROLL_X)
+        self.scroll_target_flags(point, Flags::SCROLL | Flags::SCROLL_X | Flags::GESTURES)
     }
 
     /// The scroll box a motion of `delta` goes to: one that moves along its larger axis when there is one, so the page under
     /// a row that scrolls only sideways still moves up and down.
     fn scroll_target_along(&mut self, point: (f32, f32), delta: (f64, f64)) -> i64 {
         let axis = if delta.0.abs() > delta.1.abs() { Flags::SCROLL_X } else { Flags::SCROLL };
-        match if delta == (0.0, 0.0) { 0 } else { self.scroll_target_flags(point, axis) } { 0 => self.scroll_target(point), key => key }
+        match if delta == (0.0, 0.0) { 0 } else { self.scroll_target_flags(point, axis | Flags::GESTURES) } { 0 => self.scroll_target(point), key => key }
     }
 
     fn scroll_target_flags(&mut self, point: (f32, f32), wanted: Flags) -> i64 {
@@ -3388,6 +3406,9 @@ impl Ui {
             let value = self.accumulator(key);
             value.scroll_lift = true;
             value.scroll_velocity = velocity;
+            value.travel_bits |= Travel::PRECISE | Travel::LIFTED;
+            // the system's momentum after this lift is the same gesture's
+            self.coast_key = key;
         }
         self.gesture_key = 0;
     }
@@ -3653,15 +3674,33 @@ impl Ui {
                             value.scroll_x += *horizontal as f32;
                             value.scroll_y_steps += *vertical as f32;
                             if !phased {
+                                // An event's x is positive to the right (the view moves right, so the offset grows) and its y
+                                // positive away from the user (the offset shrinks): both are stored as the offset's decrease,
+                                // which is what `pull` subtracts.
                                 value.scroll_wheel += *vertical as f32;
-                                value.scroll_wheel_x += *horizontal as f32;
+                                value.scroll_wheel_x -= *horizontal as f32;
+                                value.travel_steps.0 -= *horizontal as f32;
+                                value.travel_steps.1 += *vertical as f32;
                             }
                         }
                     }
                     // The fingers on a trackpad: the gesture stays with the box it began over, and the
                     // velocity it is released with is its last motion over the time since the one
-                    // before. The system's own momentum is not used: the box coasts by itself.
-                    Event::TrackpadScrolled { phase: ScrollPhase::Momentum, .. } => {}
+                    // before. A scroll box coasts by itself; the momentum is reported as travel (`Ui::travel`) to the node the fingers
+                    // left, for a canvas that pans itself.
+                    Event::TrackpadScrolled {
+                        delta: (horizontal, vertical),
+                        phase: ScrollPhase::Momentum,
+                        ..
+                    } => {
+                        if self.coast_key != 0 {
+                            let key = self.coast_key;
+                            let value = self.accumulator(key);
+                            value.travel.0 -= *horizontal as f32;
+                            value.travel.1 += *vertical as f32;
+                            value.travel_bits |= Travel::PRECISE | Travel::MOMENTUM;
+                        }
+                    }
                     Event::TrackpadScrolled { phase: ScrollPhase::Lifted, time, .. } => {
                         // fingers that rested before they lifted leave the content where it is
                         if time - self.gesture_time > 0.1 {
@@ -3682,11 +3721,17 @@ impl Ui {
                                 self.lift();
                                 touched = true;
                             }
+                            self.coast_key = 0;
                             self.gesture_key = target;
                             self.gesture_resting = (*horizontal, *vertical) == (0.0, 0.0);
                         }
                         let dt = time - self.gesture_time;
-                        self.gesture_velocity = if dt > 0.0 { (-vertical / dt, -horizontal / dt) } else { (0.0, 0.0) };
+                        // the offset's velocity: the fingers' y shrinks it, their x grows it (see `Event::Scrolled` above)
+                        self.gesture_velocity = if dt > 0.0 {
+                            (-vertical / dt, horizontal / dt)
+                        } else {
+                            (0.0, 0.0)
+                        };
                         self.gesture_time = *time;
                         if self.gesture_key != 0 {
                             let key = self.gesture_key;
@@ -3698,7 +3743,11 @@ impl Ui {
                                 value.scroll_finger = false;
                             }
                             value.scroll_drag += *vertical as f32;
-                            value.scroll_drag_x += *horizontal as f32;
+                            value.scroll_drag_x -= *horizontal as f32;
+                            value.travel.0 -= *horizontal as f32;
+                            value.travel.1 += *vertical as f32;
+                            value.travel_bits |=
+                                Travel::PRECISE | if touched { Travel::TOUCHED } else { 0 };
                         }
                     }
                     // a trackpad pinch goes where the wheel goes
@@ -4261,6 +4310,26 @@ pub(crate) const HOVER_SECONDS: f64 = 0.380;
 /// pushes the root box), so the depths restore it with no allocation.
 pub enum Saved {
     Depths(usize, usize),
+}
+
+/// How far the wheel or the fingers on a trackpad moved a box's content this frame (`Ui::travel`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Travel {
+    /// points, as the content moves: right and down positive
+    pub delta: (f32, f32),
+    /// `PRECISE`, `TOUCHED`, `LIFTED`, `MOMENTUM`
+    pub bits: u8,
+}
+
+impl Travel {
+    /// the travel is a trackpad's, in the fingers' points; without it, wheel steps times the box's scroll step
+    pub const PRECISE: u8 = 1;
+    /// the fingers touched the trackpad this frame
+    pub const TOUCHED: u8 = 2;
+    /// the fingers lifted this frame
+    pub const LIFTED: u8 = 4;
+    /// some of the travel is the system's momentum after a lift
+    pub const MOMENTUM: u8 = 8;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -4900,6 +4969,37 @@ impl Ui {
         let mut signal = self.signal(b);
         signal.keys.extend(self.key_events_ref(b).iter().map(|(event, _)| event.clone()));
         signal
+    }
+
+    /// The wheel's or the trackpad's travel routed to `b` this frame, as its content moves. A trackpad's precise travel wins
+    /// over the wheel copy of the same gesture; a wheel's steps are scaled by the box's scroll step.
+    pub fn travel(&self, b: &UiBox) -> Travel {
+        if !self.live(b) {
+            return Travel::default();
+        }
+        let Some(value) = self.signals.get(&b.box_key) else {
+            return Travel::default();
+        };
+        if value.travel_bits & Travel::PRECISE != 0 {
+            return Travel {
+                delta: value.travel,
+                bits: value.travel_bits,
+            };
+        }
+        // a handle kept from an earlier frame may not name this frame's record
+        let step = if self
+            .boxes
+            .get(b.index)
+            .is_some_and(|record| record.key == b.box_key)
+        {
+            self.nd(b.index).scroll_step
+        } else {
+            Node::DEFAULT.scroll_step
+        };
+        Travel {
+            delta: (value.travel_steps.0 * step, value.travel_steps.1 * step),
+            bits: 0,
+        }
     }
 
     /// Signal scalars without cloning the owned key/text events.

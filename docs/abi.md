@@ -37,7 +37,7 @@ library did not write at that size.
   `abi-snapshot --write` and `PXUI_LAYOUT_WRITE=1`.
 - One minor bump per additive change, made in the same commit as the export, header, snapshots and docs row.
 
-**Reserved flag bits.** Node flags (`Flags`, `u64`) use bits 0-21 today (highest is `FIT_TEXT_PIXEL`, 1 << 21). Bits 22-62 are
+**Reserved flag bits.** Node flags (`Flags`, `u64`) use bits 0-23 today (highest is `GESTURES`, 1 << 23, added in 2.43). Bit 22 is internal to selectable text. Bits 24-62 are
 reserved for future minors and must be passed as zero. Bit 63 is unassigned.
 
 **Limits.** An untrusted caller (a compositor hosts many apps) can make no export panic, abort, poison its `Ui` or allocate without
@@ -172,3 +172,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.40 | Added `pxui_paint_scale`, the exact device pixels per point. Shapes, text and glyphs snap with it instead of the rounded `PxuiPaintInfo.density`, so they are on whole pixels at a fractional scale; whole scales are unchanged. |
 | 2.41 | Added the ten-bit `PxuiImage.format` codes 11 (RGB10A2) and 12 (BGR10A2). |
 | 2.42 | Added `pxui_ui_image_alone`: whether a host may show one image itself instead of a frame. |
+| 2.43 | Added node flag bit 23 (`PXUI_GESTURES`: the wheel, trackpad travel and pinch go to the node without it being a scroll box) and `pxui_ui_travel` with `PxuiTravel` (precise travel, phase flags and system momentum for the box they were routed to), and `pxui_ui_scroll_offset_x` / `pxui_ui_set_scroll_offset_x` (the horizontal pair of the scroll offset calls). Existing flags, records and calls are unchanged. |
