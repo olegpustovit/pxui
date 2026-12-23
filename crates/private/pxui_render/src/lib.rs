@@ -161,6 +161,7 @@ pub mod cull;
 mod occlude;
 mod damage;
 mod compositor;
+pub mod cpu;
 pub use damage::DamageClip;
 use pxui_core::ui_core::Layer;
 

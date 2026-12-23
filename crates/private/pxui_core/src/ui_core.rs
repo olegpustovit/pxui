@@ -2932,6 +2932,10 @@ impl Ui {
 
     /// The text engine: the host loads fonts into it and feeds its painter from `drain_uploads`
     /// (the glyph atlases the frame's glyph instances sample).
+    pub fn text_ref(&self) -> &Text {
+        self.text.as_ref().expect("Ui: text is out while painting")
+    }
+
     pub fn text_mut(&mut self) -> &mut Text {
         self.text.as_mut().expect("Ui: text is out while painting")
     }

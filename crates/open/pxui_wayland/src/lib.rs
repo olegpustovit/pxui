@@ -249,6 +249,9 @@ unsafe extern "C" {
     fn rw_clipboard_get(window: *mut c_void, timeout_ms: i32) -> *mut c_char;
     fn rw_set_relative(window: *mut c_void, enabled: i32) -> i32;
     fn rw_request_frame(window: *mut c_void);
+    fn rw_early(window: *mut c_void, width: i32, height: i32, slot: *mut i32) -> *mut u8;
+    fn rw_present_early(window: *mut c_void, slot: i32);
+    fn rw_early_over(window: *mut c_void);
     fn rw_minimize(window: *mut c_void);
     fn rw_frame_ready(window: *mut c_void) -> i32;
     fn rw_frame_stats(window: *mut c_void, out: *mut u64);
@@ -526,9 +529,11 @@ impl Window {
         match raw.kind {
             KEY => {
                 let key = translate::key(raw.b as u32, raw.c as u32, raw.x as u32);
+                // Behind another press its text comes in any case: that one may be a shortcut to a text field.
+                let wanted = self.text_input || events.iter().any(|event| matches!(event, Event::KeyPressed(_)));
                 self.modifiers.key(key, raw.e as u8, raw.a != 0, events);
                 if raw.a != 0 {
-                    let typed = translate::typed(&text, raw.e).filter(|_| self.text_input).map(str::to_owned);
+                    let typed = translate::typed(&text, raw.e).filter(|_| wanted).map(str::to_owned);
                     if let Some(typed) = &typed {
                         events.push(Event::TextInput(typed.clone()));
                     }
@@ -740,6 +745,33 @@ impl Window {
         }
     }
 
+    /// A whole picture of the window painted by the processor, for the time the graphics driver takes to open. `paint` gets rows of
+    /// the given number of bytes, four bytes a pixel, blue first, at `extent().drawable`; what they held before is undefined. Call
+    /// it only while `frame_ready`; it asks for the next frame callback itself.
+    /// False when it cannot show one now, or any more; the next frame of the GPU then shows everything.
+    /// Allocates: the first time, and after a resize.
+    pub fn present_pixels(&mut self, paint: &mut dyn FnMut(&mut [u8], usize)) -> Result<bool, Error> {
+        let raw = self.live()?;
+        let (width, height) = self.extent.drawable;
+        let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else { return Ok(false) };
+        let mut slot = 0;
+        // SAFETY: a live window and an out-slot.
+        let rows = unsafe { rw_early(raw, width, height, &mut slot) };
+        if rows.is_null() { return Ok(false); }
+        // SAFETY: the shim maps height rows of width pixels, which the compositor does not read until they are presented.
+        paint(unsafe { std::slice::from_raw_parts_mut(rows, width as usize * height as usize * 4) }, width as usize * 4);
+        // SAFETY: a live window and the slot it gave.
+        unsafe { rw_request_frame(raw); rw_present_early(raw, slot) };
+        Ok(true)
+    }
+
+    /// The GPU presents this window from now on (pxui_host says so at each present): the memory of `present_pixels` goes back as soon as the compositor has let go of it.
+    /// Allocates: never.
+    pub fn end_pixels(&mut self) {
+        // SAFETY: a live window.
+        if let Ok(raw) = self.live() { unsafe { rw_early_over(raw) }; }
+    }
+
     /// Asks the compositor to minimise the window (xdg_toplevel.set_minimized; it may ignore the request). A
     /// minimised surface gets no frame callbacks, so a frame-paced host stops drawing until it is shown again.
     pub fn minimize(&mut self) -> Result<(), Error> {
@@ -931,7 +963,8 @@ impl Window {
 
     /// Text input runs only while a text field has focus: `Some((region, cursor))` (logical points, `cursor` an
     /// x offset into the region) starts it and places the input method's caret there, `None` stops it. Typed
-    /// text arrives as TextInput, the input method's composition as TextEditing and its result as TextInput.
+    /// text arrives as TextInput, the input method's composition as TextEditing and its result as TextInput. A key read
+    /// together with a press before it brings its text also without a text field: that press may focus one.
     pub fn set_text_input(&mut self, area: Option<((i64, i64, i64, i64), i64)>) -> Result<(), Error> {
         self.set_text_input_with_privacy(area, false)
     }

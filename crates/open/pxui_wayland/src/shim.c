@@ -99,6 +99,11 @@ typedef struct rw {
   uint8_t *picture_memory;
   struct { struct wl_buffer *buffer; int busy; } pictures[PICTURE_SLOTS];
   int32_t picture_last, picture_hot_x, picture_hot_y;
+  /* the window painted by the processor, in two buffers, until the GPU has presented and the compositor gave them back */
+  struct { struct wl_buffer *buffer; int busy; } early[2];
+  uint8_t *early_memory;
+  int32_t early_w, early_h;
+  int early_over;
   struct zxdg_decoration_manager_v1 *decoration_manager;
   struct zwp_text_input_manager_v3 *text_manager;
   struct zwp_relative_pointer_manager_v1 *relative_manager;
@@ -340,6 +345,58 @@ static const struct wp_presentation_listener presentation_listener = {.clock_id 
 
 /* Asks for a frame callback (and presentation feedback) with the surface's next commit: the Vulkan present the host
  * makes right after. No-op while one is in flight. */
+static void early_free(rw *w) {
+  for (int i = 0; i < 2; ++i) {
+    if (w->early[i].buffer) wl_buffer_destroy(w->early[i].buffer);
+    w->early[i].buffer = NULL;
+    w->early[i].busy = 0;
+  }
+  if (w->early_memory) munmap(w->early_memory, (size_t)w->early_w * w->early_h * 8);
+  w->early_memory = NULL;
+}
+static void early_release(void *data, struct wl_buffer *buffer) {
+  rw *w = data;
+  for (int i = 0; i < 2; ++i) if (w->early[i].buffer == buffer) w->early[i].busy = 0;
+  if (w->early_over && !w->early[0].busy && !w->early[1].busy) early_free(w);
+}
+static const struct wl_buffer_listener early_listener = {.release = early_release};
+/* Rows of width * 4 bytes for a picture of the whole surface that needs no GPU, or NULL: no memory, none free now, or the GPU
+ * has presented already. */
+uint8_t *rw_early(rw *w, int32_t width, int32_t height, int32_t *slot) {
+  if (!w->shm || w->early_over || width < 1 || height < 1 || (int64_t)width * height > INT32_MAX / 8) return NULL;
+  if (w->early_memory && (w->early_w != width || w->early_h != height)) early_free(w);
+  size_t bytes = (size_t)width * height * 4;
+  if (!w->early_memory) {
+    int fd = memfd_create("pxui-early", MFD_CLOEXEC);
+    if (fd < 0) return NULL;
+    void *memory = ftruncate(fd, bytes * 2) ? MAP_FAILED : mmap(NULL, bytes * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (memory == MAP_FAILED) { close(fd); return NULL; }
+    w->early_memory = memory; w->early_w = width; w->early_h = height;
+    struct wl_shm_pool *pool = wl_shm_create_pool(w->shm, fd, bytes * 2);
+    for (int i = 0; i < 2; ++i) {
+      w->early[i].buffer = wl_shm_pool_create_buffer(pool, i * bytes, width, height, width * 4, WL_SHM_FORMAT_XRGB8888);
+      wl_buffer_add_listener(w->early[i].buffer, &early_listener, w);
+    }
+    wl_shm_pool_destroy(pool);
+    close(fd);
+  }
+  *slot = w->early[0].busy ? 1 : 0;
+  return w->early[*slot].busy ? NULL : w->early_memory + *slot * bytes;
+}
+/* Without wp_viewport the surface needs its integer buffer scale before a buffer of that size. */
+void rw_present_early(rw *w, int32_t slot) {
+  w->early[slot].busy = 1;
+  wl_surface_attach(w->surface, w->early[slot].buffer, 0, 0);
+  if (w->compositor_version >= 4) wl_surface_damage_buffer(w->surface, 0, 0, w->early_w, w->early_h);
+  else wl_surface_damage(w->surface, 0, 0, INT32_MAX, INT32_MAX);
+  wl_surface_commit(w->surface);
+  wl_display_flush(w->display);
+}
+/* The GPU presents from now on. */
+void rw_early_over(rw *w) {
+  w->early_over = 1;
+  if (w->early_memory && !w->early[0].busy && !w->early[1].busy) early_free(w);
+}
 void rw_request_frame(rw *w) {
   if (w->frame_callback) return;
   w->frame_callback = wl_surface_frame(w->surface);
@@ -575,6 +632,11 @@ static xkb_keysym_t shortcut_symbol(struct xkb_keymap *map, xkb_keycode_t code, 
     if (xkb_keymap_key_get_syms_by_level(map, code, other, 0, &syms) > 0 && xkb_keysym_to_utf32(syms[0]) - 0x21u < 0x5e) return syms[0];
   return sym;
 }
+/* Another press waits before this one: it may be a shortcut that focuses a text field. */
+static int behind_press(const rw *w) {
+  for (int i = w->queue_head; i < w->queue_len; ++i) if (w->queue[i].kind == RW_KEY && w->queue[i].a) return 1;
+  return 0;
+}
 static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
   rw *w = data;
   (void)k;
@@ -591,7 +653,7 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 4;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 8;
   push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = xkb_keymap_key_repeats(w->keymap, code),
-                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && w->text_wanted && *text ? copy(text) : NULL});
+                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && *text && (w->text_wanted || behind_press(w)) ? copy(text) : NULL});
 }
 static void keyboard_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
   rw *w = data;
@@ -1227,6 +1289,7 @@ void rw_close(rw *w) {
   if (w->decoration_manager) zxdg_decoration_manager_v1_destroy(w->decoration_manager);
   if (w->cursor_manager) wp_cursor_shape_manager_v1_destroy(w->cursor_manager);
   if (w->cursor_surface) wl_surface_destroy(w->cursor_surface);
+  early_free(w);
   if (w->picture_viewport) wp_viewport_destroy(w->picture_viewport);
   if (w->picture_surface) wl_surface_destroy(w->picture_surface);
   for (int i = 0; i < PICTURE_SLOTS; ++i) if (w->pictures[i].buffer) wl_buffer_destroy(w->pictures[i].buffer);
