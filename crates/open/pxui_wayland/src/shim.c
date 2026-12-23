@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include "../protocol/xdg-shell.h"
 #include "../protocol/xdg-decoration-unstable-v1.h"
@@ -55,6 +56,7 @@ typedef struct {
 static const char *text_mimes[TEXT_MIMES] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"};
 #define URI_LIST (1 << TEXT_MIMES)
 #define CLIPBOARD_IMAGES 3
+#define MAX_TEXT_BYTES (16 * 1024 * 1024)
 #define MAX_URI_BYTES (1024 * 1024)
 #define MAX_IMAGE_BYTES (20 * 1024 * 1024)
 static const char *media_mimes[] = {"text/uri-list", "image/png", "image/jpeg", "image/tiff"};
@@ -912,6 +914,11 @@ static int drain(int fd, char **buf, size_t *len, size_t *cap, size_t limit) {
   }
   return 0;
 }
+static int64_t now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 static void service(rw *w) {
   for (int i = 0; i < w->write_count;) {
     ssize_t n = 0;
@@ -926,12 +933,13 @@ static void service(rw *w) {
     w->writes[i] = w->writes[--w->write_count];
   }
   if (w->paste_fd >= 0) {
-    size_t limit = w->paste_media == 1 ? MAX_URI_BYTES : w->paste_media ? MAX_IMAGE_BYTES : 16 * 1024 * 1024;
+    size_t limit = w->paste_media == 1 ? MAX_URI_BYTES : w->paste_media ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES;
     int result = drain(w->paste_fd, &w->paste_buf, &w->paste_len, &w->paste_cap, limit);
     if (result) finish_paste(w, result > 0);
   }
-  int drop = w->drop_fd >= 0 ? drain(w->drop_fd, &w->drop_buf, &w->drop_len, &w->drop_cap, SIZE_MAX - 1) : 0;
+  int drop = w->drop_fd >= 0 ? drain(w->drop_fd, &w->drop_buf, &w->drop_len, &w->drop_cap, MAX_URI_BYTES) : 0;
   if (drop) {
+    if (drop < 0) { free(w->drop_buf); w->drop_buf = NULL; } /* a broken or oversized list drops nothing */
     push(w, (rw_event){.kind = RW_DROP, .text = w->drop_buf});
     w->drop_buf = NULL;
     w->drop_len = w->drop_cap = 0;
@@ -1466,10 +1474,11 @@ void rw_receive_primary_text(rw *w, int32_t fd) {
   }
   close(fd);
 }
+/* The offer's types unless it is this window's own copy. A forwarded selection counts: its reads come back through
+ * rw_take_request, so it can be pasted, but not by rw_clipboard_get, which waits without dispatching. */
+static intptr_t outside_bits(rw *w) { return w->source && !w->source_forwards ? 0 : offer_bits(w->selection); }
 int32_t rw_clipboard_has_text(rw *w) {
-  if (own_text(w)) return 1;
-  if (!w->selection || w->source) return 0;
-  return (offer_bits(w->selection) & (URI_LIST - 1)) != 0;
+  return own_text(w) || (outside_bits(w) & (URI_LIST - 1)) != 0;
 }
 /* Starts reading the selection; an RW_PASTE event follows (empty text when there is none). Returns where the text
  * comes from: 0 the compositor's selection offer, 1 this window's own source (no offer was sent to it), 2 none. */
@@ -1492,7 +1501,7 @@ int32_t rw_request_paste(rw *w, int32_t media) {
       return 1;
     }
   }
-  intptr_t mimes = w->source ? 0 : offer_bits(w->selection);
+  intptr_t mimes = outside_bits(w);
   int fds[2];
   if (media) for (int i = 0; i <= CLIPBOARD_IMAGES; ++i) {
     if (!(mimes & (URI_LIST << i)) || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) continue;
@@ -1515,34 +1524,31 @@ int32_t rw_request_paste(rw *w, int32_t media) {
   push(w, (rw_event){.kind = RW_PASTE, .text = copy(text)});
   return text ? 1 : 2;
 }
-/* Synchronous clipboard text: this window's own selection, else the offer read through a pipe until EOF or timeout_ms.
- * NULL when there is no text. The writer is another client, so nothing here needs this connection dispatched. */
+/* Synchronous clipboard text: this window's own selection, else the offer read through a pipe until EOF, timeout_ms in
+ * all or MAX_TEXT_BYTES; a payload cut short by either is dropped. NULL when there is no text. The writer is another client, so nothing here needs this connection dispatched. */
 char *rw_clipboard_get(rw *w, int32_t timeout_ms) {
   const char *local = own_text(w);
   if (local) return copy(local);
   intptr_t mimes = w->source ? 0 : offer_bits(w->selection);
   for (int i = 0; i < TEXT_MIMES; ++i) {
     int fds[2];
-    if (!(mimes & (1 << i)) || pipe2(fds, O_CLOEXEC) != 0) continue;
+    if (!(mimes & (1 << i)) || pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) continue;
     wl_data_offer_receive(w->selection, text_mimes[i], fds[1]);
     close(fds[1]);
     wl_display_flush(w->display);
     char *text = NULL;
-    size_t len = 0;
+    size_t len = 0, cap = 0;
     struct pollfd fd = {.fd = fds[0], .events = POLLIN};
-    while (poll(&fd, 1, timeout_ms) > 0) {
-      char chunk[4096];
-      ssize_t n = read(fds[0], chunk, sizeof chunk);
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) break;
-      char *grown = realloc(text, len + (size_t)n + 1);
-      if (!grown) break;
-      memcpy(grown + len, chunk, (size_t)n);
-      len += (size_t)n;
-      grown[len] = 0;
-      text = grown;
+    int64_t end = now_ms() + timeout_ms;
+    int done = 0;
+    while (!done) {
+      int64_t left = end - now_ms();
+      int ready = left > 0 ? poll(&fd, 1, (int)left) : 0;
+      if (ready < 0 && errno == EINTR) continue;
+      done = ready > 0 ? drain(fds[0], &text, &len, &cap, MAX_TEXT_BYTES) : -1;
     }
     close(fds[0]);
+    if (done < 0) { free(text); text = NULL; }
     return text ? text : copy("");
   }
   return NULL;
