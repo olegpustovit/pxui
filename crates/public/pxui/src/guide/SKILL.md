@@ -348,6 +348,9 @@ keyboard, focus, IME, accessibility or system scrolling feel until the app rebui
   right and 180 top to bottom. Both colours can name theme tokens, even in a retained canvas.
 - To grow a wire, pass the start and end parameters (0 to 1) to `curve_trim` or `cubic_trim` before the stroke.
   `dashed_curve` and `dashed_cubic` use the same four points on and three off as `dashed`.
+- A span's colour includes its opacity for that draw. Pass an unbounded width (0) to `text_spans` for a single
+  left-to-right line with no tracking to reuse its shaping at different fractional sizes. Use `ui.now()` for the
+  frame time when animating a camera or a fade.
 - Input is the node's `ui.signal(&node)`: `hovered`, `pressed`, `clicked`, `double_clicked`, `dragging` with `drag`,
   `pointer`, `press_point`, `button`, `scroll`, `pinch`. The node needs `Flags::CLICKABLE` to be hovered, pressed and
   dragged. Never keep your own hover or hit rectangles for the node itself; hit-test only *inside* the drawing (which

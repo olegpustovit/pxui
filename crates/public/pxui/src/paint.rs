@@ -266,8 +266,10 @@ impl<'a> Paint<'a> {
     /// Draws `text` at `at` (the top-left of its layout, in points; the first baseline is `TextMetrics::baseline` below it) in one shaped layout, wrapped within `width` points (0: unbounded), with up to 256 styled byte ranges `spans`; returns its metrics.
     ///
     /// `style` is a `Label`, resolved in this call under the painter's theme as `Paint::text` resolves it; the text is in the label's colour
-    /// token, or the theme's ink when the label sets none. Spans may colour their own ranges. Spans are ordered, non-overlapping and nonempty, as UTF-8 byte ranges of `text` on character boundaries.
-    /// Allocates: never when warm; text it has not shaped before is shaped once.
+    /// token, or the theme's ink when the label sets none. Each span colour includes its own alpha for this draw. Spans are ordered, non-overlapping and nonempty, as UTF-8 byte ranges of `text` on character boundaries.
+    /// An unbounded left-to-right line with zero tracking and foreground colours can reuse its shaping across fades and zooms.
+    /// Glyphs rasterize at the requested fractional size and display scale.
+    /// Allocates: on a shaping miss or when glyph or draw storage grows. Warm calls allocate nothing.
     /// Panics: never; a bad argument is the `Err` below.
     /// Errors: `Error::InvalidInput` for more than 256 or overlapping spans, a bad range or a non-finite size; `Error::State` when a span is open.
     ///
@@ -280,8 +282,8 @@ impl<'a> Paint<'a> {
     ///     let node = ui.node("rich", pxui::Node::DEFAULT.w(pxui::ui::Size::Px(200.0)).h(pxui::ui::Size::Px(30.0)));
     ///     let out = out.clone();
     ///     ui.canvas(&node, move |paint, rect| {
-    ///         let bold = TextSpan::new(0, 5).weight(700);
-    ///         out.set(paint.text_spans(pxui::Point::new(rect.x, rect.y), Label::BODY, 0.0, "Hello world", &[bold]).unwrap().width);
+    ///         let bold = TextSpan::new(0, 5).weight(700).color(pxui::Rgba::rgba(30, 60, 90, 128));
+    ///         out.set(paint.text_spans(pxui::Point::new(rect.x, rect.y), Label::BODY.size(12.5), 0.0, "Hello world", &[bold]).unwrap().width);
     ///     });
     /// });
     /// assert!(width.get() > 0.0);

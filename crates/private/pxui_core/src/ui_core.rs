@@ -7377,6 +7377,22 @@ impl Paint {
 
     /// `text_styled` with styled byte ranges; `None` when the spans are invalid.
     pub fn text_spans(&mut self,at:(f32,f32),style:&Style,width:f32,color:Option<Rgba>,text:&str,spans:&[TextSpan])->Option<Metrics> {
+        if width == 0.0 && !text.is_empty() {
+            let scale = self.scale();
+            let paint = pxui_text::GlyphPaint {
+                clip: clip_of(self.clip_rect),
+                view: self.view,
+                color: rgba(color.unwrap_or(self.theme.foreground)),
+                opacity: 1.0,
+                growing: false,
+            };
+            let layer = &mut self.layers[self.layer];
+            if let Some(metrics) = self.text.draw_canvas_line(
+                at, scale, style, text, spans, paint, &mut layer.instances, &mut layer.breaks,
+            ) {
+                return Some(metrics);
+            }
+        }
         let (key,metrics)=lay_out_spans(&mut self.text,style,width,text,spans)?;
         Some(self.text_laid(at,metrics.baseline,color,key,metrics,1.0,!spans.is_empty()))
     }

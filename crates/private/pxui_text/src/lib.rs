@@ -69,6 +69,7 @@ mod prepared;
 mod queue;
 mod colr;
 mod raster;
+mod canvas;
 pub use prepared::Prepared;
 pub use queue::{Worker, INSTALLS_PER_FRAME, MAX_LANES, QUEUE_BYTES, QUEUE_ROWS};
 
@@ -621,6 +622,7 @@ struct Glyphs {
     bitmap: Image,
     atlases: [Atlas; 4],
     slots: HashMap<CacheKey, Slot, Fast>,
+    canvas: Vec<Option<canvas::CanvasSlot>>,
     dirty: Vec<(AtlasKind, u32, u32, u32, u32)>,
     evictions: u64,
     /// shelves retired while kept output may show them, and glyphs that found no room
@@ -698,20 +700,42 @@ impl Glyphs {
 
     /// One quad for `slot` with its pen at device pixel (`x`, `y`); marks the slot's shelf used.
     fn emit(&mut self, slot: Slot, x: i32, y: i32, color:Option<[u8;4]>, f: &mut dyn FnMut(Glyph)) {
+        if let Some(glyph) = self.placed(slot, x, y, color, None) {
+            f(glyph);
+        }
+    }
+
+    #[inline]
+    fn placed(
+        &mut self,
+        slot: Slot,
+        x: i32,
+        y: i32,
+        color: Option<[u8; 4]>,
+        cached: Option<(Rect, [u32; 2])>,
+    ) -> Option<Glyph> {
         if slot.w == 0 || slot.h == 0 {
-            return;
+            return None;
         }
         self.atlases[idx(slot.kind)].shelves[slot.shelf as usize].used = self.frame;
         let (word, bit) = shelf_bit(slot.kind, slot.shelf);
         self.marks[word] |= bit;
-        let uv = self.uv(&slot);
-        f(Glyph {
-            rect: Rect { x: (x + slot.left) as f32, y: (y - slot.top) as f32, w: slot.w as f32, h: slot.h as f32 },
+        let (uv, atlas_uv) = cached.unwrap_or_else(|| {
+            let uv = self.uv(&slot);
+            (uv, packed_uv(uv))
+        });
+        Some(Glyph {
+            rect: Rect {
+                x: (x + slot.left) as f32,
+                y: (y - slot.top) as f32,
+                w: slot.w as f32,
+                h: slot.h as f32,
+            },
             uv,
-            atlas_uv: packed_uv(uv),
+            atlas_uv,
             atlas: slot.kind,
             color,
-        });
+        })
     }
 
     /// The slot's texel rectangle normalised by its atlas's size.
@@ -914,6 +938,7 @@ impl Text {
                 bitmap: Image::new(),
                 atlases: [Atlas::new(mask, 1), Atlas::new(color, 4),Atlas::new(mask,1),Atlas::new(color,4)],
                 slots: HashMap::default(),
+                canvas: Vec::new(),
                 dirty: Vec::with_capacity(GLYPH_UPLOAD_RESERVE),
                 evictions: 0,
                 retirements: 0,
