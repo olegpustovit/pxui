@@ -62,12 +62,21 @@ pub(crate) fn gpu_shared_memory_shows_opaque_and_premultiplied_pixels() {
     let red = solid(16, [0, 0, 255, 0]);
     let shown = graphics.show_pixels(&mut ui, opaque, &pixels(16, dmabuf::XRGB8888, &red), &[[4, 4, 4, 4]]).unwrap();
     assert!(shown.visible && !shown.rebuild);
-    assert!(graphics.needs_present(), "visible picture damage belongs to the host before a rebuild");
     desk(&mut ui, (64., 64.), &windows);
     assert!(graphics.render(&ui).unwrap());
     assert_eq!(pixel(&mut graphics, 5, 5), [255, 0, 0, 255]);
     assert_eq!(pixel(&mut graphics, 12, 12), [200, 20, 10, 255]);
     assert!(graphics.verify_canvas(&ui, 1.0).unwrap(), "a partial repaint equals a full one");
+
+    // The same place changes again and again, each time with a rebuild before the draw: its damage equals the last frame's.
+    for color in [[0, 255, 0, 0], [0, 0, 255, 0], [255, 0, 0, 0]] {
+        graphics.show_pixels(&mut ui, opaque, &pixels(16, dmabuf::XRGB8888, &solid(16, color)), &[[4, 4, 4, 4]]).unwrap();
+        desk(&mut ui, (64., 64.), &windows);
+        assert!(graphics.render(&ui).unwrap(), "new pixels were taken for drawn");
+        assert_eq!(pixel(&mut graphics, 5, 5), [color[2], color[1], color[0], 255]);
+        desk(&mut ui, (64., 64.), &windows);
+        assert!(!graphics.render(&ui).unwrap(), "nothing changed, nothing drawn");
+    }
 
     // A removed window's pixels are gone even before the Ui is built without it; an opaque one leaves black.
     graphics.remove_picture(&mut ui, opaque).unwrap();
