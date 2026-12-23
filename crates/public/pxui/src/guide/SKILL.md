@@ -535,6 +535,10 @@ const WIDE: Button = Button::DEFAULT.variant(1);
 let _ = WIDE;
 ```
 
+A body, a cell and an accessory run in the frame, so they keep its rules: no `String`, no new `Vec`, `label_fmt` for text that
+changes, nothing built for rows out of view. A customized widget costs what the stock one costs: a warm frame allocates
+nothing. If a body cannot reach a state or a slot it needs, extend PXUI; do not replace the widget with a `pressable`.
+
 ## Checklist
 
 1. Style values are `const`; builders only.
