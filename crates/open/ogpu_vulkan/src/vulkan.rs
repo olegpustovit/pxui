@@ -124,6 +124,10 @@ pub fn dmabuf_import_sync_file(dmabuf: std::os::fd::BorrowedFd<'_>, fence: std::
 
 pub struct Queue(sys::Queue);
 impl Queue {
+    /// Copy a same-format 2D image. Imported images outside this copy keep their current ownership.
+    pub fn copy_texture(&self, source: &Texture, target: &Texture) -> Result<u64, Error> {
+        self.0.copy_texture(&source.0, &target.0).map_err(|failure| error("texture_copy", failure))
+    }
     pub fn begin(&self) -> Result<Commands, Error> { self.0.begin().map_err(|failure| error("commands_begin", failure)).map(Commands) }
     pub fn begin_compute_recording(&self) -> Result<ComputeRecording, Error> {
         self.0.begin_compute_recording().map(ComputeRecording).map_err(|failure| error("commands_begin_reusable", failure))
