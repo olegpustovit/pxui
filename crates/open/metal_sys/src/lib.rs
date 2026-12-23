@@ -295,7 +295,8 @@ pub mod native {
 pub fn pixel_format_code(format: Format) -> u32 {
     match format { Format::R8Unorm => 10, Format::Rg8Unorm => 30, Format::Rgba8Unorm => 70, Format::Bgra8Unorm => 80,
         Format::Bgra8UnormSrgb => 81, Format::R32Float => 55, Format::Rgba16Float => 115, Format::Rgba32Float => 125, Format::Depth32Float => 252,
-        Format::R16Float => 25, Format::Rg16Float => 65 }
+        Format::R16Float => 25, Format::Rg16Float => 65, Format::R16Unorm => 20, Format::Rg16Unorm => 60,
+        Format::Rgb10a2Unorm => 90, Format::Bgr10a2Unorm => 94 }
 }
 fn texture_kind_code(kind: TextureKind) -> i32 {
     match kind { TextureKind::Texture1d => 0, TextureKind::Texture1dArray => 1, TextureKind::Texture2d => 2, TextureKind::Texture2dArray => 3, TextureKind::Texture2dMultisample => 4, TextureKind::TextureCube => 5, TextureKind::TextureCubeArray => 6, TextureKind::Texture3d => 7, TextureKind::Texture2dMultisampleArray => 8, TextureKind::TextureBuffer => 9 }

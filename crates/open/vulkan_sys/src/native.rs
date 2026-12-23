@@ -435,6 +435,7 @@ fn format_code(format:ogpu_core::types::TextureFormat)->i32{
         TextureFormat::Bgra8UnormSrgb => 3, TextureFormat::Rgba16Float => 4,
         TextureFormat::Rgba32Float => 5, TextureFormat::Depth32Float => 6,
         TextureFormat::R16Float => 7, TextureFormat::Rg16Float => 8, TextureFormat::R32Float => 9, TextureFormat::Rg8Unorm => 10,
+        TextureFormat::Rgb10a2Unorm => 11, TextureFormat::Bgr10a2Unorm => 12, TextureFormat::R16Unorm => 13, TextureFormat::Rg16Unorm => 14,
     }
 }
 fn nonnull(raw:*mut c_void)->Result<NonNull<c_void>,Error>{NonNull::new(raw).ok_or(Error::InvalidHandle)}

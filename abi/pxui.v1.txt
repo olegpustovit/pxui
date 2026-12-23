@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 39
+minor 41
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -24,6 +24,7 @@ function pxui_paint_label_chars float pxui_paint_label_chars ( PxuiPaint * paint
 function pxui_paint_label_measure int32_t pxui_paint_label_measure ( PxuiPaint * paint , PxuiStr text , const PxuiLabelStyle * style , float max_width , const PxuiTextSpans * spans , PxuiTextMetrics * out ) ;
 function pxui_paint_label_spans int32_t pxui_paint_label_spans ( PxuiPaint * paint , float x , float y , const PxuiLabelStyle * style , float width , PxuiStr text , const PxuiTextSpans * spans , PxuiTextMetrics * out ) ;
 function pxui_paint_ratio void pxui_paint_ratio ( PxuiPaint * paint , float x , float y , int64_t a , int64_t b ) ;
+function pxui_paint_scale float pxui_paint_scale ( PxuiPaint * paint ) ;
 function pxui_paint_scroll_y float pxui_paint_scroll_y ( PxuiPaint * paint , uint64_t slot ) ;
 function pxui_paint_selection int32_t pxui_paint_selection ( PxuiPaint * paint , uint8_t has_size , int64_t size , PxuiStr text , size_t a , size_t b , PxuiSpanBuild build , void * user ) ;
 function pxui_paint_span int32_t pxui_paint_span ( PxuiPaint * paint , size_t at_least , PxuiSpan * span ) ;

@@ -447,7 +447,7 @@ fn build_label(this: &mut Ui, c: &LabelConfig, text: &str, resolved: Option<Labe
         let ch = if resolved.caps { ch.to_ascii_uppercase() } else { ch };
         width += if ch.is_ascii_digit() { zero } else { this.text_metrics(&style, 0.0, ch.encode_utf8(&mut utf8)).w };
     }
-    if label.whole_pixels { let d = this.density() as f32; width = ((width + inset.l) * d).ceil() / d - inset.l; }
+    if label.whole_pixels { let d = this.scale(); width = ((width + inset.l) * d).ceil() / d - inset.l; }
     let height = label.height.unwrap_or(line);
     let n = this.node_new(&c.node);
     (n.w, n.h) = (Size::Px(width + inset.l), Size::Px(height + gap));
