@@ -1365,6 +1365,7 @@ int32_t rw_clipboard_set_formats(rw *w, const clipboard_format *formats, size_t 
     total += format->len;
     owned[i].mime = strdup(format->mime);
     owned[i].bytes = malloc(format->len + 1);
+    owned[i].len = format->len;
     if (!owned[i].mime || !owned[i].bytes) { result = 4; goto fail; }
     memcpy(owned[i].bytes, format->bytes, format->len);
     owned[i].bytes[format->len] = 0;
