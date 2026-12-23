@@ -15,6 +15,8 @@ use std::{
 mod key;
 
 pub type Error = &'static str;
+/// Presentation interrupted by seat loss. Pump again to receive focus and output changes.
+pub const SESSION_CHANGED: Error = "DRM session changed";
 /// Window size in logical points and drawable size in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
@@ -754,6 +756,10 @@ impl Window {
             )
         };
         let fd = (out >= 0).then(|| unsafe { OwnedFd::from_raw_fd(out) });
+        if rc == 1 {
+            self.frames.requested = true;
+            return Err(SESSION_CHANGED);
+        }
         if rc != 0 {
             return Err("atomic commit");
         }
@@ -776,6 +782,27 @@ mod tests {
         type Pump = fn(&mut pxui_wayland::Window, &mut Vec<Event>) -> bool;
         std::hint::black_box(pxui_wayland::Window::pump as Pump);
         std::hint::black_box(Window::pump as fn(&mut Window, &mut Vec<Event>) -> bool);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn session_loss_between_render_and_submit() {
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        let generation = screen.generation();
+        screen.request_frame();
+        // Inject a pause below Window, as if it arrived from libseat while rendering.
+        unsafe { pxui_drm_suspend(screen.host, 1) };
+        assert_eq!(screen.present(None, None).unwrap_err(), SESSION_CHANGED);
+        assert!(!screen.frame_ready());
+        assert!(screen.pump(&mut events));
+        assert!(matches!(events.first(), Some(Event::FocusLost)));
+        events.clear();
+        screen.set_suspended(false).unwrap();
+        assert!(screen.pump(&mut events));
+        assert!(matches!(events.first(), Some(Event::FocusGained)));
+        assert_ne!(screen.generation(), generation);
+        assert_eq!(screen.frame_stats().requests, 0);
+        assert!(screen.frame_ready());
     }
     #[test]
     fn deadline_tracks_render_and_jitter() {

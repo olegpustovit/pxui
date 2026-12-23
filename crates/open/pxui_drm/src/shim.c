@@ -280,9 +280,17 @@ struct host {
     bool overlay;
     unsigned shape;
     int x,y;
-    uint64_t tag,flips,stamp;
+    uint64_t tag,flips,stamp,flip_deadline;
+    bool repump, basic;
 };
 
+uint64_t pxui_drm_now(void);
+// A lost completion must not block client dispatch forever. Never invent a presentation time.
+static int64_t flip_wait(const struct host *s,uint64_t now,int64_t ns) {
+    if (!s->pending) return ns;
+    int64_t left=s->flip_deadline>now?(int64_t)(s->flip_deadline-now):0;
+    return ns<0 || ns>left?left:ns;
+}
 static bool make_frame(struct host *s,struct buffer *f) {
     const struct output *o=&s->output;
     struct gbm_bo *bo=f->bo=allocate(s->gbm,o);
@@ -470,9 +478,9 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     bool overlay=client && client->overlay;
     if (client && !overlay) { fb=imported; fence=client->fence; }
     if (overlay && client->fence>=0 && !o->overlay.prop[IN] && !readable(client->fence,1000)) return -1;
-    if (fence>=0 && !p->prop[IN] && !readable(fence,1000)) return -1;
+    if (fence>=0 && (s->basic || !p->prop[IN]) && !readable(fence,1000)) return -1;
     uint32_t blob=0;
-    if (p->prop[DAMAGE] && count && s->started && !s->front)
+    if (!s->basic && p->prop[DAMAGE] && count && s->started && !s->front)
         drmModeCreatePropertyBlob(fd,damage,count*sizeof(struct drm_mode_rect),&blob);
     struct batch b={0};
     unsigned flags=DRM_MODE_PAGE_FLIP_EVENT;
@@ -480,12 +488,12 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
         layout(&b,o,s->mode,o->crtc);
         flags|=DRM_MODE_ATOMIC_ALLOW_MODESET;
     } else flags|=DRM_MODE_ATOMIC_NONBLOCK;
-    add(&b,o->crtc,o->vrr,s->vrr);
+    if (!s->basic) add(&b,o->crtc,o->vrr,s->vrr);
     unsigned out_index=b.used;
-    add(&b,o->crtc,o->out,0);
+    if (!s->basic) add(&b,o->crtc,o->out,0);
     place(&b,p,o->crtc,fb,0,0,o->timing.hdisplay,o->timing.vdisplay);
-    if (fence>=0) add(&b,p->id,p->prop[IN],fence);
-    add(&b,p->id,p->prop[DAMAGE],blob);
+    if (!s->basic && fence>=0) add(&b,p->id,p->prop[IN],fence);
+    if (!s->basic) add(&b,p->id,p->prop[DAMAGE],blob);
     if (!s->started || s->dirty) cursor(s,&b);
     if (overlay) {
         place(&b,&o->overlay,o->crtc,imported,client->x,client->y,client->width,client->height);
@@ -493,8 +501,16 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     } else if (s->overlay || (!s->started && o->overlay.old[FB])) place(&b,&o->overlay,0,0,0,0,0,0);
     int rc=0;
     if (client) rc=send_batch(fd,&b,DRM_MODE_ATOMIC_TEST_ONLY|(flags&DRM_MODE_ATOMIC_ALLOW_MODESET),0);
-    if (o->out) b.values[out_index]=(uintptr_t)out;
+    if (!s->basic && o->out) b.values[out_index]=(uintptr_t)out;
     if (!rc) rc=send_batch(fd,&b,flags,++s->tag);
+    // NVIDIA may accept the primary TEST_ONLY yet reject optional sync properties at modeset.
+    // Retry once with the preflight layout. Wait on the renderer first and retain flip events.
+    if (rc && !client && !s->started && !s->basic && (errno==EINVAL || errno==EOPNOTSUPP)) {
+        if (*out>=0) { close(*out); *out=-1; }
+        s->basic=true; s->vrr=false;
+        return commit(s,fb,fence,NULL,0,out,NULL,send_batch);
+    }
+    if (!rc) s->flip_deadline=pxui_drm_now()+2000000000ULL;
     if (blob) drmModeDestroyPropertyBlob(fd,blob);
     if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; cursor_shown(s); }
     return rc;
@@ -520,12 +536,27 @@ static int simulated_flip(int fd,struct batch *b,unsigned flags,uint64_t tag) {
     return fd==-1 && tag && b->used>=10 && (flags&DRM_MODE_PAGE_FLIP_EVENT) ? 0 : -1;
 }
 #endif
+// A pause can arrive while rendering or race the ioctl. Leave the transition visible to
+// the next pump, even if an enable followed the disable in the very same dispatch.
+static int check_seat(struct host *s) {
+    if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
+    if (s->enabled && s->card.fd>=0) return 0;
+    s->repump=true;
+    return 1;
+}
 int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
     if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
 #ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat && s->suspended) return 1;
     if (!s->seat) return client ? -1 : commit(s,s->frames[index].fb,fence,damage,count,out,NULL,simulated_flip);
 #endif
-    return commit(s,s->frames[index].fb,fence,damage,count,out,client,submit);
+    int status=check_seat(s);
+    if (status) return status;
+    if (!commit(s,s->frames[index].fb,fence,damage,count,out,client,submit)) return 0;
+    int error=errno;
+    if (check_seat(s)>0) return 1;
+    if (!client) fprintf(stderr,"KMS %s failed: %s\n",s->started?"flip":"modeset",strerror(error));
+    return -1;
 }
 int pxui_drm_export(struct host *s,unsigned index,uint32_t *pitch,uint32_t *offset,uint64_t *modifier) {
 #ifdef PXUI_DRM_TEST_DEVICE
@@ -583,7 +614,7 @@ static void restore(struct host *s) {
 static void disconnect(struct host *s) {
     int fd=s->card.fd;
     if (fd<0) return;
-    restore(s);
+    if (s->enabled) restore(s);
     s->pending=s->started=false;
     if (s->saved) drmModeFreeCrtc(s->saved);
     s->saved=NULL;
@@ -599,7 +630,7 @@ static void disconnect(struct host *s) {
     s->front=0; s->overlay=false;
     if (s->gbm) gbm_device_destroy(s->gbm);
     if (s->mode) drmModeDestroyPropertyBlob(fd,s->mode);
-    s->mode=0; s->vrr=false; s->gbm=NULL; s->output=(struct output){0};
+    s->mode=0; s->basic=false; s->vrr=false; s->gbm=NULL; s->output=(struct output){0};
     libseat_close_device(s->seat,s->card.id);
     close(fd); s->card.fd=-1;
 }
@@ -690,6 +721,9 @@ static void disable(struct libseat *seat,void *data) {
 // The session owner can also signal PrepareForSleep. Reopen devices on the first awake pump,
 // including a fresh mode and modifier query after GPU power loss.
 void pxui_drm_suspend(struct host *s,int suspend) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat && s->suspended && !suspend) s->generation++;
+#endif
     s->suspended=suspend;
     if (!suspend) return;
     deactivate(s);
@@ -749,7 +783,7 @@ int pxui_drm_switch(struct host *s,int vt) {
     return libseat_switch_session(s->seat,vt);
 }
 int pxui_drm_vrr(struct host *s,int on) {
-    if (!s->output.capable || !s->output.vrr || s->pending) return -1;
+    if (s->basic || !s->output.capable || !s->output.vrr || s->pending) return -1;
     struct batch b={0};
     add(&b,s->output.crtc,s->output.vrr,on);
     if (submit(s->card.fd,&b,DRM_MODE_ATOMIC_TEST_ONLY,0)) return -1;
@@ -779,6 +813,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
     }
 #endif
     if (libseat_dispatch(s->seat,0)<0 || s->failed) return -1;
+    s->repump=false;
     bool changed=hotplug(s);
     if (s->enabled && !s->suspended && !s->input) {
         if (!activate(s)) return -1;
@@ -791,6 +826,10 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
     }
     if (s->input && libinput_dispatch(s->input)) return -1;
     if (s->card.fd>=0 && readable(s->card.fd,0)) events(s);
+    if (s->pending && !flip_wait(s,pxui_drm_now(),-1)) {
+        fprintf(stderr,"KMS flip did not complete in two seconds\n");
+        return -1;
+    }
     if (s->dirty && s->started && !s->pending) pxui_drm_cursor(s,s->shape,s->x,s->y);
     drmModeModeInfo *m=&s->output.timing;
     uint64_t ns=m->clock? (uint64_t)m->htotal*m->vtotal*1000000/m->clock : 0;
@@ -803,14 +842,15 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
 void pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
-        if (s->pending) return;
+        if (s->pending || s->suspended) return;
         struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0}};
         struct timespec limit={ns/1000000000,ns%1000000000};
         ppoll(pollers,COUNT(pollers),ns<0?NULL:&limit,NULL);
         return;
     }
 #endif
-    if (s->enabled && !s->suspended && !s->input) return;
+    if (s->repump || (s->enabled && !s->suspended && !s->input)) return;
+    if (s->pending) ns=flip_wait(s,pxui_drm_now(),ns);
     if (s->input && libinput_next_event_type(s->input)!=LIBINPUT_EVENT_NONE) return;
     struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->card.fd,POLLIN,0},
         {libseat_get_fd(s->seat),POLLIN,0},{s->input?libinput_get_fd(s->input):-1,POLLIN,0}};
@@ -922,6 +962,13 @@ static int fake_submit(int fd,struct batch *b,unsigned flags,uint64_t tag) {
     if (b->n==4 && (b->values[14]!=41 || b->values[20]!=4)) return -1;
     return 0;
 }
+static int reject_optional(int fd,struct batch *b,unsigned flags,uint64_t tag) {
+    (void)fd;
+    if (tag==1 && b->used>13) { errno=EINVAL; return -1; }
+    if (tag==2 && b->used==13 && (flags&DRM_MODE_PAGE_FLIP_EVENT)) return 0;
+    errno=EIO;
+    return -1;
+}
 int pxui_drm_fake_client(int fd) {
     struct stat st;
     if (fstat(fd,&st)) return 0;
@@ -945,7 +992,13 @@ int pxui_drm_fake_client(int fd) {
     c.x=321;
     if (eligible(o,&c)) return 0;
     c.x=0; o->overlay.id=0;
-    return !eligible(o,&c);
+    if (eligible(o,&c)) return 0;
+    s.started=s.pending=false; s.tag=0;
+    if (commit(&s,9,-1,NULL,0,&out,NULL,reject_optional) || !s.pending || !s.basic) return 0;
+    if (flip_wait(&s,s.flip_deadline-40,-1)!=40 || flip_wait(&s,s.flip_deadline-40,20)!=20 ||
+        flip_wait(&s,s.flip_deadline,-1)!=0) return 0;
+    s.started=s.pending=s.basic=false; s.tag=2;
+    return commit(&s,9,-1,NULL,0,&out,NULL,reject_optional) && !s.pending && !s.started && s.tag==3;
 }
 // Pictures on plain memory: exact at 1:1, blended when scaled, never written while on screen or just before.
 int pxui_drm_test_picture(void) {
