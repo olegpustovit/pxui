@@ -535,7 +535,7 @@ impl Window {
             }
             self.pointer.dispatch(self.logical_input(r), self.size(), events, raw);
         }
-        let first = self.theme.as_ref().is_some_and(|theme| theme.waits) && self.frames.stats.presented > 0;
+        let first = self.frames.stats.presented > 0 && self.theme.as_mut().is_some_and(|theme| std::mem::take(&mut theme.waits));
         if first || pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
         }
@@ -1096,6 +1096,52 @@ mod tests {
         assert!(screen.set_pointer(1.1, false).is_err());
         assert!(screen.set_pointer(f64::NAN, true).is_err());
         assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    /// A theme's shapes on a simulated cursor plane: the first after the first frame, a moving one only while it is looked at, and the
+    /// pump of a still one asks for nothing.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn theme_shapes_take_the_plane_and_rest() {
+        let base = std::env::temp_dir().join(format!("pxui-cursor-window-{}", std::process::id()));
+        let shape = |name: &str, delays: &[u32]| {
+            let mut words = vec![u32::from_le_bytes(*b"Xcur"), 16, 0x1_0000, delays.len() as u32];
+            let at = |i: usize| (16 + delays.len() * 12 + i * (36 + 16)) as u32;
+            (0..delays.len()).for_each(|i| words.extend([0xfffd_0002, 24, at(i)]));
+            delays.iter().for_each(|&delay| words.extend([36, 0xfffd_0002, 24, 1, 2, 2, 1, 1, delay, !0, !0, !0, !0]));
+            let path = base.join("moving/cursors").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        };
+        shape("default", &[0]);
+        shape("wait", &[20, 20]);
+        // SAFETY: every test runs in a process of its own, with no other thread.
+        unsafe { std::env::set_var("PXUI_DRM_TEST_CURSOR", "256"); std::env::set_var("XCURSOR_PATH", &base); }
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        assert!(screen.set_cursor_theme("absent", 24).is_err() && screen.theme.is_none());
+        screen.set_cursor_theme("moving", 24).unwrap();
+        // The program shows its own picture before the first frame is up: the theme is asked for nothing, once.
+        screen.set_cursor_picture(&[255; 16], 8, (2, 2), (2, 2), (0, 0)).unwrap();
+        screen.set_cursor(CursorShape::Picture).unwrap();
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        while screen.frame_stats().presented < 1 { assert!(screen.pump(&mut events)); }
+        assert!(screen.pump(&mut events) && screen.theme.as_ref().is_some_and(|t| !t.waits && t.shown == 0));
+        screen.set_cursor(CursorShape::Default).unwrap();
+        assert!(screen.theme.as_ref().is_some_and(|t| t.shown == 1) && screen.animation_due().is_none());
+        screen.set_cursor(CursorShape::Native(6)).unwrap();
+        let due = screen.animation_due().unwrap();
+        mem_sys::local_reset();
+        screen.wait(None);
+        assert!(screen.time() >= due - 0.002);
+        while screen.animation_due() == Some(due) { assert!(screen.pump(&mut events)); }
+        assert!(screen.animation_due().unwrap() > due);
+        for shape in [CursorShape::Hidden, CursorShape::Picture, CursorShape::Native(4)] {
+            screen.set_cursor(shape).unwrap();
+            assert!(screen.animation_due().is_none(), "{shape:?} does not move");
+            if shape == CursorShape::Picture { assert_eq!(mem_sys::local_alloc_count(), 0); }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
     /// The simulated screen reports the pace PXUI_DRM_TEST_HZ gives it, and shows its frames at that pace.
     #[cfg(feature = "test-device")]

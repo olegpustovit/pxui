@@ -3,14 +3,12 @@
 //! to it. A shape is read when it is first shown.
 use std::{
     collections::HashMap,
-    ffi::{CString, c_char},
     io::Read,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
 unsafe extern "C" {
-    fn pxui_drm_svg(path: *const c_char, factor: *mut f64, out: *mut u32, max: u32, width: *mut u32, height: *mut u32) -> i32;
+    fn pxui_drm_svg(drawing: *const u8, size: usize, factor: *mut f64, out: *mut u32, max: u32, width: *mut u32, height: *mut u32) -> i32;
 }
 
 /// One picture of a shape: premultiplied ARGB rows, `width` to a row.
@@ -21,6 +19,35 @@ pub(crate) struct Image {
     pub hot: (i32, i32),
     /// Milliseconds this frame of an animated shape stays.
     pub delay: u32,
+    // Not drawn yet: `pixels` is empty and the size and hotspot are not known.
+    drawing: Option<Drawing>,
+}
+struct Drawing {
+    file: PathBuf,
+    hot: (f64, f64),
+    /// Device pixels to one of the drawing's, and the most each way.
+    factor: f64,
+    max: u32,
+}
+impl Image {
+    // Whether there is a picture, drawn now if it was not yet.
+    fn draw(&mut self) -> bool {
+        if let Some(drawing) = self.drawing.take()
+            && let Some(source) = small(&drawing.file, 4 << 20)
+        {
+            let (mut factor, max) = (drawing.factor, drawing.max);
+            let mut pixels = vec![0u32; (max * max) as usize];
+            // SAFETY: the drawing's bytes, and max x max pixels for a picture the call keeps within max each way.
+            let failed = unsafe {
+                pxui_drm_svg(source.as_ptr(), source.len(), &mut factor, pixels.as_mut_ptr(), max, &mut self.width, &mut self.height)
+            };
+            if failed == 0 {
+                self.pixels = pixels[..(self.width * self.height) as usize].to_vec();
+                self.hot = spot(drawing.hot, factor, (self.width, self.height));
+            }
+        }
+        !self.pixels.is_empty()
+    }
 }
 
 // What a theme may file each wp_cursor_shape_device_v1 shape under, by code: the CSS name, then X11's.
@@ -65,11 +92,15 @@ const NAMES: [&[&str]; 35] = [
 /// Where Xcursor themes live: `XCURSOR_PATH`, else the usual places.
 pub(crate) fn search_path() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    if let Some(path) = std::env::var_os("XCURSOR_PATH").filter(|p| !p.is_empty()) {
-        return std::env::split_paths(&path).map(|p| p.strip_prefix("~").map(|rest| home.join(rest)).unwrap_or(p)).collect();
-    }
-    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
-    vec![data.join("icons"), home.join(".icons"), "/usr/local/share/icons".into(), "/usr/share/icons".into(), "/usr/share/pixmaps".into()]
+    let mut paths: Vec<PathBuf> = if let Some(path) = std::env::var_os("XCURSOR_PATH").filter(|p| !p.is_empty()) {
+        std::env::split_paths(&path).map(|p| p.strip_prefix("~").map(|rest| home.join(rest)).unwrap_or(p)).collect()
+    } else {
+        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
+        vec![data.join("icons"), home.join(".icons"), "/usr/local/share/icons".into(), "/usr/share/icons".into(), "/usr/share/pixmaps".into()]
+    };
+    // Without HOME some would be read from wherever the program was started.
+    paths.retain(|p| p.is_absolute());
+    paths
 }
 
 struct Theme {
@@ -121,11 +152,12 @@ impl Theme {
     }
 }
 
+// A whole file of at most `most` bytes. Asked for its kind first: opening a pipe would wait for its writer.
 fn small(path: &Path, most: u64) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
+    let file = std::fs::File::open(path).ok()?;
     let mut data = Vec::new();
     file.take(most + 1).read_to_end(&mut data).ok()?;
     (data.len() as u64 <= most).then_some(data)
@@ -142,10 +174,10 @@ fn number(object: &str, key: &str) -> Option<f64> {
     value[..end].parse().ok().filter(|n: &f64| n.is_finite())
 }
 
-// cursors_scalable/NAME: metadata.json lists the drawings, their hotspots and the size they are drawn for.
+// cursors_scalable/NAME: metadata.json lists the drawings, their hotspots and the size they are drawn for. The first is drawn here,
+// each later one of an animation when it is due: together they would hold up a frame of the screen.
 fn scalable(dir: &Path, want: f64, max: u32) -> Option<Vec<Image>> {
     let metadata = small(&dir.join("metadata.json"), 1 << 16)?;
-    let mut scratch = vec![0u32; (max * max) as usize];
     let mut frames = Vec::new();
     for object in std::str::from_utf8(&metadata).ok()?.split('{').skip(1).take(256) {
         let object = object.split('}').next()?;
@@ -155,21 +187,16 @@ fn scalable(dir: &Path, want: f64, max: u32) -> Option<Vec<Image>> {
         if file.contains('/') {
             return None;
         }
-        let path = CString::new(dir.join(file).as_os_str().as_bytes()).ok()?;
-        let (mut factor, mut width, mut height) = (want / nominal, 0, 0);
-        // SAFETY: a terminated path, and max x max pixels for a picture the call keeps within max each way.
-        if unsafe { pxui_drm_svg(path.as_ptr(), &mut factor, scratch.as_mut_ptr(), max, &mut width, &mut height) } != 0 {
-            return None;
-        }
         frames.push(Image {
-            pixels: scratch[..(width * height) as usize].to_vec(),
-            width,
-            height,
-            hot: spot(hot, factor, (width, height)),
+            pixels: Vec::new(),
+            width: 0,
+            height: 0,
+            hot: (0, 0),
             delay: number(object, "delay").map_or(0, |d| d.clamp(0., 10_000.) as u32),
+            drawing: Some(Drawing { file: dir.join(file), hot, factor: want / nominal, max }),
         });
     }
-    (!frames.is_empty()).then_some(frames)
+    frames.first_mut()?.draw().then_some(frames)
 }
 
 fn spot(hot: (f64, f64), factor: f64, size: (u32, u32)) -> (i32, i32) {
@@ -193,6 +220,8 @@ fn bitmap(path: &Path, want: f64, max: u32) -> Option<Vec<Image>> {
         .collect();
     let sizes = pictures.iter().map(|p| p.0).filter(|&n| n > 0);
     let nominal = sizes.clone().filter(|&n| f64::from(n) >= want - 0.5).min().or_else(|| sizes.max())?;
+    // Pictures that share their pixels are no real theme's: together they are never more than the file.
+    let mut left = data.len();
     let frames: Option<Vec<Image>> = pictures
         .iter()
         .filter(|p| p.0 == nominal)
@@ -205,6 +234,7 @@ fn bitmap(path: &Path, want: f64, max: u32) -> Option<Vec<Image>> {
             }
             let from = at.checked_add(36)?;
             let bytes = data.get(from..from.checked_add((width * height * 4) as usize)?)?;
+            left = left.checked_sub(bytes.len())?;
             let pixels: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
             let factor = (want / f64::from(nominal)).min(f64::from(max) / f64::from(width.max(height)));
             let size = |side: u32| ((f64::from(side) * factor).round() as u32).clamp(1, max);
@@ -215,6 +245,7 @@ fn bitmap(path: &Path, want: f64, max: u32) -> Option<Vec<Image>> {
                 height: to_height,
                 hot: spot((f64::from(x), f64::from(y)), factor, (to_width, to_height)),
                 delay: delay.min(10_000),
+                drawing: None,
             })
         })
         .collect();
@@ -250,6 +281,9 @@ fn resample(from: Vec<u32>, (sw, sh): (u32, u32), (w, h): (u32, u32)) -> Vec<u32
     }
     out
 }
+
+// Milliseconds a frame stays whatever its theme says: no more than about sixty cursor commits a second.
+const SHORTEST: u32 = 16;
 
 /// The theme of a window: the shapes read so far, at the scale they were read for, and the one on the plane.
 pub(crate) struct Pointer {
@@ -289,19 +323,20 @@ impl Pointer {
             return Ok(None);
         }
         (self.shown, self.frame) = (code, 0);
-        self.due = (frames.len() > 1 && first.delay > 0).then(|| now + f64::from(first.delay) / 1000.);
+        self.due = (frames.len() > 1 && first.delay > 0).then(|| now + f64::from(first.delay.max(SHORTEST)) / 1000.);
         Ok(Some(first))
     }
     /// The next frame of the shape on the plane, once it is due.
     pub fn advance(&mut self, now: f64) -> Option<&Image> {
         let due = self.due.filter(|&due| due <= now)?;
-        let frames = self.loaded.get(&self.shown)?;
+        let frames = self.loaded.get_mut(&self.shown)?;
         self.frame = (self.frame + 1) % frames.len();
-        let image = &frames[self.frame];
-        let delay = f64::from(image.delay.max(1)) / 1000.;
+        let image = &mut frames[self.frame];
+        let delay = f64::from(image.delay.max(SHORTEST)) / 1000.;
         // Frames missed while something held the loop are not made up.
         self.due = Some(if due + delay > now { due + delay } else { now + delay });
-        Some(image)
+        // The last picture stays where this one cannot be drawn.
+        image.draw().then_some(&*image)
     }
 }
 
@@ -365,6 +400,28 @@ mod tests {
         assert_eq!(pointer.due, Some(1.07));
         assert!(pointer.show(1, 1., 64, 2.).unwrap().is_some() && pointer.due.is_none());
         assert!(pointer.show(1, 2., 64, 2.).unwrap().is_some(), "another scale is another picture");
+
+        // Broken and hostile files are a missing shape, never a wait, a crash or a long read.
+        let whole = file(&[(24, 32, 4, 0, 1)]);
+        write("broken/cursors/default", &whole[..whole.len() - 1]);
+        write("broken/cursors/watch", b"Xcur");
+        // Two pictures, one block of pixels.
+        let mut shared = file(&[(24, 32, 4, 30, 1), (24, 32, 4, 30, 1)]);
+        shared.copy_within(24..28, 36);
+        write("broken/cursors/help", &shared[..40 + 36 + 32 * 32 * 4]);
+        write("broken/cursors_scalable/text/metadata.json", b"[{ \"filename\": \"pipe\", \"hotspot_x\": 1");
+        write("broken/cursors_scalable/cell/metadata.json",
+            br#"[{ "filename": "pipe", "hotspot_x": 1, "hotspot_y": 1, "nominal_size": 24 }]"#);
+        let pipe = base.join("broken/cursors_scalable/cell/pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        std::os::unix::fs::symlink(&pipe, base.join("broken/cursors/plus")).unwrap();
+        let broken = Theme::find("broken", 24, &bases).unwrap();
+        assert!([1, 3, 6, 7, 9].iter().all(|&code| broken.load(code, 1., 64).is_empty()));
+        // A frame that asks for a millisecond stays sixteen.
+        write("hasty/cursors/watch", &file(&[(24, 32, 4, 1, 1), (24, 32, 4, 0, 2)]));
+        let mut hasty = Pointer::find("hasty", 24, &bases).unwrap();
+        assert!(hasty.show(6, 1., 64, 1.).unwrap().is_some() && hasty.advance(1.015).is_none() && hasty.advance(1.017).is_some());
+        assert!(hasty.advance(1.031).is_none());
 
         // Drawings are used where the theme has them and librsvg is installed.
         write("vector/cursors_scalable/default/metadata.json",
