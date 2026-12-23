@@ -89,9 +89,10 @@ struct Raw {
     mods: [u32; 4],
     steps: [i32; 2],
     text: u32,
+    board: u32,
 }
 
-pub use input::seat::{Axis, Input};
+pub use input::seat::{Axis, Input, Keyboard};
 
 // The window owns the opaque pointer. Native calls borrow it synchronously on the opening thread.
 unsafe extern "C" {
@@ -126,6 +127,7 @@ unsafe extern "C" {
 
 #[derive(Default)]
 struct Seat {
+    keyboard: Keyboard,
     modifiers: [u32; 4],
     pos: (f64, f64),
     motion: (f64, f64),
@@ -140,6 +142,11 @@ impl Seat {
         events: &mut Vec<Event>,
         raw: &mut dyn FnMut(usize, Input, Option<char>),
     ) {
+        let keyboard = match r.board { 1 => Keyboard::Apple, 2 => Keyboard::Remapped, _ => Keyboard::Pc };
+        if r.kind == 1 && self.keyboard != keyboard {
+            self.keyboard = keyboard;
+            raw(events.len(), Input::Keyboard(keyboard), None);
+        }
         let event = self.event(r, size, events);
         raw(
             events.len(),
@@ -1234,6 +1241,20 @@ mod tests {
             ))
         ));
         assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    #[test]
+    fn the_kind_of_keyboard_comes_before_its_first_key() {
+        let mut seat = Seat::default();
+        let mut events = Vec::with_capacity(4);
+        let mut kinds = Vec::new();
+        for (board, code) in [(0, 30), (1, 31), (1, 32), (2, 33), (0, 34)] {
+            seat.dispatch(Raw { kind: 1, code, down: 1, board, ..Raw::default() }, (1, 1), &mut events, &mut |end, event, _| match event {
+                Input::Keyboard(kind) => kinds.push((end, kind)),
+                Input::Key { key, .. } => assert_eq!(key, code),
+                _ => {}
+            });
+        }
+        assert_eq!(kinds, [(1, Keyboard::Apple), (3, Keyboard::Remapped), (4, Keyboard::Pc)]);
     }
     #[test]
     fn keyboard_group_and_shift() {
