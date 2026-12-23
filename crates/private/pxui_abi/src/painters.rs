@@ -111,7 +111,7 @@ mod tests {
                 OWN.run(16, &|_| while next.fetch_add(1, Ordering::Relaxed) < 100 { done.fetch_add(1, Ordering::Relaxed); });
                 assert_eq!(done.into_inner(), 100);
             }
-            assert!(std::panic::catch_unwind(|| OWN.run(4, &|n| assert!(n != 0, "the caller's part"))).is_err());
+            assert!(std::thread::spawn(|| OWN.run(4, &|n| assert!(n != 0, "the caller's part"))).join().is_err());
             assert!(OWN.lock().job.is_none());
         }
     }
