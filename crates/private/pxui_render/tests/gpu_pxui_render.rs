@@ -1296,7 +1296,7 @@ fn gpu_processor_paints_the_same_picture() {
             let mut pixels = vec![0u8; (size[0] * size[1] * 4) as usize];
             let scene = cpu::Scene { layers: &[layer], views: &views, blurs, ground: [BG[0], BG[1], BG[2]], scale,
                 atlases: [atlas(&mask, 64, 64), atlas(&color, 256, 32), atlas(&[], 0, 0), atlas(&[], 0, 0)] };
-            cpu::paint(&scene, size, size[0] as usize * 4, &mut pixels);
+            cpu::paint(&scene, size, size[0] as usize * 4, &mut pixels, &cpu::threads);
             pixels
         };
 

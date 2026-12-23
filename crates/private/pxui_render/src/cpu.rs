@@ -476,8 +476,23 @@ fn sd_bezier(p: V2, from: V2, by: V2, to: V2) -> f32 {
 /// A backdrop blur's result, straight from the pixels under it.
 struct Backdrop { layer: usize, at: usize, instance: Instance, size: [u32; 2], bytes: Vec<u8> }
 
+/// Calls "work" with every number below a count, each at once with the others if it can, and returns when all calls have. Work left
+/// undone by a call is done by the others, so some may be left out, but never the first.
+pub type Crew = dyn Fn(usize, &(dyn Fn(usize) + Sync));
+
+/// A crew of threads that live for one picture.
+pub fn threads(count: usize, work: &(dyn Fn(usize) + Sync)) {
+    std::thread::scope(|scope| {
+        for n in 1..count {
+            // The others do its part when a thread cannot start.
+            let _ = std::thread::Builder::new().name("first-picture".into()).spawn_scoped(scope, move || work(n));
+        }
+        work(0);
+    });
+}
+
 /// Paints the whole scene into a target of 32-bit pixels with blue in the lowest byte, "stride" bytes a row.
-pub fn paint(scene: &Scene<'_>, size: [u32; 2], stride: usize, target: &mut [u8]) {
+pub fn paint(scene: &Scene<'_>, size: [u32; 2], stride: usize, target: &mut [u8], crew: &Crew) {
     let [width, height] = size.map(|v| v as usize);
     if width == 0 || height == 0 { return; }
     assert!(stride >= width * 4 && target.len() >= stride * (height - 1) + width * 4, "the target is smaller than its size");
@@ -488,12 +503,12 @@ pub fn paint(scene: &Scene<'_>, size: [u32; 2], stride: usize, target: &mut [u8]
     // The blurs come first, each from what is painted under it; the bands then only draw their results.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(1 + width * height / 100_000);
     for blur in scene.blurs {
-        if let Some(b) = backdrop(scene, blur, extent, &backdrops, threads) { backdrops.push(b); }
+        if let Some(b) = backdrop(scene, blur, extent, &backdrops, crew, threads) { backdrops.push(b); }
     }
     gather(scene, extent, &backdrops, usize::MAX, usize::MAX, &mut prims);
     const ROWS: usize = 16;
     let bands = Mutex::new(target.chunks_mut(stride * ROWS).take(height.div_ceil(ROWS)).enumerate());
-    each(threads, width * ROWS, &|pixels| {
+    each(crew, threads, width * ROWS, &|pixels| {
         loop {
             let Some((band, out)) = bands.lock().unwrap_or_else(PoisonError::into_inner).next() else { break };
             let top = band * ROWS;
@@ -508,16 +523,10 @@ pub fn paint(scene: &Scene<'_>, size: [u32; 2], stride: usize, target: &mut [u8]
 
 /// Runs "work" on so many threads at once; each takes its share itself and gets "room" zeros to work in. They are allocated here
 /// and at once: what a thread allocates stays in a heap of its own that glibc keeps after the thread, 4 MB for a 4K picture.
-fn each(threads: usize, room: usize, work: &(dyn Fn(&mut [u32]) + Sync)) {
+fn each(crew: &Crew, threads: usize, room: usize, work: &(dyn Fn(&mut [u32]) + Sync)) {
     let mut rooms = vec![0u32; threads * room];
-    let (own, others) = rooms.split_at_mut(room);
-    std::thread::scope(|scope| {
-        for room in others.chunks_exact_mut(room.max(1)) {
-            // The others do its part when a thread cannot start.
-            let _ = std::thread::Builder::new().name("first-picture".into()).spawn_scoped(scope, move || work(room));
-        }
-        work(own);
-    });
+    let rooms: Vec<Mutex<&mut [u32]>> = rooms.chunks_exact_mut(room.max(1)).map(Mutex::new).collect();
+    crew(threads, &|n| if let Some(room) = rooms.get(n) { work(&mut room.lock().unwrap_or_else(PoisonError::into_inner)) });
 }
 
 /// The instances below (layer, at) after the vertex stage, in drawing order.
@@ -556,7 +565,7 @@ fn region(prims: &[Prim<'_>], ground: [u8; 3], area: [i32; 4], pixels: &mut [u32
 }
 
 /// blur.frag: blocks of 2 or 4 pixels averaged, then a gaussian across and one down.
-fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdrop], threads: usize) -> Option<Backdrop> {
+fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdrop], crew: &Crew, threads: usize) -> Option<Backdrop> {
     let (scale, r) = (scene.scale, blur.rect);
     if !(blur.sigma > 0.0) || (blur.at_instance as usize) >= scene.layers.get(blur.layer)?.instances.len() { return None; }
     let low = |v: f32, most: i32| (v * scale).floor().clamp(0.0, most as f32) as i32;
@@ -585,7 +594,7 @@ fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdr
     let mut first = vec![[0.0f32; 3]; cells];
     let rows = Mutex::new(first.chunks_exact_mut(w as usize).enumerate());
     let block_rows = across * down as usize;
-    each(threads.min(1 + cells / 4_000), block_rows + 3 * (across + 1), &|room| {
+    each(crew, threads.min(1 + cells / 4_000), block_rows + 3 * (across + 1), &|room| {
         let (pixels, sums) = room.split_at_mut(block_rows);
         let sums = sums.as_chunks_mut::<3>().0;
         loop {
@@ -617,7 +626,7 @@ fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdr
     });
     let mut bytes = vec![255u8; cells * 4];
     let rows = Mutex::new(bytes.chunks_exact_mut(w as usize * 4).enumerate());
-    each(threads.min(1 + cells / 16_000), 3 * w as usize, &|room| {
+    each(crew, threads.min(1 + cells / 16_000), 3 * w as usize, &|room| {
         let sums = room.as_chunks_mut::<3>().0;
         loop {
             let Some((j, out)) = rows.lock().unwrap_or_else(PoisonError::into_inner).next() else { break };

@@ -748,6 +748,6 @@ unsafe fn draw_pixels(ui:*mut PxuiUi, pixels:*mut u8, stride:usize, [width,heigh
     let mut views=vec![View::IDENTITY; out.views.iter().map(|(index,_)| usize::from(*index)+1).max().unwrap_or(1)];
     for (index,v) in out.views { views[usize::from(*index)]=View { offset:v.offset,opacity:v.opacity,clip:v.clip,scale:v.scale,transform:v.transform,pivot:v.pivot }; }
     let scene=pxui_render::cpu::Scene { layers:&layers[..out.draw.len()], views:&views, blurs:out.blurs, atlases, ground:[ground.r,ground.g,ground.b], scale };
-    pxui_render::cpu::paint(&scene, [width,height], stride, unsafe { core::slice::from_raw_parts_mut(pixels,bytes) });
+    pxui_render::cpu::paint(&scene, [width,height], stride, unsafe { core::slice::from_raw_parts_mut(pixels,bytes) }, &crate::painters::run);
     0
 }

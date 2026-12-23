@@ -13,6 +13,7 @@ mod paint;
 mod widgets;
 mod composite;
 mod theme;
+mod painters;
 mod overlays;
 mod collections;
 mod image;
@@ -56,6 +57,7 @@ pub use style::*;
 pub use interaction::*;
 pub use ui_state::*;
 pub use renderer::*;
+pub use painters::*;
 pub use box_ops::*;
 pub use kit_ext::*;
 pub use ui::*;
@@ -66,4 +68,4 @@ pub(crate) use state::{fail, get, text};
 pub use pxui_types::{FrameIn, FrameOut, PxuiBox, PxuiPanel, PxuiTargetDesc, PxuiUiDesc, Str};
 pub use pxui_types::ffi::PxuiSignal;
 pub use pxui_types::{PXUI_ERR_ARGUMENT, PXUI_ERR_GPU, PXUI_ERR_PANIC, PXUI_ERR_STALE, PXUI_ERR_STATE, PXUI_ERR_VERSION};
-pub const ABI_VERSION: u32 = 131118; // 2.46 (major << 16 | minor), kept in step with ABI_BUILT
+pub const ABI_VERSION: u32 = 131119; // 2.47 (major << 16 | minor), kept in step with ABI_BUILT

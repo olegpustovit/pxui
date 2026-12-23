@@ -10,6 +10,7 @@ use crate::{as_str, Error, Handle, Key, Paint, Ui};
 use pxui_types::{draw::Fit, ffi::PxuiSizeDesc, geom::{Rect, Rgba}, Image, PxuiBox, Size, Str};
 
 library!(lib {
+    fn pxui_paint_threads(on: u8);
     fn pxui_ui_image(ui: *mut PxuiUi, key: Str, name: Str, image: *const Image, fit: u32, width: PxuiSizeDesc, height: PxuiSizeDesc, out: *mut PxuiBox) -> i32;
     fn pxui_paint_image(paint: *mut RawPaint, image: *const Image, x: f32, y: f32, width: f32, height: f32, fit: u32, tint: Rgba) -> i32;
     fn pxui_paint_image_region(paint: *mut RawPaint, image: *const Image, rect: *const Rect, source: *const Rect, radii: *const f32, tint: Rgba) -> i32;
@@ -105,6 +106,19 @@ impl ImageStyle {
     /// ```
     #[inline] pub const fn h_px(self, points: f32) -> ImageStyle { self.h(Size::Px(points)) }
 }
+
+/// Starts the threads that help `Ui::draw_pixels`, or ends them.
+///
+/// Without them each picture starts its own, which the C library holds up while another thread loads a library. An app that paints
+/// while its graphics driver loads starts them before the driver, and ends them once the GPU draws.
+/// Allocates: the threads.
+/// Panics: never.
+///
+/// ```
+/// pxui::paint_threads(true);
+/// pxui::paint_threads(false);
+/// ```
+pub fn paint_threads(on: bool) { unsafe { lib::pxui_paint_threads(on as u8) } }
 
 impl Ui {
     pub(crate) fn image_key(&mut self, key: Key, name: &str, image: &Image, style: &ImageStyle) -> Result<Handle, Error> {
