@@ -183,6 +183,13 @@ const DELETE: i32 = 19;
 const PASTE_MEDIA: i32 = 20;
 const MODIFIERS: i32 = 21;
 
+#[repr(C)]
+struct ClipboardFormat {
+    mime: *const c_char,
+    bytes: *const u8,
+    len: usize,
+}
+
 unsafe extern "C" {
     fn rw_open(title: *const c_char, width: i32, height: i32, error: *mut i32) -> *mut c_void;
     fn rw_close(window: *mut c_void);
@@ -207,11 +214,14 @@ unsafe extern "C" {
     fn rw_set_cursor_picture(window: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, logical_w: i32, logical_h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
+    fn rw_clipboard_set_formats(window: *mut c_void, formats: *const ClipboardFormat, count: usize) -> i32;
     fn rw_clipboard_set(window: *mut c_void, bytes: *const c_char, len: usize, mime: *const c_char) -> i32;
     fn rw_forward_selection(window: *mut c_void, mimes: *const c_char) -> i32;
     fn rw_take_request(window: *mut c_void, mime: *mut *mut c_char) -> i32;
     fn rw_take_selection(window: *mut c_void, mimes: *mut *const c_char) -> i32;
     fn rw_receive_selection(window: *mut c_void, mime: *const c_char, fd: i32);
+    fn rw_primary_set_text(window: *mut c_void, bytes: *const c_char, len: usize) -> i32;
+    fn rw_receive_primary_text(window: *mut c_void, fd: i32);
     fn rw_clipboard_has_text(window: *mut c_void) -> i32;
     fn rw_request_paste(window: *mut c_void, media: i32) -> i32;
     fn rw_clipboard_get(window: *mut c_void, timeout_ms: i32) -> *mut c_char;
@@ -827,6 +837,30 @@ impl Window {
         clipboard_set(self.live()?, bytes, Some(mime))
     }
 
+    /// Claims the seat clipboard with several MIME representations of the same item.
+    /// Copies up to eight distinct MIME types and 10 MiB in total. Needs a current input serial.
+    pub fn set_clipboard_formats(&mut self, formats: &[(&str, &[u8])]) -> Result<(), Error> {
+        if formats.is_empty() || formats.len() > 8 {
+            return Err("invalid clipboard format count".to_owned());
+        }
+        let raw = self.live()?;
+        let mut names: [Option<CString>; 8] = Default::default();
+        for (i, (mime, _)) in formats.iter().enumerate() {
+            names[i] = Some(CString::new(*mime).map_err(|_| "invalid clipboard MIME type".to_owned())?);
+        }
+        let data: [ClipboardFormat; 8] = std::array::from_fn(|i| {
+            let mime = names[i].as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+            let data = formats.get(i).map_or(&[][..], |(_, data)| *data);
+            ClipboardFormat { mime, bytes: data.as_ptr(), len: data.len() }
+        });
+        // SAFETY: the live shim copies the MIME strings and their bounded byte slices synchronously.
+        match unsafe { rw_clipboard_set_formats(raw, data.as_ptr(), formats.len()) } {
+            0 => Ok(()),
+            4 => Err("out of memory".to_owned()),
+            _ => Err("cannot set clipboard formats".to_owned()),
+        }
+    }
+
     /// The clipboard's types when it changed since the last call: another client copied, or this window did. For a host of
     /// other programs, which passes them on; a selection it forwards itself is not reported.
     pub fn take_selection(&mut self) -> Option<Vec<String>> {
@@ -867,6 +901,26 @@ impl Window {
         let copied = unsafe { CStr::from_ptr(mime) }.to_string_lossy().into_owned();
         unsafe { rw_event_free(mime) };
         Some((copied, unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Claims the seat's primary selection with selected text and the latest input serial.
+    /// Fails without the primary-selection protocol or for empty or oversized text. This leaves the clipboard unchanged.
+    pub fn set_primary_selection(&mut self, text: &str) -> Result<(), Error> {
+        let raw = self.live()?;
+        // SAFETY: the live shim copies the bounded byte slice before this call returns.
+        match unsafe { rw_primary_set_text(raw, text.as_ptr().cast(), text.len()) } {
+            0 => Ok(()),
+            4 => Err("out of memory".to_owned()),
+            _ => Err("cannot set the primary selection".to_owned()),
+        }
+    }
+
+    /// Asks the primary selection's owner to write text into the descriptor, which closes on completion.
+    /// Call in response to a paste action. No data is written if there is no primary text offer.
+    pub fn receive_primary_selection(&mut self, fd: OwnedFd) {
+        let Ok(raw) = self.live() else { return };
+        // SAFETY: the live shim takes the descriptor and closes it after use.
+        unsafe { rw_receive_primary_text(raw, fd.into_raw_fd()) }
     }
 
     /// The clipboard's text read synchronously through this window's seat, waiting at most a second for the
