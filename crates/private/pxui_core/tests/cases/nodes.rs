@@ -392,6 +392,33 @@ pub fn window_pxui_patch_damage_survives_an_undrawn_frame() {
     ui.destroy();
 }
 
+/// The last frame changed a node and was drawn. A patch then changes the same place, and a frame is built before the next draw: its
+/// damage equals the last frame's, but the screen lacks it.
+pub fn window_pxui_patch_damage_like_the_last_frames_is_not_drawn_yet() {
+    let mut ui = new_ui(None);
+    let (fill, handle) = (Cell::new(Rgba::WHITE), Cell::new(None));
+    let mut build = |ui: &mut Ui| handle.set(Some(chip(ui, "chip", "b", fill.get())));
+    frame(&mut ui, 0.0, &mut build);
+    ui.drawn(0);
+    fill.set(Rgba::rgb(1, 2, 3));
+    frame(&mut ui, 0.1, &mut build);
+    let first = *ui.output().damage;
+    let chip = handle.get().unwrap();
+    check(!first.is_full() && first.covers(ui.rect(&chip)), &format!("the frame's own damage: {first:?}"));
+    ui.drawn(0);
+    for n in 0..3u8 {
+        fill.set(Rgba::rgb(n, 5, 6));
+        check(ui.patch_fill(&handle.get().unwrap(), fill.get()), "patch");
+        assert_eq!(*ui.output().damage, first, "the case needs equal damage");
+        frame(&mut ui, 0.2 + f64::from(n) / 10.0, &mut build);
+        assert_eq!(*ui.output().damage, first, "patch {n} was taken for drawn");
+        ui.drawn(0);
+    }
+    frame(&mut ui, 0.6, &mut build);
+    check(ui.output().damage.bounds().is_none(), "nothing changed, but there is damage");
+    ui.destroy();
+}
+
 /// Integer keys are scoped to the parent: two components that use the same id under different parents get distinct nodes, and
 /// both keep their state across frames.
 pub fn window_pxui_integer_keys_are_scoped_to_the_parent() {
@@ -426,6 +453,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("window_pxui_empty_look_keeps_reserved_room_and_focus_ink", window_pxui_empty_look_keeps_reserved_room_and_focus_ink),
     ("window_pxui_node_patch_damage_accumulates", window_pxui_node_patch_damage_accumulates),
     ("window_pxui_patch_damage_survives_an_undrawn_frame", window_pxui_patch_damage_survives_an_undrawn_frame),
+    ("window_pxui_patch_damage_like_the_last_frames_is_not_drawn_yet", window_pxui_patch_damage_like_the_last_frames_is_not_drawn_yet),
     ("window_pxui_node_patch_nested_kept", window_pxui_node_patch_nested_kept),
     ("window_pxui_arena_closures", window_pxui_arena_closures),
     ("window_pxui_arena_first_frame", window_pxui_arena_first_frame),

@@ -931,6 +931,10 @@ impl Ui {
     ///
     /// The host supplies ordered event edges, logical points and a monotonic time in seconds.
     /// Use [Ui::frame_with_snapshot] if the host owns the held input state. The draw output borrows the Ui.
+    /// Layout can call `build` again in the same frame to settle a resized view or a changed scroll gutter. Those calls have no
+    /// input events. A click or key press is delivered once. Keep any action the input build emitted in a frame-local variable,
+    /// updating it only when the callback reports an action. Apply it after this method returns. Handles and other layout output
+    /// should come from the last build.
     /// Malformed input returns `Error::InvalidInput`. Calling inside a frame callback returns
     /// `Error::State`. A panic caught inside the library returns `Error::Panic`.
     /// Allocates: when input or retained build storage grows.

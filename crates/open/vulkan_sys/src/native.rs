@@ -207,7 +207,7 @@ struct NativeGeometry { kind:i32,buffer:*mut c_void,offset:u64,stride:u64,count:
 struct NativeAccelSizes { structure:u64,build_scratch:u64,update_scratch:u64 }
 
 unsafe extern "C" {
-    fn rv_device_create(validation: bool, fatal: bool, rays: bool, out: *mut *mut c_void) -> i32;
+    fn rv_device_create(validation: bool, fatal: bool, rays: bool, cache: *const std::ffi::c_char, out: *mut *mut c_void) -> i32;
     fn rv_device_adopt(native: *const NativeHandles, out: *mut *mut c_void) -> i32;
     fn rv_validation_messages() -> i32;
     fn rv_device_facts(device: *mut c_void, out: *mut NativeFacts) -> i32;
@@ -313,8 +313,12 @@ pub struct Device { inner: Arc<DeviceInner> }
 impl Device {
     /// Gives back upload memory that no submitted work uses, all but a little of it.
     pub fn trim(&self) { unsafe { rv_trim(self.raw()) } }
-    pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> {
-        let mut raw = std::ptr::null_mut(); Error::status(unsafe { rv_device_create(validation, fatal, rays, &mut raw) })?;
+    pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> { Self::create_with_cache(validation, fatal, rays, None) }
+    /// `cache`: a file that keeps compiled pipelines between processes, on Linux. It is read here, and written when the device is
+    /// trimmed or dropped with pipelines the file lacks. One that is missing, damaged or another driver's counts as empty.
+    pub fn create_with_cache(validation: bool, fatal: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<Self, Error> {
+        let mut raw = std::ptr::null_mut();
+        Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw) })?;
         let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;
         Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()) }) })
     }
