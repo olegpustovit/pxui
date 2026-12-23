@@ -819,8 +819,10 @@ impl Ui {
         // it and every `keep` rectangle.
         self.set_modal_in_frame(true);
         // a popup under the one input was routed to (a sheet stacked over it) leaves that sheet its signals
+        // the caller's list, or the popups attached to this one: a press on them is not outside it
+        let attached = if opts.attached { Vec::new() } else { self.take_attached(key) };
         if !opts.attached && !self.under_routed_modal(key) {
-            self.retain_popup_state(key, related);
+            self.retain_popup_state(key, if related.is_empty() { &attached } else { related });
         }
         let slot = self.slot_for(key);
         let rect = match slot {
@@ -837,6 +839,7 @@ impl Ui {
                     if opts.dismiss_outside && (slot.is_some() || opts.dismiss_initial)
                         && !rect.contains(p32(*point))
                         && !keep.iter().any(|r| r.contains(p32(*point)))
+                        && !attached.iter().any(|key| self.slot_for(*key).is_some_and(|slot| self.slot_rect(slot).contains(p32(*point))))
                     {
                         dismissed = true;
                     }
@@ -844,6 +847,7 @@ impl Ui {
                 _ => {}
             }
         }
+        self.keep_attached(attached);
         // a bottom or full-screen sheet closes on the frame its drag-to-dismiss commits, as on Escape
         dismissed |= opts.present != Presentation::Centered && slot.is_some_and(|slot| self.dismiss_committed(slot));
         if dismissed && !opts.attached {

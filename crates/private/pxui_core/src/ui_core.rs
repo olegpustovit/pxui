@@ -1602,6 +1602,8 @@ pub struct Ui {
     modal_in_frame: bool,
     /// The modal this frame's input was routed to (the last frame's top one): a popup under it keeps its signals.
     routed_modal: Option<i64>,
+    /// The popups attached to `routed_modal`.
+    routed_extra: Vec<i64>,
     view_w: f32,
     view_h: f32,
     height_changed: bool,
@@ -1943,6 +1945,7 @@ impl Ui {
             dismissed_popups: Vec::new(),
             modal_in_frame: false,
             routed_modal: None,
+            routed_extra: Vec::new(),
             view_w: 0.0,
             view_h: 0.0,
             height_changed: false,
@@ -8737,6 +8740,7 @@ impl Ui {
         }
         self.views[0].built = self.frame_number;
         self.modal_key = None;
+        std::mem::swap(&mut self.modal_extra, &mut self.routed_extra);
         self.modal_extra.clear();
         self.count = 0;
         self.rebuilt = 0;
@@ -11459,6 +11463,15 @@ impl Ui {
     /// the input, so its signals stay for that sheet.
     pub(crate) fn under_routed_modal(&self, key: i64) -> bool {
         self.routed_modal.is_some_and(|top| top != key) && self.slot_for(key).is_some()
+    }
+
+    /// The popups that were attached to the popup `key` when this frame's input was routed; handed back with `keep_attached`.
+    pub(crate) fn take_attached(&mut self, key: i64) -> Vec<i64> {
+        if self.routed_modal == Some(key) { std::mem::take(&mut self.routed_extra) } else { Vec::new() }
+    }
+
+    pub(crate) fn keep_attached(&mut self, attached: Vec<i64>) {
+        if attached.capacity() != 0 { self.routed_extra = attached; }
     }
 
     pub(crate) fn set_modal_key(&mut self, key: Option<i64>) {
