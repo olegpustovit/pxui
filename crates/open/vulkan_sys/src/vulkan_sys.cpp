@@ -13,6 +13,8 @@
 #ifdef __linux__
 #include <cerrno>
 #include <cstdio>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <poll.h>
@@ -29,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <mutex>
 #include <new>
 #include "tlas_instances_spv.h"
@@ -147,6 +150,9 @@ struct Device {
   // command buffer of frame `adopted_serial` is free once the app reports `retired` >= that serial.
   uint64_t adopted_serial{}, retired{}, features{};
   VkPipelineCache pipeline_cache{};
+  // Where the pipeline cache is kept between processes, and how large it was when last read or written.
+  char *cache_file{};
+  size_t cache_bytes{};
   Pipeline *tlas_translator{};
   VkPhysicalDeviceAccelerationStructurePropertiesKHR accel_properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
   std::atomic<int64_t> held{};
@@ -314,8 +320,98 @@ VkResult create_allocator(Device *d) {
   for (uint32_t i = 0; i < m.memoryHeapCount; ++i) if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) d->local_bytes += m.memoryHeaps[i].size;
   return vmaCreateAllocator(&ai, &d->allocator);
 }
+#ifdef __linux__
+// Compiling the UI's pipelines takes NVIDIA's driver 90 ms, reading them back 2. The driver checks that data is its own, but not
+// that it is whole, so the file says what it holds.
+struct CacheHeader { uint32_t magic, vendor, device, driver; uint8_t uuid[VK_UUID_SIZE], gpu[VK_UUID_SIZE]; uint64_t program[3], bytes, sum; };
+constexpr size_t CACHE_LIMIT = size_t{64} << 20;
+CacheHeader cache_header(Device *d, const uint8_t *data, size_t bytes) {
+  CacheHeader h{0x31435850, d->properties.vendorID, d->properties.deviceID, d->properties.driverVersion, {}, {}, {}, bytes, 0xcbf29ce484222325};
+  memcpy(h.uuid, d->properties.pipelineCacheUUID, VK_UUID_SIZE);
+  VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES}; VkPhysicalDeviceProperties2 all{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id, {}};
+  vkGetPhysicalDeviceProperties2(d->physical, &all); memcpy(h.gpu, id.deviceUUID, VK_UUID_SIZE);
+  // Another build of the program may have other shaders: starting over keeps the old ones from piling up.
+  struct stat s{}; if (!stat("/proc/self/exe", &s)) { h.program[0] = uint64_t(s.st_size); h.program[1] = uint64_t(s.st_mtim.tv_sec); h.program[2] = uint64_t(s.st_mtim.tv_nsec); }
+  for (size_t i = 0; i < bytes; ++i) h.sum = (h.sum ^ data[i]) * 0x100000001b3;
+  return h;
+}
+std::vector<uint8_t> cache_read(Device *d) {
+  std::vector<uint8_t> data;
+  int fd = d->cache_file ? open(d->cache_file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
+  if (fd < 0) return data;
+  CacheHeader h{}; struct stat s{};
+  if (!fstat(fd, &s) && S_ISREG(s.st_mode) && s.st_uid == geteuid() && read(fd, &h, sizeof h) == ssize_t(sizeof h) &&
+      h.bytes && h.bytes <= CACHE_LIMIT && uint64_t(s.st_size) == sizeof h + h.bytes) {
+    data.resize(h.bytes);
+    bool whole = read(fd, data.data(), data.size()) == ssize_t(data.size());
+    CacheHeader want = cache_header(d, data.data(), data.size());
+    if (!whole || memcmp(&want, &h, sizeof h)) data.clear();
+  }
+  close(fd);
+  return data;
+}
+// Writes the cache when it has grown. A reader sees the old file or the new one, whole.
+void cache_write(Device *d) {
+  size_t bytes = 0;
+  if (!d->cache_file || vkGetPipelineCacheData(d->device, d->pipeline_cache, &bytes, nullptr) != VK_SUCCESS || bytes <= d->cache_bytes || bytes > CACHE_LIMIT) return;
+  std::vector<uint8_t> data(bytes);
+  if (vkGetPipelineCacheData(d->device, d->pipeline_cache, &bytes, data.data()) != VK_SUCCESS) return;
+  d->cache_bytes = bytes; // also when writing fails: one try for each growth
+  CacheHeader h = cache_header(d, data.data(), bytes);
+  std::string part = std::string(d->cache_file) + ".XXXXXX";
+  int fd = mkostemp(part.data(), O_CLOEXEC);
+  if (fd < 0) return;
+  bool whole = write(fd, &h, sizeof h) == ssize_t(sizeof h) && write(fd, data.data(), bytes) == ssize_t(bytes);
+  if (close(fd) || !whole || rename(part.c_str(), d->cache_file)) unlink(part.c_str());
+}
+// The entry points of the Vulkan drivers this machine's GPUs need; none when that is not certain. The loader otherwise opens every
+// installed driver, a dozen of Mesa's and LLVM among them, to ask each for its GPUs.
+std::vector<VkDirectDriverLoadingInfoLUNARG> needed_drivers() {
+  for (const char *name : {"VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE"})
+    if (getenv(name)) return {}; // someone chose
+  // The kernel's driver of a GPU, and how the files that describe its Vulkan drivers begin.
+  constexpr const char *known[][2] = {{"nvidia", "nvidia_icd."}, {"amdgpu", "radeon_icd."}, {"i915", "intel_icd."}, {"i915", "intel_hasvk_icd."}, {"xe", "intel_icd."}, {"nouveau", "nouveau_icd."}};
+  bool wanted[std::size(known)]{}, any = false;
+  DIR *cards = opendir("/sys/class/drm"); if (!cards) return {};
+  while (dirent *e = readdir(cards)) {
+    if (strncmp(e->d_name, "renderD", 7)) continue;
+    std::string link = std::string("/sys/class/drm/") + e->d_name + "/device/driver"; char to[512];
+    ssize_t n = readlink(link.c_str(), to, sizeof to - 1);
+    to[n > 0 ? n : 0] = 0; const char *name = strrchr(to, '/'); name = name ? name + 1 : to;
+    bool found = false;
+    for (size_t i = 0; i < std::size(known); ++i) if (!strcmp(name, known[i][0])) wanted[i] = any = found = true;
+    if (!found) { closedir(cards); return {}; }
+  }
+  closedir(cards);
+  std::vector<VkDirectDriverLoadingInfoLUNARG> drivers;
+  for (size_t i = 0; any && i < std::size(known); ++i) {
+    if (!wanted[i]) continue;
+    size_t before = drivers.size();
+    for (const char *folder : {"/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"}) {
+      DIR *files = drivers.size() == before ? opendir(folder) : nullptr; if (!files) continue;
+      while (dirent *e = readdir(files)) {
+        if (drivers.size() != before || strncmp(e->d_name, known[i][1], strlen(known[i][1]))) continue;
+        // {"ICD": {"library_path": "libname.so"}}: a name, or a path from the root. Other forms are left to the loader.
+        char text[4096]; FILE *file = fopen((std::string(folder) + "/" + e->d_name).c_str(), "re"); if (!file) continue;
+        text[fread(text, 1, sizeof text - 1, file)] = 0; fclose(file);
+        char *path = strstr(text, "\"library_path\""); path = path ? strchr(path + 14, ':') : nullptr; path = path ? strchr(path, '"') : nullptr;
+        char *end = path ? strchr(++path, '"') : nullptr; if (!end) continue;
+        *end = 0; if (strchr(path, '\\') || (strchr(path, '/') && *path != '/')) continue;
+        // One of another architecture does not open.
+        void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL); if (!library) continue;
+        auto entry = reinterpret_cast<PFN_vkGetInstanceProcAddrLUNARG>(dlsym(library, "vk_icdGetInstanceProcAddr"));
+        if (entry) drivers.push_back({VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_INFO_LUNARG, nullptr, 0, entry});
+      }
+      closedir(files);
+    }
+    if (drivers.size() == before && strcmp(known[i][1], "intel_hasvk_icd.")) return {}; // a GPU without its driver
+  }
+  return drivers;
+}
+#endif
 // `rays`: enable ray tracing where the GPU has it. NVIDIA's driver then loads its ray tracing and CUDA libraries, tens of megabytes.
-int create_device(bool validation, bool fatal, bool rays, Device **out) {
+// `cache`: a file that keeps compiled pipelines for the next process, or null.
+int create_device(bool validation, bool fatal, bool rays, const char *cache, Device **out) {
   std::lock_guard<std::mutex> global(process_mutex);
   validation_fatal = fatal;
   VkResult r = volkInitialize();
@@ -330,9 +426,26 @@ int create_device(bool validation, bool fatal, bool rays, Device **out) {
 #else
   const char *platform_surface = VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
 #endif
+#ifdef __linux__
+  if (!process_instance && !validation) if (auto drivers = needed_drivers(); !drivers.empty()) {
+    VkDirectDriverLoadingListLUNARG list{VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_LIST_LUNARG};
+    list.mode = VK_DIRECT_DRIVER_LOADING_MODE_EXCLUSIVE_LUNARG; list.driverCount = uint32_t(drivers.size()); list.pDrivers = drivers.data();
+    const char *names[] = {VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME, platform_surface};
+    VkInstanceCreateInfo direct{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    direct.pNext = &list; direct.pApplicationInfo = &app; direct.enabledExtensionCount = 3; direct.ppEnabledExtensionNames = names;
+    // An older loader, or a driver that fails here, gets the usual way below.
+    if (vkCreateInstance(&direct, nullptr, &process_instance) == VK_SUCCESS) {
+      volkLoadInstance(process_instance);
+      VkPhysicalDevice found[8]; uint32_t count = 8; bool usable = false;
+      if (vkEnumeratePhysicalDevices(process_instance, &count, found) >= 0)
+        for (uint32_t i = 0; i < count; ++i) { VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(found[i], &p); usable |= p.apiVersion >= VK_API_VERSION_1_3; }
+      if (!usable) { vkDestroyInstance(process_instance, nullptr); process_instance = VK_NULL_HANDLE; }
+    } else process_instance = VK_NULL_HANDLE;
+  }
+#endif
   // Surface extensions are optional: a headless instance (no window system) still creates devices.
   VkExtensionProperties instance_available[256]; uint32_t instance_count = 256;
-  vkEnumerateInstanceExtensionProperties(nullptr, &instance_count, instance_available);
+  if (process_instance) instance_count = 0; else vkEnumerateInstanceExtensionProperties(nullptr, &instance_count, instance_available);
   const char *extensions[3]; uint32_t extension_count = 0;
   if (has_extension(instance_available, instance_count, VK_KHR_SURFACE_EXTENSION_NAME) && has_extension(instance_available, instance_count, platform_surface)) {
     extensions[extension_count++] = VK_KHR_SURFACE_EXTENSION_NAME; extensions[extension_count++] = platform_surface;
@@ -479,7 +592,15 @@ int create_device(bool validation, bool fatal, bool rays, Device **out) {
   d->features = RV_DYNAMIC_RENDERING | RV_SYNCHRONIZATION2 | RV_TIMELINE_SEMAPHORE | RV_PUSH_DESCRIPTOR | RV_BUFFER_DEVICE_ADDRESS |
       RV_NULL_DESCRIPTOR | (d->budget ? RV_MEMORY_BUDGET : 0);
   r = create_allocator(d); if (r != VK_SUCCESS) { vkDestroyDevice(d->device, nullptr); delete d; return r; }
-  VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO}; vkCreatePipelineCache(d->device, &ci, nullptr, &d->pipeline_cache);
+  VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+#ifdef __linux__
+  if (cache) d->cache_file = strdup(cache);
+  std::vector<uint8_t> kept = cache_read(d);
+  ci.initialDataSize = d->cache_bytes = kept.size(); ci.pInitialData = kept.data();
+  if (vkCreatePipelineCache(d->device, &ci, nullptr, &d->pipeline_cache) != VK_SUCCESS) { ci.initialDataSize = d->cache_bytes = 0; ci.pInitialData = nullptr; }
+  if (!d->pipeline_cache)
+#endif
+  vkCreatePipelineCache(d->device, &ci, nullptr, &d->pipeline_cache);
   VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO}; ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
   VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; si.pNext = &ti; vkCreateSemaphore(d->device, &si, nullptr, &d->ticks);
   VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; pi.queueFamilyIndex = d->transfer_family;
@@ -789,7 +910,7 @@ VkResult staged_write(Buffer *b, VkDeviceSize offset, const void *src, VkDeviceS
 
 extern "C" {
 struct rv_facts { uint64_t max_buffer, max_texture_1d, max_texture_2d, max_texture_3d, max_texture_cube, max_array_layers, device_local_bytes; uint32_t sample_counts, color_sample_counts, depth_sample_counts, max_invocations, api_version, ray_tracing, cpu_device, standard_sample_positions; };
-int32_t rv_device_create(bool validation, bool fatal, bool rays, void **out) { return create_device(validation, fatal, rays, reinterpret_cast<Device **>(out)); }
+int32_t rv_device_create(bool validation, bool fatal, bool rays, const char *cache, void **out) { return create_device(validation, fatal, rays, cache, reinterpret_cast<Device **>(out)); }
 int32_t rv_validation_messages() { return validation_messages.load(std::memory_order_relaxed); }
 int32_t rv_device_facts(void *handle, rv_facts *out) {
   auto *d = static_cast<Device *>(handle); auto *l = &d->properties.limits; VkPhysicalDeviceMemoryProperties m{}; vkGetPhysicalDeviceMemoryProperties(d->physical, &m);
@@ -851,6 +972,9 @@ static void destroy_pipeline_now(Device *d, void *payload);
 // Gives spare upload memory back, for a program that has stopped drawing: drain_garbage does so only as frames go by.
 void rv_trim(void *device) {
   auto *d = static_cast<Device *>(device); drain_garbage(d);
+#ifdef __linux__
+  cache_write(d);
+#endif
   std::lock_guard<std::recursive_mutex> lock(d->qlock);
   int kept = 0;
   for (Chunk **k = &d->free_chunks; *k;) {
@@ -863,6 +987,10 @@ void rv_device_destroy(void *handle) {
   auto *d = static_cast<Device *>(handle);
   { std::lock_guard<std::mutex> lock(process_mutex); for (Device **at = &exit_devices; *at; at = &(*at)->next_live) if (*at == d) { *at = d->next_live; break; } }
   if (!d->borrowed_device) vkDeviceWaitIdle(d->device);
+#ifdef __linux__
+  cache_write(d);
+#endif
+  free(d->cache_file);
   if (d->upload) { vkEndCommandBuffer(d->upload->cb); cmd_recycle(d->upload); d->upload = nullptr; }
   reap_uploads(d);
   while (d->garbage) { Garbage *g = d->garbage; d->garbage = g->next; g->destroy(d, g->payload); delete g; }
