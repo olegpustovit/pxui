@@ -7,9 +7,6 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
-    fn pd_new_reply(call: *mut RawMsg) -> *mut RawMsg;
-    fn pd_new_signal(path: *const c_char, iface: *const c_char, member: *const c_char) -> *mut RawMsg;
-    fn pd_sender(m: *mut RawMsg) -> *const c_char;
     fn pd_wait(c: *mut RawConn, timeout_ms: c_int, connected: *mut c_int) -> *mut RawMsg;
 }
 
@@ -428,4 +425,130 @@ fn notifications_are_bounded_cleaned_and_answered() {
     drop(daemon);
     let end = Instant::now() + Duration::from_secs(5);
     while service.take_failure().is_none_or(|why| why != "the session bus closed") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+}
+
+/// What a program with a tray item answers to one call, or to none.
+fn tray_program(program: &Conn, title: &str, serve: &mut dyn FnMut(&mut Msg) -> bool) {
+    let mut call = next_call(program);
+    let mut reply = call.reply();
+    match call.member() {
+        "GetAll" => {
+            reply.open(b'a', "{sv}");
+            option(&mut reply, "Id", "s", &mut |m| { m.s("chrome_status_icon_1"); });
+            option(&mut reply, "Title", "s", &mut |m| { m.s(title); });
+            option(&mut reply, "Status", "s", &mut |m| { m.s("Active"); });
+            option(&mut reply, "ItemIsMenu", "b", &mut |m| { m.b(false); });
+            option(&mut reply, "Menu", "o", &mut |m| { m.put(b'o', "/Menu".as_ptr().cast(), 5); });
+            option(&mut reply, "ToolTip", "(sa(iiay)ss)", &mut |m| {
+                m.open(b'r', "").s("icon").open(b'a', "(iiay)").open(b'r', "").i(1).i(1).open(b'a', "y").y(9).close().close().close().s("Safe\n1").s("Locked").close();
+            });
+            reply.close();
+        }
+        "GetLayout" => {
+            let parent = call.read_i32().unwrap();
+            assert_eq!(call.read_i32(), Some(1));
+            reply.u(7).open(b'r', "").i(parent).open(b'a', "{sv}").close().open(b'a', "v");
+            let mut row = |id: i32, properties: &[(&str, &str)]| {
+                reply.open(b'v', "(ia{sv}av)").open(b'r', "").i(id).open(b'a', "{sv}");
+                for (key, value) in properties {
+                    match *value {
+                        "true" | "false" => option(&mut reply, key, "b", &mut |m| { m.b(*value == "true"); }),
+                        "1" => option(&mut reply, key, "i", &mut |m| { m.i(1); }),
+                        text => option(&mut reply, key, "s", &mut |m| { m.s(text); }),
+                    }
+                }
+                reply.close().open(b'a', "v").close().close().close();
+            };
+            if parent == 0 {
+                row(1, &[("type", "separator")]);
+                row(2, &[("label", "_Lock a__b"), ("enabled", "true")]);
+                row(3, &[("label", "Hidden"), ("visible", "false")]);
+                row(4, &[("type", "separator")]);
+                row(5, &[("label", "Off"), ("enabled", "false")]);
+                row(6, &[("label", "On"), ("toggle-state", "1")]);
+                row(7, &[("label", "More"), ("children-display", "submenu")]);
+            } else {
+                row(8, &[("label", "Quit")]);
+            }
+            reply.close().close();
+        }
+        "AboutToShow" => { reply.b(false); }
+        _ => if !serve(&mut call) { return; },
+    }
+    program.send(reply).unwrap();
+}
+
+#[test]
+fn the_tray_names_programs_and_reads_their_menus() {
+    use super::tray::{Tray, TrayItem, TrayRow};
+    let Some((daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland tray: no dbus-daemon to serve on");
+        return;
+    };
+    let (sender, woken) = std::sync::mpsc::channel();
+    let wake = move || { let sender = sender.clone(); Box::new(move || { let _ = sender.send(()); }) as Box<dyn Fn() + Send> };
+    let tray = Tray::serve(Some(&address), wake()).unwrap();
+    let watcher = |member: &str| Msg::call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", member);
+    let program = Conn::open(&address).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let get = |name: &str| {
+        let mut call = Msg::call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.freedesktop.DBus.Properties", "Get");
+        call.s("org.kde.StatusNotifierWatcher").s(name);
+        call
+    };
+    let mut host = loop {
+        match program.call(get("IsStatusNotifierHostRegistered"), 2000) {
+            Ok(host) => break host,
+            Err(error) => assert!(error.contains("was not provided") && Instant::now() < end, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(host.enter() && host.read_bool() == Some(true));
+    let mut register = watcher("RegisterStatusNotifierItem");
+    register.s("/Item");
+    program.call(register, 2000).unwrap();
+    tray_program(&program, "", &mut |_| false);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    let item = tray.take().unwrap().remove(0);
+    assert_eq!(item, TrayItem { id: item.id, name: "Safe 1".into(), passive: false, opens: true });
+
+    // A menu, one level at a time.
+    let menu = |parent| {
+        tray.open(item.id, parent);
+        for _ in 0..2 { tray_program(&program, "", &mut |_| false); }
+        woken.recv_timeout(Duration::from_secs(2)).unwrap();
+        tray.take_menu().unwrap()
+    };
+    let row = |id, label: &str| TrayRow { id, label: label.into(), ..TrayRow::default() };
+    assert_eq!(menu(0).rows, [row(2, "Lock a_b"), TrayRow { checked: true, gap: true, ..row(6, "On") }, TrayRow { submenu: true, ..row(7, "More") }]);
+    assert_eq!((menu(7).parent, menu(7).rows), (7, vec![row(8, "Quit")]));
+    let mut heard = Vec::new();
+    tray.click(item.id, 8);
+    tray.activate(item.id);
+    for _ in 0..2 {
+        tray_program(&program, "", &mut |call| { heard.push((call.path().to_owned(), call.member().to_owned(), call.read_i32())); true });
+    }
+    assert_eq!(heard, [("/Menu".into(), "Event".into(), Some(8)), ("/Item".into(), "Activate".into(), Some(0))]);
+
+    // Pictures wake nobody; a new name does.
+    let signal = |member: &str| program.send(Msg::signal("/Item", "org.kde.StatusNotifierItem", member)).unwrap();
+    for _ in 0..100 { signal("NewIcon"); }
+    signal("NewTitle");
+    tray_program(&program, "Safe 2", &mut |_| false);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(tray.take().unwrap()[0].name, "Safe 2");
+    assert!(woken.recv_timeout(Duration::from_millis(100)).is_err() && tray.take().is_none());
+
+    // One program cannot fill it, and one that leaves is gone.
+    for index in 0..20 {
+        let mut register = watcher("RegisterStatusNotifierItem");
+        register.s(&format!("/Item{index}"));
+        assert_eq!(program.call(register, 2000).is_ok(), index < 7);
+    }
+    let second = Tray::serve(Some(&address), wake()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while second.take_failure().is_none_or(|why| why != "another program already shows it") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    drop(program);
+    while tray.take().is_none_or(|items| !items.is_empty()) { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    drop(daemon);
 }
