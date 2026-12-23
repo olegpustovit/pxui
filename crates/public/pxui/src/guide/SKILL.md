@@ -322,6 +322,8 @@ keyboard, focus, IME, accessibility or system scrolling feel until the app rebui
   (copies, or an `Rc` of the model) and never calls the `Ui`. Clip it with `Flags::CLIP` on the box around it.
 - Draw a two-colour strip with `paint.fill(rect, Fill::linear(start, end, angle))`. As on `Look`, 90 degrees runs left to
   right and 180 top to bottom. Both colours can name theme tokens, even in a retained canvas.
+- To grow a wire, pass the start and end parameters (0 to 1) to `curve_trim` or `cubic_trim` before the stroke.
+  `dashed_curve` and `dashed_cubic` use the same four points on and three off as `dashed`.
 - Input is the node's `ui.signal(&node)`: `hovered`, `pressed`, `clicked`, `double_clicked`, `dragging` with `drag`,
   `pointer`, `press_point`, `button`, `scroll`, `pinch`. The node needs `Flags::CLICKABLE` to be hovered, pressed and
   dragged. Never keep your own hover or hit rectangles for the node itself; hit-test only *inside* the drawing (which

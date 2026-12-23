@@ -2,6 +2,8 @@
 //! layer's instance storage (one 64-byte store each, no library call); the library is called when the span is full, and for
 //! what needs the engine: text, images and measurement. Every library call commits the span first, so instances land in call
 //! order.
+mod paths;
+
 use crate::Handle;
 use crate::composite::{defer_callback_panic, deferred};
 use crate::sys::PxuiPaint as RawPaint;
@@ -842,6 +844,42 @@ mod tests {
             let node = ui.node("canvas", Node::DEFAULT.w(Size::Px(80.0)).h(Size::Px(40.0)));
             if let Some(canvas) = canvas.take() { ui.canvas(&node, canvas); }
         }).map(|_| ())
+    }
+
+    #[test]
+    fn canvas_paths_keep_trim_endpoints_and_dash_spacing() {
+        let mut ui = crate::Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        frame_with(&mut ui, |p, _| {
+            let stroke = Stroke::new(INK);
+            let (a, b, c) = ((0., 0.), (8., 16.), (16., 0.));
+            p.curve_trim(a, b, c, 0.25, 0.75, stroke);
+            let cubic = [a, (0., 16.), (16., 16.), c];
+            p.cubic_trim(cubic, 0.5, 2.0, stroke);
+            p.curve_trim(a, b, c, 0.75, 0.25, stroke);
+            p.cubic_trim(cubic, f32::NAN, 1., stroke);
+            p.dashed_curve(a, (f32::INFINITY, 0.), c, stroke);
+            p.dashed_curve(a, a, c, stroke);
+            p.dashed_cubic([a, a, a, c], stroke);
+            p.dashed_curve(a, b, c, stroke);
+        })
+        .unwrap();
+        let wires: Vec<_> = ui.layers().flat_map(|l| l.instances.iter())
+            .filter(|i| i.kind == pxui_types::draw::kind::CURVE).collect();
+        assert_eq!(wires[0].rect, [4., 6., 12., 6.]);
+        assert_eq!(wires[0].extra.map(f32::from_bits), [8., 10.]);
+        assert_eq!(&wires[1].rect[..2], &[8., 12.]);
+        assert_eq!(&wires[4].rect[2..], &[16., 0.]);
+        // Both horizontal curves start at zero speed. Equal parameter steps
+        // would crowd the first dashes and leave a long gap at the end.
+        for row in wires[5..11].chunks_exact(3) {
+            for (wire, (x, end)) in row.iter().zip([(0., 4.), (7., 11.), (14., 16.)]) {
+                assert!((wire.rect[0] - x).abs() < 0.13);
+                assert!((wire.rect[2] - end).abs() < 0.13);
+            }
+        }
+        assert_eq!(wires.len(), 15);
+        assert!(wires[11].rect[3] > 3.0);
+        assert_eq!(&wires[14].rect[2..], &[16., 0.]);
     }
 
     /// A clip changed mid-drawing (as `grid` narrows it) with more shapes under it than one span holds: every refilled span is
