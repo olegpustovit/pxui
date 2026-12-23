@@ -186,7 +186,7 @@ fn run(address: Option<String>, listen: &UnixStream, shared: &Arc<Mutex<Shared>>
             Ok(None) => {}
             Err(()) => return Err("the session bus closed".to_owned()),
         }
-        if !sleep(&service.conn, listen)? { return Ok(()); }
+        if !sleep(&service.conn, listen, None)? { return Ok(()); }
     }
 }
 

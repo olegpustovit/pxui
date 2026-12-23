@@ -92,7 +92,7 @@ pub(crate) unsafe fn ui_text_spans(ui:*mut PxuiUi,box_:*const crate::PxuiBox,val
     let (Some(value),Some(style),Some(spans))=(unsafe { crate::state::checked(value) },unsafe { read_style(style_) },unsafe { span_packet(spans) }) else { return unsafe { crate::fail(ui,"invalid text spans") } };
     let engine = unsafe { &mut *state.engine };
     if !engine.text_spans(&box_,value,&style,spans) { return unsafe { crate::fail(ui,"invalid text span ranges or node") }; }
-    if engine.client_minor >= 45 && let Some(token) = color { engine.node_mut(&box_).look.text = engine.color(token.0); }
+    if engine.client_minor >= 46 && let Some(token) = color { engine.node_mut(&box_).look.text = engine.color(token.0); }
     0
 }
 

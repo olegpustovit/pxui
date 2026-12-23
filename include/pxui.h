@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 45u)
+#define PXUI_ABI_BUILT ((2u << 16) | 46u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -360,8 +360,8 @@ enum PxuiEventKind {
     PXUI_POINTER_PRESSED=4, PXUI_POINTER_RELEASED=5, PXUI_POINTER_CANCELLED=6,
     PXUI_SCROLLED=7, PXUI_TEXT_INPUT=8, PXUI_PASTE=9, PXUI_TEXT_EDITING=10,
     /* FILES_DROPPED : x/y position; code 0 NUL-separated UTF-8 paths, code 1 error text.
-       Since 2.45, code 2 NUL-separated nonempty hex paths, two digits per nonzero byte.
-       Consumers built before 2.45 still reject code 2 and receive file events through pxui_ui_input only. */
+       Since 2.46, code 2 NUL-separated nonempty hex paths, two digits per nonzero byte.
+       Consumers built before 2.46 still reject code 2 and receive file events through pxui_ui_input only. */
     /* 11 (FILE_DROPPED, one path) is reserved and never reused. */
     PXUI_FILE_DRAG_MOVED=12, PXUI_FILE_DRAG_ENDED=13,
     PXUI_PINCHED=14, PXUI_FILE_DIALOG=15, PXUI_DIALOG_OPENED=16, PXUI_RESIZED=17,
@@ -673,6 +673,9 @@ int32_t pxui_ui_damage_list(PxuiUi *ui, PxuiDamageList *out);
 int32_t pxui_ui_damage_image(PxuiUi *ui, const PxuiImage *image, const PxuiRect *rects, size_t count, uint8_t *visible);
 /* alone: 1 when this opaque image is all the last frame shows, texel for pixel with nothing over it, so a host may show it itself. */
 int32_t pxui_ui_image_alone(PxuiUi *ui, const PxuiImage *image, uint8_t *alone);
+/* The last frame painted by the processor, to show before the GPU is ready: rows of "stride" bytes, four bytes a pixel, blue first, opaque.
+   Pictures that only the GPU has are left out. The frame counts as undrawn, so a renderer's first frame shows all of it. */
+int32_t pxui_ui_draw_pixels(PxuiUi *ui, uint8_t *pixels, size_t stride, uint32_t width, uint32_t height, float scale);
 /* Enable the compositor contract between frames. The host draws these runs separately. */
 int32_t pxui_ui_set_promotion(PxuiUi *ui, uint8_t enabled);
 /* Returned runs borrow the UI until its next mutation. */
@@ -1249,7 +1252,7 @@ int32_t pxui_ui_carry(PxuiUi *ui, uint8_t has_from, const PxuiBox *from, PxuiStr
 int32_t pxui_ui_transfer_carry(PxuiUi *ui, const PxuiBox *to, uint8_t *out);
 /* a cancelled carry spends the frame's Escape press (pxui_ui_key_pressed no longer reports it). */
 int32_t pxui_ui_cancel_carry(PxuiUi *ui);
-/* 2.45: declare the target every build, even before a system file drag. Kind "files" has
+/* 2.46: declare the target every build, even before a system file drag. Kind "files" has
    empty value on hover. On delivery the value is NUL-separated UTF-8 paths (code 0), or
    an initial NUL followed by the code 2 text. A delivered batch is omitted from pxui_ui_input. */
 int32_t pxui_ui_drop_target(PxuiUi *ui, const PxuiBox *box, uint32_t *tag, PxuiStr *kind, PxuiStr *value); /* 0 none, 1 hover, 2 dropped */

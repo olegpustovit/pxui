@@ -736,6 +736,9 @@ fn set_canvas_second(i: &mut Instance, color: [u8; 4]) {
     }
 }
 
+// Boxes from the pointer up to the root: room from the start, as the pointer first arrives in a warm frame.
+const HIT_CHAIN: usize = 64;
+
 // Large canvases rebuild. Small views can recycle between kinds without growing storage in a warm frame.
 const PALETTE_SHAPES: usize = 16;
 
@@ -1952,7 +1955,7 @@ impl Ui {
             hits: Vec::new(),
             hit_count: 0,
             chain_key: 0,
-            chain: Vec::new(),
+            chain: Vec::with_capacity(HIT_CHAIN),
             label: String::new(),
             draw: Vec::new(),
             draw_len: 0,
@@ -2935,6 +2938,10 @@ impl Ui {
 
     /// The text engine: the host loads fonts into it and feeds its painter from `drain_uploads`
     /// (the glyph atlases the frame's glyph instances sample).
+    pub fn text_ref(&self) -> &Text {
+        self.text.as_ref().expect("Ui: text is out while painting")
+    }
+
     pub fn text_mut(&mut self) -> &mut Text {
         self.text.as_mut().expect("Ui: text is out while painting")
     }
@@ -3877,7 +3884,7 @@ impl Ui {
                 }
             }
         }
-        if self.client_minor >= 45 {
+        if self.client_minor >= 46 {
             self.route_files(routing != FrameRouting::Settle);
         }
         self.gesture_tick(frame.input.t);
@@ -4831,7 +4838,7 @@ impl Ui {
         if !self.live(b) || !pxui_text::valid_spans(text,spans) { return false; }
         let slot = b.box_slot;
         // A Fit leaf gets its height from line boxes, just as it does in build_label.
-        let line_box = line_box || (self.client_minor >= 45 && matches!(self.slots[slot].node.h, Size::Fit));
+        let line_box = line_box || (self.client_minor >= 46 && matches!(self.slots[slot].node.h, Size::Fit));
         let mut style = *style;
         if line_box && style.line_height <= 0.0 { style.line_height = style.size * 1.2; }
         self.store_styled_text(slot, text, &style, spans, line_box);
@@ -5394,7 +5401,7 @@ impl Ui {
     /// A drop remains readable by the target and its ancestors throughout this frame.
     /// Asking makes `b` a drop zone for this frame's hit tree, so a plain node (no input flags) takes the drop too.
     pub fn drop_target_ref(&mut self, b: &UiBox) -> Option<(bool, &Payload)> {
-        if self.client_minor < 45 && !self.drop_pending() { return None; }
+        if self.client_minor < 46 && !self.drop_pending() { return None; }
         if self.live(b) { (self.slots[b.box_slot].drop_zone, self.drop_zones) = (self.frame_number, self.frame_number); }
         if self.files.hot != 0 {
             if !self.hit_within(self.files.hot, b.box_key) { return None; }

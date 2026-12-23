@@ -25,6 +25,7 @@ fn main() {
         "pointer-gestures-unstable-v1",
         "xdg-foreign-unstable-v2",
         "keyboard-shortcuts-inhibit-unstable-v1",
+        "primary-selection-unstable-v1",
     ];
     let mut build = cc::Build::new();
     build.file("src/shim.c").includes(pkg_config(&["wayland-client", "wayland-cursor", "xkbcommon"], "--cflags-only-I", "-I").unwrap_or_default()).warnings(true);

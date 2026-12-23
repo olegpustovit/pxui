@@ -703,7 +703,7 @@ unsafe fn frame_body_impl(ui: *mut PxuiUi, input: &FrameIn, snapshot: Option<&Px
     } else { None };
     if let Some(point) = motion {
         base.input.events.push(Event::PointerMoved(point));
-    } else if !decode_events(&mut base.input.events, events, registered, engine.client_minor >= 45) {
+    } else if !decode_events(&mut base.input.events, events, registered, engine.client_minor >= 46) {
         let message=if valid_touches(events) { "invalid event kind, code, or UTF-8 payload" } else { "invalid touch payload" };
         base.input.events.clear();
         unsafe { restore_input(ui, base); }
@@ -1169,13 +1169,55 @@ mod tests {
         let events = [event];
         let mut frame = FrameIn::new(100., 100.);
         frame.events = Strided::of(&events);
-        for minor in [13, 44, 45] {
+        for minor in [13, 44, 45, 46] {
             let desc = PxuiUiDesc { abi_built: 2 << 16 | minor, ..PxuiUiDesc::default() };
             let ui = unsafe { pxui_ui_create(&desc, core::ptr::null(), 0, core::ptr::null_mut()) };
             assert_eq!(unsafe { pxui_ui_add_surface(ui, FrameIn::MAIN) }, 0);
-            let expected = if minor < 45 { PXUI_ERR_ARGUMENT } else { 0 };
+            let expected = if minor < 46 { PXUI_ERR_ARGUMENT } else { 0 };
             assert_eq!(unsafe { crate::kit::pxui_ui_wants_frame(ui, frame.events, 0., &mut 0) }, expected);
             assert_eq!(unsafe { pxui_frame(ui, &frame, None, core::ptr::null_mut(), &mut FrameOut::default()) }, expected);
+            assert_eq!(unsafe { pxui_ui_destroy(ui) }, 0);
+        }
+    }
+
+    #[test]
+    fn older_consumers_keep_raw_file_delivery_and_styled_text() {
+        use super::*;
+        use pxui_types::{Event as Wire, Label, Node, Size, ffi::PxuiLabelStyle, theme::ColorToken};
+        let style = PxuiLabelStyle::from(&Label::BODY.line_height(36.).color(ColorToken::ACCENT));
+        for minor in [44, 45, 46] {
+            let desc = PxuiUiDesc { abi_built: 2 << 16 | minor, ..PxuiUiDesc::default() };
+            let ui = unsafe { pxui_ui_create(&desc, core::ptr::null(), 0, core::ptr::null_mut()) };
+            assert_eq!(unsafe { pxui_ui_add_surface(ui, FrameIn::MAIN) }, 0);
+            let mut styled = crate::PxuiBox::default();
+            in_frame(ui, &mut |ui| unsafe {
+                let mut node = Node::DEFAULT.w_px(100.);
+                node.h = Size::Fit;
+                assert_eq!(crate::pxui_ui_node(ui, Str::from("styled"), &node, &mut styled), 0);
+                let core = crate::state::core_box_of(ui, styled).unwrap();
+                let initial = (&mut *(*ui).engine).node_mut(&core).look.text;
+                let spans = pxui_types::TextSpans::default();
+                assert_eq!(crate::pxui_ui_text(ui, &styled, Str::from("Styled"), &style, &spans, 0), 0);
+                let engine = &mut *(*ui).engine;
+                let ink = if minor < 46 { initial } else { engine.color(ColorToken::ACCENT.0) };
+                assert_eq!(engine.node_mut(&core).look.text, ink);
+            });
+            let mut rect = pxui_types::geom::Rect::default();
+            assert_eq!(unsafe { crate::pxui_ui_rect(ui, &styled, &mut rect) }, 0);
+            if minor < 46 { assert!(rect.h < 36., "ABI 2.{minor}: {rect:?}"); }
+            else { assert_eq!(rect.h, 36.); }
+
+            let mut event = Wire::pointer(Wire::FILES_DROPPED, 0, 2., 4.);
+            event.text = Str::from("/old-client-path");
+            let events = [event];
+            let mut frame = FrameIn::new(100., 100.);
+            frame.events = Strided::of(&events);
+            assert_eq!(unsafe { pxui_frame(ui, &frame, None, core::ptr::null_mut(), &mut FrameOut::default()) }, 0);
+            let mut input = Input::default();
+            assert_eq!(unsafe { pxui_ui_input(ui, 0, 0, &mut input) }, 0);
+            assert_eq!(input.events.len, 1);
+            let wire = unsafe { &*input.events.ptr };
+            assert_eq!((wire.kind, wire.code, unsafe { text(wire.text) }), (Wire::FILES_DROPPED, 0, Some("/old-client-path")));
             assert_eq!(unsafe { pxui_ui_destroy(ui) }, 0);
         }
     }

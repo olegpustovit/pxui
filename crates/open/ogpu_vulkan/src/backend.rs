@@ -2034,7 +2034,7 @@ fn create_device(device_live: &Rc<Cell<bool>>, validation: (bool, bool), rays: b
     if device_live.get() {
         return Err(fail(OP, ErrorKind::InvalidState, "adapter already owns a live device"));
     }
-    let warm = if rays { None } else { take_warm() };
+    let warm = if rays { None } else { take_warm(None) };
     let device = match warm {
         Some(device) => device,
         None => vk::Device::create(validation.0, validation.1, rays).map_err(|failure| of_vk(OP, failure))?,
@@ -2094,18 +2094,26 @@ pub fn create_for_ui() -> Box<dyn Driver> {
     driver(validation_mode(), false)
 }
 
-type Opening = std::thread::JoinHandle<Result<vk::Device, vk::Error>>;
-static WARM: std::sync::Mutex<Option<Opening>> = std::sync::Mutex::new(None);
+type Opening = std::sync::mpsc::Receiver<Result<vk::Device, vk::Error>>;
+/// The device being opened and the thread that opens it: a [`Warmup`] closes only its own.
+static WARM: std::sync::Mutex<Option<(std::thread::ThreadId, Opening)>> = std::sync::Mutex::new(None);
 
 /// The device a [`Warmup`] opened, once it is open. None if there is none or it failed: the caller opens its own and reports why.
-fn take_warm() -> Option<vk::Device> {
-    let opening = WARM.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-    opening.join().ok()?.ok()
+/// With `of`, only the one that thread opens.
+fn take_warm(of: Option<std::thread::ThreadId>) -> Option<vk::Device> {
+    let (_, opening) = WARM.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(thread, _)| of.is_none_or(|of| of == *thread))?;
+    opening.recv().ok()?.ok()
 }
 
 /// A device for [`create_for_ui`] being opened on another thread, which loading the driver makes slow. The next UI device on any
-/// thread takes it. Dropping this waits for the thread and closes a device nobody took, so the process never ends inside the driver.
-pub struct Warmup(());
+/// thread takes it. Drop this after that device: the thread lives until then. NVIDIA's driver takes 10 ms to forget a thread, and when one
+/// that used it ends while another is in vkDestroyDevice, both can wait for each other forever (620.85.02). Dropping it closes a device
+/// nobody took, so the process never ends inside the driver.
+pub struct Warmup { thread: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>, opened: std::sync::Arc<Opened> }
+
+/// Whether the opening ended, and who waits for it.
+#[derive(Default)]
+struct Opened(std::sync::Mutex<(bool, Option<Box<dyn FnOnce() + Send>>)>);
 
 impl Warmup {
     /// None when one is already open or the thread cannot start; the device is then opened when it is needed.
@@ -2117,14 +2125,39 @@ impl Warmup {
         let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
         if warm.is_some() { return None; }
         let (validation, fatal) = validation_mode();
-        *warm = Some(std::thread::Builder::new().name("vulkan-open".into())
-            .spawn(move || vk::Device::create_with_cache(validation, fatal, false, cache.as_deref())).ok()?);
-        Some(Self(()))
+        let (opened, opening) = std::sync::mpsc::sync_channel(1);
+        let (end, ended) = std::sync::mpsc::channel();
+        let ready = std::sync::Arc::new(Opened::default());
+        let tell = ready.clone();
+        let thread = std::thread::Builder::new().name("vulkan-open".into()).spawn(move || {
+            let _ = opened.send(vk::Device::create_with_cache(validation, fatal, false, cache.as_deref()));
+            let waiting = { let mut state = tell.0.lock().unwrap_or_else(|e| e.into_inner()); state.0 = true; state.1.take() };
+            if let Some(wake) = waiting { wake(); }
+            let _ = ended.recv();
+        }).ok()?;
+        *warm = Some((thread.thread().id(), opening));
+        Some(Self { thread: Some((end, thread)), opened: ready })
+    }
+
+    /// Whether the next UI device can be had without waiting for the driver, or the opening failed.
+    pub fn ready(&self) -> bool { self.opened.0.lock().unwrap_or_else(|e| e.into_inner()).0 }
+
+    /// Calls `wake` once, on the opening thread, when `ready` turns true; at once if it is.
+    pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) {
+        let mut state = self.opened.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.0 { state.1 = Some(wake); return; }
+        drop(state);
+        wake();
     }
 }
 
 impl Drop for Warmup {
-    fn drop(&mut self) { drop(take_warm()); }
+    fn drop(&mut self) {
+        let Some((end, thread)) = self.thread.take() else { return };
+        drop(take_warm(Some(thread.thread().id())));
+        drop(end);
+        let _ = thread.join();
+    }
 }
 
 /// The same as [`create`] with validation named: (enabled, fatal).

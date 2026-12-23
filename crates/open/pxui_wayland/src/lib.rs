@@ -126,6 +126,19 @@ pub fn configure_native_process() -> Result<(), Error> {
     Ok(())
 }
 
+/// Keeps graphics drivers from waiting for the system bus. For the first line of `main`.
+///
+/// NVIDIA's Vulkan driver asks the system bus for its laptop power service inside `vkCreateInstance`, and a bus that does not
+/// answer holds up the first picture for 25 seconds. Nothing in this process finds that bus through libdbus after this call;
+/// our own use of it names the address and has time limits, and programs we start get the environment as it was.
+///
+/// # Safety
+/// No other thread may run yet: the environment changes for a moment.
+pub unsafe fn keep_drivers_off_the_bus() {
+    // SAFETY: the caller's promise.
+    unsafe { portal::pd_no_system_bus() }
+}
+
 fn clipboard_set(raw: *mut c_void, bytes: &[u8], image: Option<&str>) -> Result<(), Error> {
     if image.is_none() && bytes.contains(&0) { return Err("clipboard text contains a NUL byte".to_owned()); }
     let image = image.map(CString::new).transpose().map_err(|_| "an image type contains a NUL byte".to_owned())?;
@@ -186,6 +199,13 @@ const PASTE_MEDIA: i32 = 20;
 const MODIFIERS: i32 = 21;
 const PINCH: i32 = 22;
 
+#[repr(C)]
+struct ClipboardFormat {
+    mime: *const c_char,
+    bytes: *const u8,
+    len: usize,
+}
+
 unsafe extern "C" {
     fn rw_open(title: *const c_char, width: i32, height: i32, error: *mut i32) -> *mut c_void;
     fn rw_close(window: *mut c_void);
@@ -215,17 +235,23 @@ unsafe extern "C" {
     fn rw_set_cursor_picture(window: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, logical_w: i32, logical_h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
+    fn rw_clipboard_set_formats(window: *mut c_void, formats: *const ClipboardFormat, count: usize) -> i32;
     fn rw_clipboard_set(window: *mut c_void, bytes: *const c_char, len: usize, mime: *const c_char) -> i32;
     fn rw_forward_selection(window: *mut c_void, mimes: *const c_char) -> i32;
     fn rw_take_request(window: *mut c_void, mime: *mut *mut c_char) -> i32;
     fn rw_take_selection(window: *mut c_void, mimes: *mut *const c_char) -> i32;
     fn rw_receive_selection(window: *mut c_void, mime: *const c_char, fd: i32);
+    fn rw_primary_set_text(window: *mut c_void, bytes: *const c_char, len: usize) -> i32;
+    fn rw_receive_primary_text(window: *mut c_void, fd: i32);
     fn rw_clipboard_has_text(window: *mut c_void) -> i32;
     fn rw_set_image_drops(window: *mut c_void, enabled: i32);
     fn rw_request_paste(window: *mut c_void, media: i32) -> i32;
     fn rw_clipboard_get(window: *mut c_void, timeout_ms: i32) -> *mut c_char;
     fn rw_set_relative(window: *mut c_void, enabled: i32) -> i32;
     fn rw_request_frame(window: *mut c_void);
+    fn rw_early(window: *mut c_void, width: i32, height: i32, slot: *mut i32) -> *mut u8;
+    fn rw_present_early(window: *mut c_void, slot: i32);
+    fn rw_early_over(window: *mut c_void);
     fn rw_minimize(window: *mut c_void);
     fn rw_frame_ready(window: *mut c_void) -> i32;
     fn rw_frame_stats(window: *mut c_void, out: *mut u64);
@@ -503,9 +529,11 @@ impl Window {
         match raw.kind {
             KEY => {
                 let key = translate::key(raw.b as u32, raw.c as u32, raw.x as u32);
+                // Behind another press its text comes in any case: that one may be a shortcut to a text field.
+                let wanted = self.text_input || events.iter().any(|event| matches!(event, Event::KeyPressed(_)));
                 self.modifiers.key(key, raw.e as u8, raw.a != 0, events);
                 if raw.a != 0 {
-                    let typed = translate::typed(&text, raw.e).filter(|_| self.text_input).map(str::to_owned);
+                    let typed = translate::typed(&text, raw.e).filter(|_| wanted).map(str::to_owned);
                     if let Some(typed) = &typed {
                         events.push(Event::TextInput(typed.clone()));
                     }
@@ -717,6 +745,33 @@ impl Window {
         }
     }
 
+    /// A whole picture of the window painted by the processor, for the time the graphics driver takes to open. `paint` gets rows of
+    /// the given number of bytes, four bytes a pixel, blue first, at `extent().drawable`; what they held before is undefined. Call
+    /// it only while `frame_ready`; it asks for the next frame callback itself.
+    /// False when it cannot show one now, or any more; the next frame of the GPU then shows everything.
+    /// Allocates: the first time, and after a resize.
+    pub fn present_pixels(&mut self, paint: &mut dyn FnMut(&mut [u8], usize)) -> Result<bool, Error> {
+        let raw = self.live()?;
+        let (width, height) = self.extent.drawable;
+        let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else { return Ok(false) };
+        let mut slot = 0;
+        // SAFETY: a live window and an out-slot.
+        let rows = unsafe { rw_early(raw, width, height, &mut slot) };
+        if rows.is_null() { return Ok(false); }
+        // SAFETY: the shim maps height rows of width pixels, which the compositor does not read until they are presented.
+        paint(unsafe { std::slice::from_raw_parts_mut(rows, width as usize * height as usize * 4) }, width as usize * 4);
+        // SAFETY: a live window and the slot it gave.
+        unsafe { rw_request_frame(raw); rw_present_early(raw, slot) };
+        Ok(true)
+    }
+
+    /// The GPU presents this window from now on (pxui_host says so at each present): the memory of `present_pixels` goes back as soon as the compositor has let go of it.
+    /// Allocates: never.
+    pub fn end_pixels(&mut self) {
+        // SAFETY: a live window.
+        if let Ok(raw) = self.live() { unsafe { rw_early_over(raw) }; }
+    }
+
     /// Asks the compositor to minimise the window (xdg_toplevel.set_minimized; it may ignore the request). A
     /// minimised surface gets no frame callbacks, so a frame-paced host stops drawing until it is shown again.
     pub fn minimize(&mut self) -> Result<(), Error> {
@@ -908,7 +963,8 @@ impl Window {
 
     /// Text input runs only while a text field has focus: `Some((region, cursor))` (logical points, `cursor` an
     /// x offset into the region) starts it and places the input method's caret there, `None` stops it. Typed
-    /// text arrives as TextInput, the input method's composition as TextEditing and its result as TextInput.
+    /// text arrives as TextInput, the input method's composition as TextEditing and its result as TextInput. A key read
+    /// together with a press before it brings its text also without a text field: that press may focus one.
     pub fn set_text_input(&mut self, area: Option<((i64, i64, i64, i64), i64)>) -> Result<(), Error> {
         self.set_text_input_with_privacy(area, false)
     }
@@ -992,6 +1048,30 @@ impl Window {
         clipboard_set(self.live()?, bytes, Some(mime))
     }
 
+    /// Claims the seat clipboard with several MIME representations of the same item.
+    /// Copies up to eight distinct MIME types and 10 MiB in total. Needs a current input serial.
+    pub fn set_clipboard_formats(&mut self, formats: &[(&str, &[u8])]) -> Result<(), Error> {
+        if formats.is_empty() || formats.len() > 8 {
+            return Err("invalid clipboard format count".to_owned());
+        }
+        let raw = self.live()?;
+        let mut names: [Option<CString>; 8] = Default::default();
+        for (i, (mime, _)) in formats.iter().enumerate() {
+            names[i] = Some(CString::new(*mime).map_err(|_| "invalid clipboard MIME type".to_owned())?);
+        }
+        let data: [ClipboardFormat; 8] = std::array::from_fn(|i| {
+            let mime = names[i].as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+            let data = formats.get(i).map_or(&[][..], |(_, data)| *data);
+            ClipboardFormat { mime, bytes: data.as_ptr(), len: data.len() }
+        });
+        // SAFETY: the live shim copies the MIME strings and their bounded byte slices synchronously.
+        match unsafe { rw_clipboard_set_formats(raw, data.as_ptr(), formats.len()) } {
+            0 => Ok(()),
+            4 => Err("out of memory".to_owned()),
+            _ => Err("cannot set clipboard formats".to_owned()),
+        }
+    }
+
     /// The clipboard's types when it changed since the last call: another client copied, or this window did. For a host of
     /// other programs, which passes them on; a selection it forwards itself is not reported.
     pub fn take_selection(&mut self) -> Option<Vec<String>> {
@@ -1032,6 +1112,26 @@ impl Window {
         let copied = unsafe { CStr::from_ptr(mime) }.to_string_lossy().into_owned();
         unsafe { rw_event_free(mime) };
         Some((copied, unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Claims the seat's primary selection with selected text and the latest input serial.
+    /// Fails without the primary-selection protocol or for empty or oversized text. This leaves the clipboard unchanged.
+    pub fn set_primary_selection(&mut self, text: &str) -> Result<(), Error> {
+        let raw = self.live()?;
+        // SAFETY: the live shim copies the bounded byte slice before this call returns.
+        match unsafe { rw_primary_set_text(raw, text.as_ptr().cast(), text.len()) } {
+            0 => Ok(()),
+            4 => Err("out of memory".to_owned()),
+            _ => Err("cannot set the primary selection".to_owned()),
+        }
+    }
+
+    /// Asks the primary selection's owner to write text into the descriptor, which closes on completion.
+    /// Call in response to a paste action. No data is written if there is no primary text offer.
+    pub fn receive_primary_selection(&mut self, fd: OwnedFd) {
+        let Ok(raw) = self.live() else { return };
+        // SAFETY: the live shim takes the descriptor and closes it after use.
+        unsafe { rw_receive_primary_text(raw, fd.into_raw_fd()) }
     }
 
     /// The clipboard's text read synchronously through this window's seat, waiting at most a second for the
@@ -1125,7 +1225,7 @@ impl Window {
     /// ```
     pub fn system_preferences(&mut self) -> (u32, bool) {
         if self.raw.is_none() { return (0, false); }
-        if self.system_preferences.is_none() {
+        if self.system_preferences.as_ref().is_none_or(|monitor| monitor.as_ref().is_some_and(portal::settings::Preferences::ended)) {
             self.system_preferences = Some(portal::settings::Preferences::open(self.waker()));
         }
         self.system_preferences.as_ref().and_then(Option::as_ref)
