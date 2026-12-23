@@ -66,6 +66,11 @@ mod file_dialogs;
 #[cfg(all(feature = "sdl", any(target_os = "macos", target_os = "ios")))]
 pub use file_dialogs::FileDialogs;
 
+#[cfg(any(target_os = "linux", all(feature = "sdl", any(target_os = "macos", target_os = "ios"))))]
+mod preferences;
+#[cfg(any(target_os = "linux", all(feature = "sdl", any(target_os = "macos", target_os = "ios"))))]
+pub use preferences::Preferences;
+
 #[cfg(target_os = "linux")]
 pub use pxui_wayland::{CursorShape, DialogFilter, DialogKind, Disk, DiskNews, Disks, FileDialogs, Notification, NotificationEnd, Notifications, Tray, TrayItem, TrayMenu, TrayRow, Waker, Window, keep_drivers_off_the_bus};
 

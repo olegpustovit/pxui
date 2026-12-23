@@ -22,6 +22,7 @@ mod portal;
 pub use portal::dialogs::FileDialogs;
 pub use portal::disks::{Disk, DiskNews, Disks};
 pub use portal::notifications::{Notification, NotificationEnd, Notifications};
+pub use portal::settings::Preferences;
 pub use portal::tray::{Tray, TrayItem, TrayMenu, TrayRow};
 pub mod translate;
 
@@ -346,7 +347,7 @@ pub struct Window {
     started: Instant,
     /// The desktop portal's bus, from the first file dialog on.
     portal: Option<portal::Portal>,
-    system_preferences: Option<Option<portal::settings::Preferences>>,
+    system_preferences: Option<Option<Preferences>>,
     /// The surrounding text last sent to the input method and the cursor's byte offset in it.
     surrounding: Option<(String, usize)>,
 }
@@ -1263,11 +1264,12 @@ impl Window {
     /// ```
     pub fn system_preferences(&mut self) -> (u32, bool) {
         if self.raw.is_none() { return (0, false); }
-        if self.system_preferences.as_ref().is_none_or(|monitor| monitor.as_ref().is_some_and(portal::settings::Preferences::ended)) {
-            self.system_preferences = Some(portal::settings::Preferences::open(self.waker()));
+        if self.system_preferences.as_ref().is_none_or(|monitor| monitor.as_ref().is_some_and(Preferences::ended)) {
+            let waker = self.waker();
+            self.system_preferences = Some(Preferences::open(Box::new(move || waker.wake())).ok());
         }
         self.system_preferences.as_ref().and_then(Option::as_ref)
-            .map_or((0, false), portal::settings::Preferences::snapshot)
+            .map_or((0, false), Preferences::snapshot)
     }
 
     /// Opens a file dialog through the XDG desktop portal and returns at once with its id, as pxui_sdl does; a later

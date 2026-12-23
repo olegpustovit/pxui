@@ -82,6 +82,14 @@ fn convert_menu_items(items: &[pxui::MenuItem<'_>], flat_index: &mut i64) -> Vec
     out
 }
 
+pub(crate) fn appearance(system: u32) -> pxui::Appearance {
+    match system {
+        1 => pxui::Appearance::Light,
+        2 => pxui::Appearance::Dark,
+        _ => pxui::Appearance::Unknown,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn clipboard_media_is_taken_only_by_its_token() {
     let mut platform = Platform::default();
@@ -268,11 +276,7 @@ impl Platform {
     /// assert_eq!(pxui_host::Platform::default().appearance(), pxui::Appearance::Unknown);
     /// ```
     pub fn appearance(&self) -> pxui::Appearance {
-        match self.appearance {
-            1 => pxui::Appearance::Light,
-            2 => pxui::Appearance::Dark,
-            _ => pxui::Appearance::Unknown,
-        }
+        appearance(self.appearance)
     }
 
     /// Returns the reduced-motion preference cached at construction or by the last pump.
