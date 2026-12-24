@@ -272,7 +272,10 @@ struct raw {
     int32_t steps[2];
     uint32_t text;
     uint32_t board; // input::seat::Keyboard, of a key
+    uint32_t preview; // what an open sequence shows from this event on: a mark, ENDED, or 0 for no news
 };
+// A shown sequence ended and typed nothing.
+enum { ENDED=0x7fffffff };
 // Input the thread has read and the caller has not taken yet.
 enum { QUEUE=1024 };
 // How long a new picture waits for a frame to take it along.
@@ -308,6 +311,7 @@ struct host {
     struct xkb_state *keys;
     struct xkb_compose_state *compose; // dead keys and compose sequences, loaded at the first one
     bool compose_tried;
+    bool compose_preview,compose_shown; // report an open sequence as a composition
     _Atomic bool enabled,disabling; // libseat may call back on the input thread too, while that opens a device
     bool failed,started,pending,suspended;
     struct device card;
@@ -1423,6 +1427,7 @@ static void deactivate(struct host *s) {
     s->live=false;
     if (s->seat) drop_input(s); // what is not taken yet went to the screen we are leaving
     if (s->compose) xkb_compose_state_reset(s->compose);
+    s->compose_shown=false;
     for (unsigned i=0;i<COUNT(s->pointers);i++) if (s->pointers[i]) {
         libinput_device_unref(s->pointers[i]);
         s->pointers[i]=NULL;
@@ -1686,6 +1691,16 @@ static uint32_t only_character(struct xkb_compose_state *c) {
     for (int i=1;i<bytes;i++) character=character<<6|(text[i]&0x3f);
     return character;
 }
+// What a sequence shows while open: the mark of a dead key, else what the key types.
+static uint32_t compose_mark(xkb_keysym_t sym,uint32_t typed) {
+    static const uint16_t marks[]={0x60,0xb4,0x5e,0x7e,0xaf,0x2d8,0x2d9,0xa8,0x2da,0x2dd,0x2c7,0xb8,0x2db}; // dead_grave .. dead_ogonek
+    if (sym>=XKB_KEY_dead_grave && sym<XKB_KEY_dead_grave+sizeof(marks)/sizeof(*marks)) return marks[sym-XKB_KEY_dead_grave];
+    return typed ? typed : 0xb7;
+}
+void pxui_drm_set_compose_preview(struct host *s,int32_t enabled) {
+    s->compose_preview=enabled;
+    if (!enabled) s->compose_shown=false;
+}
 // What a pressed key types once composed: nothing while a sequence is open or when the key cancels it, its result when it closes,
 // else its own.
 static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
@@ -1696,8 +1711,12 @@ static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
     if (!c || xkb_compose_state_feed(c,sym)!=XKB_COMPOSE_FEED_ACCEPTED) return;
     enum xkb_compose_status status=xkb_compose_state_get_status(c);
     if (status==XKB_COMPOSE_NOTHING) return;
+    if (status==XKB_COMPOSE_COMPOSING) {
+        if (s->compose_preview) { r->preview=compose_mark(sym,r->text); s->compose_shown=true; }
+        r->text=0;
+        return;
+    }
     r->text=0;
-    if (status==XKB_COMPOSE_COMPOSING) return;
     // A key carries one character. The locales' sequences name its symbol; one of the person's own (~/.XCompose) may name
     // only its text, and one of several characters is not typed.
     if (status==XKB_COMPOSE_COMPOSED) {
@@ -1705,6 +1724,9 @@ static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
         if (!r->text) r->text=only_character(c);
     }
     xkb_compose_state_reset(c);
+    // The text ends the composition shown; with none to type, it has to be ended.
+    if (s->compose_shown && !r->text) r->preview=ENDED;
+    s->compose_shown=false;
 }
 static void keyboard(struct host *s,struct raw *r) {
     if (r->down) s->held++;
@@ -1990,7 +2012,11 @@ int pxui_drm_next(struct host *s,struct raw *r) {
 #endif
         if (r->kind==1) keyboard(s,r);
         // A dead key pressed before a click was meant for where the typing was then.
-        if (r->kind==4 && r->down && s->compose) xkb_compose_state_reset(s->compose);
+        if (r->kind==4 && r->down && s->compose) {
+            xkb_compose_state_reset(s->compose);
+            if (s->compose_shown) r->preview=ENDED;
+            s->compose_shown=false;
+        }
         return 1;
     }
 }
@@ -2349,17 +2375,18 @@ static bool blank(const struct host *s) {
     return true;
 }
 struct step { uint32_t kind,code,typed; };
-// Presses, and lets go of, each in turn: whether every press typed what it should, and no release anything.
-static bool types(struct host *s,const struct step *steps,size_t count) {
+// Presses, and lets go of, each in turn: whether every press typed what it should and showed `previews`' of it, nothing if
+// that is NULL, and no release either.
+static bool types(struct host *s,const struct step *steps,size_t count,const uint32_t *previews) {
     bool ok=true;
     for (size_t i=0;ok && i<count;i++) {
         struct raw in={.kind=steps[i].kind,.code=steps[i].code,.down=1},got;
         pthread_mutex_lock(&s->in); receive(s,&in); pthread_mutex_unlock(&s->in);
-        ok=pxui_drm_next(s,&got) && got.text==steps[i].typed;
+        ok=pxui_drm_next(s,&got) && got.text==steps[i].typed && got.preview==(previews ? previews[i] : 0);
         if (in.kind!=1) continue;
         in.down=0;
         pthread_mutex_lock(&s->in); receive(s,&in); pthread_mutex_unlock(&s->in);
-        ok=ok && pxui_drm_next(s,&got) && !got.text;
+        ok=ok && pxui_drm_next(s,&got) && !got.text && !got.preview;
     }
     return ok;
 }
@@ -2380,7 +2407,18 @@ int pxui_drm_test_compose(void) {
         {1,13,0},{4,0x110,0},{1,18,'e'}, // a click in between
         {1,97,0},{1,24,0},{1,46,0xa9}, // Compose, o, c
     };
-    bool ok=types(s,system,sizeof(system)/sizeof(*system));
+    bool ok=types(s,system,sizeof(system)/sizeof(*system),NULL);
+    // With a preview: the marks, a key that does not fit and a click end it, and a composed character needs no end.
+    static const struct step shown[]={
+        {1,13,0},{1,18,0xe9},
+        {1,13,0},{1,32,0},
+        {1,13,0},{4,0x110,0},{1,18,'e'},
+        {1,97,0},{1,24,0},{1,46,0xa9},
+    };
+    static const uint32_t previews[]={0xb4,0, 0xb4,ENDED, 0xb4,ENDED,0, 0xb7,'o',0};
+    s->compose_preview=true;
+    ok=ok && types(s,shown,sizeof(shown)/sizeof(*shown),previews);
+    s->compose_preview=false;
     // A sequence of one's own, as ~/.XCompose writes them, may name text and no symbol.
     static const char own[]="<Multi_key> <s> <h> : \"\xf0\x9f\xa4\xb7\"\n";
     struct xkb_compose_table *table=xkb_compose_table_new_from_buffer(s->ctx,own,sizeof(own)-1,"en_US.UTF-8",
@@ -2389,7 +2427,7 @@ int pxui_drm_test_compose(void) {
     s->compose=table ? xkb_compose_state_new(table,XKB_COMPOSE_STATE_NO_FLAGS) : NULL;
     xkb_compose_table_unref(table);
     static const struct step one[]={{1,97,0},{1,31,0},{1,35,0x1f937}};
-    ok=ok && s->compose && types(s,one,sizeof(one)/sizeof(*one));
+    ok=ok && s->compose && types(s,one,sizeof(one)/sizeof(*one),NULL);
     pxui_drm_close(s);
     return ok;
 }

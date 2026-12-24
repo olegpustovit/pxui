@@ -198,6 +198,41 @@ fn dead_keys_and_compose_type(ordinary: bool) {
     server.join().unwrap();
 }
 
+/// A web page is told of composing, so it gets what an input method would say.
+#[test]
+fn a_compose_preview_shows_what_the_window_composes() {
+    let (mut window, compositor, server) = open("preview");
+    compositor.keymap('o');
+    compositor.enter(&[]);
+    read(&mut window);
+    window.set_key_text(true).unwrap();
+    window.set_compose_preview(true);
+    let mut typed = |codes: &[u32]| {
+        for code in codes {
+            compositor.key(*code, PRESSED);
+            compositor.key(*code, 0);
+        }
+        let heard = read(&mut window).into_iter().filter_map(|event| match event {
+            Event::TextEditing { text, start, .. } => Some(format!("{}@{start}", text.as_str())),
+            Event::TextInput(text) => Some(text.as_str().to_owned()),
+            _ => None,
+        });
+        heard.collect::<Vec<_>>()
+    };
+    assert_eq!(typed(&[DEAD_ACUTE]), ["´@1"]);
+    assert_eq!(typed(&[E]), ["é"]);
+    assert_eq!(typed(&[COMPOSE, APOSTROPHE]), ["·@1", "'@1"]);
+    assert_eq!(typed(&[E]), ["é"]);
+    assert_eq!(typed(&[DEAD_ACUTE, code('d')]), ["´@1", "@0"], "the key that does not fit only ends it");
+    assert_eq!(typed(&[code('d')]), ["d"]);
+    assert_eq!(typed(&[DEAD_ACUTE]), ["´@1"]);
+    compositor.button(1, PRESSED);
+    compositor.button(2, 0);
+    assert_eq!(typed(&[E]), ["@0", "e"]);
+    drop(window);
+    server.join().unwrap();
+}
+
 #[test]
 fn a_key_held_as_the_keyboard_comes_is_not_typed_here() {
     let (mut window, compositor, server) = open("held-key");

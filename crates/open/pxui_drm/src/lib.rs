@@ -143,6 +143,7 @@ struct Raw {
     steps: [i32; 2],
     text: u32,
     board: u32,
+    preview: u32,
 }
 
 pub use input::seat::{Axis, Input, Keyboard};
@@ -153,6 +154,7 @@ unsafe extern "C" {
     fn pxui_drm_now() -> u64;
     fn pxui_drm_vrr(host: *mut c_void, on: i32) -> i32;
     fn pxui_drm_open() -> *mut c_void;
+    fn pxui_drm_set_compose_preview(host: *mut c_void, enabled: i32);
     fn pxui_drm_suspend(host: *mut c_void, suspend: i32);
     fn pxui_drm_close(host: *mut c_void);
     fn pxui_drm_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
@@ -204,7 +206,21 @@ impl Seat {
             self.keyboard = keyboard;
             raw(events.len(), Input::Keyboard(keyboard), None);
         }
+        // A click ends a composition before it lands; a key shows its mark after it.
+        let preview = (r.preview != 0).then(|| {
+            // What is no character, the end of one, shows nothing.
+            let text = char::from_u32(r.preview).map(String::from).unwrap_or_default();
+            Event::TextEditing { start: i64::from(!text.is_empty()), length: 0, text: text.as_str().into() }
+        });
+        let preview = match preview {
+            Some(preview) if r.kind != 1 => {
+                events.push(preview);
+                None
+            }
+            preview => preview,
+        };
         let event = self.event(r, limit, events);
+        events.extend(preview);
         raw(
             events.len(),
             event,
@@ -794,6 +810,15 @@ impl Window {
     }
     pub fn waker(&self) -> Waker {
         self.wake.clone()
+    }
+    /// Reports dead keys and compose sequences as an input method's composition: TextEditing with a mark while one is
+    /// open, then its character, or an empty TextEditing where the last key does not fit, which then types nothing. For
+    /// what is told of composing, a web page for one; off, only the keys and the text.
+    pub fn set_compose_preview(&mut self, enabled: bool) {
+        if let Ok(host) = self.live() {
+            // SAFETY: a live window.
+            unsafe { pxui_drm_set_compose_preview(host, i32::from(enabled)) };
+        }
     }
     pub fn set_wake_fd(&mut self, fd: i32) {
         self.extra = fd;

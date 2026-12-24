@@ -238,6 +238,7 @@ unsafe extern "C" {
     fn rw_set_cursor(window: *mut c_void, shape: i32) -> i32;
     fn rw_set_cursor_picture(window: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, logical_w: i32, logical_h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
+    fn rw_set_compose_preview(window: *mut c_void, enabled: i32);
     fn rw_reset_text_input(window: *mut c_void);
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
     fn rw_clipboard_set_formats(window: *mut c_void, formats: *const ClipboardFormat, count: usize) -> i32;
@@ -981,6 +982,16 @@ impl Window {
         }
         self.cursor_picture = true;
         Ok(())
+    }
+
+    /// Reports the dead keys and compose sequences this window composes itself as an input method's composition:
+    /// TextEditing with a mark while one is open, then its text, or an empty TextEditing where the last key does not fit,
+    /// which then types nothing. For what is told of composing, a web page for one; off, only the keys and the text.
+    pub fn set_compose_preview(&mut self, enabled: bool) {
+        if let Ok(raw) = self.live() {
+            // SAFETY: a live window.
+            unsafe { rw_set_compose_preview(raw, i32::from(enabled)) };
+        }
     }
 
     /// Text input runs only while a text field has focus: `Some((region, cursor))` (logical points, `cursor` an

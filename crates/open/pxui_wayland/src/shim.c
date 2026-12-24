@@ -6,6 +6,7 @@
 #include <wayland-client.h>
 #include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon.h>
+#include <stdio.h>
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 #include <errno.h>
@@ -148,6 +149,10 @@ typedef struct rw {
   struct xkb_state *xkb_state;
   struct xkb_compose_state *compose; /* dead keys and compose sequences, loaded at the first one */
   int compose_tried;
+  int compose_preview; /* report an open sequence as a composition */
+  int compose_shown;
+  char compose_next[64]; /* what it shows after the key being read; compose_changed says so */
+  int compose_changed;
   char *keymap_text; /* the compositor's keymap, for a client that serves keyboards of its own */
   size_t keymap_length;
   int keymap_changed;
@@ -575,8 +580,14 @@ static void end_uri_drag(rw *w, struct wl_data_source *source, int result) {
   w->uri_drag_dropped = 0;
   w->uri_drag_result = result;
 }
+static void compose_show(rw *w, const char *preview) {
+  int length = (int)strlen(preview);
+  w->compose_shown = length > 0;
+  push(w, (rw_event){.kind = RW_PREEDIT, .a = length, .b = length, .text = copy(preview)});
+}
 static void compose_forget(rw *w) {
   if (w->compose) xkb_compose_state_reset(w->compose);
+  if (w->compose_shown) compose_show(w, "");
 }
 static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
   rw *w = data;
@@ -683,6 +694,17 @@ static struct xkb_compose_state *composer(rw *w) {
   xkb_compose_table_unref(table);
   return w->compose;
 }
+/* What a sequence shows while open: the mark of a dead key, else what the key types. */
+static const char *compose_mark(xkb_keysym_t sym, const char *typed) {
+  static const char *const marks[] = {"`", "´", "^", "~", "¯", "˘", "˙", "¨", "˚", "˝", "ˇ", "¸", "˛"}; /* dead_grave .. dead_ogonek */
+  if (sym >= XKB_KEY_dead_grave && sym < XKB_KEY_dead_grave + sizeof marks / sizeof *marks) return marks[sym - XKB_KEY_dead_grave];
+  return *typed ? typed : "·";
+}
+static void compose_next(rw *w, const char *preview) {
+  if (!w->compose_preview) return;
+  snprintf(w->compose_next, sizeof w->compose_next, "%s", preview);
+  w->compose_changed = 1;
+}
 /* What a pressed key types once composed: nothing while a sequence is open or when the key cancels it, its result when it closes,
    else what it typed already. Says whether the sequence took the key, which then does not repeat. */
 static int compose_key(rw *w, xkb_keycode_t code, char *text, size_t size) {
@@ -693,10 +715,17 @@ static int compose_key(rw *w, xkb_keycode_t code, char *text, size_t size) {
   if (!compose || xkb_compose_state_feed(compose, sym) != XKB_COMPOSE_FEED_ACCEPTED) return 0;
   enum xkb_compose_status status = xkb_compose_state_get_status(compose);
   if (status == XKB_COMPOSE_NOTHING) return 0;
+  if (status == XKB_COMPOSE_COMPOSING) {
+    compose_next(w, compose_mark(sym, text));
+    text[0] = 0;
+    return 1;
+  }
   text[0] = 0;
-  if (status == XKB_COMPOSE_COMPOSING) return 1;
   if (status == XKB_COMPOSE_COMPOSED) xkb_compose_state_get_utf8(compose, text, size);
   xkb_compose_state_reset(compose);
+  /* The text ends the composition shown; with none to type, it has to be ended. */
+  if (status == XKB_COMPOSE_COMPOSED && *text) w->compose_shown = 0;
+  else if (w->compose_shown) compose_next(w, "");
   return status == XKB_COMPOSE_COMPOSED;
 }
 static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
@@ -717,6 +746,8 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
   int composed = down && !(mods & (2 | 4 | 8)) && compose_key(w, code, text, sizeof text);
   push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = !composed && xkb_keymap_key_repeats(w->keymap, code),
                      .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && *text ? copy(text) : NULL});
+  if (w->compose_changed) compose_show(w, w->compose_next);
+  w->compose_changed = 0;
 }
 static void keyboard_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
   rw *w = data;
@@ -1600,6 +1631,10 @@ int32_t rw_set_surrounding(rw *w, const char *text, int32_t cursor, int32_t anch
   w->surround_anchor = anchor;
   text_sync(w);
   return 0;
+}
+void rw_set_compose_preview(rw *w, int enabled) {
+  w->compose_preview = enabled;
+  if (!enabled) w->compose_shown = 0;
 }
 /* 0 applied (or applied when the surface gains text focus); 1 no text-input-v3. */
 int32_t rw_set_text_input(rw *w, int32_t enabled, int32_t x, int32_t y, int32_t width, int32_t height, int32_t secure) {
