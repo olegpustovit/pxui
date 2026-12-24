@@ -283,6 +283,8 @@ enum { HOLD_NS=50000000 };
 enum { CARRY_NS=25000000, SLOW_NS=4000000 };
 // The ages' histogram, in quarters of a millisecond; and for how long a refresh is still reckoned from the last flip.
 enum { AGES=200, AGE_STEP_NS=250000 };
+// How long before the refresh a move that waited behind a frame goes out.
+enum { LATE_NS=2000000 };
 static const uint64_t GRID_NS=60000000000;
 // What the pointer's thread committed, and how long the slow ones took: on some drivers a commit waits a refresh.
 // `slow_ahead` counts the slow moves sent while a frame was on its way. The ages are of the position on the screen at a
@@ -384,6 +386,9 @@ struct host {
     // refresh it should make, 0 unknown.
     uint64_t grid,interval,due;
     bool flying;
+    // PXUI_DRM_LATE_POINTER; the refresh a move is waiting for, or 0; and until when none waits, after one missed it.
+    bool late_pointer;
+    uint64_t held_for,hold_off;
     // Times of motion: the newest, the newest the caller took, the first the plane does not have, and the newest of the
     // position that `age_due` shows.
     uint64_t moved_at,taken_at,unshown,aged,age_due,age_worst;
@@ -646,6 +651,13 @@ static void flying(struct host *s,uint64_t at) {
 }
 // Whether frames take the pointer along.
 static bool riding(const struct host *s) { return s->carry && !s->late && !s->refused; }
+// With PXUI_DRM_LATE_POINTER a move behind a frame waits until shortly before the refresh that frame should make: it then
+// comes back soon, and that refresh shows where the pointer was just before it. 0: it goes at once, as it does when that
+// refresh is unknown or past, or a move that waited missed its own within the last second. Under `in`.
+static uint64_t hold(const struct host *s,uint64_t now) {
+    if (!s->late_pointer || !s->flying || !s->due || riding(s) || now<s->hold_off || now+LATE_NS>=s->due) return 0;
+    return s->due-LATE_NS;
+}
 // Puts on the plane what was last asked for. The commit is of the cursor alone: shown at once, and back after any
 // frame on its way, which no frame's commit waits for in turn (NVIDIA queues no flip for a cursor that only moves,
 // so none is refused as busy on its account). A picture already there only moves, by the call other drivers never hold
@@ -719,6 +731,18 @@ static void *cursor_thread(void *data) {
         bool carried=s->waited && !s->lapsed;
         if (s->claimed) pthread_cond_wait(&s->moved,&s->in);
         else if (s->want && s->live) {
+            uint64_t now=pxui_drm_now(),until=hold(s,now);
+            if (until) { // the next motion wakes it too, and finds the same time
+                s->held_for=s->due;
+                struct timespec at={until/1000000000,until%1000000000};
+                pthread_cond_timedwait(&s->moved,&s->in,&at);
+                continue;
+            }
+            if (s->held_for) {
+                s->stats.held++;
+                if (now>=s->held_for) { s->stats.held_late++; s->hold_off=now+1000000000; }
+                s->held_for=0;
+            }
             pthread_mutex_unlock(&s->in);
             show(s,false);
             pthread_mutex_lock(&s->in);
@@ -2083,6 +2107,8 @@ static bool start_threads(struct host *s) {
     for (unsigned i=0;i<COUNT(crashes);i++) sigdelset(&all,crashes[i]);
     pthread_sigmask(SIG_SETMASK,&all,&old);
     s->threads=true;
+    const char *late=getenv("PXUI_DRM_LATE_POINTER");
+    s->late_pointer=late && atoi(late)>0;
     bool ok=!pthread_create(&s->reader,NULL,input_thread,s);
     if (ok && pthread_create(&s->mover,NULL,cursor_thread,s)) {
         pthread_mutex_lock(&s->in); s->quit=true; pthread_mutex_unlock(&s->in);
@@ -2393,13 +2419,15 @@ out:
     return step;
 }
 // Sixty frames at `hz`, each due at the next refresh, a mouse moving every 2 ms beside them: what the stats then say.
-int pxui_drm_test_age(int hz,struct pxui_drm_pointer_stats *out) {
+// With `late` moves wait for the refresh, whatever the environment says.
+int pxui_drm_test_age(int hz,int late,struct pxui_drm_pointer_stats *out) {
     int pipes[2],step=0,fence=-1;
     struct host *s=calloc(1,sizeof(*s));
     if (!s || pipe2(pipes,O_NONBLOCK|O_CLOEXEC)) return 0;
     init_locks(s);
     s->card.fd=-1; s->committing=-1; s->script=pipes[0]; s->output.crtc=3; s->output.cursor.id=8; s->started=s->live=true;
     if (!simulated_cursor(s,64) || !start_threads(s)) return 0;
+    s->late_pointer=late;
     s->pace=1000000000/hz;
     s->output.primary.id=7;
     for (int i=0;i<=H;i++) s->output.primary.prop[i]=i+1;

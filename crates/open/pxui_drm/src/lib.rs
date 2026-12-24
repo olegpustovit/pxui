@@ -1577,16 +1577,21 @@ mod tests {
     #[test]
     fn a_move_behind_a_frame_is_slow_and_shows_an_old_position() {
         unsafe extern "C" {
-            fn pxui_drm_test_age(hz: i32, out: *mut super::PointerStats) -> i32;
+            fn pxui_drm_test_age(hz: i32, late: i32, out: *mut super::PointerStats) -> i32;
         }
         for hz in [60, 144] {
-            let mut stats = super::PointerStats::default();
-            assert_eq!(unsafe { pxui_drm_test_age(hz, &mut stats) }, 1, "{hz} Hz: {stats:?}");
+            let [mut now, mut late] = [super::PointerStats::default(); 2];
+            assert_eq!(unsafe { pxui_drm_test_age(hz, 0, &mut now) }, 1, "{hz} Hz: {now:?}");
+            assert_eq!(unsafe { pxui_drm_test_age(hz, 1, &mut late) }, 1, "{hz} Hz: {late:?}");
             let period = 1_000_000_000 / hz as u64;
             // Moves sent behind a frame come back with it, and the refresh shows where the first of them was.
-            assert!(stats.ages >= 20 && stats.age_p95_ns >= period / 2 && stats.age_median_ns <= stats.age_p95_ns
-                && stats.age_p95_ns <= stats.age_worst_ns && stats.held == 0, "{hz} Hz: {stats:?}");
-            assert!(period < 8_000_000 || (stats.slow_ahead >= 20 && stats.slow_ahead * 2 >= stats.slow_moves), "{hz} Hz: {stats:?}");
+            assert!(now.ages >= 20 && now.age_p95_ns >= period / 2 && now.age_median_ns <= now.age_p95_ns
+                && now.age_p95_ns <= now.age_worst_ns && now.held == 0, "{hz} Hz: {now:?}");
+            assert!(period < 8_000_000 || (now.slow_ahead >= 20 && now.slow_ahead * 2 >= now.slow_moves), "{hz} Hz: {now:?}");
+            // Waiting until shortly before the refresh it shows where the pointer was then.
+            assert!(late.held >= 20 && late.held_late * 4 <= late.held && late.age_median_ns <= 5_000_000
+                && late.age_median_ns < now.age_median_ns && late.age_p95_ns < now.age_p95_ns && late.slow_moves < now.slow_moves / 4 + 3,
+                "{hz} Hz: {late:?}");
         }
     }
 
