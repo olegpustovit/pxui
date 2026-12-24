@@ -134,6 +134,7 @@ struct Snapshot {
     width: u32,
     height: u32,
     active: u32,
+    unplugged: u32,
 }
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
@@ -154,6 +155,7 @@ struct Raw {
     board: u32,
     preview: u32,
     composed: u32,
+    repeats: u32,
 }
 
 pub use input::seat::{Axis, Input, Keyboard};
@@ -340,6 +342,64 @@ impl Seat {
         }
     }
 }
+/// The press a held key made once more, in the last pump. The seat has no event for it: programs of a compositor repeat keys
+/// themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repeated {
+    /// Which of the pump's events is its KeyPressed.
+    pub at: usize,
+    /// The evdev code.
+    pub key: u32,
+    /// When it was due, in milliseconds on the clock of the seat's events.
+    pub time: u32,
+    /// What it types, as pump_with_text lends it for a press.
+    pub text: Option<char>,
+}
+/// The key that is down and repeats, the last one pressed: libinput sends one press. `wait` sleeps until it is due, so nothing
+/// runs without one.
+struct Repeat {
+    period: u64,
+    delay: u64,
+    held: Raw,
+    due: u64,
+}
+impl Default for Repeat {
+    fn default() -> Self {
+        Repeat { period: 1_000_000_000 / 25, delay: 600_000_000, held: Raw::default(), due: 0 }
+    }
+}
+impl Repeat {
+    /// It may be a letter of a password, which does not stay behind.
+    fn stop(&mut self) {
+        // SAFETY: an exclusive reference to a plain value.
+        unsafe { std::ptr::write_volatile(&mut self.held, Raw::default()) };
+    }
+    fn deadline(&self) -> Option<u64> {
+        (self.held.kind != 0).then_some(self.due)
+    }
+    /// A key as the seat had it. Another press takes over, and Control, Alt or Super let go would make another key of it.
+    fn hear(&mut self, r: &Raw) {
+        const SHIFT_AND_CAPS: u32 = 3;
+        if r.down != 0 {
+            self.stop();
+            if r.repeats != 0 && self.period != 0 {
+                self.held = *r;
+                self.due = r.us * 1000 + self.delay;
+            }
+        } else if self.held.kind != 0 {
+            let (then, now) = (self.held.mods, r.mods);
+            if r.code == self.held.code || (then[0] ^ now[0]) & !SHIFT_AND_CAPS != 0 || then[3] != now[3] {
+                self.stop();
+            }
+        }
+    }
+    /// The held key once it is due. The times are even, whenever the caller comes; one that fell behind gets one, not a burst.
+    fn due(&mut self, now: u64) -> Option<Raw> {
+        let due = self.deadline().filter(|due| now >= *due)?;
+        self.due = if due + self.period > now { due + self.period } else { now + self.period };
+        Some(Raw { us: due / 1000, ..self.held })
+    }
+}
 /// Peak render time with gradual decay. Margin tracks deviations from the previous estimate.
 #[derive(Default)]
 struct Pacing {
@@ -449,6 +509,8 @@ pub struct Window {
     theme: Option<theme::Pointer>,
     /// The pointer rides each frame: the caller drags something with it.
     carry: bool,
+    repeat: Repeat,
+    repeated: Option<Repeated>,
 }
 impl Drop for Window {
     fn drop(&mut self) {
@@ -503,6 +565,8 @@ impl Window {
             lost_focus: false,
             cursor_picture: false,
             carry: false,
+            repeat: Repeat::default(),
+            repeated: None,
             theme: None,
         };
         window.refresh()?;
@@ -548,6 +612,7 @@ impl Window {
         self.pump_with_text(events, &mut |end, event, _| raw(end, event))
     }
     /// As pump_with, also lending the printable xkb character for each key press without an owned string.
+    /// A held key's own press again comes last, with no seat packet: `repeated` has the rest of it.
     pub fn pump_with_text(
         &mut self,
         events: &mut Vec<Event>,
@@ -562,6 +627,8 @@ impl Window {
             return false;
         }
         let next = self.frames.state;
+        self.repeated = None;
+        if old.unplugged != next.unplugged { self.repeat.stop(); }
         let lost = std::mem::take(&mut self.lost_focus);
         if lost || old.active != next.active || old.generation != next.generation {
             if lost || old.active != 0 {
@@ -573,6 +640,7 @@ impl Window {
                 events.push(Event::PixelSizeChanged(self.extent().drawable));
             }
             self.pointer.touching = false;
+            self.repeat.stop();
             // Keys held elsewhere are gone. The layout stays.
             self.pointer.modifiers = [0, 0, 0, self.pointer.modifiers[3]];
         }
@@ -580,13 +648,22 @@ impl Window {
         let pos = self.pointer.pos;
         // At most one portable event per raw packet, and the text of a sequence that names several characters after its key. Leave a burst in libinput until the next pump.
         // Untranslated packets also consume a slot in the caller's seat queue.
+        let mut drained = false;
         for _ in events.len()..events.capacity() {
             // A key may bring its text along.
-            if events.capacity() - events.len() < 2 || unsafe { pxui_drm_next(self.host, &mut r) } == 0 {
-                break;
-            }
+            if events.capacity() - events.len() < 2 { break; }
+            drained = unsafe { pxui_drm_next(self.host, &mut r) } == 0;
+            if drained { break; }
             self.pointer.dispatch(self.logical_input(r), self.limit(), events, raw);
+            if r.kind == 1 { self.repeat.hear(&r); }
             if r.composed == 2 && let Some(text) = self.composed() { events.push(Event::TextInput(text)); }
+        }
+        // Once all that was pressed and let go until now is known.
+        if drained && let Some(held) = self.repeat.due(unsafe { pxui_drm_now() }) {
+            r = held;
+            let text = char::from_u32(r.text).filter(|c| !c.is_control());
+            self.repeated = Some(Repeated { at: events.len(), key: r.code, time: (r.us / 1000) as u32, text });
+            events.push(Event::KeyPressed(key::key(r.code, r.sym, r.utf32)));
         }
         // It may be a letter of a password. SAFETY: an exclusive reference to a plain value.
         unsafe { std::ptr::write_volatile(&mut r, Raw::default()) };
@@ -627,7 +704,10 @@ impl Window {
         opts[..options.len()].copy_from_slice(options.as_bytes());
         // Both arrays are terminated and live through the synchronous xkbcommon call.
         match unsafe { pxui_drm_keymap(self.live()?, names.as_ptr(), opts.as_ptr(), self.pointer.modifiers.as_mut_ptr()) } {
-            0 => Ok(true),
+            0 => {
+                self.repeat.stop();
+                Ok(true)
+            }
             1 => Ok(false),
             _ => Err("could not compile XKB map"),
         }
@@ -665,6 +745,7 @@ impl Window {
         unsafe extern "C" {
             fn pxui_drm_set_layout(host: *mut c_void, group: u32, mods: *mut u32);
         }
+        self.repeat.stop();
         if let Ok(host) = self.live() {
             unsafe { pxui_drm_set_layout(host, group, self.pointer.modifiers.as_mut_ptr()) };
         }
@@ -724,6 +805,7 @@ impl Window {
     /// Forward PrepareForSleep notifications. Pump after waking and reimport on generation change.
     pub fn set_suspended(&mut self, suspended: bool) -> Result<(), Error> {
         unsafe { pxui_drm_suspend(self.live()?, i32::from(suspended)) };
+        self.repeat.stop();
         if suspended {
             self.lost_focus |= self.frames.state.active != 0;
             self.frames.update(Snapshot {
@@ -833,6 +915,25 @@ impl Window {
         self.cursor_picture = true;
         if self.cursor == CursorShape::Picture { self.set_cursor(CursorShape::Picture) } else { Ok(()) }
     }
+    /// How often a held key is pressed again in a second, and after how many milliseconds: 25 and 600 unless set. A rate of 0
+    /// is never. A compositor tells its programs the same.
+    pub fn set_key_repeat(&mut self, rate: u32, delay: u32) {
+        self.repeat.stop();
+        self.repeat.period = 1_000_000_000u64.checked_div(rate.into()).unwrap_or(0);
+        self.repeat.delay = u64::from(delay) * 1_000_000;
+    }
+    /// The evdev code of the key that is down and going to repeat.
+    pub fn repeating(&self) -> Option<u32> {
+        self.repeat.deadline().map(|_| self.repeat.held.code)
+    }
+    /// The held key repeats no more: what it was for is gone, or has it now and repeats it itself.
+    pub fn stop_repeat(&mut self) {
+        self.repeat.stop();
+    }
+    /// Which event of the last pump a held key made.
+    pub fn repeated(&self) -> Option<Repeated> {
+        self.repeated
+    }
     pub fn waker(&self) -> Waker {
         self.wake.clone()
     }
@@ -858,7 +959,11 @@ impl Window {
             None => deadline,
         };
         let Ok(host) = self.live() else { return };
-        let ns = deadline.map_or(-1, |d| ((d - self.time()).max(0.) * 1e9) as i64);
+        let mut ns = deadline.map_or(-1, |d| ((d - self.time()).max(0.) * 1e9) as i64);
+        if let Some(due) = self.repeat.deadline() {
+            let left = due.saturating_sub(unsafe { pxui_drm_now() }) as i64;
+            if ns < 0 || left < ns { ns = left; }
+        }
         if unsafe { pxui_drm_wait(host, self.receiver.as_raw_fd(), self.extra, self.watch, ns) } != 0 { self.extra = -1; }
         while self.receiver.recv(&mut [0]).is_ok() {}
     }
@@ -1572,6 +1677,110 @@ mod tests {
             fn pxui_drm_test_lights() -> i32;
         }
         assert_eq!(unsafe { pxui_drm_test_lights() }, 1);
+    }
+    #[test]
+    fn a_held_key_repeats_at_even_times() {
+        const MS: u64 = 1_000_000;
+        let press = |code, us| Raw { kind: 1, code, down: 1, repeats: 1, us, ..Raw::default() };
+        let mut repeat = Repeat::default();
+        assert_eq!(repeat.deadline(), None);
+        repeat.hear(&press(30, 1000));
+        assert!(repeat.deadline() == Some(601 * MS) && repeat.due(601 * MS - 1).is_none());
+        // Asked late, as between two frames, the next time does not move.
+        for (now, us) in [(601, 601_000), (655, 641_000), (681, 681_000), (737, 721_000), (761, 761_000)] {
+            assert_eq!(repeat.due(now * MS).map(|r| (r.code, r.us)), Some((30, us)));
+            assert!(repeat.due(now * MS).is_none(), "one at a time");
+        }
+        // A caller that was held up gets one, and the rhythm begins again from there.
+        assert!(repeat.due(5000 * MS).is_some());
+        assert_eq!(repeat.deadline(), Some(5040 * MS));
+        // Another key let go changes nothing, Shift neither; Control does, the key itself, and any other press.
+        let up = |code, mods| Raw { kind: 1, code, mods, ..Raw::default() };
+        repeat.hear(&up(31, [0; 4]));
+        assert!(repeat.deadline().is_some());
+        repeat.hear(&up(30, [0; 4]));
+        assert!(repeat.deadline().is_none() && repeat.held.code == 0);
+        for (mods, after, goes_on) in [([1, 0, 0, 0], [0; 4], true), ([4, 0, 0, 0], [0; 4], false), ([0; 4], [0, 0, 0, 1], false)] {
+            repeat.hear(&Raw { mods, ..press(14, 0) });
+            repeat.hear(&up(29, after));
+            assert_eq!(repeat.deadline().is_some(), goes_on, "{mods:?}");
+        }
+        repeat.hear(&press(30, 0));
+        repeat.hear(&Raw { repeats: 0, ..press(42, 0) });
+        assert!(repeat.deadline().is_none(), "Shift does not repeat, and ends what did");
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_key_held_on_the_screen_s_own_keyboard_repeats_until_something_ends_it() {
+        unsafe extern "C" {
+            fn pxui_drm_test_key(host: *mut c_void, code: u32, down: u32);
+        }
+        let mut screen = Window::test_device().unwrap();
+        screen.set_keymap("us,ru", "").unwrap();
+        screen.set_key_repeat(100, 50);
+        let mut events = Vec::with_capacity(16);
+        assert!(screen.pump(&mut events));
+        // SAFETY: a live test device; key 0 pulls out a keyboard.
+        let key = |screen: &Window, code: u32, down: bool| unsafe { pxui_drm_test_key(screen.host, code, down.into()) };
+        let turn = |screen: &mut Window, events: &mut Vec<Event>| {
+            events.clear();
+            let mut seat = 0;
+            assert!(screen.pump_with_text(events, &mut |_, _, _| seat += 1));
+            seat
+        };
+        let a = Event::KeyPressed(input::Key::KeyChar('a'));
+        key(&screen, 30, true);
+        assert_eq!(turn(&mut screen, &mut events), 1);
+        assert_eq!((events.as_slice(), screen.repeating(), screen.repeated()), ([a.clone()].as_slice(), Some(30), None));
+        mem_sys::local_reset();
+        let mut times = [0; 12];
+        for time in &mut times {
+            loop {
+                screen.wait(None);
+                assert_eq!(turn(&mut screen, &mut events), 0, "programs hear of none");
+                if let Some(repeated) = screen.repeated() {
+                    assert_eq!((events.as_slice(), repeated.at, repeated.key, repeated.text), ([a.clone()].as_slice(), 0, 30, Some('a')));
+                    *time = repeated.time;
+                    break;
+                }
+            }
+        }
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= 9), "{times:?}");
+        key(&screen, 30, false);
+        turn(&mut screen, &mut events);
+        assert_eq!(screen.repeating(), None);
+        // With nothing held the wait is the caller's own.
+        let start = screen.time();
+        screen.wait(Some(start + 0.12));
+        assert!(screen.time() - start >= 0.12);
+        assert!(turn(&mut screen, &mut events) == 0 && events.is_empty());
+        type End = fn(&mut Window);
+        let ends: [(&str, End); 5] = [
+            ("another layout", |screen| screen.set_layout(1)),
+            ("sleep", |screen| screen.set_suspended(true).unwrap()),
+            ("a keyboard pulled out", |screen| {
+                // SAFETY: as above.
+                unsafe { pxui_drm_test_key(screen.host, 0, 0) }
+            }),
+            ("its caller", |screen| screen.stop_repeat()),
+            ("no repeat", |screen| screen.set_key_repeat(0, 0)),
+        ];
+        for (what, end) in ends {
+            key(&screen, 30, true);
+            turn(&mut screen, &mut events);
+            assert_eq!(screen.repeating(), Some(30), "{what}");
+            end(&mut screen);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            turn(&mut screen, &mut events);
+            assert!(screen.repeating().is_none() && screen.repeated().is_none(), "{what}");
+            screen.set_suspended(false).unwrap();
+            key(&screen, 30, false);
+            turn(&mut screen, &mut events);
+        }
+        key(&screen, 30, true);
+        turn(&mut screen, &mut events);
+        assert_eq!(screen.repeating(), None);
     }
     #[test]
     fn a_backspace_that_took_back_a_dead_key_is_told_by_its_symbol_alone() {
