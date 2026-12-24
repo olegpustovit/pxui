@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 #[repr(C)]
@@ -120,12 +120,24 @@ impl Compositor {
     }
 }
 
+/// A window reaches its compositor by `WAYLAND_DISPLAY`, which is the whole process's: two tests at once would connect to
+/// each other's, and both wait for ever. So the test that first opens one keeps the others out until its thread ends. A
+/// runner with one thread runs every test on the same one, which already has the turn.
+fn take_turns() {
+    static TURN: Mutex<()> = Mutex::new(());
+    thread_local!(static HELD: std::cell::OnceCell<MutexGuard<'static, ()>> = const { std::cell::OnceCell::new() });
+    HELD.with(|held| {
+        held.get_or_init(|| TURN.lock().unwrap_or_else(PoisonError::into_inner));
+    });
+}
+
 /// A window on a compositor of its own, whose thread ends with the window.
 pub fn open(title: &str) -> (Window, Compositor, std::thread::JoinHandle<()>) {
+    take_turns();
     let path = std::env::temp_dir().join(format!("pxui-{title}-{}", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
-    // SAFETY: every test runs in a process of its own, and this one has no other thread yet.
+    // SAFETY: the tests that open a window take turns, and nothing else of theirs changes the environment.
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &path) };
     let (hand, taken) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {

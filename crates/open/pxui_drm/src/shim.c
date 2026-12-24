@@ -1676,6 +1676,16 @@ static struct xkb_compose_state *composer(struct host *s) {
     xkb_compose_table_unref(table);
     return s->compose;
 }
+// The one character that is all of a composed text, or 0.
+static uint32_t only_character(struct xkb_compose_state *c) {
+    unsigned char text[5]={0};
+    int length=xkb_compose_state_get_utf8(c,(char *)text,sizeof(text));
+    int bytes=text[0]<0x80 ? 1 : text[0]>=0xf0 ? 4 : text[0]>=0xe0 ? 3 : 2;
+    if (length!=bytes) return 0;
+    uint32_t character=bytes==1 ? text[0] : text[0]&(0x7fu>>bytes);
+    for (int i=1;i<bytes;i++) character=character<<6|(text[i]&0x3f);
+    return character;
+}
 // What a pressed key types once composed: nothing while a sequence is open or when the key cancels it, its result when it closes,
 // else its own.
 static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
@@ -1688,8 +1698,12 @@ static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
     if (status==XKB_COMPOSE_NOTHING) return;
     r->text=0;
     if (status==XKB_COMPOSE_COMPOSING) return;
-    // A key carries one character: every sequence of the locales' tables that makes one names its symbol.
-    if (status==XKB_COMPOSE_COMPOSED) r->text=xkb_keysym_to_utf32(xkb_compose_state_get_one_sym(c));
+    // A key carries one character. The locales' sequences name its symbol; one of the person's own (~/.XCompose) may name
+    // only its text, and one of several characters is not typed.
+    if (status==XKB_COMPOSE_COMPOSED) {
+        r->text=xkb_keysym_to_utf32(xkb_compose_state_get_one_sym(c));
+        if (!r->text) r->text=only_character(c);
+    }
     xkb_compose_state_reset(c);
 }
 static void keyboard(struct host *s,struct raw *r) {
@@ -2334,24 +2348,11 @@ static bool blank(const struct host *s) {
     for (size_t i=0;i<sizeof(s->queue);i++) if (p[i]) return false;
     return true;
 }
-// Dead keys type their character, and nothing of one is left for later once the pointer is pressed. German: code 13 is
-// the dead acute accent, 18 is e, 32 is d.
-int pxui_drm_test_compose(void) {
-    struct host *s=pxui_drm_test_device();
-    if (!s) return 0;
-    struct xkb_rule_names rules={.layout="de"};
-    struct xkb_keymap *german=xkb_keymap_new_from_names(s->ctx,&rules,0);
-    if (german) { xkb_keymap_unref(s->map); s->map=german; s->keys=xkb_state_new(s->map); }
-    if (!german || !s->keys) { pxui_drm_close(s); return 0; }
-    static const struct { uint32_t kind,code,typed; } steps[]={
-        {1,13,0},{1,18,0xe9}, // dead acute, e
-        {1,18,'e'},
-        {1,13,0},{1,13,0xb4}, // the accent itself
-        {1,13,0},{1,32,0},{1,32,'d'}, // a sequence there is not types nothing
-        {1,13,0},{4,0x110,0},{1,18,'e'}, // a click in between
-    };
-    int ok=1;
-    for (size_t i=0;ok && i<sizeof(steps)/sizeof(*steps);i++) {
+struct step { uint32_t kind,code,typed; };
+// Presses, and lets go of, each in turn: whether every press typed what it should, and no release anything.
+static bool types(struct host *s,const struct step *steps,size_t count) {
+    bool ok=true;
+    for (size_t i=0;ok && i<count;i++) {
         struct raw in={.kind=steps[i].kind,.code=steps[i].code,.down=1},got;
         pthread_mutex_lock(&s->in); receive(s,&in); pthread_mutex_unlock(&s->in);
         ok=pxui_drm_next(s,&got) && got.text==steps[i].typed;
@@ -2360,6 +2361,35 @@ int pxui_drm_test_compose(void) {
         pthread_mutex_lock(&s->in); receive(s,&in); pthread_mutex_unlock(&s->in);
         ok=ok && pxui_drm_next(s,&got) && !got.text;
     }
+    return ok;
+}
+// Dead keys type their character, and nothing of one is left for later once the pointer is pressed. German: code 13 is
+// the dead acute accent, 18 is e, 32 is d, 31 is s, 35 is h; here 97 is Compose.
+int pxui_drm_test_compose(void) {
+    struct host *s=pxui_drm_test_device();
+    if (!s) return 0;
+    struct xkb_rule_names rules={.layout="de",.options="compose:rctrl"};
+    struct xkb_keymap *german=xkb_keymap_new_from_names(s->ctx,&rules,0);
+    if (german) { xkb_keymap_unref(s->map); s->map=german; s->keys=xkb_state_new(s->map); }
+    if (!german || !s->keys) { pxui_drm_close(s); return 0; }
+    static const struct step system[]={
+        {1,13,0},{1,18,0xe9}, // dead acute, e
+        {1,18,'e'},
+        {1,13,0},{1,13,0xb4}, // the accent itself
+        {1,13,0},{1,32,0},{1,32,'d'}, // a sequence there is not types nothing
+        {1,13,0},{4,0x110,0},{1,18,'e'}, // a click in between
+        {1,97,0},{1,24,0},{1,46,0xa9}, // Compose, o, c
+    };
+    bool ok=types(s,system,sizeof(system)/sizeof(*system));
+    // A sequence of one's own, as ~/.XCompose writes them, may name text and no symbol.
+    static const char own[]="<Multi_key> <s> <h> : \"\xf0\x9f\xa4\xb7\"\n";
+    struct xkb_compose_table *table=xkb_compose_table_new_from_buffer(s->ctx,own,sizeof(own)-1,"en_US.UTF-8",
+        XKB_COMPOSE_FORMAT_TEXT_V1,XKB_COMPOSE_COMPILE_NO_FLAGS);
+    xkb_compose_state_unref(s->compose);
+    s->compose=table ? xkb_compose_state_new(table,XKB_COMPOSE_STATE_NO_FLAGS) : NULL;
+    xkb_compose_table_unref(table);
+    static const struct step one[]={{1,97,0},{1,31,0},{1,35,0x1f937}};
+    ok=ok && s->compose && types(s,one,sizeof(one)/sizeof(*one));
     pxui_drm_close(s);
     return ok;
 }
