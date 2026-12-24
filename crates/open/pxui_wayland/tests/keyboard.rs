@@ -158,15 +158,19 @@ fn keys_give_their_text_without_an_input_method() {
     server.join().unwrap();
 }
 
-/// A password field takes no input method, and dead keys and compose sequences type there all the same.
+/// A password field takes no input method, and an ordinary one may have none running: dead keys and compose sequences type in
+/// both all the same.
 #[test]
 fn dead_keys_and_compose_type_without_an_input_method() {
-    let (mut window, compositor, server) = open("compose");
+    for ordinary in [false, true] { dead_keys_and_compose_type(ordinary); }
+}
+
+fn dead_keys_and_compose_type(ordinary: bool) {
+    let (mut window, compositor, server) = open(if ordinary { "compose-text" } else { "compose-keys" });
     compositor.keymap('o');
     compositor.enter(&[]);
     read(&mut window);
-    // As a password field of another toolkit's page asks, with and without the hint of a secure one.
-    window.set_key_text(true).unwrap();
+    if ordinary { window.set_text_input(Some(((0, 0, 10, 10), 0))).unwrap() } else { window.set_key_text(true).unwrap() }
     let press = |codes: &[u32]| for code in codes { compositor.key(*code, PRESSED); compositor.key(*code, 0); };
     let mut typed = |codes: &[u32]| {
         press(codes);
