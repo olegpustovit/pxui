@@ -184,6 +184,7 @@ impl Ui {
             Event::PointerMoved(_) | Event::PointerPressed(..) | Event::PointerReleased(..)
         ) {
             self.touches.using_touch = false;
+            if !matches!(event, Event::PointerMoved(_)) { self.edit_menu.close(); }
         }
         if matches!(event, Event::FocusLost) {
             self.cancel_touch();
@@ -206,6 +207,7 @@ impl Ui {
         self.touches.using_touch = true;
         let id = (t.device, t.finger);
         if t.phase == TouchPhase::Began {
+            self.edit_menu.touch_began();
             if self.touches.fingers.contains(&Some(id)) {
                 return none;
             }
@@ -453,6 +455,7 @@ impl Ui {
                 (gesture.vx, gesture.vy)
             };
             self.end_special(gesture, v, false);
+            self.edit_menu.touch_lifted(self.touches.clock - gesture.down >= LONG_PRESS_DELAY);
             if gesture.mode == 1 {
                 actions = [
                     Some(Event::PointerMoved(t.point)),

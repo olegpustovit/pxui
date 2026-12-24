@@ -74,6 +74,8 @@ unsafe extern "C" {
     ) -> i32;
     fn pxui_sdl3_ios_set_navigation(enabled: u32);
     fn pxui_sdl3_ios_take_navigation() -> u32;
+    fn pxui_sdl3_ios_set_edit_menu(window: u32, flags: u32, serial: u32, x: f32, y: f32, w: f32, h: f32);
+    fn pxui_sdl3_ios_take_edit_command(window: u32, text: *mut *mut std::ffi::c_char) -> u32;
 }
 
 /// Pending UIKit navigation requests for the active iOS loop.
@@ -94,6 +96,30 @@ pub fn set_navigation(enabled: Navigation) {
 pub fn take_navigation() -> Navigation {
     let pending = unsafe { pxui_sdl3_ios_take_navigation() };
     Navigation { scroll_to_top: pending & 1 != 0, edge_back: pending & 2 != 0 }
+}
+
+/// A command the user chose in the system edit menu. Paste carries the pasteboard's text, read inside the user's action.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EditCommand { Cut, Copy, Paste(String), Select, SelectAll }
+
+/// Shows the system edit menu around `rect` (SDL window coordinates) with the entries of `flags`, or dismisses it when they are 0.
+/// It is shown again when the flags or the serial change and follows the rectangle otherwise. Call after every frame on the iOS loop thread.
+pub fn set_edit_menu(window: u32, flags: u8, serial: u8, [x, y, w, h]: [f32; 4]) {
+    unsafe { pxui_sdl3_ios_set_edit_menu(window, flags.into(), serial.into(), x, y, w, h) }
+}
+
+/// Drains the chosen edit command. Choosing one wakes the iOS loop. Call on the iOS loop thread.
+pub fn take_edit_command(window: u32) -> Option<EditCommand> {
+    let mut text = ptr::null_mut();
+    match unsafe { pxui_sdl3_ios_take_edit_command(window, &mut text) } {
+        1 => Some(EditCommand::Cut),
+        2 => Some(EditCommand::Copy),
+        // SAFETY: the bridge hands over an SDL_free allocation, copied and freed here.
+        3 => unsafe { super::owned_string(text) }.map(EditCommand::Paste),
+        4 => Some(EditCommand::Select),
+        5 => Some(EditCommand::SelectAll),
+        _ => None,
+    }
 }
 
 /// A callback panic aborts at the C boundary; it cannot unwind through UIKit.

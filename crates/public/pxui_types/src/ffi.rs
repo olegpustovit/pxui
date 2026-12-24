@@ -168,7 +168,9 @@ pub struct PlatformOut {
     pub background: Rgba,
     /// Nonzero when the app should fetch the native clipboard.
     pub paste: u8,
-    /// Byte 0 is 1 for a file or image preference (ABI 2.29). The remaining bytes are reserved.
+    /// Byte 0 is 1 for a file or image preference (ABI 2.29). Bytes 1 to 4 are the system edit menu of the focused text (ABI 2.49):
+    /// byte 1 its bits (0 closed, else 1 open, with 2 Cut and Copy, 4 Select, 8 Select All; Paste is the host's to offer), byte 2 a count of
+    /// openings, bytes 3 and 4 the little-endian offset of the selection's end away from `ime_caret`, measured as it. The rest are reserved.
     pub reserved: [u8; 7],
 }
 impl Default for PlatformOut {

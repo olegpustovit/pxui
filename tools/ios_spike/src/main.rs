@@ -1,4 +1,6 @@
 #[cfg(target_os = "ios")]
+mod menu;
+#[cfg(target_os = "ios")]
 mod picker;
 #[cfg(target_os = "ios")]
 mod touch;
@@ -561,6 +563,8 @@ mod ios {
 fn main() {
     let result = if std::env::var_os("PXUI_IOS_PROMOTION_CHECK").is_some() {
         link_promotion::run()
+    } else if std::env::var_os("PXUI_IOS_EDIT_MENU").is_some() {
+        menu::run()
     } else {
         ios::run()
     };

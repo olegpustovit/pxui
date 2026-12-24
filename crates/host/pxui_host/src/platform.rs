@@ -86,6 +86,35 @@ fn convert_menu_items(items: &[pxui::MenuItem<'_>], flat_index: &mut i64) -> Vec
     out
 }
 
+/// The rectangle the system edit menu is shown around: the selection, or the caret, of the frame's text input area.
+#[cfg(any(target_os = "ios", test))]
+fn edit_menu_rect(out: &pxui::PlatformOut) -> [f32; 4] {
+    let [x, y, w, h] = out.ime_rect;
+    let (caret, anchor) = (out.ime_caret.clamp(0, w), i64::from(u16::from_le_bytes([out.reserved[3], out.reserved[4]])).min(w));
+    [(x + caret.min(anchor)) as f32, y as f32, (caret - anchor).unsigned_abs().max(1) as f32, h as f32]
+}
+
+/// An edit menu command as the keys a hardware keyboard sends for it, so that the focused editor has one way to edit.
+#[cfg(any(target_os = "ios", test))]
+fn push_edit_keys(events: &mut Vec<input::Event>, chords: &[(&[input::Key], input::Key)]) {
+    use input::Event::{KeyPressed, KeyReleased};
+    for (modifiers, key) in chords {
+        events.extend(modifiers.iter().map(|key| KeyPressed(*key)));
+        events.extend([KeyPressed(*key), KeyReleased(*key)]);
+        events.extend(modifiers.iter().map(|key| KeyReleased(*key)));
+    }
+}
+#[cfg(any(target_os = "ios", test))]
+mod chord {
+    use input::Key::{self, *};
+    pub(super) type Chords = &'static [(&'static [Key], Key)];
+    pub(super) const CUT: Chords = &[(&[Meta], KeyChar('x'))];
+    pub(super) const COPY: Chords = &[(&[Meta], KeyChar('c'))];
+    pub(super) const SELECT_ALL: Chords = &[(&[Meta], KeyChar('a'))];
+    /// To the end of the word at the caret, then back over it.
+    pub(super) const SELECT: Chords = &[(&[Alt], ArrowRight), (&[Alt, Shift], ArrowLeft)];
+}
+
 pub(crate) fn appearance(system: u32) -> pxui::Appearance {
     match system {
         1 => pxui::Appearance::Light,
@@ -103,6 +132,34 @@ pub(crate) fn clipboard_media_is_taken_only_by_its_token() {
     let media = platform.take_clipboard_media(4);
     assert!(matches!(media, Some(ClipboardMedia::Image { mime: "image/png", bytes }) if bytes == [0x89, b'P', 0]));
     assert!(platform.take_clipboard_media(4).is_none());
+}
+
+#[cfg(test)]
+pub(crate) fn edit_menu_commands_reach_the_focused_field_as_keys() {
+    let mut ui = pxui::Ui::new(&pxui::UiDesc::new(pxui::Platform::Apple)).unwrap();
+    let (mut wire, mut events, mut value) = (crate::Events::default(), Vec::new(), String::from("hello world"));
+    let mut send = |chords: chord::Chords| {
+        events.clear();
+        push_edit_keys(&mut events, chords);
+        ui.frame(&pxui::FrameIn::new(200., 100.).events(wire.encode(&events)), &mut |ui| {
+            let changed = ui.text_field("name", &value, &pxui::TextField::DEFAULT.grab(false)).changed.map(str::to_owned);
+            if let Some(text) = changed { value = text; }
+        }).unwrap();
+        (value.clone(), ui.clipboard_request().map(str::to_owned))
+    };
+    send(&[]);
+    send(chord::SELECT);
+    assert_eq!(send(chord::COPY), ("hello world".into(), Some("world".into())), "Select takes the word at the caret");
+    assert_eq!(send(chord::CUT), ("hello ".into(), Some("world".into())));
+    send(chord::SELECT_ALL);
+    assert_eq!(send(chord::COPY).1.as_deref(), Some("hello "));
+
+    // the selection runs from the caret at 40 back to 12 (300 is past the area's end)
+    let mut out = pxui::PlatformOut { ime_rect: [10, 20, 100, 18], ime_caret: 40, ..Default::default() };
+    out.reserved[3] = 12;
+    assert_eq!(edit_menu_rect(&out), [22., 20., 28., 18.]);
+    [out.reserved[3], out.reserved[4]] = 300u16.to_le_bytes();
+    assert_eq!(edit_menu_rect(&out), [50., 20., 60., 18.]);
 }
 
 #[cfg(test)]
@@ -229,6 +286,15 @@ impl Platform {
         }
         #[cfg(target_os = "ios")]
         if open {
+            use pxui_sdl::ios::EditCommand;
+            match pxui_sdl::ios::take_edit_command(window).map_err(|_| Error::Host("could not read the edit menu"))? {
+                None => {}
+                Some(EditCommand::Paste(text)) => events.push(input::Event::Paste(text)),
+                Some(EditCommand::Cut) => push_edit_keys(events, chord::CUT),
+                Some(EditCommand::Copy) => push_edit_keys(events, chord::COPY),
+                Some(EditCommand::Select) => push_edit_keys(events, chord::SELECT),
+                Some(EditCommand::SelectAll) => push_edit_keys(events, chord::SELECT_ALL),
+            }
             let raw = pxui_sdl::ios::environment(window).map_err(|_| Error::Host("could not read native environment"))?;
             let offset = *self
                 .ios_clock
@@ -555,6 +621,12 @@ impl Platform {
                 }
             });
             window.set_cursor(cursor).map_err(|_| Error::Host("could not set window cursor"))?;
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let flags = if ime.is_some() { out.reserved[1] } else { 0 };
+            pxui_sdl::ios::set_edit_menu(window, flags, out.reserved[2], edit_menu_rect(&out)).map_err(|_| Error::Host("could not set the edit menu"))?;
         }
 
         let frame = (ui.instance_id(), ui.frame_index());

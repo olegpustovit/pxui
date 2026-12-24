@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 48u)
+#define PXUI_ABI_BUILT ((2u << 16) | 49u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -120,6 +120,9 @@ typedef struct { uint8_t r,g,b,a; } PxuiColor;
    A paint call given a raw token paints nothing: resolve it with pxui_ui_color / pxui_paint_color. */
 typedef struct { float fast,normal,slow,ease[4]; } PxuiMotion;
 typedef struct { uint32_t size; PxuiColor panel,foreground,control,input,track,accent,ink_ground; uint8_t has_ink_ground,reserved[3]; float space[4],radius[3]; int64_t display_size,title_size,font_size,label_size; PxuiMotion motion; uint8_t reduced_motion,dark /* 0 or 1, the theme is dark (picks the dark colour tokens); stated, never guessed from panel */,reserved_tail[2]; float density; } PxuiThemeTokens;
+/* PxuiPlatformOut.reserved: byte 0 the paste preference (2.29). Since 2.49, the system edit menu a touch opened over the focused text: byte 1
+   its bits (0 closed; 1 open, 2 Cut and Copy, 4 Select, 8 Select All), byte 2 a count of openings, bytes 3-4 the little-endian offset of the
+   selection's end away from ime_caret. */
 typedef struct { uint32_t size,cursor; uint8_t has_cursor,has_ime,has_background,has_clipboard; int64_t ime_rect[4],ime_caret; PxuiStr clipboard; PxuiColor background; uint8_t paste,reserved[7]; } PxuiPlatformOut;
 typedef struct { uint8_t has_damage,reserved[3]; PxuiRect rect; } PxuiDamage;
 /* Entries are [x, y, width, height] in window points. A full list reports the viewport. */

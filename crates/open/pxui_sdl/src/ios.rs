@@ -1,7 +1,7 @@
 //! UIKit owns the run loop; the framework owns display pacing, idle deadlines and callback lifetime.
 use super::Window;
 pub use super::app::{Callback, Schedule, Signal, run};
-pub use sdl3::ios::{Navigation, set_navigation, take_navigation};
+pub use sdl3::ios::{EditCommand, Navigation, set_navigation, take_navigation};
 
 /// Runs once on the initial thread. On quit, calls Finish and drops captured app resources before
 /// destroying the window. The native loop exits the process after cleanup; startup rejection returns Err.
@@ -111,6 +111,19 @@ pub(super) fn run_with_density(title: &str, width: i64, height: i64, high_densit
             "Could not run the iOS loop on the process main thread ({status})"
         )),
     }
+}
+
+/// The system edit menu around `rect` in logical window points; `flags` 0 dismisses it. Call after every frame.
+pub fn set_edit_menu(window: &Window, flags: u8, serial: u8, rect: [f32; 4]) -> Result<(), String> {
+    window.live()?;
+    sdl3::ios::set_edit_menu(window.handle.id().map_err(|e| e.to_string())?, flags, serial, rect.map(|v| v * window.unit as f32));
+    Ok(())
+}
+
+/// The command chosen in the edit menu since the last call.
+pub fn take_edit_command(window: &Window) -> Result<Option<EditCommand>, String> {
+    window.live()?;
+    Ok(sdl3::ios::take_edit_command(window.handle.id().map_err(|e| e.to_string())?))
 }
 
 /// Snapshot in logical window points. Native timestamps are mapped by the framework host.

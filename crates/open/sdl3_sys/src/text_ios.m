@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include "text_ios.h"
@@ -37,8 +38,54 @@ static NSUInteger scalar_count(NSString *text, NSUInteger end) {
     return count;
 }
 
+enum { MENU_COPY = 2, MENU_SELECT = 4, MENU_SELECT_ALL = 8 };
+enum { COMMAND_CUT = 1, COMMAND_COPY, COMMAND_PASTE, COMMAND_SELECT, COMMAND_SELECT_ALL };
+
+// Anchors the system edit menu over the text pxui draws, and answers for its commands. It draws nothing and takes no touch.
+@interface PXUIEditMenu : UIView <UIEditMenuInteractionDelegate> {
+@public
+    uint32_t flags, serial, command;
+    CGRect target;
+    NSString *pasted;
+    UIEditMenuInteraction *interaction;
+}
+@end
+
+@implementation PXUIEditMenu
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        interaction = [[UIEditMenuInteraction alloc] initWithDelegate:self];
+        [self addInteraction:interaction];
+        self.accessibilityElementsHidden = YES;
+    }
+    return self;
+}
+// UIKit finds whose commands the menu offers by a hit test without an event; touches go to the view below.
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { (void)point; return event == nil; }
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+    (void)sender;
+    if (action == @selector(cut:) || action == @selector(copy:)) return (flags & MENU_COPY) != 0;
+    if (action == @selector(paste:)) return flags && UIPasteboard.generalPasteboard.hasStrings;
+    if (action == @selector(select:)) return (flags & MENU_SELECT) != 0;
+    if (action == @selector(selectAll:)) return (flags & MENU_SELECT_ALL) != 0;
+    return NO;
+}
+- (void)send:(uint32_t)value { command = value; pxui_sdl3_ios_wake(); }
+- (void)cut:(id)sender { (void)sender; [self send:COMMAND_CUT]; }
+- (void)copy:(id)sender { (void)sender; [self send:COMMAND_COPY]; }
+// Read inside the user's own Paste: the system asks for no permission here.
+- (void)paste:(id)sender { (void)sender; pasted = UIPasteboard.generalPasteboard.string; if (pasted) [self send:COMMAND_PASTE]; }
+- (void)select:(id)sender { (void)sender; [self send:COMMAND_SELECT]; }
+- (void)selectAll:(id)sender { (void)sender; [self send:COMMAND_SELECT_ALL]; }
+- (CGRect)editMenuInteraction:(UIEditMenuInteraction *)sender targetRectForConfiguration:(UIEditMenuConfiguration *)configuration {
+    (void)sender; (void)configuration;
+    return target;
+}
+@end
+
 @interface PXUITextInputObserver : NSObject {
 @public
+    PXUIEditMenu *menu;
     uint32_t windowID, action;
     const char *failure;
     __weak UIWindow *window;
@@ -76,6 +123,7 @@ static NSUInteger scalar_count(NSString *text, NSUInteger end) {
 }
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [menu removeFromSuperview];
     for (unsigned i = 0; i < TEXT_SLOTS; ++i) if (slots[i].window == windowID) release_slot(&slots[i]);
     if (counted && --observers == 0 && text_event) {
         SDL_FlushEvent(text_event);
@@ -176,6 +224,42 @@ bool pxui_sdl3_ios_text_status(SDL_Window *window) {
 
 void pxui_sdl3_ios_text_close(SDL_Window *window) {
     SDL_ClearProperty(SDL_GetWindowProperties(window), TEXT_OBSERVER);
+}
+
+static PXUITextInputObserver *text_observer(uint32_t window) {
+    return pthread_main_np() ? (__bridge PXUITextInputObserver *)SDL_GetPointerProperty(SDL_GetWindowProperties(SDL_GetWindowFromID(window)), TEXT_OBSERVER, NULL) : nil;
+}
+
+void pxui_sdl3_ios_set_edit_menu(uint32_t window, uint32_t flags, uint32_t serial, float x, float y, float w, float h) {
+    PXUITextInputObserver *observer = text_observer(window);
+    if (!observer || (!flags && !observer->menu.window)) return;
+    @autoreleasepool {
+        PXUIEditMenu *menu = observer->menu;
+        if (!menu) menu = observer->menu = [[PXUIEditMenu alloc] initWithFrame:CGRectZero];
+        CGRect target = CGRectMake(x, y, w, h);
+        bool present = flags && (menu->flags != flags || menu->serial != serial), moved = !CGRectEqualToRect(menu->target, target);
+        menu->flags = flags; menu->serial = serial;
+        if (!flags) { [menu->interaction dismissMenu]; [menu removeFromSuperview]; return; }
+        menu->target = target;
+        UIView *host = observer->window.rootViewController.view;
+        if (menu.superview != host) { menu.frame = host.bounds; [host addSubview:menu]; }
+        if (present) {
+            [menu->interaction presentEditMenuWithConfiguration:[UIEditMenuConfiguration configurationWithIdentifier:nil
+                sourcePoint:CGPointMake(CGRectGetMidX(target), CGRectGetMidY(target))]];
+        } else if (moved) [menu->interaction updateVisibleMenuPositionAnimated:NO];
+    }
+}
+
+uint32_t pxui_sdl3_ios_take_edit_command(uint32_t window, char **text) {
+    PXUITextInputObserver *observer = text_observer(window);
+    if (!observer || !observer->menu || !observer->menu->command) return 0;
+    @autoreleasepool {
+        PXUIEditMenu *menu = observer->menu;
+        uint32_t command = menu->command;
+        if (command == COMMAND_PASTE) *text = SDL_strdup(menu->pasted.UTF8String ?: "");
+        menu->command = 0; menu->pasted = nil;
+        return command;
+    }
 }
 
 int pxui_sdl3_ios_text_translate(const SDL_Event *source, pxui_sdl3_event *out) {

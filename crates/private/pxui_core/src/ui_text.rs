@@ -19,7 +19,9 @@ use crate::geom::Rgba;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+mod edit_menu;
 mod prose;
+pub(crate) use edit_menu::EditMenu;
 pub use prose::{ProseArea, ProsePreview};
 pub(crate) use prose::{Layout, ProseState};
 
@@ -72,6 +74,8 @@ fn clipboard_command(command: bool, event: &Event) -> Option<char> {
 /// Shared by the active history and histories of text panes out of focus.
 pub const TEXT_UNDO_BYTE_CAP: usize = 8 * 1024 * 1024;
 const TEXT_UNDO_STEPS: usize = 200;
+/// How far beside a point a finger that means it may land, in points: half the 44 of a touch target.
+pub(crate) const TOUCH_REACH: f32 = 22.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditRun { Insert, Backspace, Delete }
@@ -444,6 +448,7 @@ impl Ui {
     }
 
     pub(crate)     fn load_text_edit_into(&mut self, key: i64, text: &str, mut buffer: String) -> TextEdit {
+        self.edit_menu.was_focused = self.edit_focus == key;
         // Headroom so a typed character does not realloc the recycled edit_work buffer.
         if buffer.capacity() < text.len() + 64 {
             buffer.reserve(text.len() + 64 - buffer.len());
@@ -467,6 +472,7 @@ impl Ui {
                 }
             }
             if self.edit_value != text {
+                self.edit_menu.close();
                 let change = TextDiff::between(&self.edit_value, text);
                 let selection = change.selection((self.edit_caret, self.edit_anchor));
                 if self.edit_pending.is_some() {
@@ -501,6 +507,7 @@ impl Ui {
     }
 
     fn load_secure_edit(&mut self, key: i64, text: &str, mut buffer: String) -> TextEdit {
+        self.edit_menu.was_focused = self.edit_focus == key;
         if self.edit_owner != key || !self.edit_secure {
             self.reset_edit(key, "", 0);
             self.edit_shelf.retain(|entry| entry.key != key);
@@ -524,6 +531,7 @@ impl Ui {
 
     pub(crate) fn save_text_edit(&mut self, edit: &TextEdit) {
         self.finish_text_change(edit);
+        self.update_edit_menu(edit);
         if !self.edit_secure && self.edit_value != edit.text {
             self.edit_value.clone_from(&edit.text);
         }
@@ -631,6 +639,7 @@ impl Ui {
 
     pub(crate) fn edit_replacement(&mut self, edit: &mut TextEdit, start: usize, stop: usize, inserted: &str, run: Option<EditRun>) -> bool {
         self.finish_text_change(edit);
+        self.edit_menu.close();
         let caret = start + inserted.len();
         let changed = edit.text[start..stop] != *inserted;
         self.record_text_change(start, &edit.text[start..stop], inserted, (edit.caret, edit.anchor), (caret, caret), run, false);
@@ -641,6 +650,7 @@ impl Ui {
 
     fn undo_text(&mut self, edit: &mut TextEdit, redo: bool) -> bool {
         self.finish_text_change(edit);
+        self.edit_menu.close();
         self.edit_group = None;
         let (stack, other) = if redo { (&mut self.edit_redo, &mut self.edit_undo) } else { (&mut self.edit_undo, &mut self.edit_redo) };
         let Some(group) = stack.back().map(|d| d.group) else { return false };
@@ -687,6 +697,7 @@ impl Ui {
         let (start, stop) = text_selection(edit);
         if start != stop {
             self.copy(&edit.text[start..stop]);
+            self.edit_menu.close();
         }
     }
 
@@ -745,16 +756,24 @@ impl Ui {
         let scroll = self.edit_scroll_x;
         let at = |ui: &mut Ui, px: f32, text: &str| ui.styled_caret_at(style, text, 0.0f32.max(right.min(px) - x + scroll));
         let line_of = |e: &TextEdit, _: usize| (0, e.text.len());
-        if let Some(press) = self.earlier_press {
-            let a = at(self, press.point.0, &edit.text);
-            self.press_select(edit, press.shift, press.clicks, &line_of, a);
+        let touch = self.using_touch();
+        let press = |ui: &mut Ui, edit: &mut TextEdit, px: f32, clicks, shift| {
+            let a = at(ui, px, &edit.text);
+            let near = if touch { (at(ui, px - TOUCH_REACH, &edit.text), at(ui, px + TOUCH_REACH, &edit.text)) } else { (a, a) };
+            if !touch || !ui.edit_menu_press(edit, clicks, a, near) { ui.press_select(edit, shift, clicks, &line_of, a); }
+        };
+        if let Some(earlier) = self.earlier_press {
+            press(self, edit, earlier.point.0, earlier.clicks, earlier.shift);
             return;
         }
-        if signal.pressed {
-            let a = at(self, signal.press_point.0, &edit.text);
-            self.press_select(edit, shift, signal.clicks, &line_of, a);
-        }
-        if signal.dragging || (signal.held && signal.pointer != signal.press_point) {
+        if signal.pressed { press(self, edit, signal.press_point.0, signal.clicks, shift); }
+        // a finger is never quite still: it selects once it has left the point it pressed
+        let away = (signal.pointer.0 - signal.press_point.0).hypot(signal.pointer.1 - signal.press_point.1);
+        if (signal.dragging || (signal.held && signal.pointer != signal.press_point)) && (!touch || away >= 10.0) {
+            if self.edit_menu_drag() {
+                let a = at(self, signal.press_point.0, &edit.text);
+                self.press_select(edit, shift, signal.clicks, &line_of, a);
+            }
             let px = signal.pointer.0;
             if px < x {
                 self.edit_scroll_x = 0.0f32.max(self.edit_scroll_x - 1.0f32.max(24.0f32.min((x - px) * 0.25)));
@@ -985,6 +1004,10 @@ fn paint_text_edit_ref(paint:&mut Paint,size:Option<i64>,right:bool,inset:f32,ma
     let text_x = origin - scroll;
     let insertion_x = text_x + insertion_width;
     let caret_x = text_x + caret_width;
+    if paint.ime.is_none() {
+        let anchor_x = if composing || caret == anchor { caret_x } else { text_x + paint.styled_caret_x(&style, text, anchor) };
+        paint.edit_anchor_x = (anchor_x - cx as f32).clamp(0.0, cw.clamp(0, i64::from(u16::MAX)) as f32) as u16;
+    }
     paint.input_region(caret_x - cx as f32, cx as f32, cy as f32, cw as f32, ch as f32);
     let previous_clip = paint.clip_rect;
     paint.clip_rect = previous_clip.intersect(Rect::new(cx as f32, cy as f32, cw as f32, ch as f32));

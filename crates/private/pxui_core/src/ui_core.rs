@@ -1299,6 +1299,9 @@ pub struct PlatformOut {
     pub clipboard: Option<String>,
     /// the UI wants the clipboard's text: the host sends `Event::Paste` with the next frame
     pub paste: u8,
+    /// the system edit menu a touch opened over the focused text: its entries (`ui_text/edit_menu.rs`, 0: closed), a count of openings
+    /// and the end of the selection away from `ime`'s caret, measured as the caret
+    pub edit_menu: (u8, u8, u16),
     /// when the UI needs its next frame with no input (`Ui::repaint_at`)
     pub repaint_at: Option<f64>,
 }
@@ -1542,6 +1545,7 @@ pub struct Ui {
     custom_text_input: Option<CustomTextInput>,
     /// the press `edit_in_order` is at, when a later one follows it
     pub(crate) earlier_press: Option<EditPress>,
+    pub(crate) edit_menu: crate::ui_text::EditMenu,
     /// the caret and anchor of the focused secure field while another field took this frame's keys: (node, caret, anchor)
     pub(crate) secure_selection: (i64, usize, usize),
     pub edit_value: String,
@@ -1912,6 +1916,7 @@ impl Ui {
             text_input_options: pxui_types::TextTraits::default(),
             custom_text_input: None,
             earlier_press: None,
+            edit_menu: Default::default(),
             secure_selection: (0, 0, 0),
             edit_value: String::new(),
             edit_work: String::new(),
@@ -3714,11 +3719,12 @@ impl Ui {
                                     let s = &self.slots[slot];
                                     let dx = x - s.press_x;
                                     let dy = y - s.press_y;
-                                    // the second press within 0.35 s and 5 points is a double click,
+                                    // the second press within 0.35 s and 5 points (a finger's reach by touch) is a double click,
                                     // the third a triple; the fourth starts over
+                                    let reach = if self.touches.using_touch { crate::ui_text::TOUCH_REACH } else { 5.0 };
                                     let count = if frame.input.t >= s.press_time
                                         && frame.input.t - s.press_time <= 0.35
-                                        && dx * dx + dy * dy <= 25.0
+                                        && dx * dx + dy * dy <= reach * reach
                                         && s.press_count < 3
                                     {
                                         s.press_count + 1
@@ -3992,6 +3998,8 @@ impl Ui {
     pub fn wants_pointer(&self) -> bool {
         self.hot != 0 || self.active.is_some_and(|a| a != 0)
     }
+
+    pub(crate) fn using_touch(&self) -> bool { self.touches.using_touch }
 
     /// Cursor requested by a hovered or captured PXUI control; the last request of a frame wins.
     pub fn request_cursor(&mut self, shape: Cursor) {
@@ -7037,6 +7045,8 @@ pub struct Paint {
     pub(crate) composition: String,
     /// the horizontal scroll of the focused text; painters adjust it
     pub edit_scroll_x: f32,
+    /// where the selection of the input area's text ends away from the caret, in points from the area's left
+    pub(crate) edit_anchor_x: u16,
     pub(crate) composition_selection: (i64, i64),
     /// the content height of each box of this frame, by box index
     pub l_content: Vec<f32>,
@@ -8336,6 +8346,7 @@ impl Ui {
         self.visit(&mut paint, 0, clip, 0);
         self.out.ime = paint.ime;
         self.edit_scroll_x = paint.edit_scroll_x;
+        self.edit_menu.anchor_x = paint.edit_anchor_x;
         let len = paint.layer + 1;
         let mut layers = self.paint_end(paint);
         self.refresh_custom_text_input();
@@ -8380,6 +8391,7 @@ impl Ui {
             edit_focus: self.focus,
             composition: std::mem::take(&mut self.composition),
             edit_scroll_x: self.edit_scroll_x,
+            edit_anchor_x: 0,
             composition_selection: self.composition_selection,
             l_content: std::mem::take(&mut self.l_content),
             scroll_y: std::mem::take(&mut self.scroll_y),
@@ -8817,6 +8829,7 @@ impl Ui {
             self.quiet = Some(quiet);
         }
         if self.out.paste == 2 && self.secure_text_input() { self.out.paste = 1; }
+        self.out.edit_menu = self.finish_edit_menu();
         self.settle = false;
         self.full_damage = false;
     }

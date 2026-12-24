@@ -9,6 +9,9 @@ int32_t pxui_sdl3_run_ios(pxui_ios_callback callback, void *user);
 int32_t pxui_sdl3_ios_wake(void);
 void pxui_sdl3_ios_set_navigation(uint32_t enabled);
 uint32_t pxui_sdl3_ios_take_navigation(void);
+void pxui_sdl3_ios_set_edit_menu(uint32_t window, uint32_t flags, uint32_t serial, float x, float y, float w, float h);
+/* Zero when none waits; a paste (3) fills text with an SDL_free allocation. */
+uint32_t pxui_sdl3_ios_take_edit_command(uint32_t window, char **text);
 
 typedef struct {
     float safe_area[4], keyboard_frame[4], keyboard_from[4];

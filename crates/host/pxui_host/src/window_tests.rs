@@ -1189,6 +1189,7 @@ pub(crate) fn main() {
     harness::run(&[
         ("window_canvas_span_alpha_reaches_the_frame", window_canvas_span_alpha_reaches_the_frame),
         ("clipboard_media_is_taken_only_by_its_token", crate::platform::clipboard_media_is_taken_only_by_its_token),
+        ("edit_menu_commands_reach_the_focused_field_as_keys", crate::platform::edit_menu_commands_reach_the_focused_field_as_keys),
         ("preferences_wake_frames_without_warm_allocations", crate::platform::preferences_wake_frames_without_warm_allocations),
         ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage",crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
         ("mip_chain_halves_by_alpha_weight_down_to_one_texel",crate::images::tests::mip_chain_halves_by_alpha_weight_down_to_one_texel),
@@ -1514,6 +1515,7 @@ pub(crate) fn main() {
     harness::run(&[
         ("window_canvas_span_alpha_reaches_the_frame", window_canvas_span_alpha_reaches_the_frame),
         ("clipboard_media_is_taken_only_by_its_token", crate::platform::clipboard_media_is_taken_only_by_its_token),
+        ("edit_menu_commands_reach_the_focused_field_as_keys", crate::platform::edit_menu_commands_reach_the_focused_field_as_keys),
         ("preferences_wake_frames_without_warm_allocations", crate::platform::preferences_wake_frames_without_warm_allocations),
         ("encoded_input_owns_text_and_reuses_dialog_and_numeric_storage", crate::events::tests::encoded_input_owns_text_and_reuses_dialog_and_numeric_storage),
         ("mip_chain_halves_by_alpha_weight_down_to_one_texel", crate::images::tests::mip_chain_halves_by_alpha_weight_down_to_one_texel),

@@ -199,6 +199,8 @@ pub(crate) fn build_output(shared: &mut Shared, engine: &Ui, nodes: bool) {
         Some(pxui_core::ui::Cursor::Text) => (3, true), Some(pxui_core::ui::Cursor::Pointer) => (4, true), None => (0, false),
     };
     let (ime_rect, ime_caret, has_ime) = platform.ime.map_or(([0; 4], 0, false), |(r, c)| ([r.0, r.1, r.2, r.3], c, true));
+    let (menu, serial, anchor_x) = platform.edit_menu;
+    let anchor_x = anchor_x.to_le_bytes();
     let (background, has_background) = platform.background.map_or((pxui_types::geom::Rgba::default(), false), |c| (c, true));
     let (clipboard, has_clipboard) = platform.clipboard.as_ref().map_or((Str::default(), false), |s| (Str { ptr: s.as_ptr(), len: s.len() }, true));
     shared.output = Output {
@@ -208,7 +210,7 @@ pub(crate) fn build_output(shared: &mut Shared, engine: &Ui, nodes: bool) {
         platform: PlatformOut {
             size: core::mem::size_of::<PlatformOut>() as u32, cursor, has_cursor: has_cursor as u8, has_ime: has_ime as u8,
             has_background: has_background as u8, has_clipboard: has_clipboard as u8, ime_rect, ime_caret, clipboard, background,
-            paste: u8::from(platform.paste != 0), reserved: [u8::from(platform.paste == 2), 0, 0, 0, 0, 0, 0],
+            paste: u8::from(platform.paste != 0), reserved: [u8::from(platform.paste == 2), menu, serial, anchor_x[0], anchor_x[1], 0, 0],
         },
         damage: output.damage.bounds().map_or_else(Damage::default, |r| Damage { has_damage: 1, reserved: [0; 3], rect: r }),
         a11y: A11yTree {

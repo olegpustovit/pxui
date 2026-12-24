@@ -127,6 +127,7 @@ pinch, long-press menus, interactive edge-back, pull-to-refresh and device feel 
 `SIMCTL_CHILD_PXUI_IOS_TOUCH_CHECK=1` runs 18 taps/scrolls/coast catches/cancellations through actual
 SDL, virtual widgets and Metal, preserving the original 182/82/100 allocation and idle-wake checks.
 The simulator trace uses synthetic SDL fingers, not physical touch or UIScrollView parity evidence.
+`SIMCTL_CHILD_PXUI_IOS_EDIT_MENU=1` opens a plain and a secure text field to touch by hand, for the system edit menu.
 
 ABI 1.24 appends `FrameIn::environment`: safe-area insets (top/right/bottom/left), keyboard
 start/target rectangles, host-clock start time, duration, raw UIKit curve and did-show/did-hide
@@ -205,13 +206,15 @@ Input is data in, output is data out: there are no callbacks into the platform.
 Move the submodule to the new commit, run `cargo check --workspace --all-targets` (it also puts `skrifa` in the app's `Cargo.lock`),
 then the app's own tests. An app that links the library needs the libpxui of the same commit or a later one.
 
-New since ABI 2.38 (`bc029067`), now 2.48; the rows are in [docs/abi.md](docs/abi.md):
+New since ABI 2.38 (`bc029067`), now 2.49; the rows are in [docs/abi.md](docs/abi.md):
 
 - **Text has the weight of macOS on every platform** ([docs/text-weight.md](docs/text-weight.md)). No call, no setting. Advances, line
   breaks and carets stay as they were.
 - **Fractional scales are exact.** Glyphs, edges and scroll offsets follow the screen's own scale; at 1.65 text used to be drawn at 2 and
   scaled down.
 - Typing: the first letter after a window or a field gets the keyboard is kept, and an Enter just before it loses the keyboard is heard.
+- iOS: a text field under a finger brings up the system's Cut, Copy, Paste and Select menu. The fingers of a double tap may land up to
+  22 points apart (5 before), for every widget.
 - Lists prepare their rows once while a window is resized; text that fits on one line is not shaped again.
 - Linux: colour emoji, the system's fonts, rich and primary clipboards, drops of files, tray items of Qt and KDE, a faster first picture.
 - New calls: styled fields and undoable prose edits, `Ui::key_pressed_in`, `Cursor::Pointer`, pictures from video and shared memory.

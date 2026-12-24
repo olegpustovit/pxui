@@ -435,6 +435,10 @@ assert_eq!((picked, pan, zoom), (Some((30.0, 30.0)), (6.0, 4.0), 1.25));
 - **Gestures the frame has no event for** (smart zoom's two-finger double tap, rotation, swipe, force click) come from
   `Window::gestures` with a window point each; `ui.root_at(point, &[Key::Resolved(node.box_key)])` between frames says
   whether that point is over your node, by pxui's own hit testing.
+- **A text field under a finger (iOS).** A tap places the caret. A long press, a double tap (it selects the word), a tap at the
+  caret of the focused field or on its selection, and a drag that selects bring up the system's edit menu when the finger lifts:
+  Cut, Copy, Paste, Select and Select All, as the field and the pasteboard allow. A secure field never offers Cut, Copy or
+  Select. It works in every single-line field on `pxui_host`; the app does nothing for it. Text areas have no such menu yet.
 - **Shortcuts.** Read `ui.key_pressed(KeyCode, Mods)` after building the widgets: a focused list, button or menu has then
   taken the keys it handles. A focused text editor does not hide keys, so gate every shortcut without Command or Control on
   `!ui.text_input_focused()`.
