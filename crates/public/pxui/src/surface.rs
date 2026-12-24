@@ -4832,7 +4832,7 @@ fn right_click_text_editor_preserves_selection_and_passwords() {
         let paste = testing::find(&ui, Role::MenuItem, "Paste").unwrap();
         testing::click(&mut ui, f64::from(paste.x + paste.w / 2.0), f64::from(paste.y + paste.h / 2.0), &mut build);
         assert!(ui.paste_requested());
-        let mut event = Event { kind: Event::PASTE, ..Default::default() };
+        let mut event = Event::new(Event::PASTE);
         event.text = crate::as_text("inserted");
         testing::frame(&mut ui, &[event], &mut build);
         assert_eq!(value, "inserted");
