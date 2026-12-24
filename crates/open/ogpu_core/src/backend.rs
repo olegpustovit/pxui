@@ -1148,7 +1148,8 @@ pub fn external(device: &Device) -> crate::dmabuf::External {
 /// Gives back the memory kept for the uploads of the next frames. Call it once drawing has stopped for a while: spare memory
 /// otherwise goes only as frames go by.
 pub fn trim(device: &Device) { if !device.0.dead.get() { device.0.raw().trim(); } }
-/// Keeps spare upload memory for `duration` from now, so that no frame waits in the driver to free it.
+/// Keeps spare upload memory for `duration` from now, so that no frame waits in the driver to free it. Asking again and again keeps
+/// neither much of it nor any for long, and [`trim`] frees it all the same.
 pub fn hold_reclaim(device: &Device, duration: std::time::Duration) { if !device.0.dead.get() { device.0.raw().hold_reclaim(duration); } }
 /// The DRM formats and modifiers a compositor can advertise; only formats with a `TextureFormat`.
 #[cfg(unix)]

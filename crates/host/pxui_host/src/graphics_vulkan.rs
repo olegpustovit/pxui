@@ -486,7 +486,8 @@ impl Graphics {
     }
 
     /// Frees no large upload memory for `duration` from now. For a compositor whose client has just ended: the driver keeps a
-    /// free waiting while it tears that program down, and a frame must not wait with it.
+    /// free waiting while it tears that program down, and a frame must not wait with it. Clients that end all the time hold neither
+    /// much of it nor any for long, and `trim` frees it all the same.
     pub fn hold_reclaim(&mut self, duration: std::time::Duration) { be::hold_reclaim(&self.device, duration); }
 
     /// Whether a frame would draw anything.

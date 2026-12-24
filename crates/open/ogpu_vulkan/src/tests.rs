@@ -211,6 +211,61 @@ fn gpu_trim_frees_what_was_destroyed_without_a_frame() {
     assert_eq!(crate::vulkan::Device::validation_messages(), 0);
 }
 
+/// Large upload memory that no frame needs again goes after some frames. A hold keeps it, but not for good, not without a limit and not
+/// from a program that has stopped drawing.
+#[test]
+fn gpu_held_upload_memory_is_bounded() {
+    use std::time::Duration;
+    const MIB: usize = 1 << 20;
+    const LONG: Duration = Duration::from_secs(600);
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    let queue = device.queue().unwrap();
+    let mut target = device.buffer(64 * MIB as u64, crate::vulkan::BufferKind::DeviceLocal).unwrap();
+    let bytes = vec![7; 64 * MIB];
+    let frames = |count: usize| for _ in 0..count { let epoch = queue.begin().unwrap().commit().unwrap(); queue.wait(epoch).unwrap(); };
+    let mut upload = |mib: usize| { target.write(0, &bytes[..mib * MIB]).unwrap(); frames(2); };
+    let spare = || device.spare() as usize / MIB;
+
+    upload(4);
+    assert_eq!(spare(), 4, "ready for the next frames");
+    frames(20);
+    assert_eq!(spare(), 0, "no frame needed it");
+
+    device.hold_reclaim(LONG);
+    upload(4);
+    frames(100);
+    assert_eq!(spare(), 4, "held");
+    upload(3);
+    assert_eq!(spare(), 4, "and in use meanwhile");
+    device.trim();
+    assert_eq!(spare(), 0, "nothing is drawn, so nothing waits");
+
+    // Programs that end all the time.
+    upload(4);
+    for _ in 0..1100 { device.hold_reclaim(LONG); frames(1); }
+    assert_eq!(spare(), 0, "not for good");
+    for mib in [40, 48, 56, 64] { upload(mib); }
+    assert_eq!(spare(), 208);
+    for _ in 0..40 { device.hold_reclaim(LONG); frames(1); }
+    assert_eq!(spare(), 120, "the oldest went");
+    device.trim();
+    drop((target, queue, device));
+
+    // It ends by itself.
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    let queue = device.queue().unwrap();
+    let mut target = device.buffer(4 * MIB as u64, crate::vulkan::BufferKind::DeviceLocal).unwrap();
+    let frames = |count: usize| for _ in 0..count { let epoch = queue.begin().unwrap().commit().unwrap(); queue.wait(epoch).unwrap(); };
+    device.hold_reclaim(Duration::from_millis(1));
+    target.write(0, &bytes[..4 * MIB]).unwrap();
+    frames(2);
+    std::thread::sleep(Duration::from_millis(2));
+    frames(20);
+    assert_eq!(device.spare(), 0, "over");
+    drop((target, queue, device));
+    assert_eq!(crate::vulkan::Device::validation_messages(), 0);
+}
+
 #[test]
 fn gpu_a_device_without_ray_tracing_is_valid() {
     let device = crate::vulkan::Device::create(true, true, false).unwrap();

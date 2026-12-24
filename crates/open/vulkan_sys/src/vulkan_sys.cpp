@@ -52,6 +52,9 @@ constexpr uint32_t MAX_PIPELINE_BINDINGS = 32;
 constexpr uint32_t DURATIONS = 16;
 constexpr VkDeviceSize CHUNK_BYTES = 1u << 20;
 constexpr uint64_t SPARE_TICKS = 16;
+// How long and how much of them rv_hold_reclaim can keep: a program that asks for it over and over must not hold them for good.
+constexpr uint64_t HELD_TICKS = 1024;
+constexpr VkDeviceSize HELD_BYTES = 128u << 20;
 constexpr int KEPT_CHUNKS = 2;  // spare upload chunks that rv_trim leaves, for the next frame
 constexpr uint32_t MAX_WAITS = 32;
 
@@ -741,10 +744,11 @@ void drain_garbage(Device *d) {
   // A large upload no frame repeats (a window's first picture) must not keep its memory: one large chunk goes per submit,
   // once SPARE_TICKS of them did without it.
   std::lock_guard<QueueLock> lock(d->qlock);
-  if (std::chrono::steady_clock::now() < d->reclaim_after) return;
-  for (Chunk **k = &d->free_chunks; *k; k = &(*k)->next) if ((*k)->size > CHUNK_BYTES && (*k)->tick + SPARE_TICKS < d->next_tick) {
-    Chunk *c = *k; *k = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c; break;
-  }
+  Chunk **oldest = nullptr; VkDeviceSize spare = 0;  // the last given back is first
+  for (Chunk **k = &d->free_chunks; *k; k = &(*k)->next) if ((*k)->size > CHUNK_BYTES && (*k)->tick + SPARE_TICKS < d->next_tick) { oldest = k; spare += (*k)->size; }
+  if (!oldest) return;
+  if (spare <= HELD_BYTES && (*oldest)->tick + HELD_TICKS >= d->next_tick && std::chrono::steady_clock::now() < d->reclaim_after) return;
+  Chunk *c = *oldest; *oldest = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c;
 }
 // Structures are built from any buffer, but the flag is only valid with ray tracing enabled.
 VkBufferUsageFlags ray_input(Device *d) { return d->ray_tracing ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0; }
@@ -1102,9 +1106,16 @@ uint32_t rv_device_waiting(void *handle) {
   auto *d = static_cast<Device *>(handle); std::lock_guard<QueueLock> lock(d->qlock);
   uint32_t n = 0; for (Garbage *g = d->garbage; g; g = g->next) ++n; return n;
 }
+// The bytes of large upload chunks that nothing uses now.
+uint64_t rv_device_spare(void *handle) {
+  auto *d = static_cast<Device *>(handle); std::lock_guard<QueueLock> lock(d->qlock);
+  uint64_t bytes = 0; for (Chunk *c = d->free_chunks; c; c = c->next) if (c->size > CHUNK_BYTES) bytes += c->size; return bytes;
+}
 static void destroy_pipeline_now(Device *d, void *payload);
-// For `ms` from now no large upload chunk is given back; they stay in use. An app that knows another program is being torn down
-// calls this: the kernel driver keeps a free waiting then, for hundreds of ms, and the frame that freed it would wait too.
+// For `ms` from now a submit gives no large upload chunk back; they stay in use. An app that knows another program is being torn
+// down calls this: the kernel driver keeps a free waiting then, for hundreds of ms, and the frame that freed it would wait too.
+// However often it is called, a chunk goes after HELD_TICKS submits without a use, and above HELD_BYTES the oldest go as ever.
+// rv_trim takes no notice of it: nothing is being drawn then.
 void rv_hold_reclaim(void *device, uint32_t ms) {
   auto *d = static_cast<Device *>(device); auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
   std::lock_guard<QueueLock> lock(d->qlock);
