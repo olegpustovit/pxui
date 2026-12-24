@@ -14,6 +14,7 @@ const E: u32 = 18;
 const DEAD_ACUTE: u32 = 40;
 const APOSTROPHE: u32 = 41;
 const COMPOSE: u32 = 127;
+const BACKSPACE: u32 = 14;
 /// The evdev codes of the letters.
 const LETTERS: [(char, u32); 6] = [('o', 24), ('r', 19), ('c', 46), ('h', 35), ('i', 23), ('d', 32)];
 
@@ -27,9 +28,9 @@ fn keymap(latin: char) -> String {
         let second = if letter == 'o' { ", [Cyrillic_shcha, Cyrillic_SHCHA]" } else { "" };
         symbols += &format!("key <L{letter}> {{ type = \"ALPHABETIC\", [{types}, {}]{second} }}; ", types.to_ascii_uppercase());
     }
-    codes += &format!("<DEAD> = {}; <LE> = {}; <APOS> = {}; <COMP> = {}; ", DEAD_ACUTE + 8, E + 8, APOSTROPHE + 8, COMPOSE + 8);
+    codes += &format!("<DEAD> = {}; <LE> = {}; <APOS> = {}; <COMP> = {}; <BKSP> = {}; ", DEAD_ACUTE + 8, E + 8, APOSTROPHE + 8, COMPOSE + 8, BACKSPACE + 8);
     symbols += "key <DEAD> { type = \"ONE_LEVEL\", [dead_acute] }; key <LE> { type = \"ALPHABETIC\", [e, E] }; \
-        key <APOS> { type = \"ONE_LEVEL\", [apostrophe] }; key <COMP> { type = \"ONE_LEVEL\", [Multi_key] }; ";
+        key <APOS> { type = \"ONE_LEVEL\", [apostrophe] }; key <COMP> { type = \"ONE_LEVEL\", [Multi_key] }; key <BKSP> { type = \"ONE_LEVEL\", [BackSpace] }; ";
     format!("xkb_keymap {{
         xkb_keycodes \"t\" {{ minimum = 8; maximum = 255; {codes} <LFSH> = {}; }};
         xkb_types \"t\" {{
@@ -183,6 +184,17 @@ fn dead_keys_and_compose_type(ordinary: bool) {
     assert_eq!(typed(&[DEAD_ACUTE, code('o'), DEAD_ACUTE, code('c')]), "óć");
     assert_eq!(typed(&[DEAD_ACUTE, code('d')]), "", "a sequence there is not types nothing");
     assert_eq!(typed(&[code('d')]), "d");
+    assert_eq!(typed(&[DEAD_ACUTE, BACKSPACE, E]), "e");
+    // It took back the dead key and nothing else.
+    typed(&[DEAD_ACUTE]);
+    for deletes in [false, true] {
+        press(&[BACKSPACE]);
+        assert_eq!(read(&mut window).contains(&Event::KeyPressed(Key::Backspace)), deletes);
+    }
+    let mut typed = |codes: &[u32]| {
+        press(codes);
+        text(&read(&mut window))
+    };
     // What was begun elsewhere does not end here.
     typed(&[DEAD_ACUTE]);
     compositor.button(1, PRESSED);

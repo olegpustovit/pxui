@@ -684,12 +684,18 @@ static struct xkb_compose_state *composer(rw *w) {
   return w->compose;
 }
 /* What a pressed key types once composed: nothing while a sequence is open or when the key cancels it, its result when it closes,
-   else what it typed already. Says whether the sequence took the key, which then does not repeat. */
+   else what it typed already. Says whether the sequence took the key, which then does not repeat: 2 for a Backspace that takes
+   back one that is open, and nothing before it. */
 static int compose_key(rw *w, xkb_keycode_t code, char *text, size_t size) {
   xkb_keysym_t sym = xkb_state_key_get_one_sym(w->xkb_state, code);
   int starts = (sym >= XKB_KEY_dead_grave && sym <= XKB_KEY_dead_greek) || sym == XKB_KEY_Multi_key;
   if (!w->compose && !starts) return 0;
   struct xkb_compose_state *compose = composer(w);
+  if (compose && sym == XKB_KEY_BackSpace && xkb_compose_state_get_status(compose) == XKB_COMPOSE_COMPOSING) {
+    xkb_compose_state_reset(compose);
+    text[0] = 0;
+    return 2;
+  }
   if (!compose || xkb_compose_state_feed(compose, sym) != XKB_COMPOSE_FEED_ACCEPTED) return 0;
   enum xkb_compose_status status = xkb_compose_state_get_status(compose);
   if (status == XKB_COMPOSE_NOTHING) return 0;
@@ -714,9 +720,9 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 2;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 4;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 8;
-  int composed = down && !(mods & (2 | 4 | 8)) && compose_key(w, code, text, sizeof text);
+  int composed = down && !(mods & (2 | 4 | 8)) ? compose_key(w, code, text, sizeof text) : 0;
   push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = !composed && xkb_keymap_key_repeats(w->keymap, code),
-                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && *text ? copy(text) : NULL});
+                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .y = composed == 2, .text = down && *text ? copy(text) : NULL});
 }
 static void keyboard_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
   rw *w = data;
