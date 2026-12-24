@@ -172,6 +172,7 @@ struct Device {
   std::atomic<int64_t> held{};
   VkSemaphore ticks{};
   uint64_t next_tick{1};
+  std::chrono::steady_clock::time_point reclaim_after{};  // see rv_hold_reclaim
   // Compositor hooks (Linux): enabled extensions, imported dmabuf textures, pending acquire fences.
   bool dmabuf{}, modifiers{}, foreign{}, sync_export{}, sync_import{}, dmabuf_sync{};
   Texture *externals{};
@@ -740,6 +741,7 @@ void drain_garbage(Device *d) {
   // A large upload no frame repeats (a window's first picture) must not keep its memory: one large chunk goes per submit,
   // once SPARE_TICKS of them did without it.
   std::lock_guard<QueueLock> lock(d->qlock);
+  if (std::chrono::steady_clock::now() < d->reclaim_after) return;
   for (Chunk **k = &d->free_chunks; *k; k = &(*k)->next) if ((*k)->size > CHUNK_BYTES && (*k)->tick + SPARE_TICKS < d->next_tick) {
     Chunk *c = *k; *k = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c; break;
   }
@@ -1101,6 +1103,13 @@ uint32_t rv_device_waiting(void *handle) {
   uint32_t n = 0; for (Garbage *g = d->garbage; g; g = g->next) ++n; return n;
 }
 static void destroy_pipeline_now(Device *d, void *payload);
+// For `ms` from now no large upload chunk is given back; they stay in use. An app that knows another program is being torn down
+// calls this: the kernel driver keeps a free waiting then, for hundreds of ms, and the frame that freed it would wait too.
+void rv_hold_reclaim(void *device, uint32_t ms) {
+  auto *d = static_cast<Device *>(device); auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  std::lock_guard<QueueLock> lock(d->qlock);
+  if (until > d->reclaim_after) d->reclaim_after = until;
+}
 // What was destroyed since the last submit waits for the next one, as uploads not sent yet do. For a program that has stopped
 // drawing there may be none: this sends those uploads, or finds that nothing can use the garbage any more.
 void settle_garbage(Device *d) {

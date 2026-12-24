@@ -512,6 +512,8 @@ pub trait DriverDevice {
     fn destroy_device(&self) -> Result<(), Error>;
     /// See [`trim`]. A backend that keeps no spare memory has nothing to do.
     fn trim(&self) {}
+    /// See [`hold_reclaim`].
+    fn hold_reclaim(&self, _duration: std::time::Duration) {}
     #[cfg(unix)]
     fn external(&self) -> crate::dmabuf::External { crate::dmabuf::External::default() }
     #[cfg(unix)]
@@ -1146,6 +1148,8 @@ pub fn external(device: &Device) -> crate::dmabuf::External {
 /// Gives back the memory kept for the uploads of the next frames. Call it once drawing has stopped for a while: spare memory
 /// otherwise goes only as frames go by.
 pub fn trim(device: &Device) { if !device.0.dead.get() { device.0.raw().trim(); } }
+/// Keeps spare upload memory for `duration` from now, so that no frame waits in the driver to free it.
+pub fn hold_reclaim(device: &Device, duration: std::time::Duration) { if !device.0.dead.get() { device.0.raw().hold_reclaim(duration); } }
 /// The DRM formats and modifiers a compositor can advertise; only formats with a `TextureFormat`.
 #[cfg(unix)]
 pub fn dmabuf_formats(device: &Device) -> Vec<crate::dmabuf::Format> {

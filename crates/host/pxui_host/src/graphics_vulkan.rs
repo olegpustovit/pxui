@@ -485,6 +485,10 @@ impl Graphics {
         Ok(())
     }
 
+    /// Frees no large upload memory for `duration` from now. For a compositor whose client has just ended: the driver keeps a
+    /// free waiting while it tears that program down, and a frame must not wait with it.
+    pub fn hold_reclaim(&mut self, duration: std::time::Duration) { be::hold_reclaim(&self.device, duration); }
+
     /// Whether a frame would draw anything.
     pub fn wants_render(&mut self, ui: &Ui) -> bool {
         self.hold(ui);

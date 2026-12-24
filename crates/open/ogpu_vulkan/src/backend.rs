@@ -2005,6 +2005,9 @@ impl DriverDevice for VulkanDevice {
         self.dev.device("Ogpu_vulkan.external").map_or_else(|_| Default::default(), |device| device.external())
     }
     fn trim(&self) { if let Ok(device) = self.dev.device("Ogpu_vulkan.trim") { device.trim(); } }
+    fn hold_reclaim(&self, duration: std::time::Duration) {
+        if let Ok(device) = self.dev.device("Ogpu_vulkan.hold_reclaim") { device.hold_reclaim(duration); }
+    }
     #[cfg(target_os = "linux")]
     fn dmabuf_formats(&self) -> Vec<ogpu_core::dmabuf::Format> {
         self.dev.device("Ogpu_vulkan.dmabuf_formats").ok().and_then(|device| device.dmabuf_formats().ok()).unwrap_or_default()

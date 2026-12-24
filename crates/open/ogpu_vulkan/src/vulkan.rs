@@ -58,6 +58,7 @@ impl Device {
     pub fn trim(&self) { self.0.trim(); }
     /// How many destroyed objects still wait for the GPU, or for a submit or [`Device::trim`] to look.
     pub fn waiting(&self) -> u32 { self.0.waiting() }
+    pub(crate) fn hold_reclaim(&self, duration: std::time::Duration) { self.0.hold_reclaim(duration); }
     pub fn create(validation: bool, fatal_validation: bool, rays: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation, rays).map_err(|failure| error("device_create", failure)).map(Self) }
     pub fn create_with_cache(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&sys::Cache>) -> Result<Self, Error> {
         sys::Device::create_with_cache(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(Self)
