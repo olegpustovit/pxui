@@ -462,6 +462,9 @@ assert_eq!(searches, 1);
 
 ## Styling to a design
 
+- Text fields and text areas offer Cut, Copy, Paste and Select All on that same gesture. Secure fields
+  disable Cut and Copy. To supply a custom menu for an editor, handle the gesture with
+  `ui.context_at` on the editor or its parent before the frame ends.
 - **A node's default size is `Grow` wide and `Fit` tall.** `Node::row()` and `Node::column()` therefore stretch across
   their parent; a word-sized item in a bar is `.w(Size::Fit)`, a pane that fills is `.h(Size::Grow)`.
 - **Fonts.** Hand the design's font files to `UiDesc::fonts(&[FontData(bytes), ..])`; the first is the kit's face.

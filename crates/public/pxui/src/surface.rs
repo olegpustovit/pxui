@@ -4788,3 +4788,53 @@ fn inline_strike_keeps_node_and_label_glyphs_in_list_views() {
         }
     }
 }
+
+#[test]
+fn right_click_text_editor_preserves_selection_and_passwords() {
+    use crate::{Event, KeyCode, Label, Overlay, Point, TextField, Ui, testing};
+    use crate::ui::Role;
+    fn click(ui: &mut Ui, role: Role, name: &str, right: bool, build: &mut dyn FnMut(&mut Ui)) {
+        let rect = testing::find(ui, role, name).expect(name);
+        let x = f64::from(rect.x + rect.w / 2.0);
+        let y = f64::from(rect.y + rect.h / 2.0);
+        for kind in [Event::POINTER_PRESSED, Event::POINTER_RELEASED] {
+            testing::frame(ui, &[Event::pointer(kind, u32::from(right), x, y)], build);
+        }
+        if !right { testing::frame(ui, &[], build); }
+    }
+    for secure in [false, true] {
+        let mut value = String::from("café");
+        let mut build = |ui: &mut Ui| {
+            ui.popup("owner", &Overlay::DEFAULT.name("Owner").at(Point::new(8.0, 8.0)).w_px(200.0), |ui| {
+                let field = TextField::DEFAULT.name("Editor").secure(secure);
+                let edit = ui.text_field_styled("edit", &value, &field, Label::BODY, "", crate::theme::ColorToken::ACCENT);
+                if let Some(text) = edit.changed { value = text.to_owned(); }
+            });
+        };
+        let mut ui = crate::doc::frames(2, &mut build);
+        click(&mut ui, Role::TextField, "Editor", true, &mut build);
+        testing::key(&mut ui, KeyCode::Escape, &mut build);
+        testing::frame(&mut ui, &[], &mut build);
+        assert!(testing::find(&ui, Role::TextField, "Editor").is_some());
+        assert!(testing::find(&ui, Role::Menu, "Text editing").is_none());
+        click(&mut ui, Role::TextField, "Editor", true, &mut build);
+        click(&mut ui, Role::MenuItem, "Select All", false, &mut build);
+        click(&mut ui, Role::TextField, "Editor", true, &mut build);
+        if secure {
+            click(&mut ui, Role::MenuItem, "Copy", false, &mut build);
+            assert_eq!(ui.clipboard_request(), None);
+            assert!(testing::find(&ui, Role::Menu, "Text editing").is_some());
+        } else {
+            click(&mut ui, Role::MenuItem, "Cut", false, &mut build);
+            assert_eq!(ui.clipboard_request(), Some("café"));
+            click(&mut ui, Role::TextField, "Editor", true, &mut build);
+        }
+        let paste = testing::find(&ui, Role::MenuItem, "Paste").unwrap();
+        testing::click(&mut ui, f64::from(paste.x + paste.w / 2.0), f64::from(paste.y + paste.h / 2.0), &mut build);
+        assert!(ui.paste_requested());
+        let mut event = Event { kind: Event::PASTE, ..Default::default() };
+        event.text = crate::as_text("inserted");
+        testing::frame(&mut ui, &[event], &mut build);
+        assert_eq!(value, "inserted");
+    }
+}

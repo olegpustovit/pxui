@@ -743,6 +743,7 @@ impl Ui {
     }
 
     fn point_styled_caret(&mut self, style: &pxui_text::Style, edit: &mut TextEdit, signal: &Signal, shift: bool, x: f32, right: f32) {
+        if self.earlier_press.is_none() && signal.button != Some(MouseButton::LeftButton) { return; }
         let scroll = self.edit_scroll_x;
         let at = |ui: &mut Ui, px: f32, text: &str| ui.styled_caret_at(style, text, 0.0f32.max(right.min(px) - x + scroll));
         let line_of = |e: &TextEdit, _: usize| (0, e.text.len());
@@ -1958,8 +1959,8 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
     let (mut moved, mut changed) = (false, false);
     let mut st = AreaState::default();
     if let Some(f) = &o.on_context {
-        if context_clicked(&signal) {
-            f(signal.release_point);
+        if let Some(point) = this.context_at(&body) {
+            f(point);
         }
     }
     let scrub_state = this.state(&scrub, 0);

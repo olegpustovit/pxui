@@ -22,6 +22,7 @@ use crate::theme;
 mod text_identity;
 mod reveal;
 mod read_rows;
+mod edit_menu;
 use reveal::Geometry as ListGeometry;
 use text_identity::lay_out_node;
 pub use crate::geom::Rect;
@@ -1621,6 +1622,7 @@ pub struct Ui {
     cancelled: Vec<MouseButton>,
     modal_key: Option<i64>,
     modal_extra: Vec<i64>,
+    edit_menu: edit_menu::EditMenu,
     dismissed_popups: Vec<i64>,
     modal_in_frame: bool,
     /// The modal this frame's input was routed to (the last frame's top one): a popup under it keeps its signals.
@@ -1972,6 +1974,7 @@ impl Ui {
             cancelled: Vec::new(),
             modal_key: None,
             modal_extra: Vec::new(),
+            edit_menu: edit_menu::EditMenu::default(),
             dismissed_popups: Vec::new(),
             modal_in_frame: false,
             routed_modal: None,
@@ -3518,6 +3521,8 @@ impl Ui {
         self.taken.clear();
         self.taken.resize(self.frame_events.len(), std::cell::Cell::new(false));
         if routing != FrameRouting::Settle {
+            self.route_edit_menu_action();
+            self.edit_menu.claimed = false;
             self.routed_events.clear();
             self.cancelled.clear();
             self.passed_undo = None;
@@ -3699,8 +3704,10 @@ impl Ui {
                             let pointer = self.pointer;
                             let value = self.accumulator(target);
                             value.pressed = true;
-                            value.press_count = (value.press_count + 1).min(value.presses.len());
-                            value.presses[value.press_count - 1] = EditPress { keys: value.keys.len(), point: pointer, clicks: 1, shift: modifiers.contains(&Key::Shift) };
+                            if *button == MouseButton::LeftButton {
+                                value.press_count = (value.press_count + 1).min(value.presses.len());
+                                value.presses[value.press_count - 1] = EditPress { keys: value.keys.len(), point: pointer, clicks: 1, shift: modifiers.contains(&Key::Shift) };
+                            }
                             value.press_point = pointer;
                             value.press_keys.clone_from(&modifiers);
                             value.button = Some(*button);
@@ -5312,6 +5319,7 @@ impl Ui {
             .collect();
         for (target, point) in targets {
             if self.hit_within(target, b.box_key) {
+                self.edit_menu.claimed = true;
                 return Some(point);
             }
         }
@@ -8964,6 +8972,7 @@ impl Ui {
     }
 
     fn finish_frame(&mut self, frame: &rframe::Frame, can_settle: bool) {
+        self.draw_edit_menu();
         self.carry_ghost();
         self.building = false;
         let root = &mut self.views[0];
