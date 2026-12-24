@@ -75,6 +75,7 @@ bool pxui_sdl3_start_text_input(SDL_Window *window);
 bool pxui_sdl3_start_text_input_with_options(SDL_Window *window, uint32_t autocorrect, uint32_t capitalization, uint32_t action, bool secure, bool email);
 bool pxui_sdl3_set_text_input_area(SDL_Window *window, int x, int y, int width, int height, int cursor);
 bool pxui_sdl3_stop_text_input(SDL_Window *window);
+bool pxui_sdl3_clear_composition(SDL_Window *window);
 bool pxui_sdl3_clear_text_input_area(SDL_Window *window);
 void pxui_sdl3_scroll_monitor_install(void);
 void pxui_sdl3_window_plain_titlebar(SDL_Window *window);
@@ -115,7 +116,7 @@ void pxui_sdl3_keys_install(void);
 /* An SDL window's NSWindow; null off macOS. */
 void *pxui_sdl3_cocoa_window(SDL_Window *window);
 /* The character the layout gives a key with these modifiers: for text that goes to no input method. */
-uint32_t pxui_sdl3_key_character(uint32_t keycode, uint32_t modifiers);
+uint32_t pxui_sdl3_key_character(uint32_t scancode, uint32_t modifiers);
 void pxui_sdl3_event_free(pxui_sdl3_event *event);
 bool pxui_sdl3_scroll_take(double *x, double *y, int *phase, double *seconds);
 

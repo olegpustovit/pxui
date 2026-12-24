@@ -11,6 +11,8 @@ pub struct Platform {
     cursor: Option<crate::CursorShape>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     text_area: Option<(((i64, i64, i64, i64), i64), TextKind)>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    end_composition: bool,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     menu_hash: Option<u64>,
     pending: Vec<input::Event>,
@@ -485,6 +487,19 @@ impl Platform {
         self.text_area = area.map(|area| (area, kind));
     }
 
+    /// Ends what the input method is composing at the next `apply`: the focus moved where the UI does not see it, to
+    /// another field of a web page for one, and what was begun must not go on there.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// pxui_host::Platform::default().end_composition();
+    /// ```
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn end_composition(&mut self) {
+        self.end_composition = true;
+    }
+
     /// Applies the UI text input, cursor, background and clipboard output to its window.
     ///
     /// Call after every frame, including frames with unchanged draw output. Native
@@ -497,6 +512,10 @@ impl Platform {
         // The host's own area, while no field of the UI takes text.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let own = self.text_area.filter(|_| ime.is_none());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if std::mem::take(&mut self.end_composition) {
+            window.reset_text_input().map_err(|_| Error::Host("could not end the composition"))?;
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let options = if ime.is_some() { ui.text_traits() } else { pxui::TextTraits::default() };

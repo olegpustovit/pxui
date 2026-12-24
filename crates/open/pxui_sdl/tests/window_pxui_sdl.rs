@@ -773,7 +773,7 @@ fn window_a_key_waits_for_the_field_that_a_press_opens() {
 fn window_a_secret_field_holds_secure_keyboard_entry() {
     use input::{Event, Key};
     use pxui_sdl::TextInputOptions;
-    use sdl3_sys::test_util::{app_active, key_window, post_input, secure_keyboard};
+    use sdl3_sys::test_util::{app_active, key_window, post_input, refuse_secure_keyboard, secure_keyboard};
     let mut window = Window::open_with("PXUI secret field", 80, 60, false, true, true).unwrap();
     let mut other = Window::open_with("PXUI other", 80, 60, false, true, true).unwrap();
     let (_, ons, offs) = secure_keyboard();
@@ -789,7 +789,11 @@ fn window_a_secret_field_holds_secure_keyboard_entry() {
     pumped(&mut other);
     assert!(!on(), "no secret field yet");
 
+    // macOS refuses once: it is not counted as on, and the next change tries again.
+    refuse_secure_keyboard(1);
     window.set_text_input_with_options(field, secret).unwrap();
+    assert!(!on(), "the call failed");
+    key_window(id, true);
     assert!(on());
     window.set_text_input_with_options(field, secret).unwrap();
     key_window(id, false);

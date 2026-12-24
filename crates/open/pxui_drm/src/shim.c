@@ -19,6 +19,8 @@
 #include <libinput.h>
 #include <libudev.h>
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <dirent.h>
@@ -304,6 +306,8 @@ struct host {
     struct xkb_keymap *map;
     char *keymap_text;
     struct xkb_state *keys;
+    struct xkb_compose_state *compose; // dead keys and compose sequences, loaded at the first one
+    bool compose_tried;
     _Atomic bool enabled,disabling; // libseat may call back on the input thread too, while that opens a device
     bool failed,started,pending,suspended;
     struct device card;
@@ -1418,6 +1422,7 @@ static void deactivate(struct host *s) {
     s->held=0;
     s->live=false;
     if (s->seat) drop_input(s); // what is not taken yet went to the screen we are leaving
+    if (s->compose) xkb_compose_state_reset(s->compose);
     for (unsigned i=0;i<COUNT(s->pointers);i++) if (s->pointers[i]) {
         libinput_device_unref(s->pointers[i]);
         s->pointers[i]=NULL;
@@ -1481,6 +1486,7 @@ void pxui_drm_close(struct host *s) {
         for (unsigned i=0;i<COUNT(s->pictures);i++) drop_picture(-1,&s->pictures[i]);
     }
 #endif
+    xkb_compose_state_unref(s->compose);
     if (s->map) xkb_keymap_unref(s->map);
     if (s->ctx) xkb_context_unref(s->ctx);
     if (s->monitor) udev_monitor_unref(s->monitor);
@@ -1654,6 +1660,36 @@ static xkb_keysym_t shortcut_symbol(struct xkb_keymap *map, xkb_keycode_t code, 
     if (xkb_keymap_key_get_syms_by_level(map, code, other, 0, &syms) > 0 && xkb_keysym_to_utf32(syms[0]) - 0x21u < 0x5e) return syms[0];
   return sym;
 }
+// No input method runs on a session of its own: dead keys and compose sequences are composed here, as the locale spells
+// them (~/.XCompose too).
+static struct xkb_compose_state *composer(struct host *s) {
+    if (s->compose_tried) return s->compose;
+    s->compose_tried=true;
+    const char *locale=getenv("LC_ALL");
+    if (!locale || !*locale) locale=getenv("LC_CTYPE");
+    if (!locale || !*locale) locale=getenv("LANG");
+    // The C locale composes nothing.
+    if (!locale || !*locale || !strcmp(locale,"POSIX") || (locale[0]=='C' && (!locale[1] || locale[1]=='.'))) locale="en_US.UTF-8";
+    struct xkb_compose_table *table=xkb_compose_table_new_from_locale(s->ctx,locale,XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (!table) table=xkb_compose_table_new_from_locale(s->ctx,"en_US.UTF-8",XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (table) s->compose=xkb_compose_state_new(table,XKB_COMPOSE_STATE_NO_FLAGS);
+    xkb_compose_table_unref(table);
+    return s->compose;
+}
+// What a pressed key types once composed: nothing while a sequence is open, its result when it closes, else its own.
+static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
+    xkb_keysym_t sym=xkb_state_key_get_one_sym(s->keys,key);
+    bool starts=(sym>=XKB_KEY_dead_grave && sym<=XKB_KEY_dead_greek) || sym==XKB_KEY_Multi_key;
+    if (!s->compose && !starts) return;
+    struct xkb_compose_state *c=composer(s);
+    if (!c || xkb_compose_state_feed(c,sym)!=XKB_COMPOSE_FEED_ACCEPTED) return;
+    enum xkb_compose_status status=xkb_compose_state_get_status(c);
+    if (status==XKB_COMPOSE_NOTHING) return;
+    if (status==XKB_COMPOSE_COMPOSING) { r->text=0; return; }
+    // A key carries one character: every sequence of the locales' tables that makes one names its symbol.
+    if (status==XKB_COMPOSE_COMPOSED) r->text=xkb_keysym_to_utf32(xkb_compose_state_get_one_sym(c));
+    xkb_compose_state_reset(c);
+}
 static void keyboard(struct host *s,struct raw *r) {
     if (r->down) s->held++;
     else if (s->held) s->held--;
@@ -1661,8 +1697,10 @@ static void keyboard(struct host *s,struct raw *r) {
     r->sym=shortcut_symbol(s->map,key,xkb_state_key_get_layout(s->keys,key));
     r->utf32=xkb_keysym_to_utf32(r->sym);
     if (r->down && xkb_state_mod_names_are_active(s->keys,XKB_STATE_MODS_EFFECTIVE,
-        XKB_STATE_MATCH_ANY|XKB_STATE_MATCH_NON_EXCLUSIVE,XKB_MOD_NAME_CTRL,XKB_MOD_NAME_ALT,XKB_MOD_NAME_LOGO,NULL)==0)
+        XKB_STATE_MATCH_ANY|XKB_STATE_MATCH_NON_EXCLUSIVE,XKB_MOD_NAME_CTRL,XKB_MOD_NAME_ALT,XKB_MOD_NAME_LOGO,NULL)==0) {
         r->text=xkb_state_key_get_utf32(s->keys,key);
+        compose(s,r,key);
+    }
     xkb_state_update_key(s->keys,key,r->down?XKB_KEY_DOWN:XKB_KEY_UP);
     modifiers(s,r->mods);
 }
@@ -1935,6 +1973,8 @@ int pxui_drm_next(struct host *s,struct raw *r) {
         }
 #endif
         if (r->kind==1) keyboard(s,r);
+        // A dead key pressed before a click was meant for where the typing was then.
+        if (r->kind==4 && r->down && s->compose) xkb_compose_state_reset(s->compose);
         return 1;
     }
 }
@@ -2291,6 +2331,35 @@ static bool blank(const struct host *s) {
     const unsigned char *p=(const unsigned char *)s->queue;
     for (size_t i=0;i<sizeof(s->queue);i++) if (p[i]) return false;
     return true;
+}
+// Dead keys type their character, and nothing of one is left for later once the pointer is pressed. German: code 13 is
+// the dead acute accent, 18 is e, 32 is d.
+int pxui_drm_test_compose(void) {
+    struct host *s=pxui_drm_test_device();
+    if (!s) return 0;
+    struct xkb_rule_names rules={.layout="de"};
+    struct xkb_keymap *german=xkb_keymap_new_from_names(s->ctx,&rules,0);
+    if (german) { xkb_keymap_unref(s->map); s->map=german; s->keys=xkb_state_new(s->map); }
+    if (!german || !s->keys) { pxui_drm_close(s); return 0; }
+    static const struct { uint32_t kind,code,typed; } steps[]={
+        {1,13,0},{1,18,0xe9}, // dead acute, e
+        {1,18,'e'},
+        {1,13,0},{1,13,0xb4}, // the accent itself
+        {1,13,0},{1,32,'d'},  // a sequence there is not
+        {1,13,0},{4,0x110,0},{1,18,'e'}, // a click in between
+    };
+    int ok=1;
+    for (size_t i=0;ok && i<sizeof(steps)/sizeof(*steps);i++) {
+        struct raw in={.kind=steps[i].kind,.code=steps[i].code,.down=1},got;
+        pthread_mutex_lock(&s->in); receive(s,&in); pthread_mutex_unlock(&s->in);
+        ok=pxui_drm_next(s,&got) && got.text==steps[i].typed;
+        if (in.kind!=1) continue;
+        in.down=0;
+        pthread_mutex_lock(&s->in); receive(s,&in); pthread_mutex_unlock(&s->in);
+        ok=ok && pxui_drm_next(s,&got) && !got.text;
+    }
+    pxui_drm_close(s);
+    return ok;
 }
 // What is typed does not stay in the queue, once taken or once dropped.
 int pxui_drm_test_wipe(void) {

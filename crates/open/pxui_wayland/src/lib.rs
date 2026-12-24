@@ -238,6 +238,7 @@ unsafe extern "C" {
     fn rw_set_cursor(window: *mut c_void, shape: i32) -> i32;
     fn rw_set_cursor_picture(window: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, logical_w: i32, logical_h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
+    fn rw_reset_text_input(window: *mut c_void);
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
     fn rw_clipboard_set_formats(window: *mut c_void, formats: *const ClipboardFormat, count: usize) -> i32;
     fn rw_clipboard_set(window: *mut c_void, bytes: *const c_char, len: usize, mime: *const c_char) -> i32;
@@ -992,7 +993,7 @@ impl Window {
 
     /// Typed text without an input method: while on, the input method is off and the keys give their own characters as
     /// TextInput. For a secret field, and for a place that takes typing but must not be composed in, such as a web page
-    /// with no field focused. Dead keys and compose sequences need the input method, so they type nothing here.
+    /// with no field focused. Dead keys and compose sequences are composed by xkbcommon, as the locale spells them.
     /// `set_text_input` turns it off.
     pub fn set_key_text(&mut self, on: bool) -> Result<(), Error> {
         let raw = self.live()?;
@@ -1004,6 +1005,15 @@ impl Window {
         } else if std::mem::take(&mut self.key_text) {
             self.text_input = false;
         }
+        Ok(())
+    }
+
+    /// Ends what the input method is composing, for a focus that moved where PXUI does not see it, another field of a web
+    /// page for one. Text input stays as it is; the composition shown arrives as an empty TextEditing.
+    pub fn reset_text_input(&mut self) -> Result<(), Error> {
+        let raw = self.live()?;
+        // SAFETY: a live window.
+        unsafe { rw_reset_text_input(raw) };
         Ok(())
     }
 

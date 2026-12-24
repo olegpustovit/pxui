@@ -27,6 +27,7 @@ pub mod test_util {
     unsafe extern "C" {
         fn pxui_secure_input_test_state(ons: *mut i32, offs: *mut i32) -> bool;
         fn pxui_secure_input_test_app_active(active: bool);
+        fn pxui_secure_input_test_refuse(times: i32);
     }
 
     /// Whether Secure Keyboard Entry would be on, and how often it has been turned on and off. From the first call on it is only
@@ -36,6 +37,12 @@ pub mod test_util {
         // SAFETY: both pointers are live for the call.
         let on = unsafe { pxui_secure_input_test_state(&mut ons, &mut offs) };
         (on, ons, offs)
+    }
+
+    /// The next `times` calls that would turn it on fail.
+    pub fn refuse(times: i32) {
+        // SAFETY: sets one counter.
+        unsafe { pxui_secure_input_test_refuse(times) }
     }
 
     /// Says that the app became active, or stopped being it, without touching the desktop's.

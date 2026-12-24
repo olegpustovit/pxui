@@ -54,11 +54,16 @@ pub fn key(raw: SdlKey) -> Key {
 
 /// The text of a key press where no input method composes it (`Window::set_key_text`): a key held with Control, Alt or
 /// Command types nothing.
-pub fn typed(key: SdlKey, modifiers: u8) -> Option<Event> {
+pub fn typed(key: SdlKey, scancode: u32, modifiers: u8) -> Option<Event> {
+    typed_in(key, scancode, modifiers, sdl3::key_character)
+}
+
+/// The character is the one the layout gives the key at this place: its name for shortcuts may be a Latin one.
+fn typed_in(key: SdlKey, scancode: u32, modifiers: u8, layout: fn(u32, u8) -> Option<char>) -> Option<Event> {
     use sdl3::KeyModifier::{Alt, Control, Meta};
     if modifiers & (Control as u8 | Alt as u8 | Meta as u8) != 0 { return None; }
     let character = match key {
-        SdlKey::Char(character) => sdl3::key_character(u32::from(character), modifiers)?,
+        SdlKey::Char(_) => layout(scancode, modifiers)?,
         SdlKey::Space => ' ',
         _ => return None,
     };
@@ -203,10 +208,27 @@ mod tests {
     }
 
     #[test]
+    fn typed_text_is_the_layouts_at_the_keys_place() {
+        // A Russian layout: SDL names these keys ";" and "4", and both are elsewhere in the layout's own map.
+        let russian = |scancode: u32, modifiers: u8| match (scancode, modifiers & sdl3::KeyModifier::Shift as u8 != 0) {
+            (51, false) => Some('ж'),
+            (33, false) => Some('4'),
+            (33, true) => Some(';'),
+            _ => None,
+        };
+        let text = |text: &str| Some(Event::TextInput(text.into()));
+        assert_eq!(typed_in(SdlKey::Char(';'), 51, 0, russian), text("ж"));
+        assert_eq!(typed_in(SdlKey::Char('4'), 33, 0, russian), text("4"));
+        assert_eq!(typed_in(SdlKey::Char('4'), 33, sdl3::KeyModifier::Shift as u8, russian), text(";"));
+        assert_eq!(typed_in(SdlKey::Space, 44, 0, russian), text(" "));
+        assert_eq!(typed_in(SdlKey::Char(';'), 51, sdl3::KeyModifier::Meta as u8, russian), None);
+    }
+
+    #[test]
     fn translation_table() {
         let press = SdlEvent::MouseButton { button: SdlMouseButton::Right, down: true, x: 3., y: 4. };
         assert_eq!(translate(press), Some(Event::PointerPressed(MouseButton::RightButton, (3., 4.))));
-        let key = SdlEvent::Key { key: SdlKey::Char('a'), modifiers: 0, down: false, repeat: false };
+        let key = SdlEvent::Key { key: SdlKey::Char('a'), scancode: 4, modifiers: 0, down: false, repeat: false };
         assert_eq!(translate(key), Some(Event::KeyReleased(Key::KeyChar('a'))));
         assert_eq!(translate(SdlEvent::Quit), Some(Event::Closed));
         assert_eq!(translate(SdlEvent::Window(WindowChange::Hidden)), Some(Event::VisibilityChanged(false)));

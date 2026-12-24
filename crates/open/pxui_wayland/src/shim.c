@@ -6,6 +6,8 @@
 #include <wayland-client.h>
 #include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
@@ -144,6 +146,8 @@ typedef struct rw {
   struct xkb_context *xkb;
   struct xkb_keymap *keymap;
   struct xkb_state *xkb_state;
+  struct xkb_compose_state *compose; /* dead keys and compose sequences, loaded at the first one */
+  int compose_tried;
   char *keymap_text; /* the compositor's keymap, for a client that serves keyboards of its own */
   size_t keymap_length;
   int keymap_changed;
@@ -571,10 +575,15 @@ static void end_uri_drag(rw *w, struct wl_data_source *source, int result) {
   w->uri_drag_dropped = 0;
   w->uri_drag_result = result;
 }
+static void compose_forget(rw *w) {
+  if (w->compose) xkb_compose_state_reset(w->compose);
+}
 static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
   rw *w = data;
   (void)p;
   w->serial = serial;
+  /* A dead key pressed before a click was meant for where the typing was then. */
+  if (state == WL_POINTER_BUTTON_STATE_PRESSED) compose_forget(w);
   if (button == BTN_LEFT) {
     /* A drag takes the pointer away until it is dropped: a compositor that still tells of the button refused it, silently. */
     if (w->uri_drag && !w->uri_drag_dropped) end_uri_drag(w, w->uri_drag, -1);
@@ -644,6 +653,7 @@ static void keyboard_leave(void *data, struct wl_keyboard *k, uint32_t serial, s
   rw *w = data;
   (void)k; (void)serial; (void)s;
   w->keyboard_entered = 0;
+  compose_forget(w);
   push_kind(w, RW_FOCUS, 0, 0, 0, 0, 0);
 }
 /* The keysym that names a key for shortcuts: its unshifted one. A layout of another script, Russian for one, borrows the
@@ -657,6 +667,37 @@ static xkb_keysym_t shortcut_symbol(struct xkb_keymap *map, xkb_keycode_t code, 
     if (xkb_keymap_key_get_syms_by_level(map, code, other, 0, &syms) > 0 && xkb_keysym_to_utf32(syms[0]) - 0x21u < 0x5e) return syms[0];
   return sym;
 }
+/* Dead keys and compose sequences, as the user's locale spells them (~/.XCompose too). The input method composes them where it
+   takes the keys; where it does not, a password field for one, they are composed here, or the character cannot be typed. */
+static struct xkb_compose_state *composer(rw *w) {
+  if (w->compose_tried) return w->compose;
+  w->compose_tried = 1;
+  const char *locale = getenv("LC_ALL");
+  if (!locale || !*locale) locale = getenv("LC_CTYPE");
+  if (!locale || !*locale) locale = getenv("LANG");
+  /* The C locale composes nothing. */
+  if (!locale || !*locale || !strcmp(locale, "POSIX") || (locale[0] == 'C' && (!locale[1] || locale[1] == '.'))) locale = "en_US.UTF-8";
+  struct xkb_compose_table *table = xkb_compose_table_new_from_locale(w->xkb, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+  if (!table) table = xkb_compose_table_new_from_locale(w->xkb, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+  if (table) w->compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
+  xkb_compose_table_unref(table);
+  return w->compose;
+}
+/* What a pressed key types once composed: nothing while a sequence is open, its result when it closes, else what it typed
+   already. Says whether the sequence took the key, which then does not repeat. */
+static int compose_key(rw *w, xkb_keycode_t code, char *text, size_t size) {
+  xkb_keysym_t sym = xkb_state_key_get_one_sym(w->xkb_state, code);
+  int starts = (sym >= XKB_KEY_dead_grave && sym <= XKB_KEY_dead_greek) || sym == XKB_KEY_Multi_key;
+  if (!w->compose && !starts) return 0;
+  struct xkb_compose_state *compose = composer(w);
+  if (!compose || xkb_compose_state_feed(compose, sym) != XKB_COMPOSE_FEED_ACCEPTED) return 0;
+  enum xkb_compose_status status = xkb_compose_state_get_status(compose);
+  if (status == XKB_COMPOSE_NOTHING) return 0;
+  if (status == XKB_COMPOSE_COMPOSING) { text[0] = 0; return 1; }
+  if (status == XKB_COMPOSE_COMPOSED) xkb_compose_state_get_utf8(compose, text, size);
+  xkb_compose_state_reset(compose);
+  return status == XKB_COMPOSE_COMPOSED;
+}
 static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
   rw *w = data;
   (void)k;
@@ -666,13 +707,14 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
   int down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
   /* The symbol names the key (as SDL's keycode does); the shifted text is what it types. */
   xkb_keysym_t sym = shortcut_symbol(w->keymap, code, xkb_state_key_get_layout(w->xkb_state, code));
-  char text[64] = "";
+  char text[256] = "";
   if (down) xkb_state_key_get_utf8(w->xkb_state, code, text, sizeof text);
   int mods = xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 2;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 4;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 8;
-  push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = xkb_keymap_key_repeats(w->keymap, code),
+  int composed = down && !(mods & (2 | 4 | 8)) && compose_key(w, code, text, sizeof text);
+  push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = !composed && xkb_keymap_key_repeats(w->keymap, code),
                      .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && *text ? copy(text) : NULL});
 }
 static void keyboard_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
@@ -742,6 +784,19 @@ static const struct wl_seat_listener seat_listener = {.capabilities = seat_capab
 
 /* ---- text-input-v3 ---- */
 
+/* Turning text input off takes the composition away without a word from the input method: say so here. */
+static void preedit_gone(rw *w) {
+  free(w->preedit_pending);
+  w->preedit_pending = NULL;
+  if (w->preedit_shown && *w->preedit_shown) push(w, (rw_event){.kind = RW_PREEDIT, .text = copy("")});
+  free(w->preedit_shown);
+  w->preedit_shown = NULL;
+}
+static void text_off(rw *w) {
+  zwp_text_input_v3_disable(w->text_input);
+  w->text_enabled = 0;
+  preedit_gone(w);
+}
 static void text_sync(rw *w) {
   if (!w->text_input || !w->text_entered) return;
   if (w->text_wanted) {
@@ -753,8 +808,7 @@ static void text_sync(rw *w) {
     if (!w->text_secure && w->surrounding) zwp_text_input_v3_set_surrounding_text(w->text_input, w->surrounding, w->surround_cursor, w->surround_anchor);
     w->text_enabled = 1;
   } else if (w->text_enabled) {
-    zwp_text_input_v3_disable(w->text_input);
-    w->text_enabled = 0;
+    text_off(w);
   } else {
     return;
   }
@@ -770,7 +824,7 @@ static void text_enter(void *data, struct zwp_text_input_v3 *t, struct wl_surfac
 static void text_leave(void *data, struct zwp_text_input_v3 *t, struct wl_surface *s) {
   rw *w = data;
   (void)s;
-  if (w->text_enabled) { zwp_text_input_v3_disable(t); zwp_text_input_v3_commit(t); }
+  if (w->text_enabled) { text_off(w); zwp_text_input_v3_commit(t); }
   w->text_entered = w->text_enabled = 0;
 }
 static void text_preedit(void *data, struct zwp_text_input_v3 *t, const char *text, int32_t begin, int32_t end) {
@@ -1361,6 +1415,7 @@ void rw_close(rw *w) {
   if (w->compositor) wl_compositor_destroy(w->compositor);
   if (w->registry) wl_registry_destroy(w->registry);
   if (w->display) { wl_display_flush(w->display); wl_display_disconnect(w->display); }
+  xkb_compose_state_unref(w->compose);
   xkb_state_unref(w->xkb_state);
   xkb_keymap_unref(w->keymap);
   free(w->keymap_text);
@@ -1548,15 +1603,20 @@ int32_t rw_set_surrounding(rw *w, const char *text, int32_t cursor, int32_t anch
 /* 0 applied (or applied when the surface gains text focus); 1 no text-input-v3. */
 int32_t rw_set_text_input(rw *w, int32_t enabled, int32_t x, int32_t y, int32_t width, int32_t height, int32_t secure) {
   if (w->text_enabled && secure != w->text_secure) {
-    zwp_text_input_v3_disable(w->text_input);
+    text_off(w);
     zwp_text_input_v3_commit(w->text_input);
-    w->text_enabled = 0;
   }
   w->text_secure = secure;
   w->text_wanted = enabled;
   w->text_rect[0] = x; w->text_rect[1] = y; w->text_rect[2] = width; w->text_rect[3] = height;
   text_sync(w);
   return w->text_input ? 0 : 1;
+}
+void rw_reset_text_input(rw *w) {
+  if (!w->text_enabled) return;
+  text_off(w);
+  zwp_text_input_v3_commit(w->text_input);
+  text_sync(w);
 }
 /* A drag uses the implicit grab for the actual left press, not the selection serial. That grab ends here, so the press is
  * cancelled: its release goes to the compositor. */

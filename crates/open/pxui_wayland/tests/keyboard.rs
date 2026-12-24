@@ -10,6 +10,10 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::time::Duration;
 
 const LEFT_SHIFT: u32 = 42;
+const E: u32 = 18;
+const DEAD_ACUTE: u32 = 40;
+const APOSTROPHE: u32 = 41;
+const COMPOSE: u32 = 127;
 /// The evdev codes of the letters.
 const LETTERS: [(char, u32); 6] = [('o', 24), ('r', 19), ('c', 46), ('h', 35), ('i', 23), ('d', 32)];
 
@@ -23,6 +27,9 @@ fn keymap(latin: char) -> String {
         let second = if letter == 'o' { ", [Cyrillic_shcha, Cyrillic_SHCHA]" } else { "" };
         symbols += &format!("key <L{letter}> {{ type = \"ALPHABETIC\", [{types}, {}]{second} }}; ", types.to_ascii_uppercase());
     }
+    codes += &format!("<DEAD> = {}; <LE> = {}; <APOS> = {}; <COMP> = {}; ", DEAD_ACUTE + 8, E + 8, APOSTROPHE + 8, COMPOSE + 8);
+    symbols += "key <DEAD> { type = \"ONE_LEVEL\", [dead_acute] }; key <LE> { type = \"ALPHABETIC\", [e, E] }; \
+        key <APOS> { type = \"ONE_LEVEL\", [apostrophe] }; key <COMP> { type = \"ONE_LEVEL\", [Multi_key] }; ";
     format!("xkb_keymap {{
         xkb_keycodes \"t\" {{ minimum = 8; maximum = 255; {codes} <LFSH> = {}; }};
         xkb_types \"t\" {{
@@ -147,6 +154,41 @@ fn keys_give_their_text_without_an_input_method() {
     window.set_text_input(None).unwrap();
     compositor.types("o");
     assert_eq!(text(&read(&mut window)), "");
+    drop(window);
+    server.join().unwrap();
+}
+
+/// A password field takes no input method, and dead keys and compose sequences type there all the same.
+#[test]
+fn dead_keys_and_compose_type_without_an_input_method() {
+    let (mut window, compositor, server) = open("compose");
+    compositor.keymap('o');
+    compositor.enter(&[]);
+    read(&mut window);
+    // As a password field of another toolkit's page asks, with and without the hint of a secure one.
+    window.set_key_text(true).unwrap();
+    let press = |codes: &[u32]| for code in codes { compositor.key(*code, PRESSED); compositor.key(*code, 0); };
+    let mut typed = |codes: &[u32]| {
+        press(codes);
+        text(&read(&mut window))
+    };
+    assert_eq!(typed(&[DEAD_ACUTE]), "");
+    assert_eq!(typed(&[E]), "é");
+    assert_eq!(typed(&[E]), "e");
+    assert_eq!(typed(&[COMPOSE, APOSTROPHE, E]), "é");
+    assert_eq!(typed(&[DEAD_ACUTE, code('o'), DEAD_ACUTE, code('c')]), "óć");
+    assert_eq!(typed(&[DEAD_ACUTE, code('d')]), "d", "a sequence there is not leaves the key its own text");
+    // What was begun elsewhere does not end here.
+    typed(&[DEAD_ACUTE]);
+    compositor.button(1, PRESSED);
+    compositor.button(2, 0);
+    assert_eq!(typed(&[E]), "e");
+    typed(&[DEAD_ACUTE]);
+    compositor.leave();
+    read(&mut window);
+    compositor.enter(&[]);
+    press(&[E]);
+    assert_eq!(text(&read(&mut window)), "e");
     drop(window);
     server.join().unwrap();
 }

@@ -235,11 +235,12 @@ void *pxui_sdl3_cocoa_window(SDL_Window *window) {
   return NULL;
 #endif
 }
-uint32_t pxui_sdl3_key_character(uint32_t keycode, uint32_t modifiers) {
+uint32_t pxui_sdl3_key_character(uint32_t scancode, uint32_t modifiers) {
   SDL_Keymod mod = SDL_KMOD_NONE;
   if (modifiers & MOD_SHIFT) mod |= SDL_KMOD_SHIFT;
   if (modifiers & MOD_CAPS_LOCK) mod |= SDL_KMOD_CAPS;
-  SDL_Keycode key = SDL_GetKeyFromScancode(SDL_GetScancodeFromKey((SDL_Keycode)keycode, NULL), mod, false);
+  /* From where the key is: a key code of a layout of another script is a Latin one, which its own map has elsewhere. */
+  SDL_Keycode key = SDL_GetKeyFromScancode((SDL_Scancode)scancode, mod, false);
   return key & (SDLK_SCANCODE_MASK | SDLK_EXTENDED_MASK) ? 0 : (uint32_t)key;
 }
 bool pxui_sdl3_start_text_input_with_options(SDL_Window *window, uint32_t autocorrect, uint32_t capitalization, uint32_t action, bool secure, bool email) {
@@ -269,6 +270,7 @@ bool pxui_sdl3_start_text_input_with_options(SDL_Window *window, uint32_t autoco
   return started;
 }
 bool pxui_sdl3_stop_text_input(SDL_Window *window) { return SDL_StopTextInput(window); }
+bool pxui_sdl3_clear_composition(SDL_Window *window) { return SDL_ClearComposition(window); }
 bool pxui_sdl3_clear_text_input_area(SDL_Window *window) { return SDL_SetTextInputArea(window, NULL, 0); }
 bool pxui_sdl3_set_text_input_area(SDL_Window *window,
     int x, int y, int width, int height, int cursor)
@@ -439,6 +441,7 @@ static bool translate_known(const SDL_Event *source, pxui_sdl3_event *event)
     if ((source->key.mod & SDL_KMOD_SCROLL) != 0) event->c |= MOD_SCROLL_LOCK;
     event->d = source->key.down;
     event->e = source->key.repeat;
+    event->g = source->key.scancode;
     return true;
   case SDL_EVENT_TEXT_INPUT:
     event->tag = EVENT_TEXT_INPUT;

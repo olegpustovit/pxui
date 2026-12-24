@@ -481,9 +481,9 @@ impl Window {
                             self.dialog_selections.push((i64::from(id), files));
                             Some(input::Event::FileDialog { id: i64::from(id), result: Ok(paths) })
                         }
-                        sdl3::Event::Key { key, modifiers, down, .. } => {
+                        sdl3::Event::Key { key, scancode, modifiers, down, .. } => {
                             self.modifiers.key(translate::key(key), modifiers, down, events);
-                            if down && self.key_text && !self.text_input { translate::typed(key, modifiers) } else { None }
+                            if down && self.key_text && !self.text_input { translate::typed(key, scancode, modifiers) } else { None }
                         }
                         raw => self.drops.translate(translate::in_points(self.unit, raw)),
                     };
@@ -815,6 +815,14 @@ impl Window {
     pub fn set_text_input(&mut self, area: Option<((i64, i64, i64, i64), i64)>) -> Result<(), Error> {
         self.set_text_input_with_options(area, TextInputOptions::default())
     }
+    /// Ends what the input method is composing, for a focus that moved where PXUI does not see it, another field of a web
+    /// page for one. Text input stays as it is.
+    pub fn reset_text_input(&mut self) -> Result<(), Error> {
+        self.live()?;
+        if self.text_input { sdl3::text_input::clear_composition(&self.handle).map_err(fail)?; }
+        Ok(())
+    }
+
     /// Typed text without an input method: while on, text input is stopped and each key pressed without Control, Alt or Command
     /// also gives the layout's character as text. For a place that takes typing but must not be composed in or corrected, such as a
     /// web page with no field focused. `set_text_input` with an area turns it off.

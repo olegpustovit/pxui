@@ -1507,6 +1507,15 @@ mod tests {
         assert_eq!(unsafe { pxui_drm_test_picture() }, 1);
     }
     /// Keys spell passwords: the input queue keeps nothing of one taken or dropped.
+    /// A session of its own has no input method: dead keys are composed here, or a password with one cannot be typed.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn dead_keys_are_composed() {
+        unsafe extern "C" {
+            fn pxui_drm_test_compose() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_compose() }, 1);
+    }
     #[cfg(feature = "test-device")]
     #[test]
     fn typed_keys_do_not_stay_queued() {

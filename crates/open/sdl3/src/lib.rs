@@ -410,6 +410,9 @@ pub mod window {
         pub fn stop_text_input(&self) -> std::result::Result<(), Error> {
             self.native("SDL3.Text_input.stop")?.stop_text_input().map_err(|failure| native_error("SDL3.Text_input.stop", failure))
         }
+        pub fn clear_composition(&self) -> std::result::Result<(), Error> {
+            self.native("SDL3.Text_input.clear_composition")?.clear_composition().map_err(|failure| native_error("SDL3.Text_input.clear_composition", failure))
+        }
         pub fn clear_text_input_area(&self)->std::result::Result<(),Error> {
             self.native("SDL3.Text_input.clear_area")?.clear_text_input_area().map_err(|failure|native_error("SDL3.Text_input.clear_area",failure))
         }
@@ -603,6 +606,7 @@ pub mod text_input {
     pub fn start(window: &Window) -> std::result::Result<(), Error> { window.start_text_input() }
     pub fn start_with_options(window:&Window,options:super::TextInputOptions)->std::result::Result<(),Error> {window.start_text_input_with_options(options)}
     pub fn stop(window: &Window) -> std::result::Result<(), Error> { window.stop_text_input() }
+    pub fn clear_composition(window: &Window) -> std::result::Result<(), Error> { window.clear_composition() }
     pub fn clear_area(window:&Window)->std::result::Result<(),Error> {window.clear_text_input_area()}
     pub fn set_area(window: &Window, area: Rect, cursor: i32) -> std::result::Result<(), Error> {
         window.set_text_input_area(area, cursor)
@@ -848,7 +852,7 @@ pub mod event {
                 Event::Window(WindowChange::PixelSizeChanged(1, 2)),
                 Event::Window(WindowChange::Resized(3, 4)),
                 Event::Window(WindowChange::PixelSizeChanged(5, 6)),
-                Event::Key { key: super::super::Key::Enter, modifiers: 0, down: true, repeat: false },
+                Event::Key { key: super::super::Key::Enter, scancode: 40, modifiers: 0, down: true, repeat: false },
                 Event::Window(WindowChange::Resized(7, 8)),
                 Event::MouseMotion { x: 1.0, y: 2.0, dx: 3.0, dy: 4.0 },
             ];

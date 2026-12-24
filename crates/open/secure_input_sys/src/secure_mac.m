@@ -12,8 +12,12 @@ static bool active, on, installed;
 static OSStatus (*turn_on)(void);
 static OSStatus (*turn_off)(void);
 #ifdef PXUI_SECURE_TEST_UTIL
-static int turned_on, turned_off;
-static OSStatus count_on(void) { ++turned_on; return noErr; }
+static int turned_on, turned_off, refusals;
+static OSStatus count_on(void) {
+    if (refusals > 0) { --refusals; return paramErr; }
+    ++turned_on;
+    return noErr;
+}
 static OSStatus count_off(void) { ++turned_off; return noErr; }
 #endif
 
@@ -21,8 +25,8 @@ static void apply(void) {
     NSWindow *window = keyed;
     bool wanted = active && window != nil && [asking containsObject:window];
     if (wanted == on) return;
-    on = wanted;
-    (wanted ? turn_on : turn_off)();
+    // A call that fails changes nothing: the next notification or field tries again.
+    if ((wanted ? turn_on : turn_off)() == noErr) on = wanted;
 }
 
 static void observe(NSNotificationName name, void (^change)(id object)) {
@@ -70,6 +74,9 @@ bool pxui_secure_input_test_state(int32_t *ons, int32_t *offs) {
     *offs = turned_off;
     return on;
 }
+
+// The next `times` calls that would turn it on fail.
+void pxui_secure_input_test_refuse(int32_t times) { refusals = times; }
 
 void pxui_secure_input_test_app_active(bool value) {
     [NSNotificationCenter.defaultCenter postNotificationName:value ? NSApplicationDidBecomeActiveNotification : NSApplicationDidResignActiveNotification
