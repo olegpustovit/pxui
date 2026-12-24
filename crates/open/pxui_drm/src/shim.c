@@ -311,6 +311,7 @@ struct host {
     uint32_t home; // the screen we began on
     uint64_t others;
     char where[256]; // its card
+    bool abroad; // on another card, whose numbers say nothing of ours
     drmModeCrtcPtr saved;
     struct gbm_device *gbm;
     uint32_t mode,generation;
@@ -1254,6 +1255,7 @@ static void disconnect(struct host *s) {
     drop_output(s);
     pthread_mutex_unlock(&s->kms);
 }
+static bool at_home(const struct host *s) { return s->card.fd>=0 && !s->abroad && s->output.conn==s->home; }
 // The other connected screens, a bit each. `same`, for which every screen is asked: ours still is, with the mode we chose.
 static uint64_t screens(int fd,const struct output *o,bool *same) {
     uint64_t others=0;
@@ -1264,7 +1266,11 @@ static uint64_t screens(int fd,const struct output *o,bool *same) {
         if (c->connection==DRM_MODE_CONNECTED) {
             int mode=preferred(c->modes,c->count_modes);
             if (c->connector_id!=o->conn) others|=1ull<<(i&63);
-            else if (same) *same=mode>=0 && !memcmp(&c->modes[mode],&o->timing,sizeof(o->timing));
+            else if (same) {
+                uint64_t lost=0; // the link broke, and only setting the mode again brings the picture back
+                property(fd,o->conn,DRM_MODE_OBJECT_CONNECTOR,"link-status",&lost);
+                *same=!lost && mode>=0 && !memcmp(&c->modes[mode],&o->timing,sizeof(o->timing));
+            }
         }
         drmModeFreeConnector(c);
     }
@@ -1274,7 +1280,7 @@ static uint64_t screens(int fd,const struct output *o,bool *same) {
 // A second screen came or went and ours is as it was: nothing on it has to change. Any other news may be about ours, also
 // when it is back already, and the one we began on is wanted back when it returns.
 static bool elsewhere(struct host *s) {
-    if (s->card.fd<0 || s->output.conn!=s->home) return false;
+    if (!at_home(s)) return false;
     bool same=false;
     uint64_t before=s->others;
     s->others=screens(s->card.fd,&s->output,&same);
@@ -1283,7 +1289,7 @@ static bool elsewhere(struct host *s) {
 static bool setup(struct host *s) {
     int fd=s->card.fd;
     struct output *o=&s->output;
-    if (!discover(fd,o,true,s->home)) return false;
+    if (!discover(fd,o,true,s->abroad?0:s->home)) return false;
     s->others=screens(fd,o,NULL);
     s->saved=drmModeGetCrtc(fd,o->crtc);
     s->gbm=gbm_create_device(fd);
@@ -1343,6 +1349,7 @@ static bool connect_output(struct host *s) {
         pthread_mutex_unlock(&s->seats);
         if (id<0) continue;
         s->card=(struct device){id,fd};
+        s->abroad=s->where[0] && !known;
         if (setup(s)) {
             if (!s->where[0]) { snprintf(s->where,sizeof(s->where),"%s",entry->d_name); s->home=s->output.conn; }
             break;
@@ -1510,6 +1517,11 @@ int pxui_drm_vrr(struct host *s,int on) {
     s->vrr=on;
     return 0;
 }
+// Whether a device is this card or one of its connectors, "card1" or "card1-DP-1".
+static bool of_card(const char *name,const char *card) {
+    size_t n=strlen(card);
+    return !strncmp(name,card,n) && (!name[n] || name[n]=='-');
+}
 static bool hotplug(struct host *s) {
     if (!readable(udev_monitor_get_fd(s->monitor),0)) return false;
     struct udev_device *d;
@@ -1518,7 +1530,7 @@ static bool hotplug(struct host *s) {
         const char *action=udev_device_get_action(d);
         const char *name=udev_device_get_sysname(d);
         if (name && !strncmp(name,"card",4) && action && (!strcmp(action,"add") ||
-            !strcmp(action,"remove") || !strcmp(action,"change"))) changed=true;
+            !strcmp(action,"remove") || !strcmp(action,"change")) && (!at_home(s) || of_card(name,s->where))) changed=true;
         udev_device_unref(d);
     }
     return changed;
