@@ -7,6 +7,8 @@ typedef struct { uint32_t window; int32_t action; double delay; void *surface; u
 typedef pxui_ios_step (*pxui_ios_callback)(void *, int32_t, double);
 int32_t pxui_sdl3_run_ios(pxui_ios_callback callback, void *user);
 int32_t pxui_sdl3_ios_wake(void);
+/* Gives an SDL metal view and its window the launch screen's UIColorName, so nothing black shows between it and the first frame. */
+void pxui_sdl3_ios_launch_ground(void *view);
 void pxui_sdl3_ios_set_navigation(uint32_t enabled);
 uint32_t pxui_sdl3_ios_take_navigation(void);
 void pxui_sdl3_ios_set_edit_menu(uint32_t window, uint32_t flags, uint32_t serial, float x, float y, float w, float h);

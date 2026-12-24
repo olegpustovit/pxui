@@ -507,3 +507,10 @@ int32_t pxui_sdl3_ios_environment(uint32_t id, pxui_ios_environment *out) {
     *out = value;
     return 1;
 }
+
+void pxui_sdl3_ios_launch_ground(void *raw) {
+    NSDictionary *launch = [NSBundle.mainBundle objectForInfoDictionaryKey:@"UILaunchScreen"];
+    NSString *name = [launch isKindOfClass:NSDictionary.class] ? launch[@"UIColorName"] : nil;
+    UIColor *ground = [name isKindOfClass:NSString.class] ? [UIColor colorNamed:name] : UIColor.systemBackgroundColor;
+    for (UIView *view = (__bridge UIView *)raw; view && ground; view = view.superview) view.backgroundColor = ground;
+}

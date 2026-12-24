@@ -1,5 +1,8 @@
 #include "bridge.h"
 #include "chrome.h"
+#ifdef PXUI_SDL3_IOS
+#include "ios.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -279,7 +282,11 @@ SDL_MetalView pxui_sdl3_create_metal_view(SDL_Window *window)
   return (SDL_MetalView)SDL_GetPointerProperty(SDL_GetWindowProperties(window),
       SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
 #else
-  return SDL_Metal_CreateView(window);
+  SDL_MetalView view = SDL_Metal_CreateView(window);
+#ifdef PXUI_SDL3_IOS
+  if (view) pxui_sdl3_ios_launch_ground(view);
+#endif
+  return view;
 #endif
 }
 
