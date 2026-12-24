@@ -27,6 +27,7 @@ pub struct PxuiTheme {
     names_tokens: bool,
     strict_bodies: bool,
     animate_swap: bool,
+    modal_motion: Option<Rgba>,
     palette: Option<[Rgba; ColorToken::LIMIT]>,
     pub(crate) poisoned: bool,
 }
@@ -46,6 +47,7 @@ export!(pub unsafe fn pxui_ui_use_theme(ui:*mut PxuiUi,theme:*const PxuiTheme)->
     } else {
         use_remapped_theme(engine, theme, bodies);
     }
+    engine.modal_motion = theme.modal_motion;
     0
 });
 
@@ -119,7 +121,7 @@ export!(bare pub unsafe fn pxui_theme_create(tokens: *const ThemeTokens) -> *mut
     };
     Box::into_raw(Box::new(PxuiTheme {
         names_tokens: theme.names_color_tokens(), theme, names: Vec::new(), error: String::new(),
-        strict_bodies: false, animate_swap: true, palette: None, poisoned: false,
+        strict_bodies: false, animate_swap: true, modal_motion: None, palette: None, poisoned: false,
     }))
 });
 
@@ -163,6 +165,12 @@ export!(object pub unsafe fn pxui_theme_animate_swap(theme: *mut PxuiTheme, on: 
     let Some(theme) = (unsafe { theme.as_mut() }) else { return PXUI_ERR_ARGUMENT; };
     if on > 1 { return PXUI_ERR_ARGUMENT; }
     theme.animate_swap = on != 0;
+    0
+});
+
+export!(object pub unsafe fn pxui_theme_modal_motion(theme: *mut PxuiTheme, backdrop: Rgba) -> i32 {
+    let Some(theme) = (unsafe { theme.as_mut() }) else { return PXUI_ERR_ARGUMENT; };
+    theme.modal_motion = Some(backdrop);
     0
 });
 

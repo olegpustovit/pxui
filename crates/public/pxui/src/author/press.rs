@@ -1,7 +1,9 @@
 //! A pressable node: `ui.pressable` declares a clickable, focusable node, looks it by its state and reports what happened to it.
 use crate::Handle;
 use pxui_types::{a11y::state::SELECTED, Node};
-use pxui_types::theme::{State, States};
+use core::sync::atomic::{AtomicU64, Ordering};
+use pxui_types::theme::{Curve, State, States};
+use pxui_types::ui::Target;
 use super::Key;
 use crate::Ui;
 use pxui_types::Flags;
@@ -145,6 +147,40 @@ impl Ui {
     #[track_caller]
     pub fn pressable<K: Into<Key>, F: FnMut(&mut Ui, State)>(&mut self, key: K, node: Node, pressable: &Pressable<'_>, mut f: F) -> Response {
         self.press(key.into(), node, pressable, &mut f)
+    }
+
+    /// Builds `f` in a view that gives to `scale` of its size while `pressed` and springs back on release: the press feedback of
+    /// `IconButton::press_scale` for a `pressable`'s contents and for a registered button body.
+    ///
+    /// The view fills the node it is built in (give that node no `align`, which would shrink the view to its contents) and rebuilds
+    /// with it; the node itself, its look and its hit area stay as they are. Build a plate that should move inside `f`. Reduced motion
+    /// keeps the size.
+    /// Allocates: never on a warm frame.
+    /// Identity: one per parent.
+    /// Panics: when the library refuses the view (outside a frame), or when `f` panics.
+    ///
+    /// ```
+    /// use pxui::{ui::Node, Label, Pressable};
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     ui.pressable("song", Node::row().h_px(44.0), &Pressable::DEFAULT, |ui, state| {
+    ///         ui.press_scale(state.pressed, 0.96, |ui| { ui.label("Blue in Green", Label::BODY); });
+    ///     });
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn press_scale<F: FnMut(&mut Ui)>(&mut self, pressed: bool, scale: f32, mut f: F) { self.press_scaled(pressed, scale, &mut f) }
+
+    #[track_caller]
+    fn press_scaled(&mut self, pressed: bool, scale: f32, f: &mut dyn FnMut(&mut Ui)) {
+        // no build repeats a key, so the view keeps only its pose
+        static BUILDS: AtomicU64 = AtomicU64::new(0);
+        let view = self.view_key("press".into(), BUILDS.fetch_add(1, Ordering::Relaxed), f);
+        if self.state(&view, 0) == i64::from(pressed) || self.tokens().reduced_motion { return; }
+        self.set_state(&view, i64::from(pressed));
+        // the springs of the kit's icon button
+        let (scale, omega) = if pressed { (scale, 60.0) } else { (1.0, 20.0) };
+        self.animate(&view, Target::Scale { x: scale, y: scale, anchor: (0.5, 0.5) }, Curve::Spring { omega });
     }
 
     /// Builds `f` with every interactive node it declares disabled when `disabled`: no press, no focus, and the accessible disabled state.
@@ -379,6 +415,33 @@ mod tests {
             assert_eq!(states & state::FOCUSED != 0, focuses, "{p:?}");
             assert_eq!(states & state::FOCUSABLE != 0, p.tab_stop, "{p:?}: a tab stop either way");
         }
+    }
+
+    /// The contents give under a press, spring back and rest at their size; the pressable keeps its rectangle and still clicks.
+    #[test]
+    fn press_scale_gives_and_springs_back() {
+        let (clicks, inner) = (Cell::new(0), Cell::new(None));
+        let mut build = |ui: &mut Ui| {
+            let r = ui.pressable("p", node(), &P, |ui, state| ui.press_scale(state.pressed, 0.5, |ui| { inner.set(Some(ui.node("c", node()))); }));
+            clicks.set(clicks.get() + usize::from(r.clicked));
+        };
+        let mut ui = crate::doc::frames(2, &mut build);
+        let mut time = 1.0;
+        let mut run = |ui: &mut Ui, events: &[Event], build: &mut dyn FnMut(&mut Ui)| {
+            for step in 0..90 {
+                time += 1.0 / 60.0;
+                let mut frame = FrameIn::new(320.0, 240.0).time(time);
+                if step == 0 { frame.events = events; }
+                mem_sys::local_reset();
+                ui.frame(&frame, build).unwrap();
+                assert!(step < 3 || mem_sys::local_alloc_count() == 0);
+            }
+            (ui.rect(&inner.get().unwrap()).w, ui.repaint_at().is_some())
+        };
+        assert_eq!(run(&mut ui, &[], &mut build), (50.0, false));
+        assert_eq!(run(&mut ui, &[pointer(Event::POINTER_PRESSED)], &mut build).0, 25.0);
+        assert_eq!(run(&mut ui, &[pointer(Event::POINTER_RELEASED)], &mut build), (50.0, false));
+        assert_eq!(clicks.get(), 1);
     }
 
     /// The pressable is one node: same count as the hand-written node, signal, within.

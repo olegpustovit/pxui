@@ -48,6 +48,8 @@ mod string_pool;
 mod touch;
 mod files;
 pub mod gesture;
+mod modal_motion;
+pub(crate) use modal_motion::ModalWay;
 mod reorder;
 mod promotion;
 mod images;
@@ -1497,6 +1499,9 @@ pub struct Ui {
     /// the frame's floating roots and their layer roles, kept until its paint: raised by the engine (painted last, in call order)
     /// and by `to_front` (order, root, role)
     overlays: Vec<(usize, LayerRole)>,
+    /// the backdrop of moving modals, when the theme asks for them (`ui_core/modal_motion.rs`), and the modals on screen
+    pub modal_motion: Option<Rgba>,
+    staged: Vec<modal_motion::Staged>,
     foreground: Vec<(i64, usize, LayerRole)>,
     seeds: Vec<i64>,
     building: bool,
@@ -1879,6 +1884,8 @@ impl Ui {
             a11y_seen: (0, None),
             parents: Vec::new(),
             overlays: Vec::new(),
+            modal_motion: None,
+            staged: Vec::new(),
             foreground: Vec::new(),
             seeds: Vec::new(),
             building: false,
@@ -8978,6 +8985,7 @@ impl Ui {
     }
 
     fn finish_frame(&mut self, frame: &rframe::Frame, can_settle: bool) {
+        self.leave_modals();
         self.carry_ghost();
         self.building = false;
         let root = &mut self.views[0];

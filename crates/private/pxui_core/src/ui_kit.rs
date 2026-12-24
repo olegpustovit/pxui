@@ -868,9 +868,44 @@ impl Ui {
         if opts.present == Presentation::Full { popts.height = Some(self.content_rect().h); }
         // a menu is already sized to the visible content, which can be narrower than a panel's minimum
         let min_width = if opts.role == Role::Menu { 0.0 } else { 180.0 };
-        let root = self.sheet(&popts, if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup }, label, name, Some((opts.role, modal)), (opts.present, opts.dismiss), min_width, f);
-        self.leave(saved);
-        self.push_overlay(index, if opts.role == Role::Dialog { LayerRole::Modal } else { LayerRole::Popup });
+        let kind = if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup };
+        let style = (opts.present, opts.dismiss);
+        let root = match self.modal_motion.filter(|_| opts.role == Role::Dialog) {
+            Some(backdrop) => {
+                let nodes = self.enter_modal_stage(key, backdrop);
+                let mut root = nodes.1;
+                let ((across, window), content) = (self.view_size(), self.content_rect());
+                // a sheet of an edge reaches the window's edge: past the content area (the status bar, the home indicator) it is ground
+                let edge = matches!(opts.present, Presentation::Bottom | Presentation::Full);
+                self.view_in(nodes.1, "modal-stage", self.frame_index(), true, true, &mut |ui| {
+                    let ground = edge.then(|| ui.node_keyed(key_of(key, "modal-ground"), Node { w: Size::Px(across), h: Size::Px(window), ..Node::DEFAULT }));
+                    root = ui.sheet(&popts, kind, label, name, Some((opts.role, modal)), style, min_width, f);
+                    if let Some(ground) = ground {
+                        let sheet = ui.node_mut(&root);
+                        let (fill, top) = (sheet.look.fill, sheet.at.get().map_or(y, |at| at.1));
+                        let top = if opts.present == Presentation::Full { top - content.y } else { top.max(content.y + content.h) };
+                        let ground = ui.node_mut(&ground);
+                        (ground.look, ground.at) = (Look::NONE.fill(fill), Some((0.0, top)).into());
+                    }
+                });
+                self.leave(saved);
+                let travel = match opts.present {
+                    Presentation::Bottom if height <= 0.0 => None,
+                    Presentation::Bottom => Some(ModalWay { y: window - y, fades: false }),
+                    Presentation::Full => Some(ModalWay { y: window, fades: false }),
+                    Presentation::Top => Some(ModalWay { y: -48.0, fades: true }),
+                    Presentation::Centered => Some(ModalWay { y: 24.0, fades: true }),
+                };
+                self.arrive_modal(key, travel, nodes);
+                root
+            }
+            None => {
+                let root = self.sheet(&popts, kind, label, name, Some((opts.role, modal)), style, min_width, f);
+                self.leave(saved);
+                self.push_overlay(index, if opts.role == Role::Dialog { LayerRole::Modal } else { LayerRole::Popup });
+                root
+            }
+        };
         if opts.attached {
             self.push_modal_extra(key);
         } else {

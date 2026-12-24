@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 49u)
+#define PXUI_ABI_BUILT ((2u << 16) | 50u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1374,6 +1374,8 @@ int32_t pxui_theme_parse(PxuiTheme *theme, PxuiStr source);
 int32_t pxui_theme_set_color(PxuiTheme *theme, uint16_t token, PxuiColor color);
 /* Controls the transition started by installing this theme (1 by default). */
 int32_t pxui_theme_animate_swap(PxuiTheme *theme, uint8_t on);
+/* While this theme is installed, modals and dialogs move in and out over a fading `backdrop` (since 2.50; off by default). */
+int32_t pxui_theme_modal_motion(PxuiTheme *theme, PxuiColor backdrop);
 int32_t pxui_theme_density(PxuiTheme *theme, float density);
 int32_t pxui_theme_reduced_motion(PxuiTheme *theme, uint8_t on);
 

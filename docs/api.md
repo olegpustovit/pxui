@@ -76,6 +76,7 @@ canvas to each drawable. Use `Graphics::set_full_damage` to force a full canvas 
 | Extension set (no stability) | `pxui::ext::{inspector_*, footer, line_field, value_field, grip, field_drag, inspector_width, inspector_label_x}`: free functions taking the `Ui` first (`pxui::ext::inspector_toggle(ui, key, label, on)`); the inspector toggle and button are the toggle and button bodies' | through bodies | U1c.3 |
 | 2.0 additions | Error/diagnostics export and font list at create (C, U5.9); `pxui_supports` baseline (U5.8); surface registration (U5.2); `A11yBridge::update(surface, tree)` and `remove_surface(surface)`, with each returned `A11yAction.surface` naming its destination (owner-approved U5.9 review fix, 21 Nov); injection refuses another surface before applying any action | — | U5 |
 | 2.1 additions | `Ui::label_at(Key, Rect, &str, Label) -> Result<Handle, Error>` places a plain text line box under an authored key. `ThemeHandle::animate_swap(bool)` controls appearance transitions when the theme is installed. | — | 2.1 |
+| 2.50 additions | `ThemeHandle::modal_motion(Rgba)` makes modals and dialogs arrive and leave over a fading backdrop while the theme is installed. `Ui::press_scale(bool, f32, f)` builds contents that give under a press (no C call: a view and an animation). | — | 2.50 |
 | 2.3 addition | `Ui::retain_palette_paint()` opts in existing views with palette-independent geometry and symbolic canvas shape colors. | — | 2.3 |
 | 2.2 additions | `Ui::retain_palette_labels()` opts a positioned-label view into reuse on instant palette changes. `Ui::retain_view_on_resize()` opts a viewport-independent view into reuse while its local size and device scale hold. | — | 2.2 |
 
@@ -1144,6 +1145,7 @@ pxui::ThemeHandle struct (_) @U1a.2
 pxui::ThemeHandle::animate_swap fn (&mut self, on: bool) @HEAD
 pxui::ThemeHandle::density fn (&mut self, density: f32) @U1a.2
 pxui::ThemeHandle::from_tokens fn (tokens: Tokens) -> ThemeHandle @U1a.2
+pxui::ThemeHandle::modal_motion fn (&mut self, backdrop: Rgba) @HEAD
 pxui::ThemeHandle::parse fn (source: &str) -> Result<ThemeHandle, Error> @U1a.2
 pxui::ThemeHandle::reduced_motion fn (&mut self, on: bool) @U1a.2
 pxui::ThemeHandle::set_color fn (&mut self, token: ColorToken, color: Rgba) @U1a.2
@@ -1353,6 +1355,7 @@ pxui::Ui::platform fn (&self) -> Platform @HEAD
 pxui::Ui::popup fn <K: Into<Key>, F: FnMut(&mut Ui)>(&mut self, key: K, overlay: &Overlay<'_>, f: F) -> OverlayResponse @U1b.1
 -pxui::Ui::popup fn <K: Into<Key>, F: FnMut(&mut Ui)>(&mut self, key: K, overlay: &Overlay<'_>, f: F) -> bool @U1b.1
 pxui::Ui::press_keys fn (&self, b: &Handle) -> &[u32] @HEAD
+pxui::Ui::press_scale fn <F: FnMut(&mut Ui)>(&mut self, pressed: bool, scale: f32, f: F) @HEAD
 pxui::Ui::pressable fn <K: Into<Key>, F: FnMut(&mut Ui, State)>(&mut self, key: K, node: Node, pressable: &Pressable<'_>, f: F) -> Response @HEAD
 pxui::Ui::prewarm_text fn (&mut self, text: &str, style: &Label, max_width: f32) -> Result<(), Error> @HEAD
 -pxui::Ui::progress fn <K: Into<Key>>(&mut self, key: K, text: &str, value: Option<f32>) -> Handle @U1b.5
@@ -2395,6 +2398,7 @@ pxui::ui::Ui::platform fn (&self) -> Platform @HEAD
 pxui::ui::Ui::popup fn <K: Into<Key>, F: FnMut(&mut Ui)>(&mut self, key: K, overlay: &Overlay<'_>, f: F) -> OverlayResponse @U1b.1
 -pxui::ui::Ui::popup fn <K: Into<Key>, F: FnMut(&mut Ui)>(&mut self, key: K, overlay: &Overlay<'_>, f: F) -> bool @U1b.1
 pxui::ui::Ui::press_keys fn (&self, b: &Handle) -> &[u32] @HEAD
+pxui::ui::Ui::press_scale fn <F: FnMut(&mut Ui)>(&mut self, pressed: bool, scale: f32, f: F) @HEAD
 pxui::ui::Ui::pressable fn <K: Into<Key>, F: FnMut(&mut Ui, State)>(&mut self, key: K, node: Node, pressable: &Pressable<'_>, f: F) -> Response @HEAD
 pxui::ui::Ui::prewarm_text fn (&mut self, text: &str, style: &Label, max_width: f32) -> Result<(), Error> @HEAD
 -pxui::ui::Ui::progress fn <K: Into<Key>>(&mut self, key: K, text: &str, value: Option<f32>) -> Handle @U1b.5

@@ -12,6 +12,8 @@ mod edit_menu;
 mod gesture;
 #[path = "cases/layout.rs"]
 mod layout;
+#[path = "cases/modal_motion.rs"]
+mod modal_motion;
 #[path = "cases/nodes.rs"]
 mod nodes;
 #[path = "../../../../tools/t/run.rs"]
@@ -52,6 +54,7 @@ fn main() {
     cases.extend_from_slice(widgets::CASES);
     cases.extend_from_slice(touch::CASES);
     cases.extend_from_slice(edit_menu::CASES);
+    cases.extend_from_slice(modal_motion::CASES);
     cases.extend_from_slice(gesture::CASES);
     cases.extend_from_slice(bodies::CASES);
     run::run(&cases);

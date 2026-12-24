@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 49
+minor 50
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -65,6 +65,7 @@ function pxui_theme_create PxuiTheme * pxui_theme_create ( const PxuiThemeTokens
 function pxui_theme_density int32_t pxui_theme_density ( PxuiTheme * theme , float density ) ;
 function pxui_theme_destroy void pxui_theme_destroy ( PxuiTheme * theme ) ;
 function pxui_theme_last_error PxuiStr pxui_theme_last_error ( const PxuiTheme * theme ) ;
+function pxui_theme_modal_motion int32_t pxui_theme_modal_motion ( PxuiTheme * theme , PxuiColor backdrop ) ;
 function pxui_theme_parse int32_t pxui_theme_parse ( PxuiTheme * theme , PxuiStr source ) ;
 function pxui_theme_reduced_motion int32_t pxui_theme_reduced_motion ( PxuiTheme * theme , uint8_t on ) ;
 function pxui_theme_set_color int32_t pxui_theme_set_color ( PxuiTheme * theme , uint16_t token , PxuiColor color ) ;

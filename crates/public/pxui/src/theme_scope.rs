@@ -11,6 +11,7 @@ library!(lib {
     fn pxui_theme_parse(theme: *mut PxuiTheme, source: Str) -> i32;
     fn pxui_theme_set_color(theme: *mut PxuiTheme, token: u16, color: Rgba) -> i32;
     fn pxui_theme_animate_swap(theme: *mut PxuiTheme, on: u8) -> i32;
+    fn pxui_theme_modal_motion(theme: *mut PxuiTheme, backdrop: Rgba) -> i32;
     fn pxui_theme_density(theme: *mut PxuiTheme, density: f32) -> i32;
     fn pxui_theme_reduced_motion(theme: *mut PxuiTheme, on: u8) -> i32;
     fn pxui_ui_themed(ui: *mut PxuiUi, theme: *const PxuiTheme, build: pxui_types::ffi::UiBuild, user: *mut c_void) -> i32;
@@ -105,6 +106,26 @@ impl ThemeHandle {
     #[track_caller]
     pub fn animate_swap(&mut self, on: bool) {
         let rc = unsafe { lib::pxui_theme_animate_swap(self.0.as_ptr(), on as u8) };
+        assert_eq!(rc, 0, "pxui: invalid theme handle");
+    }
+
+    /// Makes modals and dialogs move while the theme is installed: each arrives and leaves over `backdrop`, which fades with it.
+    ///
+    /// A bottom or full-screen sheet rises from below, one at the top drops down, a centred one lifts into place, over the theme's
+    /// `motion.slow`. The way out takes `motion.normal` and needs nothing from the app: once the app stops declaring the modal, its
+    /// last build is kept on screen, unseen by input, focus and accessibility, until it has left; declared again before that, it
+    /// turns back. Under reduced motion modals appear and vanish at once over a still backdrop. Off by default.
+    /// Allocates: never.
+    /// Panics: if the library refuses the theme handle.
+    ///
+    /// ```
+    /// let mut theme = pxui::ThemeHandle::default();
+    /// theme.modal_motion(pxui::Rgba::rgba(0, 0, 0, 120));
+    /// pxui::doc::frames(1, &mut |_| {}).set_theme(&theme).unwrap();
+    /// ```
+    #[track_caller]
+    pub fn modal_motion(&mut self, backdrop: Rgba) {
+        let rc = unsafe { lib::pxui_theme_modal_motion(self.0.as_ptr(), backdrop) };
         assert_eq!(rc, 0, "pxui: invalid theme handle");
     }
 

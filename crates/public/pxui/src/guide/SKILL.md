@@ -159,7 +159,11 @@ assert_eq!(played, Some(7));
 `pressable` looks the row by its state (`Pressable::look`, `selected`, `enabled`, `tab_stop`), gives the
 contents that state, and returns a `Response` (`clicked`, `hovered`, `held`, `focused`, `secondary` for a
 context menu, `handle`; take a gesture with `ui.gesture(&row.handle, ..)`). The app reads it and
-records an intent; it does not mutate the model inside the build.
+records an intent; it does not mutate the model inside the build. For contents that give under a press, wrap them:
+`ui.press_scale(state.pressed, 0.96, |ui| ..)`, in a `pressable` or in a registered button body.
+
+Sheets move by the theme, not by the app: `ThemeHandle::modal_motion(backdrop)` makes every modal and dialog arrive and
+leave over a fading backdrop. Stop declaring the modal to close it; the kit plays its way out.
 
 ## No formatting and no Vec per frame
 
