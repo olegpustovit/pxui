@@ -1214,10 +1214,12 @@ impl Text {
     }
 
     /// `key` is what the focused editor lays out now: the layout it had before its text changed moves there, so that a typed letter
-    /// reshapes in place. Not one that other text shows in this frame or in a kept view.
+    /// reshapes in place. Not one that other text shows in this frame or in a kept view, nor a short one: the cache keeps those, so
+    /// that deleting a letter, or typing it again, shapes nothing.
     pub fn rekey_edited(&mut self, key: u64) {
         let from = std::mem::replace(&mut self.edited, key);
-        if !self.entries.contains_key(&key) && self.entries.get(&from).is_some_and(|e| e.frame != self.frame && !self.view_owned(e)) {
+        if !self.entries.contains_key(&key)
+            && self.entries.get(&from).is_some_and(|e| e.text.len() > LABEL_BYTES && e.frame != self.frame && !self.view_owned(e)) {
             self.rekey(from, key);
         }
     }
@@ -2387,30 +2389,33 @@ mod layout_cache_tests {
         }
     }
 
-    /// The focused editor's layout moves to its changed text, unless other text shows it in this frame or in a kept view.
+    /// The focused editor's layout moves to its changed text, unless other text shows it in this frame or in a kept view, or it is short.
     #[test]
     fn an_edited_layout_moves_unless_other_text_shows_it() {
         let style = Style::default();
-        for (shown, moves) in [("nowhere", true), ("this frame", false), ("a kept view", false)] {
+        let long = "a line longer than any label ".repeat(3);
+        let (long_one, long_once) = (format!("{long}one"), format!("{long}once"));
+        for (shown, one, once, moves) in [("nowhere", &*long_one, &*long_once, true), ("this frame", &*long_one, &*long_once, false),
+            ("a kept view", &*long_one, &*long_once, false), ("nowhere, short", "one", "once", false)] {
             let mut text = Text::new(&[PRAGMASEVKA]);
             let key = |value: &str| content_key(&style, 0.0, value, &[]);
-            text.rekey_edited(key("one"));
+            text.rekey_edited(key(one));
             let outer = text.paint_view(3);
-            text.layout(key("one"), "one", &style, 0.0);
-            if shown == "a kept view" { text.glyphs(key("one"), (0.0, 0.0), 1.0, &mut |_| {}); }
+            text.layout(key(one), one, &style, 0.0);
+            if shown == "a kept view" { text.glyphs(key(one), (0.0, 0.0), 1.0, &mut |_| {}); }
             text.paint_view_end(outer);
             text.end_frame();
-            if shown == "this frame" { text.layout(key("one"), "one", &style, 0.0); }
-            text.rekey_edited(key("once"));
-            let edited = text.layout(key("once"), "once", &style, 0.0);
-            assert_eq!(text.has_layout(key("one")), !moves, "{shown}");
-            assert_eq!(edited, Text::new(&[PRAGMASEVKA]).layout(1, "once", &style, 0.0), "{shown}");
+            if shown == "this frame" { text.layout(key(one), one, &style, 0.0); }
+            text.rekey_edited(key(once));
+            let edited = text.layout(key(once), once, &style, 0.0);
+            assert_eq!(text.has_layout(key(one)), !moves, "{shown}");
+            assert_eq!(edited, Text::new(&[PRAGMASEVKA]).layout(1, once, &style, 0.0), "{shown}");
             // back at text that still has its layout: nothing moves
             text.end_frame();
-            text.layout(key("one"), "one", &style, 0.0);
+            text.layout(key(one), one, &style, 0.0);
             text.end_frame();
-            text.rekey_edited(key("one"));
-            assert!(text.has_layout(key("one")) && text.has_layout(key("once")), "{shown}");
+            text.rekey_edited(key(one));
+            assert!(text.has_layout(key(one)) && text.has_layout(key(once)), "{shown}");
         }
     }
 
