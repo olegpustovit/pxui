@@ -1318,6 +1318,28 @@ fn window_answer_to_input_takes_the_waiting_frames_place_once() {
         build(&mut ui, size, round * 4 + 2);
         assert!(!graphics.draw_now(&mut window, &ui).unwrap(), "a second answer waits for the refresh");
     }
+    // New pixels in a picture already on the window leave the layers and their revision as they were: an answer all the same.
+    let picture = graphics.add_picture(&ui).unwrap();
+    let colors = [[40u8, 40, 200, 255], [40, 200, 40, 255]].map(|color| color.repeat(16 * 16));
+    let show = |graphics: &mut Graphics, ui: &mut Ui, at: usize| {
+        let pixels = crate::Pixels { width: 16, height: 16, fourcc: crate::dmabuf::ARGB8888, stride: 64, bytes: &colors[at] };
+        graphics.show_pixels(ui, picture, &pixels, &[]).unwrap();
+        graphics.wants_render(ui);
+    };
+    show(&mut graphics, &mut ui, 0);
+    let image = graphics.picture(picture).unwrap();
+    while !window.frame_ready() { assert!(window.pump(&mut events)); window.wait(Some(window.time() + 0.01)); }
+    let size = window.extent().logical;
+    ui.frame(&FrameIn::new(size.0 as f32, size.1 as f32), &mut |ui| {
+        ui.image("art", "Art", &image, &pxui::ImageStyle::DEFAULT.w_px(16.).h_px(16.)).unwrap();
+    }).unwrap();
+    assert!(graphics.draw(&mut window, &ui, None).unwrap());
+    let revision = ui.draw_revision();
+    show(&mut graphics, &mut ui, 1);
+    assert_eq!(ui.draw_revision(), revision, "only the pixels changed");
+    assert!(!graphics.draw(&mut window, &ui, None).unwrap(), "an ordinary frame waits");
+    assert!(graphics.draw_now(&mut window, &ui).unwrap(), "new pixels do not");
+    assert!(graphics.verify_canvas(&ui, window.scale() as f32).unwrap(), "the answer lacks the new pixels");
     graphics.close().unwrap();
     window.destroy().unwrap();
 }

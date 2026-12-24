@@ -345,7 +345,9 @@ impl Graphics {
     /// its place there instead of waiting for the refresh after it. That goes once in each refresh; then it waits like any other.
     /// Only a window opened without `vsync` replaces frames: with it they queue, and this is `draw`. Frame callbacks set the pace of both.
     pub fn draw_now(&mut self, window: &mut Window, ui: &Ui) -> Result<bool, Error> {
-        let overtakes = !window.vsync() && !window.frame_ready() && !self.overtook && self.presented_revision != Some(ui.draw_revision());
+        // New pixels in a picture leave the revision as it was, and are only damage.
+        let overtakes = !window.vsync() && !window.frame_ready() && !self.overtook
+            && (self.presented_revision != Some(ui.draw_revision()) || self.wants_render(ui));
         let drawn = self.draw_inner(window, ui, None, false, overtakes)?;
         self.overtook |= overtakes && drawn;
         Ok(drawn)
