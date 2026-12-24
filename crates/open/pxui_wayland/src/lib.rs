@@ -335,6 +335,8 @@ pub struct Window {
     modifiers: input::Modifiers,
     repeat: translate::Repeat,
     text_input: bool,
+    /// see `set_key_text`
+    key_text: bool,
     pasted_media: Option<file_access_sys::ClipboardMedia>,
     dropped_image: Option<((f64, f64), file_access_sys::ClipboardMedia)>,
     cursor_shape: Option<CursorShape>,
@@ -423,6 +425,7 @@ impl Window {
             modifiers: input::Modifiers::default(),
             repeat: translate::Repeat::new(),
             text_input: false,
+            key_text: false,
             pasted_media: None,
             dropped_image: None,
             cursor_shape: None,
@@ -987,11 +990,29 @@ impl Window {
         self.set_text_input_with_privacy(area, false)
     }
 
+    /// Typed text without an input method: while on, the input method is off and the keys give their own characters as
+    /// TextInput. For a secret field, and for a place that takes typing but must not be composed in, such as a web page
+    /// with no field focused. Dead keys and compose sequences need the input method, so they type nothing here.
+    /// `set_text_input` turns it off.
+    pub fn set_key_text(&mut self, on: bool) -> Result<(), Error> {
+        let raw = self.live()?;
+        if on {
+            self.text_input = true;
+            self.key_text = true;
+            // SAFETY: a live window.
+            unsafe { rw_set_text_input(raw, 0, 0, 0, 1, 1, 0) };
+        } else if std::mem::take(&mut self.key_text) {
+            self.text_input = false;
+        }
+        Ok(())
+    }
+
     /// Password input requests sensitive, hidden text and withholds surrounding text.
     pub fn set_text_input_with_privacy(&mut self, area: Option<((i64, i64, i64, i64), i64)>, secure: bool) -> Result<(), Error> {
         let raw = self.live()?;
         let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         self.text_input = area.is_some();
+        self.key_text = false;
         let ((x, y, _, height), cursor) = area.unwrap_or(((0, 0, 0, 0), 0));
         // SAFETY: a live window.
         unsafe { rw_set_text_input(raw, i32::from(area.is_some()), clamp(x.saturating_add(cursor)), clamp(y), 1, clamp(height), i32::from(secure)) };

@@ -52,6 +52,19 @@ pub fn key(raw: SdlKey) -> Key {
     }
 }
 
+/// The text of a key press where no input method composes it (`Window::set_key_text`): a key held with Control, Alt or
+/// Command types nothing.
+pub fn typed(key: SdlKey, modifiers: u8) -> Option<Event> {
+    use sdl3::KeyModifier::{Alt, Control, Meta};
+    if modifiers & (Control as u8 | Alt as u8 | Meta as u8) != 0 { return None; }
+    let character = match key {
+        SdlKey::Char(character) => sdl3::key_character(u32::from(character), modifiers)?,
+        SdlKey::Space => ' ',
+        _ => return None,
+    };
+    Some(Event::TextInput(character.to_string().as_str().into()))
+}
+
 pub fn scroll_phase(phase: SdlScrollPhase) -> ScrollPhase {
     match phase {
         SdlScrollPhase::Began => ScrollPhase::Touched,

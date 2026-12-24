@@ -184,6 +184,10 @@ pub struct Window {
     text_input: bool,
     text_input_options: TextInputOptions,
     ime_area: Option<((i64, i64, i64, i64), i64)>,
+    /// see `set_key_text`
+    key_text: bool,
+    /// the focused field is a secret one (`TextInputOptions::secure`)
+    secure: bool,
     /// another window has the keyboard
     away: bool,
     changed: change_flag::ChangeFlag,
@@ -412,6 +416,8 @@ impl Window {
                 text_input: false,
                 text_input_options: TextInputOptions::default(),
                 ime_area: None,
+                key_text: false,
+                secure: false,
                 away: false,
                 changed: change_flag::create(),
                 unit,
@@ -477,7 +483,7 @@ impl Window {
                         }
                         sdl3::Event::Key { key, modifiers, down, .. } => {
                             self.modifiers.key(translate::key(key), modifiers, down, events);
-                            None
+                            if down && self.key_text && !self.text_input { translate::typed(key, modifiers) } else { None }
                         }
                         raw => self.drops.translate(translate::in_points(self.unit, raw)),
                     };
@@ -809,9 +815,39 @@ impl Window {
     pub fn set_text_input(&mut self, area: Option<((i64, i64, i64, i64), i64)>) -> Result<(), Error> {
         self.set_text_input_with_options(area, TextInputOptions::default())
     }
+    /// Typed text without an input method: while on, text input is stopped and each key pressed without Control, Alt or Command
+    /// also gives the layout's character as text. For a place that takes typing but must not be composed in or corrected, such as a
+    /// web page with no field focused. `set_text_input` with an area turns it off.
+    pub fn set_key_text(&mut self, on: bool) -> Result<(), Error> {
+        self.live()?;
+        if on {
+            self.secure_keyboard(false)?;
+            // Also while another window has the keyboard: the keys that come back with the focus give their text all the same.
+            if self.text_input {
+                sdl3::text_input::stop(&self.handle).map_err(fail)?;
+                self.text_input = false;
+                self.ime_area = None;
+            }
+        }
+        self.key_text = on;
+        Ok(())
+    }
+
+    fn secure_keyboard(&mut self, secure: bool) -> Result<(), Error> {
+        if secure != self.secure {
+            self.handle.set_secure_keyboard(secure).map_err(fail)?;
+            self.secure = secure;
+        }
+        Ok(())
+    }
+
+    /// With `options.secure` and an area, macOS also has Secure Keyboard Entry on while this window is the key window of the
+    /// active app.
     pub fn set_text_input_with_options(&mut self, area: Option<((i64, i64, i64, i64), i64)>, options: TextInputOptions) -> Result<(), Error> {
         self.live()?;
         if options.autocorrect>1 || options.capitalization>3 || options.action>2 {return Err("Invalid text input options".into());}
+        self.secure_keyboard(area.is_some() && options.secure)?;
+        if area.is_some() { self.key_text = false; }
         match area {
             None => {
                 // Not while another window has the keyboard: SDL gives a key its text only with text input on, and the first keys after
@@ -1002,6 +1038,9 @@ impl Window {
                 failure.get_or_insert(e.to_string());
             }
         };
+        if self.secure {
+            record(self.handle.set_secure_keyboard(false));
+        }
         if self.text_input {
             record(sdl3::text_input::stop(&self.handle));
         }

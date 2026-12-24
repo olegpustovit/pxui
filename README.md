@@ -22,6 +22,7 @@ Dependencies are std and `cc`; `pxui_text` alone adds cosmic-text for shaping an
 | `ogpu_metal`, `metal_sys` | Metal backend and its Objective-C++ shim |
 | `ogpu_vulkan`, `vulkan_sys` | Vulkan backend and its C++ shim (vendored volk and VMA) |
 | `native_layer_token_sys` | the SDL-free handle between a window and the GPU |
+| `secure_input_sys` | macOS Secure Keyboard Entry while a secret field's window has the keyboard |
 | `input` | key, event and frame-input types |
 | `sdl3`, `sdl3_sys` | SDL3 binding |
 | `mem_sys`, `cfmt` | counting allocator (what the zero-allocation tests assert against), C-style formatting |

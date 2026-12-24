@@ -21,6 +21,24 @@
 mod events;
 pub use events::Events;
 pub use file_access_sys::{ClipboardMedia, FileSelection};
+/// What a host's own text area takes (`Platform::set_text_area`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextKind {
+    /// Text for a field or a terminal, through the input method.
+    #[default]
+    Text,
+    /// A password: no input method, and on macOS Secure Keyboard Entry while this window is the key window of the active app.
+    Secret,
+    /// No field, such as a web page with nothing focused: keys give their characters, with no input method to take the page's
+    /// single-key shortcuts or to offer accents on a held key. Not `None`: what a click focuses may take the next letter before
+    /// the host has heard of it.
+    Keys,
+}
+/// macOS Secure Keyboard Entry for a window the host did not open, such as an app's own `NSWindow`: what `apply` does for
+/// the windows of this crate while a secret field has the focus. See `secure_input_sys`.
+#[cfg(target_os = "macos")]
+pub use secure_input_sys::hold as hold_secure_input;
 mod images;
 
 /// GPU texture bytes attributable to one window.
@@ -45,7 +63,6 @@ pub use platform::Platform;
 mod platform;
 #[cfg(target_os = "linux")]
 pub use platform::Platform;
-
 #[cfg(all(feature = "sdl", target_os = "macos"))]
 mod accessibility;
 #[cfg(all(feature = "sdl", target_os = "macos"))]
