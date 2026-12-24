@@ -1909,9 +1909,10 @@ int pxui_drm_next(struct host *s,struct raw *r) {
         if (!got) return 0;
 #ifdef PXUI_DRM_TEST_DEVICE
         if (!r->kind) {
-            if (r->code<8) s->refuse=r->code;
-            else { pxui_drm_suspend(s,r->code==8); tell(s->ready); } // for the next pump, now
-            continue;
+            if (r->code<8) { s->refuse=r->code; continue; }
+            pxui_drm_suspend(s,r->code==8);
+            tell(s->ready); // the next pump has the news, now
+            return 0;
         }
 #endif
         if (r->kind==1) keyboard(s,r);
