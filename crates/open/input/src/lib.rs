@@ -117,6 +117,11 @@ pub enum Event {
     TrackpadScrolled { delta: (f64, f64), phase: ScrollPhase, time: f64 },
     /// The host opened a URL scheme or notification link for this application.
     OpenUrl(String),
+    /// A link let go on the window, from a browser or another program: the address it names, which is not a file. It is
+    /// for the app, which reads it from the window's events; the UI is not told and it has no wire kind. Any program can
+    /// send any scheme (`javascript:` and `data:` too), so an app checks the address before it opens it. The host has
+    /// seen to it that it is visible ASCII and at most 8 KiB, and of several addresses this is the first.
+    LinkDropped { position: (f64, f64), uri: String },
     /// The user chose an item in the native menu bar (its explicit id or flat index).
     MenuAction(i64),
     /// Result of a platform notification permission request (`true` when granted).
@@ -269,7 +274,7 @@ pub fn keys_before_into(previous: &[Key], held: &[Key], events: &[Event], keys: 
 
 pub fn validate(v: &Frame) -> Result<(), String> {
     let event_valid = |event: &Event| match event {
-        Event::PointerMoved(p) | Event::Scrolled(p) | Event::FileDragMoved(p) | Event::FilesDropped { position: p, .. } | Event::FilesDroppedBytes { position: p, .. } => finite_pair(*p),
+        Event::PointerMoved(p) | Event::Scrolled(p) | Event::FileDragMoved(p) | Event::FilesDropped { position: p, .. } | Event::FilesDroppedBytes { position: p, .. } | Event::LinkDropped { position: p, .. } => finite_pair(*p),
         Event::PointerPressed(_, p) | Event::PointerReleased(_, p) => finite_pair(*p),
         Event::Pinched(f) => f.is_finite(),
         Event::TrackpadScrolled { delta, time, .. } => finite_pair(*delta) && time.is_finite(),
@@ -445,6 +450,7 @@ fn put_event(out: &mut String, event: &Event) {
             put_f64(out, *time);
         }
         Event::OpenUrl(url) => { put_byte(out, 26); put_str(out, url); }
+        Event::LinkDropped { position, uri } => { put_byte(out, 33); put_pair(out, *position); put_str(out, uri); }
         Event::MenuAction(id) => { put_byte(out, 27); put_int(out, *id); }
         Event::NotificationPermission(granted) => { put_byte(out, 28); put_byte(out, u8::from(*granted)); }
         Event::RemoteNotificationToken(bytes) => {
@@ -480,6 +486,7 @@ fn event_eq(a: &Event, b: &Event) -> bool {
         (FileDialog { id: ai, result: ar }, FileDialog { id: bi, result: br }) => ai == bi && ar == br,
         (FilesDroppedBytes { position: a, paths: ap }, FilesDroppedBytes { position: b, paths: bp }) => pair_eq(*a, *b) && ap == bp,
         (FilesDropped { position: a, paths: ap }, FilesDropped { position: b, paths: bp }) => pair_eq(*a, *b) && ap == bp,
+        (LinkDropped { position: a, uri: au }, LinkDropped { position: b, uri: bu }) => pair_eq(*a, *b) && au == bu,
         (DialogOpened(a), DialogOpened(b)) | (MenuAction(a), MenuAction(b)) => a == b,
         (Resized(a), Resized(b)) | (PixelSizeChanged(a), PixelSizeChanged(b)) => a == b,
         (VisibilityChanged(a), VisibilityChanged(b)) | (NotificationPermission(a), NotificationPermission(b)) => a == b,

@@ -151,6 +151,8 @@ fn encode(value: &Event, text: &mut String, touches:&mut Vec<pxui_types::Touch>)
         }
         Event::RemoteNotificationError(err) => { out.kind = FfiEvent::REMOTE_NOTIFICATION_ERROR; text.push_str(err); }
         Event::ClipboardMedia(id) => { out.kind = FfiEvent::CLIPBOARD_MEDIA; out.code = *id; }
+        // Kind 0 is none: the app reads a dropped link from its window's events.
+        Event::LinkDropped { .. } => {}
     }
     out
 }
