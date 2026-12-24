@@ -1018,8 +1018,9 @@ fn the_display_stays_on_while_a_program_holds_it() {
     assert!(!awake.held());
 }
 
-/// A Bluetooth service with one adapter, a paired mouse, devices of another day and what is said around it.
-struct Bluez { conn: Conn, agent: Option<(String, String)>, calls: Vec<String> }
+/// A Bluetooth service with one adapter, a paired mouse, devices of another day and what is said around it. With `no_search` the
+/// test itself answers the call for a search.
+struct Bluez { conn: Conn, agent: Option<(String, String)>, calls: Vec<String>, no_search: bool }
 
 const HCI: &str = "/org/bluez/hci0";
 fn bluez_device(m: &mut Msg, name: &str, near: bool, paired: bool) {
@@ -1037,7 +1038,7 @@ impl Bluez {
         let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
         request.s("org.bluez").u(4);
         conn.call(request, 2000).unwrap();
-        Self { conn, agent: None, calls: Vec::new() }
+        Self { conn, agent: None, calls: Vec::new(), no_search: false }
     }
     fn finds(&self, id: &str, name: &str) {
         let mut m = Msg::signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded");
@@ -1055,7 +1056,7 @@ impl Bluez {
             if call.kind() != 1 { continue; }
             let name = call.member().to_owned();
             self.calls.push(name.clone());
-            if name == "Pair" && member == "Pair" { return call; }
+            if name == member && (name == "Pair" || name == "StartDiscovery" && self.no_search) { return call; }
             let mut reply = call.reply();
             match name.as_str() {
                 "GetManagedObjects" => {
@@ -1179,6 +1180,16 @@ fn a_bluetooth_device_is_found_and_paired() {
         bluez.conn.send(pair.refuse(&format!("org.bluez.Error.{error}"), "br-connection-unknown")).unwrap();
         assert_eq!(state(&pairing, &|state| state.end.is_some()).end, Some(Err(why.into())));
     }
+
+    // The search itself fails.
+    bluez.no_search = true;
+    for (error, why) in [("NotReady", "Bluetooth is off or not there."), ("Failed", "It failed without saying why.")] {
+        let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+        let search = bluez.until("StartDiscovery");
+        bluez.conn.send(search.refuse(&format!("org.bluez.Error.{error}"), "Resource Not Ready")).unwrap();
+        assert_eq!(state(&pairing, &|state| state.end.is_some()).end, Some(Err(why.into())));
+    }
+    bluez.no_search = false;
 
     // The person stops in the middle.
     let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();

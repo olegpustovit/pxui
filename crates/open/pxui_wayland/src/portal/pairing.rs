@@ -20,6 +20,7 @@ const KNOWN: usize = 512;
 const NAME: usize = 64;
 const REASON: usize = 160;
 const OFF: &str = "Bluetooth is off or not there.";
+const UNKNOWN: &str = "It failed without saying why.";
 /// What old headphones and the like want.
 const OLD_PIN: &str = "0000";
 
@@ -125,12 +126,12 @@ fn run(address: Option<String>, listen: &UnixStream, shared: Arc<Mutex<Shared>>,
     owner.s(BLUEZ);
     let owner = conn.call(owner, 5000).ok().and_then(|mut m| m.read_str().map(str::to_owned)).ok_or(OFF)?;
     let mut service = Service { conn, owner, shared, wake, adapter: String::new(), known: Vec::new(), state: PairState::default(), question: None, numbered: false, asked: Vec::new() };
-    let mut objects = service.conn.call(Msg::call(BLUEZ, "/", OBJECTS, "GetManagedObjects"), 5000)?;
+    let mut objects = service.conn.call(Msg::call(BLUEZ, "/", OBJECTS, "GetManagedObjects"), 5000).map_err(|_| UNKNOWN)?;
     service.objects(&mut objects);
     if service.adapter.is_empty() { return Err(OFF.to_owned()); }
     let mut agent = Msg::call(BLUEZ, "/org/bluez", AGENTS, "RegisterAgent");
     agent.put(b'o', AGENT.as_ptr().cast(), AGENT.len()).s("KeyboardDisplay");
-    service.conn.call(agent, 5000)?;
+    service.conn.call(agent, 5000).map_err(|_| UNKNOWN)?;
     let search = Msg::call(BLUEZ, &service.adapter, ADAPTER, "StartDiscovery");
     service.ask(search, Ask::Search);
     service.publish();
@@ -283,7 +284,7 @@ impl Service {
         let failed = (m.kind() == ERROR).then(|| (m.error_name().to_owned(), clean(m.read_str().unwrap_or(""), REASON, false)));
         let Some(device) = self.state.connecting.as_ref().map(|device| device.id.clone()) else {
             // Another program may search already, and that finds it too.
-            if let Some((name, why)) = failed && name != "org.bluez.Error.InProgress" { self.end(Err(if name == "org.bluez.Error.NotReady" { OFF.to_owned() } else { why })); }
+            if let Some((name, _)) = failed && name != "org.bluez.Error.InProgress" { self.end(Err(if name == "org.bluez.Error.NotReady" { OFF } else { UNKNOWN }.to_owned())); }
             return;
         };
         match (ask, failed) {
@@ -316,6 +317,6 @@ fn reason(name: &str, why: &str, numbered: bool) -> String {
         "AuthenticationFailed" | "AuthenticationRejected" | "AuthenticationCanceled" => "Turn on pairing on the device and try again.",
         "AuthenticationTimeout" | "ConnectionAttemptFailed" => "It did not answer. Turn on pairing on the device and try again.",
         _ if why.contains("page-timeout") || why.contains("host is down") => "It did not answer. Turn on pairing on the device and try again.",
-        _ => "It failed without saying why.",
+        _ => UNKNOWN,
     }.to_owned()
 }
