@@ -118,7 +118,9 @@ pub enum Event {
     /// The host opened a URL scheme or notification link for this application.
     OpenUrl(String),
     /// A link let go on the window, from a browser or another program: the address it names, which is not a file. It is
-    /// for the app, which reads it from the window's events; the UI is not told and it has no wire kind.
+    /// for the app, which reads it from the window's events; the UI is not told and it has no wire kind. Any program can
+    /// send any scheme (`javascript:` and `data:` too), so an app checks the address before it opens it. The host has
+    /// seen to it that it is visible ASCII and at most 8 KiB, and of several addresses this is the first.
     LinkDropped { position: (f64, f64), uri: String },
     /// The user chose an item in the native menu bar (its explicit id or flat index).
     MenuAction(i64),

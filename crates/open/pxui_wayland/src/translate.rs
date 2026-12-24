@@ -110,17 +110,23 @@ pub fn uri_list(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|uri| crate::portal::uri_path(uri).ok()).collect()
 }
 
-/// The first address of a dropped list that is not a file's: a scheme, a colon and no space or control character.
+/// The longest address taken from a dropped list, which is also the longest a window here gives away.
+const MAX_LINK: usize = 8192;
+
+/// The first address of a dropped list that is not a file's: a scheme, a colon and only the visible ASCII that an
+/// address is made of. Any program can write the list, so nothing that could hide or reorder what is shown gets by.
 fn link(list: &[u8]) -> Option<String> {
     list.split(|&b| b == b'\n')
-        .filter_map(|line| std::str::from_utf8(line.trim_ascii()).ok())
+        .map(|line| line.trim_ascii())
+        .filter(|line| line.len() <= MAX_LINK && line.iter().all(u8::is_ascii_graphic))
+        .filter_map(|line| std::str::from_utf8(line).ok())
         .find(|uri| {
             uri.split_once(':').is_some_and(|(scheme, rest)| {
                 scheme.starts_with(|c: char| c.is_ascii_alphabetic())
                     && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
                     && !scheme.eq_ignore_ascii_case("file")
                     && !rest.is_empty()
-            }) && !uri.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
         })
         .map(str::to_owned)
 }
@@ -523,6 +529,26 @@ mod tests {
             events.clear();
             dropped(1, none, at, &mut events);
             assert_eq!(events, [Event::FileDragEnded], "{none:?}");
+        }
+        // Another program wrote it: too long, or with something that hides or reorders what is shown.
+        let long = |len: usize| format!("https://x/{}", "a".repeat(len - 10));
+        for (list, taken) in [
+            (long(MAX_LINK), true), (long(MAX_LINK + 1), false), ("https://x/\u{202e}moc".into(), false),
+            ("https://x/a\x1bb".into(), false), ("https://x/a\tb".into(), false), ("FILE:///etc/passwd".into(), false),
+        ] {
+            events.clear();
+            dropped(1, list.as_bytes(), at, &mut events);
+            assert_eq!(events.iter().any(|event| matches!(event, Event::LinkDropped { uri, .. } if *uri == list)), taken, "{list:.40}");
+            assert_eq!(events.last(), Some(&Event::FileDragEnded));
+        }
+        // A file beside a link is a drop of files; a byte 0 or a failed transfer is no link.
+        events.clear();
+        dropped(1, b"https://x/\r\nfile:///tmp/a\r\n", at, &mut events);
+        assert!(matches!(events[..], [Event::FilesDropped { .. } | Event::FilesDroppedBytes { .. }, Event::FileDragEnded]), "{events:?}");
+        for bad in [b"https://x/\0".as_slice(), b""] {
+            events.clear();
+            dropped(1, bad, at, &mut events);
+            assert!(!events.iter().any(|event| matches!(event, Event::LinkDropped { .. })));
         }
     }
 
