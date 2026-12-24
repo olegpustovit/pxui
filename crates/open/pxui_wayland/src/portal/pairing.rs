@@ -3,6 +3,7 @@
 use super::{Conn, DBUS, ERROR, METHOD_RETURN, Msg, SIGNAL, clean, disks::entries, sleep, valid_path};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const BLUEZ: &str = "org.bluez";
@@ -63,7 +64,8 @@ impl Pairing {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (published, address) = (shared.clone(), address.map(str::to_owned));
         std::thread::Builder::new().name("pairing".to_owned()).spawn(move || {
-            if let Err(error) = run(address, &listen, &published, &*wake) {
+            let wake: Rc<dyn Fn()> = Rc::new(wake);
+            if let Err(error) = run(address, &listen, published.clone(), wake.clone()) {
                 let mut shared = lock(&published);
                 (shared.state.end, shared.changed) = (Some(Err(error)), true);
                 drop(shared);
@@ -95,12 +97,12 @@ struct Known { id: String, name: String, near: bool, paired: bool }
 #[derive(Clone, Copy, PartialEq)]
 enum Ask { Search, Pair, Trust, Connect }
 
-struct Service<'a> {
+struct Service {
     conn: Conn,
     /// The service's own name on the bus: nobody else is the agent's caller.
     owner: String,
-    shared: &'a Mutex<Shared>,
-    wake: &'a dyn Fn(),
+    shared: Arc<Mutex<Shared>>,
+    wake: Rc<dyn Fn()>,
     adapter: String,
     known: Vec<Known>,
     state: PairState,
@@ -109,7 +111,7 @@ struct Service<'a> {
     asked: Vec<(u32, Ask)>,
 }
 
-fn run(address: Option<String>, listen: &UnixStream, shared: &Mutex<Shared>, wake: &dyn Fn()) -> Result<(), String> {
+fn run(address: Option<String>, listen: &UnixStream, shared: Arc<Mutex<Shared>>, wake: Rc<dyn Fn()>) -> Result<(), String> {
     const OFF: &str = "Bluetooth is off or not there.";
     let address = address.or_else(|| std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok().filter(|address| !address.is_empty()))
         .unwrap_or_else(|| "unix:path=/run/dbus/system_bus_socket".to_owned());
@@ -132,7 +134,7 @@ fn run(address: Option<String>, listen: &UnixStream, shared: &Mutex<Shared>, wak
     service.publish();
     loop {
         // Taken before the loop, which would hold the lock that an answer needs.
-        let wishes = std::mem::take(&mut lock(shared).wishes);
+        let wishes = std::mem::take(&mut lock(&service.shared).wishes);
         for wish in wishes { service.fulfil(wish); }
         match service.conn.pop() {
             Ok(Some(message)) => { service.hear(message)?; service.publish(); }
@@ -150,11 +152,11 @@ fn run(address: Option<String>, listen: &UnixStream, shared: &Mutex<Shared>, wak
     Ok(())
 }
 
-impl Service<'_> {
+impl Service {
     fn ask(&mut self, call: Msg, ask: Ask) { if let Some(serial) = self.conn.send(call) { self.asked.push((serial, ask)); } }
 
     fn publish(&self) {
-        let mut shared = lock(self.shared);
+        let mut shared = lock(&self.shared);
         if shared.state == self.state { return; }
         shared.state.clone_from(&self.state);
         shared.changed = true;
