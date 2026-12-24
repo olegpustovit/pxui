@@ -144,6 +144,7 @@ struct Raw {
     text: u32,
     board: u32,
     preview: u32,
+    composed: u32,
 }
 
 pub use input::seat::{Axis, Input, Keyboard};
@@ -208,9 +209,11 @@ impl Seat {
         }
         // A click ends a composition before it lands; a key shows its mark after it.
         let preview = (r.preview != 0).then(|| {
-            // What is no character, the end of one, shows nothing.
-            let text = char::from_u32(r.preview).map(String::from).unwrap_or_default();
-            Event::TextEditing { start: i64::from(!text.is_empty()), length: 0, text: text.as_str().into() }
+            // What is no character, the end of one, shows nothing. It may be a part of a password: no copy of it is left on
+            // the heap.
+            let mut bytes = [0; 4];
+            let text = char::from_u32(r.preview).map_or("", |mark| mark.encode_utf8(&mut bytes));
+            Event::TextEditing { start: i64::from(!text.is_empty()), length: 0, text: text.into() }
         });
         let preview = match preview {
             Some(preview) if r.kind != 1 => {
@@ -238,11 +241,10 @@ impl Seat {
         match r.kind {
             1 => {
                 let k = key::key(r.code, r.sym, r.utf32);
-                events.push(if pressed {
-                    Event::KeyPressed(k)
-                } else {
-                    Event::KeyReleased(k)
-                });
+                // A key that only took back a dead key does nothing else. Programs of a compositor compose for themselves and get it.
+                if r.composed != 1 {
+                    events.push(if pressed { Event::KeyPressed(k) } else { Event::KeyReleased(k) });
+                }
                 Input::Key {
                     time,
                     key: r.code,
@@ -567,13 +569,15 @@ impl Window {
         }
         let mut r = Raw::default();
         let pos = self.pointer.pos;
-        // At most one portable event per raw packet. Leave a burst in libinput until the next pump.
+        // At most one portable event per raw packet, and the text of a sequence that names several characters after its key. Leave a burst in libinput until the next pump.
         // Untranslated packets also consume a slot in the caller's seat queue.
         for _ in events.len()..events.capacity() {
-            if unsafe { pxui_drm_next(self.host, &mut r) } == 0 {
+            // A key may bring its text along.
+            if events.capacity() - events.len() < 2 || unsafe { pxui_drm_next(self.host, &mut r) } == 0 {
                 break;
             }
             self.pointer.dispatch(self.logical_input(r), self.limit(), events, raw);
+            if r.composed == 2 && let Some(text) = self.composed() { events.push(Event::TextInput(text)); }
         }
         // It may be a letter of a password. SAFETY: an exclusive reference to a plain value.
         unsafe { std::ptr::write_volatile(&mut r, Raw::default()) };
@@ -584,6 +588,18 @@ impl Window {
         }
         self.animate();
         true
+    }
+    fn composed(&mut self) -> Option<input::EventText> {
+        unsafe extern "C" {
+            fn pxui_drm_composed(host: *mut c_void, text: *mut u8) -> i32;
+        }
+        let mut bytes = [0u8; 256];
+        // SAFETY: a live host, and room for all it holds.
+        let length = unsafe { pxui_drm_composed(self.host, bytes.as_mut_ptr()) } as usize;
+        let text = std::str::from_utf8(&bytes[..length]).ok().filter(|text| !text.contains(char::is_control)).map(Into::into);
+        // It may be a part of a password. SAFETY: an exclusive reference to plain bytes.
+        unsafe { std::ptr::write_volatile(&mut bytes, [0; 256]) };
+        text
     }
     /// Replace the seat's comma-separated XKB layouts and options. Empty options disable layout shortcuts.
     /// A held key returns Ok(false): retry after processing its release. On success take_keymap has new text.
@@ -1539,6 +1555,23 @@ mod tests {
             fn pxui_drm_test_compose() -> i32;
         }
         assert_eq!(unsafe { pxui_drm_test_compose() }, 1);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn the_lights_follow_the_locks() {
+        unsafe extern "C" {
+            fn pxui_drm_test_lights() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_lights() }, 1);
+    }
+    #[test]
+    fn a_key_that_took_back_a_dead_key_is_only_a_seat_event() {
+        let (mut seat, mut events, mut keys) = (Seat::default(), Vec::with_capacity(4), Vec::new());
+        for (down, composed) in [(1, 1), (0, 0), (1, 0)] {
+            seat.dispatch(Raw { kind: 1, code: 14, down, composed, ..Raw::default() }, (0., 0.), &mut events, &mut |end, event, _| keys.push((end, matches!(event, Input::Key { key: 14, .. }))));
+        }
+        assert_eq!(keys, [(0, true), (1, true), (2, true)]);
+        assert!(matches!(events[..], [Event::KeyReleased(_), Event::KeyPressed(_)]));
     }
     /// Keys spell passwords: the input queue keeps nothing of one taken or dropped.
     #[cfg(feature = "test-device")]

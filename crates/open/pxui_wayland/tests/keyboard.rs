@@ -14,6 +14,7 @@ const E: u32 = 18;
 const DEAD_ACUTE: u32 = 40;
 const APOSTROPHE: u32 = 41;
 const COMPOSE: u32 = 127;
+const BACKSPACE: u32 = 14;
 /// The evdev codes of the letters.
 const LETTERS: [(char, u32); 6] = [('o', 24), ('r', 19), ('c', 46), ('h', 35), ('i', 23), ('d', 32)];
 
@@ -27,9 +28,9 @@ fn keymap(latin: char) -> String {
         let second = if letter == 'o' { ", [Cyrillic_shcha, Cyrillic_SHCHA]" } else { "" };
         symbols += &format!("key <L{letter}> {{ type = \"ALPHABETIC\", [{types}, {}]{second} }}; ", types.to_ascii_uppercase());
     }
-    codes += &format!("<DEAD> = {}; <LE> = {}; <APOS> = {}; <COMP> = {}; ", DEAD_ACUTE + 8, E + 8, APOSTROPHE + 8, COMPOSE + 8);
+    codes += &format!("<DEAD> = {}; <LE> = {}; <APOS> = {}; <COMP> = {}; <BKSP> = {}; ", DEAD_ACUTE + 8, E + 8, APOSTROPHE + 8, COMPOSE + 8, BACKSPACE + 8);
     symbols += "key <DEAD> { type = \"ONE_LEVEL\", [dead_acute] }; key <LE> { type = \"ALPHABETIC\", [e, E] }; \
-        key <APOS> { type = \"ONE_LEVEL\", [apostrophe] }; key <COMP> { type = \"ONE_LEVEL\", [Multi_key] }; ";
+        key <APOS> { type = \"ONE_LEVEL\", [apostrophe] }; key <COMP> { type = \"ONE_LEVEL\", [Multi_key] }; key <BKSP> { type = \"ONE_LEVEL\", [BackSpace] }; ";
     format!("xkb_keymap {{
         xkb_keycodes \"t\" {{ minimum = 8; maximum = 255; {codes} <LFSH> = {}; }};
         xkb_types \"t\" {{
@@ -183,6 +184,17 @@ fn dead_keys_and_compose_type(ordinary: bool) {
     assert_eq!(typed(&[DEAD_ACUTE, code('o'), DEAD_ACUTE, code('c')]), "óć");
     assert_eq!(typed(&[DEAD_ACUTE, code('d')]), "", "a sequence there is not types nothing");
     assert_eq!(typed(&[code('d')]), "d");
+    assert_eq!(typed(&[DEAD_ACUTE, BACKSPACE, E]), "e");
+    // It took back the dead key and nothing else.
+    typed(&[DEAD_ACUTE]);
+    for deletes in [false, true] {
+        press(&[BACKSPACE]);
+        assert_eq!(read(&mut window).contains(&Event::KeyPressed(Key::Backspace)), deletes);
+    }
+    let mut typed = |codes: &[u32]| {
+        press(codes);
+        text(&read(&mut window))
+    };
     // What was begun elsewhere does not end here.
     typed(&[DEAD_ACUTE]);
     compositor.button(1, PRESSED);
@@ -207,28 +219,36 @@ fn a_compose_preview_shows_what_the_window_composes() {
     read(&mut window);
     window.set_key_text(true).unwrap();
     window.set_compose_preview(true);
-    let mut typed = |codes: &[u32]| {
+    let told = |window: &mut Window, codes: &[u32]| {
         for code in codes {
             compositor.key(*code, PRESSED);
             compositor.key(*code, 0);
         }
-        let heard = read(&mut window).into_iter().filter_map(|event| match event {
+        let heard = read(window).into_iter().filter_map(|event| match event {
             Event::TextEditing { text, start, .. } => Some(format!("{}@{start}", text.as_str())),
             Event::TextInput(text) => Some(text.as_str().to_owned()),
             _ => None,
         });
         heard.collect::<Vec<_>>()
     };
+    let mut typed = |codes: &[u32]| told(&mut window, codes);
     assert_eq!(typed(&[DEAD_ACUTE]), ["´@1"]);
     assert_eq!(typed(&[E]), ["é"]);
     assert_eq!(typed(&[COMPOSE, APOSTROPHE]), ["·@1", "'@1"]);
     assert_eq!(typed(&[E]), ["é"]);
     assert_eq!(typed(&[DEAD_ACUTE, code('d')]), ["´@1", "@0"], "the key that does not fit only ends it");
     assert_eq!(typed(&[code('d')]), ["d"]);
+    assert_eq!(typed(&[DEAD_ACUTE, BACKSPACE]), ["´@1", "@0"], "Backspace takes it back and ends it");
+    assert_eq!(typed(&[E]), ["e"]);
     assert_eq!(typed(&[DEAD_ACUTE]), ["´@1"]);
     compositor.button(1, PRESSED);
     compositor.button(2, 0);
     assert_eq!(typed(&[E]), ["@0", "e"]);
+    // Turned off with a sequence shown, as for a lock, the sequence is gone and nothing more is told of composing.
+    assert_eq!(typed(&[DEAD_ACUTE]), ["´@1"]);
+    window.set_compose_preview(false);
+    assert_eq!(told(&mut window, &[E]), ["e"]);
+    assert!(told(&mut window, &[DEAD_ACUTE]).is_empty());
     drop(window);
     server.join().unwrap();
 }
