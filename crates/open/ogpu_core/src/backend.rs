@@ -16,6 +16,8 @@ use std::{cell::{Cell, RefCell}, ffi::c_void, rc::{Rc, Weak}, sync::Arc};
 pub const NATIVE_VULKAN: u32 = 1;
 pub const NATIVE_METAL: u32 = 2;
 pub const NATIVE_MOCK: u32 = 3;
+/// As a device number (`NativeTexture`): the handle only names an image that a renderer redirects to a texture.
+pub const NO_DEVICE: *mut c_void = std::ptr::without_provenance_mut(usize::MAX);
 
 /// Native handles exported by OGPU for an app-owned device shared with a second OGPU copy.
 #[repr(C)]
@@ -69,6 +71,11 @@ pub struct NativePass {
 /// `wrap_texture`. Vulkan: the image must be in `VK_IMAGE_LAYOUT_GENERAL` whenever a command buffer that
 /// samples it runs, as every OGPU image is. The wrapper only samples it: reads, writes, copies and present
 /// are refused, and destroying the wrapper leaves the app's object alone.
+///
+/// The other API's field is not a pointer: OGPU puts the number of the texture's device there. On Vulkan that is `mtl_texture`, as
+/// in `NativeDevice::mtl_device`; on Metal `vk_image_view`, as in `NativeDevice::device`.
+/// A number is never used again, unlike a handle, so `wrap_texture` refuses (`CrossDevice`) what another device left
+/// behind, open or closed. Null, from an app with textures of its own, is not checked. [`NO_DEVICE`] is no texture at all.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeTexture {
@@ -342,6 +349,8 @@ pub trait DriverRenderEncoder {
     /// Keep an owned pass's setup after ending it, then restart that same immutable target.
     fn retain_for_reuse(&mut self) -> bool { false }
     fn restart(&mut self) -> Result<bool, Error> { Ok(false) }
+    /// The color's load and clear of the next `restart`. False when this driver's pass keeps its own: it is opened anew then.
+    fn reload(&mut self, _load: Load, _clear: (f64, f64, f64, f64)) -> bool { false }
     fn invalidate_state(&self) -> Result<(), Error> { Ok(()) }
     fn native_pass(&self) -> Result<NativePass, Error> {
         Err(error::make("Backend.native_pass", ErrorKind::Unsupported, "native pass export is unavailable"))
@@ -503,6 +512,8 @@ pub trait DriverDevice {
     fn destroy_device(&self) -> Result<(), Error>;
     /// See [`trim`]. A backend that keeps no spare memory has nothing to do.
     fn trim(&self) {}
+    /// See [`hold_reclaim`].
+    fn hold_reclaim(&self, _duration: std::time::Duration) {}
     #[cfg(unix)]
     fn external(&self) -> crate::dmabuf::External { crate::dmabuf::External::default() }
     #[cfg(unix)]
@@ -1137,6 +1148,9 @@ pub fn external(device: &Device) -> crate::dmabuf::External {
 /// Gives back the memory kept for the uploads of the next frames. Call it once drawing has stopped for a while: spare memory
 /// otherwise goes only as frames go by.
 pub fn trim(device: &Device) { if !device.0.dead.get() { device.0.raw().trim(); } }
+/// Keeps spare upload memory for `duration` from now, so that no frame waits in the driver to free it. Asking again and again keeps
+/// neither much of it nor any for long, and [`trim`] frees it all the same.
+pub fn hold_reclaim(device: &Device, duration: std::time::Duration) { if !device.0.dead.get() { device.0.raw().hold_reclaim(duration); } }
 /// The DRM formats and modifiers a compositor can advertise; only formats with a `TextureFormat`.
 #[cfg(unix)]
 pub fn dmabuf_formats(device: &Device) -> Vec<crate::dmabuf::Format> {
@@ -2731,10 +2745,29 @@ impl Drop for PreparedRenderTarget {
 impl PreparedRenderTarget {
     /// Same attachments and load/store/clear: `render_prepared` can restart the owned pass.
     pub fn compatible(&self, target: &RenderTarget) -> bool {
+        self.same_attachments(target) && self.target.colors.iter().zip(&target.colors).all(|(a, b)| a.load == b.load && a.clear == b.clear)
+    }
+    /// Takes the color's load and clear from `target`, so passes that differ in nothing else share this one. False when they differ in
+    /// more; prepare another then.
+    /// Allocates: never; the next `render_prepared` does when the driver cannot change its pass.
+    pub fn reload(&mut self, target: &RenderTarget) -> Result<bool, Error> {
+        if self.compatible(target) { return Ok(true); }
+        if !self.same_attachments(target) || self.encoder.as_ref().is_some_and(|encoder| encoder.0.open.get()) { return Ok(false); }
+        for ((held, lowered), next) in self.target.colors.iter_mut().zip(&mut self.lowered.0.target_colors).zip(&target.colors) {
+            let (r, g, b, a) = next.clear;
+            self.lowered.0.clear_color = crate::render_pass::admit_clear_color([r, g, b, a])?;
+            self.lowered.0.actions = crate::render_pass::admit_actions(crate::render_pass::Actions { color_load: next.load, ..*self.lowered.0.actions })?;
+            (held.load, held.clear, lowered.color_load, lowered.color_clear) = (next.load, next.clear, next.load, next.clear);
+            let kept = self.encoder.as_ref().is_some_and(|encoder| encoder.0.raw.borrow_mut().as_mut().is_some_and(|raw| raw.reload(next.load, next.clear)));
+            if !kept { self.encoder = None; }
+        }
+        Ok(true)
+    }
+    fn same_attachments(&self, target: &RenderTarget) -> bool {
         fn same_tex(a: &Texture, b: &Texture) -> bool { Rc::ptr_eq(&a.resource.0, &b.resource.0) }
         if self.target.colors.len() != target.colors.len() { return false; }
         for (a, b) in self.target.colors.iter().zip(target.colors.iter()) {
-            if !same_tex(&a.texture, &b.texture) || a.load != b.load || a.store != b.store || a.clear != b.clear {
+            if !same_tex(&a.texture, &b.texture) || a.store != b.store {
                 return false;
             }
             match (&a.resolve, &b.resolve) {

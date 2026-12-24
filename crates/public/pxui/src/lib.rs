@@ -100,7 +100,7 @@ mod collections;
 pub mod bodies;
 pub use collections::TreeNode;
 mod image;
-pub use image::ImageStyle;
+pub use image::{paint_threads, ImageStyle};
 mod text_inputs;
 mod prose;
 pub use prose::{ProseArea, ProseAreaResponse, ProseCommand, ProseMark, ProsePreview};
@@ -127,6 +127,12 @@ pub use author::{hash_of, AreaCallbacks, AreaNote, BracketsFn, BracketsRangeFn, 
 pub use author::{Badge, CellState, Column, GridList, HeadResponse, ListState, OverlayResponse, Sort, Table, TableHead, TableResponse, TableState, TreeState, Disclosure, PickResponse, Progress, Radio, SectionIndex, SliderResponse, Spinner, SplitResponse, Tabs};
 pub use kit::{MenuBar, MenuBarMenu, Split};
 pub use pxui_types::ui::Segment;
+#[cfg(test)]
+mod input_order;
+#[cfg(test)]
+mod focus_order;
+#[cfg(test)]
+mod typing;
 #[cfg(test)]
 mod settled;
 #[cfg(test)]

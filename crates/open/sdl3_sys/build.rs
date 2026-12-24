@@ -291,8 +291,9 @@ fn main() {
         println!("cargo:rerun-if-changed=src/ax.m");
         println!("cargo:rerun-if-changed=src/ax.h");
         println!("cargo:rerun-if-changed=src/app_chrome_mac.m");
+        println!("cargo:rerun-if-changed=src/keys_mac.m");
         let mut chrome = cc::Build::new();
-        chrome.files(["src/chrome.m", "src/ax.m", "src/pacing_mac.m", "src/pointing.m", "src/app_chrome_mac.m", "src/clipboard_apple.m"]).define("PXUI_SDL3_MACOS", None).flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
+        chrome.files(["src/chrome.m", "src/ax.m", "src/pacing_mac.m", "src/pointing.m", "src/app_chrome_mac.m", "src/keys_mac.m", "src/clipboard_apple.m"]).define("PXUI_SDL3_MACOS", None).flag("-fobjc-arc").flag("-fblocks").warnings(true).flag_if_supported("-Werror");
         if env::var_os("CARGO_FEATURE_TEST_UTIL").is_some() {
             chrome.define("PXUI_SDL3_TEST_UTIL", None);
             println!("cargo:rustc-link-lib=framework=Metal");

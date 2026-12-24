@@ -13,6 +13,41 @@ use ogpu_core::dmabuf::Dmabuf;
 const TARGET_RGBA8: u32 = 1;
 const TARGET_BGRA8: u32 = 2;
 
+fn gpu(native: be::NativeDevice) -> Gpu {
+    Gpu {
+        size: native.size, backend: native.backend, instance: native.instance,
+        physical_device: native.physical_device, device: native.device, queue: native.queue,
+        queue_family: native.queue_family, api_version: native.api_version, features: native.features,
+        get_instance_proc_addr: native.get_instance_proc_addr, pipeline_cache: native.pipeline_cache,
+        mtl_device: native.mtl_device, wl_display: native.wl_display, wl_surface: native.wl_surface,
+        metal_layer: native.metal_layer, hwnd: native.hwnd, owner_token: native.owner_token,
+        release_owner: native.release_owner,
+    }
+}
+
+/// Opens the Vulkan device while the app opens its window and UI, and compiles the UI's pipelines, which takes NVIDIA's driver 100 ms;
+/// [`Graphics`] then takes the device. Keep this until after it: see [`ogpu_vulkan::backend::Warmup`], whose methods these are.
+pub struct VulkanWarmup(ogpu_vulkan::backend::Warmup);
+
+impl VulkanWarmup {
+    pub fn start() -> Option<Self> { Self::start_with_cache(None) }
+    pub fn start_with_cache(cache: Option<ogpu_vulkan::backend::Cache>) -> Option<Self> { Self::open(cache, false) }
+    pub fn start_for_two(cache: Option<ogpu_vulkan::backend::Cache>) -> Option<Self> { Self::open(cache, true) }
+    fn open(cache: Option<ogpu_vulkan::backend::Cache>, two: bool) -> Option<Self> { ogpu_vulkan::backend::Warmup::start_prepared(cache, two, compile).map(Self) }
+    pub fn ready(&self) -> bool { self.0.ready() }
+    pub fn opened(&self) -> bool { self.0.opened() }
+    pub fn take_second(&self) -> Option<ogpu_vulkan::vulkan::Device> { self.0.take_second() }
+    pub fn when_ready(&self, wake: Box<dyn FnOnce() + Send>) { self.0.when_ready(wake); }
+    pub fn when_opened(&self, wake: Box<dyn FnOnce() + Send>) { self.0.when_opened(wake); }
+}
+
+/// Makes a renderer like the one a window or a screen gets and drops it: its pipelines stay in the device's cache. If this fails, that
+/// one compiles them.
+fn compile(native: be::NativeDevice) {
+    let Ok(ui) = Ui::new(&pxui::UiDesc::DEFAULT) else { return };
+    drop(Renderer::new_with_target_record(&ui, gpu(native), PxuiTargetDesc { format: TARGET_BGRA8, ..PxuiTargetDesc::default() }));
+}
+
 /// Frames the GPU may still be busy with when the next one is recorded; the renderer keeps one more copy of what it writes.
 const IN_FLIGHT: usize = 2;
 
@@ -81,6 +116,8 @@ pub struct Graphics {
     no_cull: bool,
     no_layers: bool,
     present_debt: bool,
+    /// a frame has taken the place of one that waited for this refresh
+    overtook: bool,
     presented_revision: Option<u64>,
     canvas_pending: bool,
     hidden: bool,
@@ -88,14 +125,12 @@ pub struct Graphics {
     extras: Vec<be::Texture>,
 }
 
+/// One pass for each texture: whole and partial frames differ only in its load and clear.
 #[derive(Default)]
 struct Passes {
     target: RenderTarget,
     canvas: Option<be::PreparedRenderTarget>,
-    canvas_load: Option<be::PreparedRenderTarget>,
-    backdrop: Option<be::PreparedRenderTarget>,
     composite: Option<be::PreparedRenderTarget>,
-    composite_load: Option<be::PreparedRenderTarget>,
 }
 
 fn configuration(window: &mut Window) -> Configuration {
@@ -141,7 +176,8 @@ impl Graphics {
 
     /// Graphics for a screen's scanout buffers alone: [`Graphics::render_to`] draws straight into them, so no canvas is held and
     /// nothing is copied. Targets are XRGB8888 or ARGB8888. [`Graphics::render`] has nowhere to draw and fails;
-    /// [`Graphics::read_canvas`] reads the target drawn last.
+    /// [`Graphics::read_canvas`] reads the target drawn last. Opening them and adding targets shows nothing, so the processor may go on
+    /// painting (`Ui::draw_pixels`, the screen's `present_pixels`) until the first frame drawn here is presented; that one is whole.
     pub fn scanout(ui: &mut Ui, size: (u32, u32), scale: f32) -> Result<Self, Error> {
         Self::windowless_host(ui, size, scale, false)
     }
@@ -176,15 +212,7 @@ impl Graphics {
         let native = be::native_leased(&device).map_err(|_| Error::Host("could not lease graphics device"))?;
         let renderer = Renderer::new_with_target_record(
             ui,
-            Gpu {
-                size: native.size, backend: native.backend, instance: native.instance,
-                physical_device: native.physical_device, device: native.device, queue: native.queue,
-                queue_family: native.queue_family, api_version: native.api_version, features: native.features,
-                get_instance_proc_addr: native.get_instance_proc_addr, pipeline_cache: native.pipeline_cache,
-                mtl_device: native.mtl_device, wl_display: native.wl_display, wl_surface: native.wl_surface,
-                metal_layer: native.metal_layer, hwnd: native.hwnd, owner_token: native.owner_token,
-                release_owner: native.release_owner,
-            },
+            gpu(native),
             PxuiTargetDesc { format: if canvas.is_some() { TARGET_RGBA8 } else { TARGET_BGRA8 }, ..PxuiTargetDesc::default() },
         )?;
         let host = Self {
@@ -197,7 +225,7 @@ impl Graphics {
             full_damage: std::env::var_os("PXUI_FULL_DAMAGE").as_deref() == Some(std::ffi::OsStr::new("1")),
             no_cull: std::env::var_os("PXUI_NO_CULL").as_deref() == Some(std::ffi::OsStr::new("1")),
             no_layers: std::env::var_os("PXUI_NO_LAYERS").as_deref() == Some(std::ffi::OsStr::new("1")),
-            present_debt: false, presented_revision: None, canvas_pending: false, hidden,
+            present_debt: false, overtook: false, presented_revision: None, canvas_pending: false, hidden,
             check: None, extras: Vec::new(),
         };
         ui.set_promotion(!host.no_layers);
@@ -249,6 +277,10 @@ impl Graphics {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn image_texture(&self, id: usize) -> Option<&be::Texture> { self.images.texture(id) }
+
+    /// Whether the GPU has every frame there is a place for.
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool { self.flights.iter().all(Option::is_some) }
 
     pub fn configure_images(&mut self, density: f32, max_pixels: u32) -> Result<(), pxui::Error> {
         self.images.configure(density, max_pixels)
@@ -307,11 +339,22 @@ impl Graphics {
     }
 
     pub fn draw(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>) -> Result<bool, Error> {
-        self.draw_inner(window, ui, trace, false)
+        self.draw_inner(window, ui, trace, false, false)
+    }
+    /// The same for a frame that shows what a key or a click just did. While the last frame waits for the next refresh, this one takes
+    /// its place there instead of waiting for the refresh after it. That goes once in each refresh; then it waits like any other.
+    /// Only a window opened without `vsync` replaces frames: with it they queue, and this is `draw`. Frame callbacks set the pace of both.
+    pub fn draw_now(&mut self, window: &mut Window, ui: &Ui) -> Result<bool, Error> {
+        // New pixels in a picture leave the revision as it was, and are only damage.
+        let overtakes = !window.vsync() && !window.frame_ready() && !self.overtook
+            && (self.presented_revision != Some(ui.draw_revision()) || self.wants_render(ui));
+        let drawn = self.draw_inner(window, ui, None, false, overtakes)?;
+        self.overtook |= overtakes && drawn;
+        Ok(drawn)
     }
     /// Draws a full frame, offscreen while the window is hidden.
     pub fn draw_forced(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>) -> Result<bool, Error> {
-        self.draw_inner(window, ui, trace, true)
+        self.draw_inner(window, ui, trace, true, false)
     }
 
     /// Keeps what this build changed until a frame shows it. For a build that another follows before the next draw.
@@ -330,7 +373,7 @@ impl Graphics {
         }
     }
 
-    fn draw_inner(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>, force: bool) -> Result<bool, Error> {
+    fn draw_inner(&mut self, window: &mut Window, ui: &Ui, trace: Option<&mut [u64; 4]>, force: bool, overtakes: bool) -> Result<bool, Error> {
         self.acquire_wall = std::time::Duration::ZERO;
         let count = || if trace.is_some() { mem_sys::local_alloc_count() } else { 0 };
         let before = count();
@@ -347,7 +390,9 @@ impl Graphics {
                 return Ok(false);
             }
         }
-        if self.surface.is_some() && !window.frame_ready() && !force {
+        let ready = window.frame_ready();
+        if ready { self.overtook = false; }
+        if self.surface.is_some() && !ready && !force && !overtakes {
             // Its damage is gone by the next build, and only `needs_present` brings the host back once the callback comes.
             self.hold(ui);
             self.present_debt |= self.presented_revision != Some(ui.draw_revision());
@@ -441,6 +486,11 @@ impl Graphics {
         be::trim(&self.device);
         Ok(())
     }
+
+    /// Frees no large upload memory for `duration` from now. For a compositor whose client has just ended: the driver keeps a
+    /// free waiting while it tears that program down, and a frame must not wait with it. Clients that end all the time hold neither
+    /// much of it nor any for long, and `trim` frees it all the same.
+    pub fn hold_reclaim(&mut self, duration: std::time::Duration) { be::hold_reclaim(&self.device, duration); }
 
     /// Whether a frame would draw anything.
     pub fn wants_render(&mut self, ui: &Ui) -> bool {
@@ -605,7 +655,7 @@ impl Graphics {
                 let count = paint.rects().len();
                 for (to, r) in rects.iter_mut().zip(paint.rects()) { *to = [r.x, r.y, r.w, r.h].map(|v| v as u32); }
                 let color = color_attachment(canvas, Load::Load, clear);
-                let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas_load, color)?;
+                let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas, color)?;
                 let pass = Self::pass(commands, &encoder, size, scale)?;
                 for &rect in &rects[..count] {
                     be::clear_rect(&encoder, scissor(rect), [clear.0 as f32, clear.1 as f32, clear.2 as f32, 1.0]).map_err(|_| Error::Host("could not clear damage"))?;
@@ -627,7 +677,7 @@ impl Graphics {
                 let pass = Self::pass(commands, &encoder, size, scale)?;
                 draw_canvas(renderer, commands, canvas, encoder, pass, &mut || {
                     let color = color_attachment(canvas, Load::Load, (0.0, 0.0, 0.0, 1.0));
-                    open_pass(&self.device, commands, &mut passes.target, &mut passes.backdrop, color)
+                    open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas, color)
                 })?;
             }
         }
@@ -635,9 +685,9 @@ impl Graphics {
         if has_layers {
             if self.composed.is_none() { self.composed = Some(offscreen(&self.device, (size[0] as i64, size[1] as i64), self.format)?); }
             let target = self.composed.as_ref().ok_or(Error::Host("composed target missing"))?;
-            let (cached, load) = if animation_only { (&mut passes.composite_load, Load::Load) } else { (&mut passes.composite, Load::DontCare) };
+            let load = if animation_only { Load::Load } else { Load::DontCare };
             let color = color_attachment(target, load, (0.0, 0.0, 0.0, 1.0));
-            let encoder = open_pass(&self.device, commands, &mut passes.target, cached, color)?;
+            let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.composite, color)?;
             let pass = Self::pass(commands, &encoder, size, scale)?;
             let canvas = be::native_texture(canvas).map_err(|_| Error::Host("could not read canvas texture"))?;
             let image = Image::rgba8(canvas.width, canvas.height, canvas.vk_image_view, canvas.mtl_texture);
@@ -837,8 +887,10 @@ pub(crate) fn open_pass(
 ) -> Result<RenderEncoder, Error> {
     target.colors.clear();
     target.colors.push(color);
-    if let Some(pass) = cached.as_mut().filter(|pass| pass.compatible(target)) {
-        return be::render_prepared(commands, pass).map_err(|_| Error::Host("could not reopen render pass"));
+    if let Some(pass) = cached {
+        if pass.reload(target).map_err(|_| Error::Host("could not change render pass"))? {
+            return be::render_prepared(commands, pass).map_err(|_| Error::Host("could not reopen render pass"));
+        }
     }
     let pass = be::prepare_render_target(device, target.clone()).map_err(|_| Error::Host("could not prepare render target"))?;
     be::render_prepared(commands, cached.insert(pass)).map_err(|_| Error::Host("could not open render pass"))

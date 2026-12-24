@@ -87,6 +87,79 @@ pub(crate) fn gpu_shared_memory_shows_opaque_and_premultiplied_pixels() {
     assert_ne!(next, opaque, "the Ui still paints the old slot");
 }
 
+/// Before the GPU is ready the processor shows programs' windows from ordinary memory as the GPU does later.
+pub(crate) fn gpu_processor_shows_the_same_windows() {
+    let mut ui = ui();
+    let (size, scale) = ((160, 120), 1.25);
+    let mut graphics = Graphics::headless(&mut ui, size, scale).unwrap();
+    let texels = |alpha: bool| -> Vec<u8> { (0..64 * 48u32).flat_map(|i| {
+        let a = if alpha { i % 64 * 4 } else { 0 };
+        let most = if alpha { a } else { 255 };
+        [(i % 7 * 36).min(most) as u8, (i / 64 * 5).min(most) as u8, (i % 64 * 3).min(most) as u8, a as u8]
+    }).collect() };
+    let (front, back) = (texels(true), texels(false));
+    let own: Vec<Image> = [(&back, dmabuf::XRGB8888), (&front, dmabuf::ABGR8888)].map(|(bytes, fourcc)| {
+        let id = graphics.add_picture(&ui).unwrap();
+        graphics.show_pixels(&mut ui, id, &Pixels { width: 64, height: 48, fourcc, stride: 256, bytes }, &[]).unwrap();
+        graphics.picture(id).unwrap()
+    }).to_vec();
+    // One texel a pixel, enlarged between pixels, and reduced.
+    let places = [Rect::new(4., 4., 64. / scale, 48. / scale), Rect::new(30.3, 20.2, 90., 70.), Rect::new(70., 2., 40., 30.)];
+    let windows = [(own[0], places[0]), (own[1], places[1]), (own[1], places[0]), (own[0], places[2])];
+    desk(&mut ui, (128., 96.), &windows);
+    assert!(graphics.render(&ui).unwrap());
+    let (_, _, painted) = graphics.read_canvas().unwrap();
+    let mut pixels = vec![0u8; 160 * 120 * 4];
+    ui.draw_pixels_images(&mut pixels, 640, size, scale, &own, &[&back, &front]).unwrap();
+    let (mut most, mut off) = (0, 0);
+    for (a, b) in painted.chunks_exact(4).zip(pixels.chunks_exact(4)) {
+        let step = (0..3).map(|n| a[n].abs_diff(b[2 - n])).max().unwrap();
+        (most, off) = (most.max(step), off + usize::from(step > 2));
+    }
+    // The reduced one has smaller levels on the GPU, which windows' pictures do not.
+    assert!(most <= 2, "{off} pixels differ by up to {most}");
+    assert!(ui.draw_pixels_images(&mut pixels, 640, size, scale, &own, &[&back, &front[4..]]).is_err());
+    ui.draw_pixels(&mut pixels, 640, size, scale).unwrap();
+    assert_eq!(pixels[(60 * 160 + 80) * 4..][..4], [0x60, 0x40, 0x20, 255], "without its texels a picture is left out");
+}
+
+/// The processor goes on painting while the graphics of a screen open, and their first frame is whole and the same as without that.
+pub(crate) fn gpu_processor_paints_on_until_the_first_frame() {
+    const SIZE: (u32, u32) = (160, 120);
+    let show = |ui: &mut Ui, text: &str, x: f32| {
+        ui.frame(&FrameIn::new(160., 120.), &mut |ui| {
+            let bar = ui.node("bar", Node::stack().at(x, 60.).w_px(40.).h_px(20.));
+            ui.canvas(&bar, |paint, rect| paint.fill(rect, Fill::new(WHITE)));
+            ui.label(text, pxui::Label::DEFAULT);
+        }).unwrap();
+    };
+    let paint = |ui: &mut Ui| {
+        let mut pixels = vec![0u8; 160 * 120 * 4];
+        ui.draw_pixels(&mut pixels, 640, SIZE, 1.0).unwrap();
+        pixels
+    };
+    let mut first = Vec::new();
+    for early in [false, true] {
+        let mut ui = ui();
+        let mut before = Vec::new();
+        if early { show(&mut ui, "Starting", 0.); before = paint(&mut ui); }
+        let mut graphics = Graphics::scanout(&mut ui, SIZE, 1.0).unwrap();
+        let Some(screen) = buffer(&graphics, SIZE, dmabuf::XRGB8888) else { return };
+        if early {
+            assert!(paint(&mut ui) == before, "opening the graphics changed the picture");
+            show(&mut ui, "Graphics", 20.);
+            assert!(paint(&mut ui) != before);
+        }
+        let screen = target(&mut graphics, &screen);
+        if early { show(&mut ui, "Targets", 40.); paint(&mut ui); }
+        show(&mut ui, "Ready", 60.);
+        assert!(graphics.render_to(&ui, screen).unwrap().is_some());
+        first.push(graphics.read_canvas().unwrap().2);
+        assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
+    }
+    assert!(first[0] == first[1], "the first frame differs after pictures of the processor");
+}
+
 /// A window being resized keeps its texture for many sizes, and what an earlier size left in it never shows.
 pub(crate) fn gpu_resized_pictures_reuse_their_texture() {
     let mut ui = ui();
@@ -132,11 +205,199 @@ pub(crate) fn gpu_device_opened_ahead_is_used() {
     assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
 }
 
+/// What is to be made ahead is made on the opening thread, before the device is there for anybody else, which then works.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_a_device_opened_ahead_is_prepared_first() {
+    use ogpu_core::{backend as be, types::{TextureDescriptor, TextureFormat, TextureUsage}};
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    static PREPARED: AtomicU32 = AtomicU32::new(0);
+    fn prepare(native: be::NativeDevice) {
+        assert_eq!(std::thread::current().name(), Some("vulkan-open"));
+        let device = be::create_device(ogpu_vulkan::adopt(native).unwrap()).unwrap();
+        let queue = be::create_queue(&device).unwrap();
+        let texture = be::create_texture(&device, TextureDescriptor { label: None, width: 4, height: 4, depth: 1, mip_levels: 1, sample_count: 1,
+            format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureBinding] }).unwrap();
+        be::destroy_texture(&texture).unwrap();
+        be::destroy_queue(&queue).unwrap();
+        be::destroy_device(&device).unwrap();
+        PREPARED.fetch_add(1, SeqCst);
+    }
+    for (round, two) in [(1, false), (2, true)] {
+        let warmup = ogpu_vulkan::backend::Warmup::start_prepared(None, two, prepare).unwrap();
+        let (send, ready) = std::sync::mpsc::channel();
+        warmup.when_ready(Box::new(move || send.send(PREPARED.load(SeqCst)).unwrap()));
+        assert_eq!(ready.recv().unwrap(), round);
+        let device = be::create_device(ogpu_vulkan::backend::create_for_ui()).unwrap();
+        be::destroy_queue(&be::create_queue(&device).unwrap()).unwrap();
+        be::destroy_device(&device).unwrap();
+        assert!(two || warmup.take_second().is_none());
+    }
+    drop(ogpu_vulkan::backend::Warmup::start_prepared(None, true, prepare).unwrap());
+    assert_eq!(PREPARED.load(SeqCst), 3, "dropping it waits for what still runs");
+    drop(crate::VulkanWarmup::start().expect("the dropped one is gone"));
+}
+
+/// The second device is there while the first is still being prepared, and works meanwhile.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_the_second_device_does_not_wait_for_the_first() {
+    static HELD: std::sync::Barrier = std::sync::Barrier::new(2);
+    fn prepare(_: ogpu_core::backend::NativeDevice) { HELD.wait(); }
+    let warmup = ogpu_vulkan::backend::Warmup::start_prepared(None, true, prepare).unwrap();
+    let (send, opened) = std::sync::mpsc::channel();
+    let ready = send.clone();
+    warmup.when_opened(Box::new(move || send.send("opened").unwrap()));
+    warmup.when_ready(Box::new(move || ready.send("ready").unwrap()));
+    assert_eq!(opened.recv().unwrap(), "opened");
+    assert!(warmup.opened() && !warmup.ready());
+    let second = warmup.take_second();
+    if let Some(second) = &second {
+        let mut buffer = second.buffer(4, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
+        buffer.write(0, &[7; 4]).unwrap();
+        let mut read = [0; 4];
+        buffer.read(0, &mut read).unwrap();
+        assert_eq!(read, [7; 4]);
+    }
+    assert!(!warmup.ready());
+    HELD.wait();
+    assert_eq!(opened.recv().unwrap(), "ready");
+    images_of_closed_graphics_show_nothing();
+    drop(second);
+}
+
+/// When preparing panics, nobody waits forever and the UI opens a device of its own.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_a_failed_preparation_leaves_the_ui_its_own_device() {
+    fn prepare(native: ogpu_core::backend::NativeDevice) { assert!(native.device.is_null(), "fails on purpose"); }
+    let warmup = ogpu_vulkan::backend::Warmup::start_prepared(None, false, prepare).unwrap();
+    let (send, ready) = std::sync::mpsc::channel();
+    warmup.when_ready(Box::new(move || send.send(()).unwrap()));
+    ready.recv().unwrap();
+    images_of_closed_graphics_show_nothing();
+}
+
+/// Another thread copies on the second device while the UI draws on the first.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_device_opened_ahead_for_two_threads() {
+    let warmup = crate::VulkanWarmup::start_for_two(None).unwrap();
+    let (send, opened) = std::sync::mpsc::channel();
+    warmup.when_ready(Box::new(move || send.send(()).unwrap()));
+    opened.recv().unwrap();
+    let second = warmup.take_second().unwrap();
+    assert!(warmup.take_second().is_none());
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let thread = std::thread::spawn(move || {
+        for round in 0..100u8 {
+            let mut buffer = second.buffer(4096, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
+            buffer.write(0, &[round; 4096]).unwrap();
+            let mut read = [0; 4096];
+            buffer.read(0, &mut read).unwrap();
+            assert_eq!(read, [round; 4096]);
+        }
+    });
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let image = graphics.picture(window).unwrap();
+    for size in 32..96 {
+        desk(&mut ui, (64., 64.), &[(image.clone(), Rect::new(0., 0., size as f32, size as f32))]);
+        graphics.render(&ui).unwrap();
+    }
+    assert_eq!(pixel(&mut graphics, 16, 16), [255, 0, 0, 255]);
+    thread.join().unwrap();
+    drop(graphics);
+    drop(warmup);
+    // Nobody takes this one's second device.
+    drop(crate::VulkanWarmup::start_for_two(None).expect("the first pair is gone"));
+
+    // This one's outlives the UI and the warm-up, and closes the driver's device itself.
+    let warmup = crate::VulkanWarmup::start_for_two(None).unwrap();
+    let (send, opened) = std::sync::mpsc::channel();
+    warmup.when_ready(Box::new(move || send.send(()).unwrap()));
+    opened.recv().unwrap();
+    let second = warmup.take_second().unwrap();
+    let pair = second.pair().unwrap();
+    let mut ui = self::ui(); // the last one still shows a picture that is gone
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    desk(&mut ui, (64., 64.), &[]);
+    graphics.render(&ui).unwrap();
+    drop(graphics);
+    drop(warmup);
+    assert!(!pair.closed());
+    std::thread::spawn(move || {
+        let mut buffer = second.buffer(4096, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
+        buffer.write(0, &[7; 4096]).unwrap();
+        let mut read = [0; 4096];
+        buffer.read(0, &mut read).unwrap();
+        assert_eq!(read, [7; 4096]);
+    }).join().unwrap();
+    assert!(pair.closed());
+}
+
+/// New graphics draw a Ui that still shows the images of closed ones: those show nothing, and what is below them is there.
+fn images_of_closed_graphics_show_nothing() {
+    let (left, right, all) = (Rect::new(0., 0., 32., 64.), Rect::new(32., 0., 32., 64.), Rect::new(0., 0., 64., 64.));
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    desk(&mut ui, (64., 64.), &[]);
+    graphics.render(&ui).unwrap();
+    let empty = pixel(&mut graphics, 16, 32);
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    let old = [(graphics.picture(window).unwrap(), left), (graphics.image_rgba8(64, 64, &solid(64, [0, 255, 0, 255])).unwrap(), right)];
+    desk(&mut ui, (64., 64.), &old);
+    graphics.render(&ui).unwrap();
+    assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[255, 0, 0, 255], [0, 255, 0, 255]]);
+    drop(graphics);
+
+    // The frame the closed graphics drew last.
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    graphics.render(&ui).unwrap();
+    assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [empty; 2]);
+    // New frames with the old images over and under new ones, which get the places the old ones had.
+    let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [255, 0, 0, 0]);
+    let (blue, white) = (graphics.picture(window).unwrap(), graphics.image_rgba8(64, 64, &solid(64, [255; 4])).unwrap());
+    for _ in 0..3 {
+        desk(&mut ui, (64., 64.), &[(blue, all), old[0], old[1]]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[0, 0, 255, 255]; 2]);
+        // An opaque one over everything hides nothing either.
+        desk(&mut ui, (64., 64.), &[(white, all), (old[0].0, all)]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[255; 4]; 2]);
+        desk(&mut ui, (64., 64.), &[(blue, all), (old[0].0, all)]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [[0, 0, 255, 255]; 2]);
+        desk(&mut ui, (64., 64.), &[old[0], (white, right), (old[1].0, left)]);
+        graphics.render(&ui).unwrap();
+        assert_eq!([16, 48].map(|x| pixel(&mut graphics, x, 32)), [empty, [255; 4]]);
+    }
+}
+
+pub(crate) fn gpu_images_of_closed_graphics_show_nothing() { images_of_closed_graphics_show_nothing(); }
+
+/// The same when the second device of a pair keeps the driver's device open.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_images_of_closed_graphics_show_nothing_with_two_devices() {
+    let warmup = crate::VulkanWarmup::start_for_two(None).unwrap();
+    let (send, opened) = std::sync::mpsc::channel();
+    warmup.when_ready(Box::new(move || send.send(()).unwrap()));
+    opened.recv().unwrap();
+    let second = warmup.take_second().unwrap();
+    images_of_closed_graphics_show_nothing();
+    let buffer = second.buffer(4, ogpu_vulkan::vulkan::BufferKind::DeviceLocal).unwrap();
+    buffer.read(0, &mut [0; 4]).unwrap();
+    drop(buffer);
+    drop(second);
+    drop(warmup);
+}
+
 /// Draws once on a device that keeps its pipelines in `file`; the file's bytes afterwards.
 #[cfg(target_os = "linux")]
-fn draw_with_pipelines(file: &std::path::Path) -> Vec<u8> {
-    let name = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
-    let _warmup = crate::VulkanWarmup::start_with_cache(Some(name)).unwrap();
+fn draw_with_pipelines(file: &std::path::Path) -> Vec<u8> { draw_with_pipelines_of(file, None, false, |_| ()) }
+#[cfg(target_os = "linux")]
+fn draw_with_pipelines_of(file: &std::path::Path, other: Option<&std::path::Path>, more: bool, change: fn(&mut crate::KeptShaders)) -> Vec<u8> {
+    let name = |path: &std::path::Path| std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let mut kept = crate::kept_shaders(name(file), other.map(name));
+    change(&mut kept);
+    let _warmup = crate::VulkanWarmup::start_with_cache(Some(kept)).unwrap();
     let mut ui = ui();
     let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
     let window = picture(&mut graphics, &mut ui, 64, dmabuf::XRGB8888, [0, 0, 255, 0]);
@@ -144,6 +405,12 @@ fn draw_with_pipelines(file: &std::path::Path) -> Vec<u8> {
     desk(&mut ui, (64., 64.), &[(image, Rect::new(0., 0., 64., 64.))]);
     assert!(graphics.render(&ui).unwrap());
     assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
+    if more {
+        let Some(copy) = buffer(&graphics, (32, 32), dmabuf::XRGB8888) else { return Vec::new() };
+        let plane = Plane { fd: copy.fd.as_fd(), offset: copy.offset, stride: copy.stride };
+        let copy = graphics.add_capture(&Dmabuf { width: copy.width, height: copy.height, fourcc: copy.fourcc, modifier: copy.modifier, planes: &[plane] }).unwrap();
+        graphics.capture_to(copy, Some(&[crate::CaptureLayer { picture: window, dest: [0., 0., 32., 32.], source: [0., 0., 64., 64.] }])).unwrap();
+    }
     graphics.trim().unwrap();
     std::fs::read(file).unwrap()
 }
@@ -172,6 +439,34 @@ pub(crate) fn gpu_damaged_pipeline_file_is_replaced() {
         assert_eq!(draw_with_pipelines(&file).len(), first.len());
     }
     std::fs::remove_file(&file).unwrap();
+}
+
+/// The first start of a program takes over what another one with the same shaders has compiled, and leaves that file alone.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_pipelines_of_another_program_are_copied() {
+    let folder = std::env::temp_dir().join(format!("pxui-pipelines-other-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let [desktop, own, foreign] = ["desktop", "own", "foreign"].map(|name| folder.join(name));
+    let plain = draw_with_pipelines(&own).len();
+    // With a pipeline that this program does not use, so the length tells whose pipelines a file has.
+    let theirs = draw_with_pipelines_of(&desktop, None, true, |_| ());
+    if theirs.is_empty() { return std::fs::remove_dir_all(&folder).unwrap(); }
+    assert!(theirs.len() > plain);
+    let written = |path: &std::path::Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let before = written(&desktop);
+    assert_eq!(draw_with_pipelines_of(&own, Some(&desktop), false, |_| ()).len(), plain, "its own file comes first");
+    std::fs::remove_file(&own).unwrap();
+    assert_eq!(draw_with_pipelines_of(&own, Some(&desktop), false, |_| ()).len(), theirs.len());
+    assert!(std::fs::read(&desktop).unwrap() == theirs && written(&desktop) == before, "only read");
+    // Other shaders, only one build's shaders, a damaged file, or none: the program compiles its own.
+    let mut damaged = theirs.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(&foreign, &damaged).unwrap();
+    for (other, change) in [(&desktop, (|kept| kept.shaders ^= 1) as fn(&mut crate::KeptShaders)), (&desktop, |kept| kept.shaders = 0), (&foreign, |_| ()), (&folder, |_| ())] {
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(draw_with_pipelines_of(&own, Some(other), false, change).len(), plain);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 pub(crate) fn gpu_covered_windows_cost_no_frame() {
@@ -509,6 +804,38 @@ pub(crate) fn gpu_scanout_draws_what_a_canvas_would() {
         let off = canvas.2.iter().zip(&straight.2).position(|(a, b)| a.abs_diff(*b) > 1);
         assert_eq!(off, None, "step {step}");
         assert!(hosts[1].verify_canvas(&uis[1], 1.0).unwrap(), "step {step}");
+    }
+}
+
+/// After its first frames a host has what it needs: whole and partial frames, a new ground colour and a GPU that is still busy with
+/// both frames in flight find it there, whenever they come first.
+pub(crate) fn gpu_first_partial_frames_and_a_busy_gpu_allocate_nothing() {
+    for (size, layers) in [((320, 200), 1), ((2560, 1440), 300)] {
+        let mut ui = ui();
+        let mut graphics = Graphics::headless(&mut ui, size, 1.0).unwrap();
+        let mut grounds = ["tokens.panel = #405060", "tokens.panel = #604020"].map(|text| pxui::ThemeHandle::parse(text).unwrap()).into_iter();
+        let mut busy = false;
+        for frame in 0..40 {
+            if matches!(frame, 20 | 30) { ui.set_theme(&grounds.next().unwrap()).unwrap(); }
+            ui.frame(&FrameIn::new(size.0 as f32, size.1 as f32), &mut |ui| {
+                let node = ui.node("ground", Node::stack().at(0., 0.).w_px(size.0 as f32).h_px(size.1 as f32));
+                ui.canvas(&node, move |paint, rect| for _ in 0..layers { paint.fill(rect, Fill::new(Rgba::rgba(90, 40, 128, 3))); });
+                let node = ui.node("spot", Node::stack().at(8., 8.).w_px(16.).h_px(16.));
+                ui.canvas(&node, move |paint, rect| paint.fill(rect, Fill::new(Rgba::rgb(frame * 6, 40, 128))));
+            }).unwrap();
+            // The slow frames are whole ones, but for one in five.
+            if frame < 13 || (layers > 1 && frame % 5 != 0) { graphics.damage_all(); }
+            let scope = mem_sys::warm_scope();
+            mem_sys::local_reset();
+            assert!(graphics.render(&ui).unwrap());
+            let count = mem_sys::local_alloc_count();
+            drop(scope);
+            let reports = mem_sys::take_reports();
+            busy |= graphics.busy();
+            assert!(frame < 3 || count == 0, "frame {frame} at {size:?} allocated {count}:\n{}", reports.join("\n\n"));
+        }
+        assert!(layers == 1 || busy, "the GPU was never busy with all frames in flight");
+        assert!(graphics.verify_canvas(&ui, 1.0).unwrap());
     }
 }
 

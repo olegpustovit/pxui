@@ -2,6 +2,7 @@
 //! on a private `dbus-daemon` that owns org.freedesktop.portal.Desktop, reads each FileChooser call and emits
 //! the request's Response (open, several, save, a folder, cancel, a failed answer), and the portal-absent error.
 use super::*;
+use super::dialogs::FileDialogs;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -101,6 +102,9 @@ fn a_bus_that_says_nothing_has_a_time_limit_and_holds_up_no_other() {
     let began = Instant::now();
     drop((super::tray::Tray::serve(Some(&silent), Box::new(|| {})).unwrap(), super::disks::Disks::watch(Some(&silent), Box::new(|| {})).unwrap(),
         super::notifications::Notifications::serve("test", "1", Some(&silent), Box::new(|| {})).unwrap()));
+    let dialogs = FileDialogs::serve(Some(&silent), Box::new(|| {})).unwrap();
+    dialogs.show(&[], None, DialogKind::OpenFile).unwrap();
+    drop(dialogs);
     assert!(began.elapsed() < Duration::from_secs(5));
     let Some((_daemon, address)) = private_bus() else {
         println!("RAYS_TEST_SKIP: pxui_wayland bus limits: no dbus-daemon");
@@ -121,11 +125,6 @@ fn a_bus_that_says_nothing_has_a_time_limit_and_holds_up_no_other() {
 
 #[test]
 fn settings_portal_wakes_only_for_changes() {
-    use crate::{WakeInner, Waker};
-    use std::os::unix::net::UnixDatagram;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
     let Some((_daemon, address)) = private_bus() else {
         println!("RAYS_TEST_SKIP: pxui_wayland settings: no dbus-daemon to run a fake portal on");
         return;
@@ -135,11 +134,8 @@ fn settings_portal_wakes_only_for_changes() {
     request.s(DESKTOP).u(4);
     assert_eq!(fake.call(request, 1000).unwrap().read_u32(), Some(1));
 
-    let (sender, receiver) = UnixDatagram::pair().unwrap();
-    sender.set_nonblocking(true).unwrap();
-    receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let waker = Waker { inner: Arc::new(WakeInner { sender, pending: AtomicBool::new(false), alive: AtomicBool::new(true) }) };
-    let preferences = super::settings::Preferences::start(address, waker.clone()).unwrap();
+    let (sender, woken) = std::sync::mpsc::channel();
+    let preferences = super::settings::Preferences::start(address, Box::new(move || { let _ = sender.send(()); })).unwrap();
     assert_eq!(preferences.snapshot(), (0, false));
 
     let mut call = next_call(&fake);
@@ -155,8 +151,7 @@ fn settings_portal_wakes_only_for_changes() {
     reply.close().close().close();
     fake.send(reply).expect("initial settings sent");
     let wake = |appearance| {
-        assert_eq!(receiver.recv(&mut [0]).unwrap(), 1);
-        waker.inner.pending.store(false, Ordering::Release);
+        woken.recv_timeout(Duration::from_secs(2)).expect("a wake for a change");
         assert_eq!(preferences.snapshot(), appearance);
     };
     wake((2, true));
@@ -167,11 +162,9 @@ fn settings_portal_wakes_only_for_changes() {
 
     settings_changed(&fake, namespace, "color-scheme", 2);
     settings_changed(&fake, "org.freedesktop.unrelated", "color-scheme", 1);
-    receiver.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-    assert_eq!(receiver.recv(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(woken.recv_timeout(Duration::from_millis(100)).is_err(), "a wake without a change");
     assert_eq!(preferences.snapshot(), (1, false));
 
-    receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     drop(fake);
     wake((0, false));
 }
@@ -290,6 +283,11 @@ fn serve(fake: &Conn, code: u32, uris: &[&str]) -> Seen {
     seen
 }
 
+fn ask(portal: &mut Portal, parent: &str, filters: &[DialogFilter], location: Option<&str>, kind: DialogKind) -> Result<i64, String> {
+    let id = next_dialog();
+    portal.show(id, parent, filters, location, kind).map(|()| id)
+}
+
 /// Pumps until the portal delivers a dialog's outcome.
 fn answer(portal: &mut Portal) -> (i64, Result<Vec<String>, String>) {
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -326,50 +324,50 @@ fn fake_portal() {
         ("All".to_owned(), vec![(0, "*".to_owned())]),
     ];
 
-    let id = portal.show("wayland:exported", &images, Some("/tmp/"), DialogKind::OpenFile).expect("open");
+    let id = ask(&mut portal, "wayland:exported", &images, Some("/tmp/"), DialogKind::OpenFile).expect("open");
     let seen = serve(&fake, 0, &["file:///tmp/a%20b.png"]);
     assert_eq!((seen.member.as_str(), seen.parent.as_str(), seen.title.as_str()), ("OpenFile", "wayland:exported", "Open File"));
     assert_eq!(seen.token, format!("pxui_dialog{id}"));
     assert_eq!((seen.multiple, seen.directory, &seen.filters, seen.folder.as_slice()), (false, false, &image_globs, &b"/tmp/\0"[..]));
     assert_eq!(answer(&mut portal), (id, Ok(vec!["/tmp/a b.png".to_owned()])));
 
-    let id = portal.show("", &images, None, DialogKind::OpenFiles).expect("open several");
+    let id = ask(&mut portal, "", &images, None, DialogKind::OpenFiles).expect("open several");
     let seen = serve(&fake, 0, &["file:///tmp/one.png", "file:///tmp/caf%C3%A9.jpg"]);
     assert!(seen.multiple && !seen.directory && seen.folder.is_empty() && seen.parent.is_empty());
     assert_eq!(answer(&mut portal), (id, Ok(vec!["/tmp/one.png".to_owned(), "/tmp/café.jpg".to_owned()])));
 
-    let id = portal.show("", &images[..1], Some("/nowhere/out.png"), DialogKind::SaveFile).expect("save");
+    let id = ask(&mut portal, "", &images[..1], Some("/nowhere/out.png"), DialogKind::SaveFile).expect("save");
     let seen = serve(&fake, 0, &["file:///nowhere/renamed.png"]);
     assert_eq!((seen.member.as_str(), seen.name.as_str(), seen.folder.as_slice()), ("SaveFile", "out.png", &b"/nowhere\0"[..]));
     assert_eq!(answer(&mut portal), (id, Ok(vec!["/nowhere/renamed.png".to_owned()])));
 
-    let id = portal.show("", &images, None, DialogKind::OpenFolder).expect("folder");
+    let id = ask(&mut portal, "", &images, None, DialogKind::OpenFolder).expect("folder");
     let seen = serve(&fake, 0, &["file:///home"]);
     assert!(seen.directory && !seen.multiple && seen.filters.is_empty(), "a folder dialog has no file filters: {seen:?}");
     assert_eq!(answer(&mut portal), (id, Ok(vec!["/home".to_owned()])));
 
-    let id = portal.show("", &[], None, DialogKind::OpenFile).expect("cancelled");
+    let id = ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("cancelled");
     serve(&fake, 1, &[]);
     assert_eq!(answer(&mut portal), (id, Ok(Vec::new())), "a cancel chooses nothing");
 
-    let id = portal.show("", &[], None, DialogKind::OpenFile).expect("ended");
+    let id = ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("ended");
     serve(&fake, 2, &[]);
     assert!(matches!(answer(&mut portal), (got, Err(_)) if got == id), "a dialog that ended otherwise is an error");
 
-    let id = portal.show("", &[], None, DialogKind::OpenFile).expect("not UTF-8");
+    let id = ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("not UTF-8");
     serve(&fake, 0, &["file:///latin1/caf%E9"]);
     assert!(matches!(answer(&mut portal), (got, Err(e)) if got == id && e.contains("not UTF-8")));
 
     // one dialog the portal accepted (its call answered, no Response yet) and seven unanswered calls
-    let accepted = portal.show("", &[], None, DialogKind::OpenFile).expect("accepted");
+    let accepted = ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("accepted");
     serve(&fake, u32::MAX, &[]);
     let mut events = Vec::new();
     portal.pump(&mut events);
     assert!(events.is_empty(), "an accepted dialog has no answer yet");
-    let mut ids: Vec<i64> = (1..MAX_OPEN).map(|_| portal.show("", &[], None, DialogKind::OpenFile).expect("eight at once")).collect();
+    let mut ids: Vec<i64> = (1..MAX_OPEN).map(|_| ask(&mut portal, "", &[], None, DialogKind::OpenFile).expect("eight at once")).collect();
     ids.push(accepted);
     ids.sort();
-    assert!(portal.show("", &[], None, DialogKind::OpenFile).is_err(), "a ninth open dialog is an error");
+    assert!(ask(&mut portal, "", &[], None, DialogKind::OpenFile).is_err(), "a ninth open dialog is an error");
     drop(fake);
     let mut answered = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -384,6 +382,87 @@ fn fake_portal() {
     }
     answered.sort();
     assert_eq!(answered, ids, "a portal that leaves the bus fails its open dialogs, the accepted one too (NameOwnerChanged)");
+}
+
+fn own_portal(fake: &Conn) {
+    let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+    request.s(DESKTOP).u(4);
+    assert_eq!(fake.call(request, 1000).unwrap().read_u32(), Some(1));
+}
+
+/// Waits until this many programs are on the bus, `watcher` among them.
+fn programs(watcher: &Conn, wanted: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut names = watcher.call(Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "ListNames"), 1000).unwrap();
+        assert!(names.enter());
+        let mut found = 0;
+        while let Some(name) = names.read_str() { found += usize::from(name.starts_with(':')); }
+        if found == wanted { return; }
+        assert!(Instant::now() < deadline, "{found} programs on the bus instead of {wanted}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn file_dialogs_need_no_window() {
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland file dialogs: no dbus-daemon to run a fake portal on");
+        return;
+    };
+    let (sender, woken) = std::sync::mpsc::channel();
+    let dialogs = FileDialogs::serve(Some(&address), Box::new(move || { let _ = sender.send(()); })).unwrap();
+    let answer = || {
+        woken.recv_timeout(Duration::from_secs(3)).expect("no wake for an answer");
+        dialogs.take().expect("an answer after the wake")
+    };
+    let watcher = Conn::open(&address).unwrap();
+    let id = dialogs.show(&[], None, DialogKind::OpenFile).unwrap();
+    assert_eq!(answer(), (id, Err(NO_FILE_DIALOG.to_owned())), "no portal");
+    programs(&watcher, 1);
+
+    let fake = Conn::open(&address).unwrap();
+    own_portal(&fake);
+    let images = [DialogFilter { name: "Images".into(), pattern: "png".into() }];
+    let id = dialogs.show(&images, Some("/nowhere/out.png"), DialogKind::SaveFile).unwrap();
+    let seen = serve(&fake, 0, &["file:///nowhere/a%20b.png"]);
+    assert_eq!((seen.member.as_str(), seen.parent.as_str(), seen.name.as_str(), seen.folder.as_slice()), ("SaveFile", "", "out.png", &b"/nowhere\0"[..]));
+    assert_eq!(seen.filters, [("Images".to_owned(), vec![(0, "*.[pP][nN][gG]".to_owned())])]);
+    assert_eq!(answer(), (id, Ok(vec!["/nowhere/a b.png".to_owned()])));
+    let id = dialogs.show(&[], None, DialogKind::OpenFolder).unwrap();
+    assert!(serve(&fake, 1, &[]).directory);
+    assert_eq!(answer(), (id, Ok(Vec::new())), "a cancel chooses nothing");
+    let id = dialogs.show(&[], Some("/a\0b/"), DialogKind::OpenFile).unwrap();
+    serve(&fake, 0, &["https://example.test/x"]);
+    assert!(matches!(answer(), (got, Err(_)) if got == id));
+
+    // Between dialogs it is not on the bus, so nothing there wakes it.
+    programs(&watcher, 2);
+    drop(fake);
+    programs(&watcher, 1);
+    assert!(woken.recv_timeout(Duration::from_millis(100)).is_err() && dialogs.take().is_none());
+
+    let fake = Conn::open(&address).unwrap();
+    own_portal(&fake);
+    let mut ids: Vec<i64> = (0..MAX_OPEN).map(|_| dialogs.show(&[], None, DialogKind::OpenFile).unwrap()).collect();
+    assert!(dialogs.show(&[], None, DialogKind::OpenFile).is_err(), "a ninth open dialog is an error");
+    ids.iter().for_each(|_| { serve(&fake, u32::MAX, &[]); });
+    programs(&watcher, 3);
+    drop(fake);
+    while !ids.is_empty() {
+        let (id, result) = dialogs.take().unwrap_or_else(|| answer());
+        assert!(result.is_err_and(|error| error.contains("exited")));
+        ids.retain(|open| *open != id);
+    }
+    programs(&watcher, 1);
+
+    let fake = Conn::open(&address).unwrap();
+    own_portal(&fake);
+    dialogs.show(&[], None, DialogKind::OpenFile).unwrap();
+    serve(&fake, u32::MAX, &[]);
+    programs(&watcher, 3);
+    drop(dialogs);
+    programs(&watcher, 2);
 }
 
 fn notify(client: &Conn, app: &str, replaces: u32, summary: &str, body: &str, actions: &[&str], urgency: u8, timeout: i32) -> u32 {
@@ -483,6 +562,75 @@ fn notifications_are_bounded_cleaned_and_answered() {
     drop(daemon);
     let end = Instant::now() + Duration::from_secs(5);
     while service.take_failure().is_none_or(|why| why != "the session bus closed") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+}
+
+/// The desktop of a session may start before the session's bus and outlive it; its tray and notifications then come by themselves.
+#[test]
+fn a_desktops_services_follow_the_bus() {
+    use super::{notifications::Notifications, tray::Tray};
+    let folder = std::env::temp_dir().join(format!("pxui-bus-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let address = format!("unix:path={}", folder.join("bus").display());
+    let bus = || Command::new("dbus-daemon").arg(concat!("--config-file=", env!("CARGO_MANIFEST_DIR"), "/src/portal/test-bus.conf"))
+        .args(["--nofork", "--nopidfile", &format!("--address={address}")]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(Daemon);
+    let notices = Notifications::serve_next("PxOS", "1", Some(&address), Box::new(|| {})).unwrap();
+    let tray = Tray::serve_next(Some(&address), Box::new(|| {})).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    let wait = |what: &mut dyn FnMut() -> bool| while !what() { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); };
+    let mut ids = Vec::new();
+    for round in 0..3 {
+        wait(&mut || notices.take_failure().is_some());
+        wait(&mut || tray.take_failure().is_some());
+        let Ok(daemon) = bus() else {
+            println!("RAYS_TEST_SKIP: pxui_wayland following the bus: no dbus-daemon");
+            return;
+        };
+        for name in ["org.freedesktop.Notifications", "org.kde.StatusNotifierWatcher"] {
+            wait(&mut || Conn::open(&address).is_ok_and(|conn| {
+                let mut owned = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "NameHasOwner");
+                owned.s(name);
+                conn.call(owned, 2000).is_ok_and(|mut m| m.read_bool() == Some(true))
+            }));
+        }
+        let program = Conn::open(&address).unwrap();
+        notify(&program, "mail", 0, &format!("Round {round}"), "", &[], 1, 0);
+        assert_eq!(notices.take().unwrap().len(), 1);
+        let mut register = Msg::call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem");
+        register.s("/Item");
+        program.call(register, 2000).unwrap();
+        tray_program(&program, "Mail", &mut |_| false);
+        wait(&mut || tray.take().is_some_and(|items| { ids.extend(items.iter().map(|item| item.id)); !items.is_empty() }));
+        // The first bus closes at once, and that is no reason to give up either.
+        if round > 0 { std::thread::sleep(Duration::from_millis(1100)); }
+        drop(daemon);
+        wait(&mut || notices.take().is_some_and(|list| list.is_empty()));
+        wait(&mut || tray.take().is_some_and(|items| items.is_empty()));
+    }
+    assert_eq!(ids, [1, 2, 3], "an item of one bus is never one of the next");
+    // Dropping them while they wait ends their threads.
+    drop((notices, tray));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The first in line has the notifications as soon as the one before is gone.
+#[test]
+fn notifications_wait_in_line() {
+    use super::notifications::Notifications;
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland notifications in line: no dbus-daemon");
+        return;
+    };
+    let first = Conn::open(&address).unwrap();
+    let mut own = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+    own.s("org.freedesktop.Notifications").u(4);
+    first.call(own, 2000).unwrap();
+    let service = Notifications::serve_next("PxOS", "1", Some(&address), Box::new(|| {})).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while service.take_failure().is_none_or(|why| why != "another program already shows them") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    drop(first);
+    let client = Conn::open(&address).unwrap();
+    notify(&client, "mail", 0, "Now ours", "", &[], 1, 0);
+    assert_eq!(service.take().unwrap().len(), 1);
 }
 
 /// What a program with a tray item answers to one call, or to none.
@@ -597,6 +745,31 @@ fn the_tray_names_programs_and_reads_their_menus() {
     assert_eq!(tray.take().unwrap()[0].name, "Safe 2");
     assert!(woken.recv_timeout(Duration::from_millis(100)).is_err() && tray.take().is_none());
 
+    // Qt registers an item over one connection and has it on another, by its number or by a name.
+    let (other, named) = (Conn::open(&address).unwrap(), Conn::open(&address).unwrap());
+    let mut own = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+    own.s("org.kde.StatusNotifierItem-1-1").u(0);
+    named.call(own, 2000).unwrap();
+    let mut owner = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "GetNameOwner");
+    owner.s("org.kde.StatusNotifierItem-1-1");
+    let number = named.call(owner, 2000).unwrap().read_str().unwrap().to_owned();
+    let mut register = watcher("RegisterStatusNotifierItem");
+    register.s("org.kde.StatusNotifierItem-1-1");
+    program.call(register, 2000).unwrap();
+    tray_program(&named, "Named", &mut |_| false);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(tray.take().unwrap().iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Safe 2", "Named"]);
+    // The same one again is no second one, and nobody's name is none.
+    for name in [number.as_str(), ":1.99999", "nobody"] {
+        let mut register = watcher("RegisterStatusNotifierItem");
+        register.s(name);
+        other.call(register, 2000).unwrap();
+    }
+    tray_program(&named, "Named", &mut |_| false);
+    drop(named);
+    while tray.take().is_none_or(|items| items.len() != 1) { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    while woken.try_recv().is_ok() {}
+
     // One program cannot fill it, and one that leaves is gone.
     for index in 0..20 {
         let mut register = watcher("RegisterStatusNotifierItem");
@@ -608,6 +781,23 @@ fn the_tray_names_programs_and_reads_their_menus() {
     while second.take_failure().is_none_or(|why| why != "another program already shows it") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
     drop(program);
     while tray.take().is_none_or(|items| !items.is_empty()) { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+
+    // The next in line has the name as soon as the first is gone, and takes programs then.
+    let third = Tray::serve_next(Some(&address), wake()).unwrap();
+    while third.take_failure().is_none() { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    let program = Conn::open(&address).unwrap();
+    let owner = || {
+        let mut owner = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "GetNameOwner");
+        owner.s("org.kde.StatusNotifierWatcher");
+        program.call(owner, 2000).ok().and_then(|mut m| m.read_str().map(str::to_owned))
+    };
+    let first = owner().unwrap();
+    drop(tray);
+    while owner().is_none_or(|now| now == first) { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+    let mut register = watcher("RegisterStatusNotifierItem");
+    register.s("/StatusNotifierItem");
+    assert!(program.call(register, 2000).is_ok());
+    drop(third);
     drop(daemon);
 }
 
@@ -731,10 +921,21 @@ fn disks_are_listed_opened_and_ejected() {
     // The service may start later than we do.
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(disks.take(), None);
-    let mut service = Udisks { conn: Conn::open(&address).unwrap(), mounted: false, held: false, calls: Vec::new() };
-    let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
-    request.s("org.freedesktop.UDisks2").u(4);
-    service.conn.call(request, 2000).unwrap();
+    let start = || {
+        let service = Udisks { conn: Conn::open(&address).unwrap(), mounted: false, held: false, calls: Vec::new() };
+        let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+        request.s("org.freedesktop.UDisks2").u(4);
+        service.conn.call(request, 2000).unwrap();
+        service
+    };
+    // One that leaves while it is asked, and one that comes after it.
+    let hung = start();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !matches!(hung.conn.pop(), Ok(Some(call)) if call.member() == "GetManagedObjects") { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(1)); }
+    drop(hung);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!((disks.take(), disks.take_failure()), (None, None));
+    let mut service = start();
 
     let mut list = Vec::new();
     service.serve(&mut |_| disks.take().map(|new| list = new).is_some());
@@ -773,4 +974,229 @@ fn disks_are_listed_opened_and_ejected() {
     drop(daemon);
     let end = Instant::now() + Duration::from_secs(5);
     while disks.take_failure().is_none() { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
+}
+
+/// A program holds the display on, by either of the two paths, until it lets go or leaves.
+#[test]
+fn the_display_stays_on_while_a_program_holds_it() {
+    use super::awake::Awake;
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland holding the display: no dbus-daemon");
+        return;
+    };
+    let (send, woken) = std::sync::mpsc::channel();
+    let awake = Awake::serve_next(Some(&address), Box::new(move || { let _ = send.send(()); })).unwrap();
+    let (film, call) = (Conn::open(&address).unwrap(), Conn::open(&address).unwrap());
+    let end = Instant::now() + Duration::from_secs(5);
+    let hold = |conn: &Conn, path: &str| loop {
+        let mut inhibit = Msg::call("org.freedesktop.ScreenSaver", path, "org.freedesktop.ScreenSaver", "Inhibit");
+        inhibit.s("Player").s("Playing");
+        match conn.call(inhibit, 2000) { Ok(mut m) => return m.read_u32().unwrap(), Err(why) => assert!(Instant::now() < end, "{why}") }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let release = |conn: &Conn, id: u32| {
+        let mut release = Msg::call("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "UnInhibit");
+        release.u(id);
+        conn.call(release, 2000).unwrap();
+    };
+    assert!(!awake.held());
+    let first = hold(&film, "/ScreenSaver");
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(awake.held());
+    let second = hold(&call, "/org/freedesktop/ScreenSaver");
+    assert_ne!(first, second);
+    release(&call, first); // not its own
+    release(&call, second);
+    assert!(awake.held() && woken.try_recv().is_err());
+    release(&film, first);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!awake.held());
+    hold(&call, "/ScreenSaver");
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(call); // it crashed
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!awake.held());
+}
+
+/// A Bluetooth service with one adapter, a paired mouse, devices of another day and what is said around it. With `no_search` the
+/// test itself answers the call for a search.
+struct Bluez { conn: Conn, agent: Option<(String, String)>, calls: Vec<String>, no_search: bool }
+
+const HCI: &str = "/org/bluez/hci0";
+fn bluez_device(m: &mut Msg, name: &str, near: bool, paired: bool) {
+    m.open(b'a', "{sa{sv}}").open(b'e', "").s("org.bluez.Device1").open(b'a', "{sv}");
+    option(m, "Alias", "s", &mut |m| { m.s(if name.is_empty() { "AA-BB" } else { name }); });
+    if !name.is_empty() { option(m, "Name", "s", &mut |m| { m.s(name); }); }
+    if near { option(m, "RSSI", "n", &mut |m| { m.put(b'n', (&-60_i16 as *const i16).cast(), 0); }); }
+    option(m, "Paired", "b", &mut |m| { m.b(paired); });
+    m.close().close().close();
+}
+
+impl Bluez {
+    fn new(address: &str) -> Self {
+        let conn = Conn::open(address).unwrap();
+        let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+        request.s("org.bluez").u(4);
+        conn.call(request, 2000).unwrap();
+        Self { conn, agent: None, calls: Vec::new(), no_search: false }
+    }
+    fn finds(&self, id: &str, name: &str) {
+        let mut m = Msg::signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded");
+        let path = format!("{HCI}/{id}");
+        m.put(b'o', path.as_ptr().cast(), path.len());
+        bluez_device(&mut m, name, true, false);
+        self.conn.send(m).unwrap();
+    }
+    /// The next call of one of these names, answered except for `Pair`; the others are answered on the way.
+    fn until(&mut self, member: &str) -> Msg {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < end, "no {member}: {:?}", self.calls);
+            let Ok(Some(mut call)) = self.conn.pop() else { std::thread::sleep(Duration::from_millis(1)); continue };
+            if call.kind() != 1 { continue; }
+            let name = call.member().to_owned();
+            self.calls.push(name.clone());
+            if name == member && (name == "Pair" || name == "StartDiscovery" && self.no_search) { return call; }
+            let mut reply = call.reply();
+            match name.as_str() {
+                "GetManagedObjects" => {
+                    reply.open(b'a', "{oa{sa{sv}}}");
+                    reply.open(b'e', "").put(b'o', HCI.as_ptr().cast(), HCI.len()).open(b'a', "{sa{sv}}").open(b'e', "").s("org.bluez.Adapter1").open(b'a', "{sv}");
+                    option(&mut reply, "Powered", "b", &mut |m| { m.b(true); });
+                    reply.close().close().close().close();
+                    for (id, name, near, paired) in [("dev_1", "Mouse", true, true), ("dev_2", "Of another day", false, false)] {
+                        let path = format!("{HCI}/{id}");
+                        reply.open(b'e', "").put(b'o', path.as_ptr().cast(), path.len());
+                        bluez_device(&mut reply, name, near, paired);
+                        reply.close();
+                    }
+                    reply.close();
+                }
+                "RegisterAgent" => { let path = call.read_str().unwrap().to_owned(); self.agent = Some((call.sender().to_owned(), path)); assert_eq!(call.read_str(), Some("KeyboardDisplay")); }
+                _ => {}
+            }
+            self.conn.send(reply).unwrap();
+            if name == member { return call; }
+        }
+    }
+    fn agent(&self, member: &str, device: &str) -> Msg {
+        let (bus, path) = self.agent.clone().unwrap();
+        let mut call = Msg::call(&bus, &path, "org.bluez.Agent1", member);
+        let device = format!("{HCI}/{device}");
+        call.put(b'o', device.as_ptr().cast(), device.len());
+        call
+    }
+}
+
+#[test]
+fn a_bluetooth_device_is_found_and_paired() {
+    use super::pairing::{PairNumber, PairState, Pairing};
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland pairing: no dbus-daemon to serve on");
+        return;
+    };
+    let state = |pairing: &Pairing, wanted: &dyn Fn(&PairState) -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut last = None;
+        loop {
+            if let Some(state) = pairing.take() { if wanted(&state) { return state; } last = Some(state); }
+            assert!(Instant::now() < end, "{last:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let names = |state: &PairState| state.found.iter().map(|found| found.name.clone()).collect::<Vec<_>>();
+    // No service.
+    let none = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+    assert!(state(&none, &|state| state.end.is_some()).end.unwrap().is_err());
+
+    let mut bluez = Bluez::new(&address);
+    let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+    bluez.until("StartDiscovery");
+    bluez.finds("dev_3", "");
+    bluez.finds("dev_4", "Keyboard\nK380");
+    bluez.finds("dev_5", "Phone");
+    // One found before without a signal is there again.
+    let mut near = Msg::signal(&format!("{HCI}/dev_2"), "org.freedesktop.DBus.Properties", "PropertiesChanged");
+    near.s("org.bluez.Device1").open(b'a', "{sv}");
+    option(&mut near, "RSSI", "n", &mut |m| { m.put(b'n', (&-50_i16 as *const i16).cast(), 0); });
+    near.close().open(b'a', "s").close();
+    bluez.conn.send(near).unwrap();
+    let found = state(&pairing, &|state| state.found.len() == 3);
+    assert_eq!(names(&found), ["Keyboard K380", "Phone", "Of another day"], "no paired one, none without a name, in the order they came");
+
+    // Nobody chose anything yet, and nobody but the service may ask.
+    assert!(bluez.conn.call(bluez.agent("RequestAuthorization", "dev_5"), 2000).err().unwrap().contains("nobody asked"));
+    let stranger = Conn::open(&address).unwrap();
+    assert!(stranger.call(bluez.agent("RequestPinCode", "dev_4"), 2000).is_err());
+
+    pairing.choose(&found.found[0].id);
+    let pair = bluez.until("Pair");
+    assert_eq!(pair.path(), format!("{HCI}/dev_4"));
+    assert!(bluez.calls.contains(&"StopDiscovery".to_owned()));
+    assert_eq!(state(&pairing, &|state| state.connecting.is_some()).connecting.unwrap().name, "Keyboard K380");
+    assert_eq!(bluez.conn.call(bluez.agent("RequestPinCode", "dev_4"), 2000).unwrap().read_str(), Some("0000"));
+    assert!(bluez.conn.call(bluez.agent("RequestPinCode", "dev_5"), 2000).is_err(), "another device in between");
+    let mut shows = bluez.agent("DisplayPasskey", "dev_4");
+    shows.u(4711).put(b'q', (&0_u16 as *const u16).cast(), 0);
+    bluez.conn.call(shows, 2000).unwrap();
+    assert_eq!(state(&pairing, &|state| state.number.is_some()).number, Some(PairNumber { text: "004711".into(), asks: false }));
+    bluez.conn.send(pair.reply()).unwrap();
+    let mut trust = bluez.until("Set");
+    assert_eq!((trust.path().to_owned(), trust.read_str().map(str::to_owned), trust.read_str()), (format!("{HCI}/dev_4"), Some("org.bluez.Device1".into()), Some("Trusted")));
+    bluez.until("Connect");
+    let done = state(&pairing, &|state| state.end.is_some());
+    assert_eq!((done.end, done.number), (Some(Ok(())), None));
+    drop(pairing);
+
+    // Two numbers to compare. Not the same.
+    let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+    bluez.until("StartDiscovery");
+    bluez.finds("dev_5", "Phone");
+    pairing.choose(&state(&pairing, &|state| !state.found.is_empty()).found[0].id);
+    let pair = bluez.until("Pair");
+    let mut asks = bluez.agent("RequestConfirmation", "dev_5");
+    asks.u(123_456);
+    let asked = bluez.conn.send(asks).unwrap();
+    assert_eq!(state(&pairing, &|state| state.number.is_some()).number, Some(PairNumber { text: "123456".into(), asks: true }));
+    pairing.answer("654321", true); // to a question that was there before
+    pairing.answer("123456", false);
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < end);
+        if let Ok(Some(m)) = bluez.conn.pop() && m.reply_serial() == asked { assert_eq!(m.error_name(), "org.bluez.Error.Rejected"); break; }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    bluez.conn.send(pair.refuse("org.bluez.Error.AuthenticationFailed", "Authentication Failed")).unwrap();
+    assert_eq!(state(&pairing, &|state| state.end.is_some()).end, Some(Err("The number was not accepted.".into())));
+    drop(pairing);
+
+    // Refused before any number, and for a reason that is no use to anyone.
+    for (error, why) in [("AuthenticationFailed", "Turn on pairing on the device and try again."), ("Failed", "It failed without saying why.")] {
+        let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+        bluez.until("StartDiscovery");
+        bluez.finds("dev_5", "Phone");
+        pairing.choose(&state(&pairing, &|state| !state.found.is_empty()).found[0].id);
+        let pair = bluez.until("Pair");
+        bluez.conn.send(pair.refuse(&format!("org.bluez.Error.{error}"), "br-connection-unknown")).unwrap();
+        assert_eq!(state(&pairing, &|state| state.end.is_some()).end, Some(Err(why.into())));
+    }
+
+    // The search itself fails.
+    bluez.no_search = true;
+    for (error, why) in [("NotReady", "Bluetooth is off or not there."), ("Failed", "It failed without saying why.")] {
+        let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+        let search = bluez.until("StartDiscovery");
+        bluez.conn.send(search.refuse(&format!("org.bluez.Error.{error}"), "Resource Not Ready")).unwrap();
+        assert_eq!(state(&pairing, &|state| state.end.is_some()).end, Some(Err(why.into())));
+    }
+    bluez.no_search = false;
+
+    // The person stops in the middle.
+    let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+    bluez.until("StartDiscovery");
+    bluez.finds("dev_5", "Phone");
+    pairing.choose(&state(&pairing, &|state| !state.found.is_empty()).found[0].id);
+    bluez.until("Pair");
+    drop(pairing);
+    bluez.until("CancelPairing");
 }

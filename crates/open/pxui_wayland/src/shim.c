@@ -6,8 +6,12 @@
 #include <wayland-client.h>
 #include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon.h>
+#include <stdio.h>
+#include <xkbcommon/xkbcommon-compose.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input-event-codes.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -137,16 +141,23 @@ typedef struct rw {
   int32_t fractional120, preferred_scale, applied_scale120;
   int32_t buffer_scale; /* the wl_surface buffer scale last set (no viewport), 0 none */
 
-  uint32_t serial, pointer_serial;
+  uint32_t serial, pointer_serial, left_press_serial;
   int32_t cursor_shape;
 
   struct xkb_context *xkb;
   struct xkb_keymap *keymap;
   struct xkb_state *xkb_state;
+  struct xkb_compose_state *compose; /* dead keys and compose sequences, loaded at the first one */
+  int compose_tried;
+  int compose_preview; /* report an open sequence as a composition */
+  int compose_shown;
+  char compose_next[64]; /* what it shows after the key being read; compose_changed says so */
+  int compose_changed;
   char *keymap_text; /* the compositor's keymap, for a client that serves keyboards of its own */
   size_t keymap_length;
   int keymap_changed;
   int32_t repeat_rate, repeat_delay;
+  int keyboard_entered;
 
   int text_wanted, text_entered, text_enabled, text_secure;
   int32_t text_rect[4];
@@ -172,6 +183,12 @@ typedef struct rw {
   int paste_fd;
   int paste_media; /* 0 text, otherwise one-based media_mimes index */
   struct wl_data_offer *drag; /* the offer of a drag over the window carrying files */
+  /* The offer of a drag over the window that it turned down, kept until the drag leaves: wlroots ends a drag whose offer is destroyed. */
+  struct wl_data_offer *declined;
+  struct wl_data_source *uri_drag; /* the link dragged out of the window */
+  char *uri_drag_text;
+  size_t uri_drag_len;
+  int uri_drag_dropped, uri_drag_result; /* dropped: its target may still read it */
   int dropping; /* the drop is being read: the drag ends when it is */
   int drop_fd; /* the dropped data being read, or -1 */
   int image_drops, drop_media; /* zero-based media_mimes index, URI list first */
@@ -554,10 +571,35 @@ static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_f
   (void)p;
   push_kind(data, RW_MOTION, 0, 0, time, wl_fixed_to_double(x), wl_fixed_to_double(y));
 }
+static void end_uri_drag(rw *w, struct wl_data_source *source, int result) {
+  if (source != w->uri_drag) return;
+  wl_data_source_destroy(source);
+  w->uri_drag = NULL;
+  free(w->uri_drag_text);
+  w->uri_drag_text = NULL;
+  w->uri_drag_dropped = 0;
+  w->uri_drag_result = result;
+}
+static void compose_show(rw *w, const char *preview) {
+  int length = (int)strlen(preview);
+  w->compose_shown = length > 0;
+  push(w, (rw_event){.kind = RW_PREEDIT, .a = length, .b = length, .text = copy(preview)});
+}
+static void compose_forget(rw *w) {
+  if (w->compose) xkb_compose_state_reset(w->compose);
+  if (w->compose_shown) compose_show(w, "");
+}
 static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
   rw *w = data;
   (void)p;
   w->serial = serial;
+  /* A dead key pressed before a click was meant for where the typing was then. */
+  if (state == WL_POINTER_BUTTON_STATE_PRESSED) compose_forget(w);
+  if (button == BTN_LEFT) {
+    /* A drag takes the pointer away until it is dropped: a compositor that still tells of the button refused it, silently. */
+    if (w->uri_drag && !w->uri_drag_dropped) end_uri_drag(w, w->uri_drag, -1);
+    w->left_press_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ? serial : 0;
+  }
   push_kind(w, RW_BUTTON, (int32_t)button, state == WL_POINTER_BUTTON_STATE_PRESSED, time, 0, 0);
   if (w->seat_version < 5) push_kind(w, RW_FRAME, 0, 0, time, 0, 0);
 }
@@ -615,11 +657,15 @@ static void keyboard_enter(void *data, struct wl_keyboard *k, uint32_t serial, s
   rw *w = data;
   (void)k; (void)s; (void)keys;
   w->serial = serial;
+  w->keyboard_entered = 1;
   push_kind(w, RW_FOCUS, 1, 0, 0, 0, 0);
 }
 static void keyboard_leave(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s) {
+  rw *w = data;
   (void)k; (void)serial; (void)s;
-  push_kind(data, RW_FOCUS, 0, 0, 0, 0, 0);
+  w->keyboard_entered = 0;
+  compose_forget(w);
+  push_kind(w, RW_FOCUS, 0, 0, 0, 0, 0);
 }
 /* The keysym that names a key for shortcuts: its unshifted one. A layout of another script, Russian for one, borrows the
    letter from a Latin layout beside it, so that shortcuts stay on their keys. */
@@ -632,10 +678,62 @@ static xkb_keysym_t shortcut_symbol(struct xkb_keymap *map, xkb_keycode_t code, 
     if (xkb_keymap_key_get_syms_by_level(map, code, other, 0, &syms) > 0 && xkb_keysym_to_utf32(syms[0]) - 0x21u < 0x5e) return syms[0];
   return sym;
 }
-/* Another press waits before this one: it may be a shortcut that focuses a text field. */
-static int behind_press(const rw *w) {
-  for (int i = w->queue_head; i < w->queue_len; ++i) if (w->queue[i].kind == RW_KEY && w->queue[i].a) return 1;
-  return 0;
+/* Dead keys and compose sequences, as the user's locale spells them (~/.XCompose too). The input method composes them where it
+   takes the keys; where it does not, a password field for one, they are composed here, or the character cannot be typed. */
+static struct xkb_compose_state *composer(rw *w) {
+  if (w->compose_tried) return w->compose;
+  w->compose_tried = 1;
+  const char *locale = getenv("LC_ALL");
+  if (!locale || !*locale) locale = getenv("LC_CTYPE");
+  if (!locale || !*locale) locale = getenv("LANG");
+  /* The C locale composes nothing. */
+  if (!locale || !*locale || !strcmp(locale, "POSIX") || (locale[0] == 'C' && (!locale[1] || locale[1] == '.'))) locale = "en_US.UTF-8";
+  struct xkb_compose_table *table = xkb_compose_table_new_from_locale(w->xkb, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+  if (!table) table = xkb_compose_table_new_from_locale(w->xkb, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+  if (table) w->compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
+  xkb_compose_table_unref(table);
+  return w->compose;
+}
+/* What a sequence shows while open: the mark of a dead key, else what the key types. */
+static const char *compose_mark(xkb_keysym_t sym, const char *typed) {
+  static const char *const marks[] = {"`", "´", "^", "~", "¯", "˘", "˙", "¨", "˚", "˝", "ˇ", "¸", "˛"}; /* dead_grave .. dead_ogonek */
+  if (sym >= XKB_KEY_dead_grave && sym < XKB_KEY_dead_grave + sizeof marks / sizeof *marks) return marks[sym - XKB_KEY_dead_grave];
+  return *typed ? typed : "·";
+}
+static void compose_next(rw *w, const char *preview) {
+  if (!w->compose_preview) return;
+  snprintf(w->compose_next, sizeof w->compose_next, "%s", preview);
+  w->compose_changed = 1;
+}
+/* What a pressed key types once composed: nothing while a sequence is open or when the key cancels it, its result when it closes,
+   else what it typed already. Says whether the sequence took the key, which then does not repeat: 2 for a Backspace that takes
+   back one that is open, and nothing before it. */
+static int compose_key(rw *w, xkb_keycode_t code, char *text, size_t size) {
+  xkb_keysym_t sym = xkb_state_key_get_one_sym(w->xkb_state, code);
+  int starts = (sym >= XKB_KEY_dead_grave && sym <= XKB_KEY_dead_greek) || sym == XKB_KEY_Multi_key;
+  if (!w->compose && !starts) return 0;
+  struct xkb_compose_state *compose = composer(w);
+  if (compose && sym == XKB_KEY_BackSpace && xkb_compose_state_get_status(compose) == XKB_COMPOSE_COMPOSING) {
+    xkb_compose_state_reset(compose);
+    text[0] = 0;
+    if (w->compose_shown) compose_next(w, "");
+    return 2;
+  }
+  if (!compose || xkb_compose_state_feed(compose, sym) != XKB_COMPOSE_FEED_ACCEPTED) return 0;
+  enum xkb_compose_status status = xkb_compose_state_get_status(compose);
+  if (status == XKB_COMPOSE_NOTHING) return 0;
+  if (status == XKB_COMPOSE_COMPOSING) {
+    compose_next(w, compose_mark(sym, text));
+    text[0] = 0;
+    return 1;
+  }
+  text[0] = 0;
+  if (status == XKB_COMPOSE_COMPOSED) xkb_compose_state_get_utf8(compose, text, size);
+  xkb_compose_state_reset(compose);
+  /* The text ends the composition shown; with none to type, it has to be ended. */
+  if (status == XKB_COMPOSE_COMPOSED && *text) w->compose_shown = 0;
+  else if (w->compose_shown) compose_next(w, "");
+  return status == XKB_COMPOSE_COMPOSED;
 }
 static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
   rw *w = data;
@@ -646,14 +744,17 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
   int down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
   /* The symbol names the key (as SDL's keycode does); the shifted text is what it types. */
   xkb_keysym_t sym = shortcut_symbol(w->keymap, code, xkb_state_key_get_layout(w->xkb_state, code));
-  char text[64] = "";
+  char text[256] = "";
   if (down) xkb_state_key_get_utf8(w->xkb_state, code, text, sizeof text);
-  int mods = 0;
+  int mods = xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 2;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 4;
   if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= 8;
-  push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = xkb_keymap_key_repeats(w->keymap, code),
-                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .text = down && *text && (w->text_wanted || behind_press(w)) ? copy(text) : NULL});
+  int composed = down && !(mods & (2 | 4 | 8)) ? compose_key(w, code, text, sizeof text) : 0;
+  push(w, (rw_event){.kind = RW_KEY, .a = down, .b = (int32_t)key, .c = (int32_t)sym, .d = !composed && xkb_keymap_key_repeats(w->keymap, code),
+                     .e = mods, .time = time, .x = (double)xkb_keysym_to_utf32(sym), .y = composed == 2, .text = down && *text ? copy(text) : NULL});
+  if (w->compose_changed) compose_show(w, w->compose_next);
+  w->compose_changed = 0;
 }
 static void keyboard_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
   rw *w = data;
@@ -711,6 +812,8 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     w->keyboard = wl_seat_get_keyboard(seat);
     wl_keyboard_add_listener(w->keyboard, &keyboard_listener, w);
   } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && w->keyboard) {
+    /* An unplugged keyboard sends no leave and no release: a key held on it must not repeat. */
+    if (w->keyboard_entered) keyboard_leave(w, w->keyboard, 0, NULL);
     wl_keyboard_destroy(w->keyboard);
     w->keyboard = NULL;
   }
@@ -720,6 +823,19 @@ static const struct wl_seat_listener seat_listener = {.capabilities = seat_capab
 
 /* ---- text-input-v3 ---- */
 
+/* Turning text input off takes the composition away without a word from the input method: say so here. */
+static void preedit_gone(rw *w) {
+  free(w->preedit_pending);
+  w->preedit_pending = NULL;
+  if (w->preedit_shown && *w->preedit_shown) push(w, (rw_event){.kind = RW_PREEDIT, .text = copy("")});
+  free(w->preedit_shown);
+  w->preedit_shown = NULL;
+}
+static void text_off(rw *w) {
+  zwp_text_input_v3_disable(w->text_input);
+  w->text_enabled = 0;
+  preedit_gone(w);
+}
 static void text_sync(rw *w) {
   if (!w->text_input || !w->text_entered) return;
   if (w->text_wanted) {
@@ -731,8 +847,7 @@ static void text_sync(rw *w) {
     if (!w->text_secure && w->surrounding) zwp_text_input_v3_set_surrounding_text(w->text_input, w->surrounding, w->surround_cursor, w->surround_anchor);
     w->text_enabled = 1;
   } else if (w->text_enabled) {
-    zwp_text_input_v3_disable(w->text_input);
-    w->text_enabled = 0;
+    text_off(w);
   } else {
     return;
   }
@@ -748,7 +863,7 @@ static void text_enter(void *data, struct zwp_text_input_v3 *t, struct wl_surfac
 static void text_leave(void *data, struct zwp_text_input_v3 *t, struct wl_surface *s) {
   rw *w = data;
   (void)s;
-  if (w->text_enabled) { zwp_text_input_v3_disable(t); zwp_text_input_v3_commit(t); }
+  if (w->text_enabled) { text_off(w); zwp_text_input_v3_commit(t); }
   w->text_entered = w->text_enabled = 0;
 }
 static void text_preedit(void *data, struct zwp_text_input_v3 *t, const char *text, int32_t begin, int32_t end) {
@@ -846,6 +961,10 @@ static void drag_position(rw *w, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
   w->drop_y = wl_fixed_to_double(y);
   if (!w->drop_media) push_kind(w, RW_DRAG, 0, 0, time, w->drop_x, w->drop_y);
 }
+static void declined_done(rw *w) {
+  if (w->declined) offer_free(w->declined);
+  w->declined = NULL;
+}
 static void drag_done(rw *w) {
   if (!w->drag) return;
   if (w->dropping && wl_data_offer_get_version(w->drag) >= 3) wl_data_offer_finish(w->drag);
@@ -856,14 +975,17 @@ static void drag_done(rw *w) {
 static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer) {
   rw *w = data;
   (void)d; (void)s;
-  if (w->dropping) { if (offer) offer_free(offer); return; } /* the last drop is still being read */
+  declined_done(w);
+  if (w->dropping) { w->declined = offer; return; } /* the last drop is still being read */
   if (w->drag && !w->drop_media) push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0);
   drag_done(w);
   if (!offer) return;
   int last = w->image_drops ? CLIPBOARD_IMAGES : 0;
   int i = 0;
   while (i <= last && !(offer_bits(offer) & (URI_LIST << i))) ++i;
-  if (i > last) { wl_data_offer_accept(offer, serial, NULL); offer_free(offer); return; }
+  /* A link of the window's own is no file to drop into it. */
+  if (!i && w->uri_drag && !w->uri_drag_dropped && strncmp(w->uri_drag_text, "file:", 5)) i = last + 1;
+  if (i > last) { wl_data_offer_accept(offer, serial, NULL); w->declined = offer; return; }
   w->drag = offer;
   w->drop_media = i;
   wl_data_offer_accept(offer, serial, media_mimes[i]);
@@ -874,6 +996,7 @@ static void device_enter(void *data, struct wl_data_device *d, uint32_t serial, 
 static void device_leave(void *data, struct wl_data_device *d) {
   rw *w = data;
   (void)d;
+  declined_done(w);
   if (!w->drag || w->dropping) return;
   drag_done(w);
   push_kind(w, RW_DRAG_END, 0, 0, 0, 0, 0);
@@ -887,6 +1010,7 @@ static void device_drop(void *data, struct wl_data_device *d) {
   rw *w = data;
   (void)d;
   int fds[2];
+  declined_done(w); /* over with the drop as well */
   if (!w->drag || w->dropping) return;
   if (transfer_pipe(fds) != 0) {
     push_kind(w, RW_DROP, w->drop_media + 1, -1, 0, w->drop_x, w->drop_y);
@@ -981,6 +1105,22 @@ static void source_action(void *data, struct wl_data_source *s, uint32_t a) { (v
 static const struct wl_data_source_listener source_listener = {
   .target = source_target, .send = source_send, .cancelled = source_cancelled, .dnd_drop_performed = source_unused,
   .dnd_finished = source_unused, .action = source_action};
+
+static void uri_drag_send(void *data, struct wl_data_source *source, const char *mime, int32_t fd) {
+  rw *w = data;
+  if (source != w->uri_drag) { close(fd); return; }
+  if (!strcmp(mime, "text/uri-list")) queue_write(w, w->uri_drag_text, w->uri_drag_len, fd);
+  else queue_write(w, w->uri_drag_text, w->uri_drag_len - 2, fd);
+}
+static void drop_uri_drag(void *data, struct wl_data_source *source) {
+  rw *w = data;
+  if (source == w->uri_drag) w->uri_drag_dropped = 1;
+}
+static void cancel_uri_drag(void *data, struct wl_data_source *source) { end_uri_drag(data, source, -1); }
+static void finish_uri_drag(void *data, struct wl_data_source *source) { end_uri_drag(data, source, 1); }
+static const struct wl_data_source_listener uri_drag_listener = {
+  .target = source_target, .send = uri_drag_send, .cancelled = cancel_uri_drag, .dnd_drop_performed = drop_uri_drag,
+  .dnd_finished = finish_uri_drag, .action = source_action};
 
 static void primary_type(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime) {
   rw *w = data;
@@ -1185,7 +1325,7 @@ static const struct wl_registry_listener registry_listener = {.global = registry
 void rw_close(rw *w);
 
 /* NULL with *error: 1 no compositor connection, 2 no wl_compositor/xdg_wm_base, 3 no first configure, 4 out of memory. */
-rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
+rw *rw_open(const char *title, int32_t width, int32_t height, int32_t fullscreen, int32_t *error) {
   rw *w = calloc(1, sizeof *w);
   if (!w) { *error = 4; return NULL; }
   w->paste_fd = -1;
@@ -1241,6 +1381,7 @@ rw *rw_open(const char *title, int32_t width, int32_t height, int32_t *error) {
     w->exported = zxdg_exporter_v2_export_toplevel(w->exporter, w->surface);
     zxdg_exported_v2_add_listener(w->exported, &exported_listener, w);
   }
+  if (fullscreen) xdg_toplevel_set_fullscreen(w->toplevel, NULL); /* before the first commit: the first configure has the screen's size */
   wl_surface_commit(w->surface); /* no buffer: asks for the first configure (the export's handle comes with it) */
   for (int i = 0; i < 20 && !w->configured; ++i) if (wl_display_roundtrip(w->display) < 0) break;
   if (!w->configured) { rw_close(w); *error = 3; return NULL; }
@@ -1254,6 +1395,8 @@ void rw_close(rw *w) {
   if (w->drop_fd >= 0) close(w->drop_fd);
   free(w->drop_buf);
   if (w->drag) offer_free(w->drag);
+  declined_done(w);
+  if (w->uri_drag) end_uri_drag(w, w->uri_drag, -1);
   free(w->paste_buf);
   if (w->source) wl_data_source_destroy(w->source);
   drop_source_data(w);
@@ -1311,6 +1454,7 @@ void rw_close(rw *w) {
   if (w->compositor) wl_compositor_destroy(w->compositor);
   if (w->registry) wl_registry_destroy(w->registry);
   if (w->display) { wl_display_flush(w->display); wl_display_disconnect(w->display); }
+  xkb_compose_state_unref(w->compose);
   xkb_state_unref(w->xkb_state);
   xkb_keymap_unref(w->keymap);
   free(w->keymap_text);
@@ -1342,9 +1486,15 @@ void rw_state(rw *w, int32_t *width, int32_t *height, int32_t *scale120, int32_t
  * connection is lost. Safe beside the Vulkan WSI, which reads its own queue on the same display. */
 int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   struct wl_display *d = w->display;
-  if (w->failed || wl_display_dispatch_pending(d) < 0) return -1;
-  while (wl_display_prepare_read(d) != 0)
-    if (wl_display_dispatch_pending(d) < 0) return -1;
+  if (w->failed) return -1;
+  /* The graphics driver reads the socket for its own queue and puts our events here. Whoever waits for one must come back for it. */
+  int handled = 0;
+  do {
+    int events = wl_display_dispatch_pending(d);
+    if (events < 0) return -1;
+    handled += events;
+  } while (wl_display_prepare_read(d) != 0);
+  if (handled) timeout_ms = 0;
   if (wl_display_flush(d) < 0 && errno != EAGAIN) { wl_display_cancel_read(d); return -1; }
   struct pollfd fds[7 + MAX_WRITES];
   int count = 0;
@@ -1352,6 +1502,7 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   if (w->paste_fd >= 0) fds[count++] = (struct pollfd){.fd = w->paste_fd, .events = POLLIN};
   if (w->drop_fd >= 0) fds[count++] = (struct pollfd){.fd = w->drop_fd, .events = POLLIN};
   /* readable until the host serves it: waking is all poll has to do */
+  int wake = count;
   if (w->wake_fd >= 0) fds[count++] = (struct pollfd){.fd = w->wake_fd, .events = POLLIN};
   if (w->watch_fd >= 0) fds[count++] = (struct pollfd){.fd = w->watch_fd, .events = POLLIN};
   if (worker_fd >= 0) fds[count++] = (struct pollfd){.fd = worker_fd, .events = POLLIN};
@@ -1360,6 +1511,8 @@ int32_t rw_dispatch(rw *w, int32_t timeout_ms, int32_t worker_fd) {
   /* Events queued by an earlier dispatch must not wait for the socket. */
   if (w->queue_len > w->queue_head) timeout_ms = 0;
   int ready = poll(fds, (nfds_t)count, timeout_ms);
+  /* One whose other end is gone would wake every wait from here on. This wait ends, so the host still finds out. */
+  if (ready > 0 && w->wake_fd >= 0 && (fds[wake].revents & (POLLERR | POLLHUP | POLLNVAL))) w->wake_fd = -1;
   if (ready > 0 && (fds[0].revents & POLLIN)) {
     if (wl_display_read_events(d) < 0) return -1;
   } else {
@@ -1486,12 +1639,19 @@ int32_t rw_set_surrounding(rw *w, const char *text, int32_t cursor, int32_t anch
   text_sync(w);
   return 0;
 }
+/* Off with a sequence shown, what it showed is gone and so is the sequence: its keys were for where the typing was then. */
+void rw_set_compose_preview(rw *w, int enabled) {
+  w->compose_preview = enabled;
+  if (!enabled && w->compose_shown) {
+    xkb_compose_state_reset(w->compose);
+    w->compose_shown = 0;
+  }
+}
 /* 0 applied (or applied when the surface gains text focus); 1 no text-input-v3. */
 int32_t rw_set_text_input(rw *w, int32_t enabled, int32_t x, int32_t y, int32_t width, int32_t height, int32_t secure) {
   if (w->text_enabled && secure != w->text_secure) {
-    zwp_text_input_v3_disable(w->text_input);
+    text_off(w);
     zwp_text_input_v3_commit(w->text_input);
-    w->text_enabled = 0;
   }
   w->text_secure = secure;
   w->text_wanted = enabled;
@@ -1499,6 +1659,46 @@ int32_t rw_set_text_input(rw *w, int32_t enabled, int32_t x, int32_t y, int32_t 
   text_sync(w);
   return w->text_input ? 0 : 1;
 }
+void rw_reset_text_input(rw *w) {
+  if (!w->text_enabled) return;
+  text_off(w);
+  zwp_text_input_v3_commit(w->text_input);
+  text_sync(w);
+}
+/* A drag uses the implicit grab for the actual left press, not the selection serial. That grab ends here, so the press is
+ * cancelled: its release goes to the compositor. */
+int32_t rw_start_uri_drag(rw *w, const char *uri, size_t len) {
+  if (!w->data_device || !w->surface || !w->left_press_serial || (w->uri_drag && !w->uri_drag_dropped) || !len || len > 8192
+      || wl_proxy_get_version((struct wl_proxy *)w->data_device) < 3
+      || memchr(uri, '\0', len) || memchr(uri, '\r', len) || memchr(uri, '\n', len)) return 0;
+  char *owned = malloc(len + 2);
+  if (!owned) return 0;
+  memcpy(owned, uri, len);
+  memcpy(owned + len, "\r\n", 2);
+  struct wl_data_source *source = wl_data_device_manager_create_data_source(w->data_manager);
+  if (!source) { free(owned); return 0; }
+  if (w->uri_drag) end_uri_drag(w, w->uri_drag, 1); /* the last one's target never said that it was done */
+  w->uri_drag = source;
+  w->uri_drag_text = owned;
+  w->uri_drag_len = len + 2;
+  w->uri_drag_result = 0;
+  wl_data_source_add_listener(source, &uri_drag_listener, w);
+  wl_data_source_offer(source, "text/uri-list");
+  for (int i = 0; i < TEXT_MIMES; ++i) wl_data_source_offer(source, text_mimes[i]);
+  wl_data_source_set_actions(source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+  wl_data_device_start_drag(w->data_device, source, w->surface, NULL, w->left_press_serial);
+  w->left_press_serial = 0;
+  push_kind(w, RW_BUTTON, BTN_LEFT, -1, 0, 0, 0);
+  wl_display_flush(w->display);
+  return 1;
+}
+
+int32_t rw_take_uri_drag_result(rw *w) {
+  int32_t result = w->uri_drag_result;
+  w->uri_drag_result = 0;
+  return result;
+}
+
 static void new_source(rw *w) {
   if (w->source) wl_data_source_destroy(w->source);
   drop_source_data(w);

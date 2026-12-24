@@ -9,9 +9,9 @@ use pxui_core::draw::{flags, kind, Break, Instance, ATLAS, NO_CLIP};
 use pxui_core::ui::BlurOut;
 use pxui_types::View;
 
-/// Straight-alpha texels in ordinary memory: one byte each for a mask, else RGBA.
+/// Straight-alpha texels in ordinary memory: one byte each for a mask, else RGBA, or BGRA when "blue" comes first.
 #[derive(Clone, Copy, Default)]
-pub struct Texels<'a> { pub bytes: &'a [u8], pub width: u32, pub height: u32 }
+pub struct Texels<'a> { pub bytes: &'a [u8], pub width: u32, pub height: u32, pub blue: bool }
 
 /// One layer: its instances, the texture breaks and the texels of its images (an empty one is not drawn).
 #[derive(Clone, Copy, Default)]
@@ -60,10 +60,11 @@ struct Prim<'a> {
     texels: Texels<'a>,
 }
 
-fn light_extra(rgb: V4, ppem: f32) -> f32 {
+/// How much the ink's luminance bends its coverage: in proportion, so text does not jump while its colour fades.
+pub fn light_extra(ink: [u8; 3], extra: u32) -> f32 {
+    let ([white, most], rgb) = (halves(extra), ink.map(|v| f32::from(v) / 255.0));
     let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-    let level = (4.0 * (0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])) + 0.5).floor();
-    (0.0025 * ppem * level).min((0.33 - 0.006 * ppem).max(0.0))
+    (white * (0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]))).min(most)
 }
 
 impl<'a> Prim<'a> {
@@ -114,7 +115,6 @@ impl<'a> Prim<'a> {
             kind::SHADOW if flags & flags::shadow::INNER == 0 =>
                 grow([r[0] + p0[0], r[1] + p0[1], r[2] + p0[0], r[3] + p0[1]], p0[3] + 3.0 * p0[2] + pad),
             kind::RECT | kind::SHADOW | kind::GRID | kind::BORDER => grow(r, pad),
-            kind::MASK if light => grow(r, 1.0 / p0[1].max(1.0)),
             _ => r,
         };
         if k == kind::GRID { r = quad; }
@@ -151,7 +151,7 @@ impl<'a> Prim<'a> {
             bounds, kind: k, flags, ramp: i.aux[1], at, dx, dy, px, straight: m[1] == 0.0 && m[2] == 0.0, scale, quad, rect: r, radii,
             clip: clipped.then_some(clip), clip_radius: half(i.clip_radius), view_clip: view_clipped.then_some(view_clip),
             color, color2: unorm(i.color2), p0, p2, left: unorm(i.aux[1].to_le_bytes()), width, opacity: view.opacity,
-            light: if light { light_extra(color, p0[0]) } else { 0.0 }, uv: [uv0[0], uv0[1], uv1[0], uv1[1]],
+            light: if light { light_extra([i.color[0], i.color[1], i.color[2]], i.extra[0]) } else { 0.0 }, uv: [uv0[0], uv0[1], uv1[0], uv1[1]],
             texels: match k {
                 kind::MASK => atlases[if flags & 2 != 0 { 2 } else { 0 }],
                 kind::IMAGE if flags & 2 != 0 => atlases[3],
@@ -323,13 +323,8 @@ impl<'a> Prim<'a> {
     }
 
     fn mask(&self, uv: V2) -> f32 {
-        let at = |uv: V2| self.texels.mask([(uv[0] * self.texels.width as f32).floor() as i32, (uv[1] * self.texels.height as f32).floor() as i32]);
-        if self.flags & flags::mask::LIGHT == 0 { return at(uv); }
-        let own = |uv: V2| if uv[0] >= self.uv[0] && uv[1] >= self.uv[1] && uv[0] < self.uv[2] && uv[1] < self.uv[3] { at(uv) } else { 0.0 };
-        let (tx, ty) = (1.0 / self.texels.width as f32, 1.0 / self.texels.height as f32);
-        let across = own([uv[0] - tx, uv[1]]).max(own([uv[0] + tx, uv[1]]));
-        let down = own([uv[0], uv[1] - ty]).max(own([uv[0], uv[1] + ty]));
-        (own(uv) + self.light * (across + ((self.p0[0] - 16.0) * 0.25).clamp(0.0, 1.0) * down)).min(1.0)
+        let c = self.texels.mask([(uv[0] * self.texels.width as f32).floor() as i32, (uv[1] * self.texels.height as f32).floor() as i32]);
+        c + self.light * c * (1.0 - c)
     }
 
     /// Row y of this over a target row that starts at pixel 0.
@@ -368,7 +363,7 @@ impl Texels<'_> {
     fn mask(&self, at: [i32; 2]) -> f32 { self.bytes.get(self.index(at)).map_or(0.0, |v| f32::from(*v) / 255.0) }
     fn color(&self, at: [i32; 2]) -> V4 {
         let n = self.index(at) * 4;
-        self.bytes.get(n..n + 4).map_or([0.0; 4], |t| unorm([t[0], t[1], t[2], t[3]]))
+        self.bytes.get(n..n + 4).map_or([0.0; 4], |t| unorm(if self.blue { [t[2], t[1], t[0], t[3]] } else { [t[0], t[1], t[2], t[3]] }))
     }
     /// Linear, without the smaller levels a minified picture has on the GPU.
     fn smooth(&self, uv: V2) -> V4 {
@@ -476,8 +471,23 @@ fn sd_bezier(p: V2, from: V2, by: V2, to: V2) -> f32 {
 /// A backdrop blur's result, straight from the pixels under it.
 struct Backdrop { layer: usize, at: usize, instance: Instance, size: [u32; 2], bytes: Vec<u8> }
 
+/// Calls "work" with every number below a count, each at once with the others if it can, and returns when all calls have. Work left
+/// undone by a call is done by the others, so some may be left out, but never the first.
+pub type Crew = dyn Fn(usize, &(dyn Fn(usize) + Sync));
+
+/// A crew of threads that live for one picture.
+pub fn threads(count: usize, work: &(dyn Fn(usize) + Sync)) {
+    std::thread::scope(|scope| {
+        for n in 1..count {
+            // The others do its part when a thread cannot start.
+            let _ = std::thread::Builder::new().name("first-picture".into()).spawn_scoped(scope, move || work(n));
+        }
+        work(0);
+    });
+}
+
 /// Paints the whole scene into a target of 32-bit pixels with blue in the lowest byte, "stride" bytes a row.
-pub fn paint(scene: &Scene<'_>, size: [u32; 2], stride: usize, target: &mut [u8]) {
+pub fn paint(scene: &Scene<'_>, size: [u32; 2], stride: usize, target: &mut [u8], crew: &Crew) {
     let [width, height] = size.map(|v| v as usize);
     if width == 0 || height == 0 { return; }
     assert!(stride >= width * 4 && target.len() >= stride * (height - 1) + width * 4, "the target is smaller than its size");
@@ -488,12 +498,12 @@ pub fn paint(scene: &Scene<'_>, size: [u32; 2], stride: usize, target: &mut [u8]
     // The blurs come first, each from what is painted under it; the bands then only draw their results.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(1 + width * height / 100_000);
     for blur in scene.blurs {
-        if let Some(b) = backdrop(scene, blur, extent, &backdrops, threads) { backdrops.push(b); }
+        if let Some(b) = backdrop(scene, blur, extent, &backdrops, crew, threads) { backdrops.push(b); }
     }
     gather(scene, extent, &backdrops, usize::MAX, usize::MAX, &mut prims);
     const ROWS: usize = 16;
     let bands = Mutex::new(target.chunks_mut(stride * ROWS).take(height.div_ceil(ROWS)).enumerate());
-    each(threads, width * ROWS, &|pixels| {
+    each(crew, threads, width * ROWS, &|pixels| {
         loop {
             let Some((band, out)) = bands.lock().unwrap_or_else(PoisonError::into_inner).next() else { break };
             let top = band * ROWS;
@@ -508,16 +518,10 @@ pub fn paint(scene: &Scene<'_>, size: [u32; 2], stride: usize, target: &mut [u8]
 
 /// Runs "work" on so many threads at once; each takes its share itself and gets "room" zeros to work in. They are allocated here
 /// and at once: what a thread allocates stays in a heap of its own that glibc keeps after the thread, 4 MB for a 4K picture.
-fn each(threads: usize, room: usize, work: &(dyn Fn(&mut [u32]) + Sync)) {
+fn each(crew: &Crew, threads: usize, room: usize, work: &(dyn Fn(&mut [u32]) + Sync)) {
     let mut rooms = vec![0u32; threads * room];
-    let (own, others) = rooms.split_at_mut(room);
-    std::thread::scope(|scope| {
-        for room in others.chunks_exact_mut(room.max(1)) {
-            // The others do its part when a thread cannot start.
-            let _ = std::thread::Builder::new().name("first-picture".into()).spawn_scoped(scope, move || work(room));
-        }
-        work(own);
-    });
+    let rooms: Vec<Mutex<&mut [u32]>> = rooms.chunks_exact_mut(room.max(1)).map(Mutex::new).collect();
+    crew(threads, &|n| if let Some(room) = rooms.get(n) { work(&mut room.lock().unwrap_or_else(PoisonError::into_inner)) });
 }
 
 /// The instances below (layer, at) after the vertex stage, in drawing order.
@@ -529,7 +533,7 @@ fn gather<'a>(scene: &Scene<'a>, extent: [i32; 2], backdrops: &'a [Backdrop], la
         let end = if index == layer { at.min(l.instances.len()) } else { l.instances.len() };
         for (n, i) in l.instances[..end].iter().enumerate() {
             for b in backdrops.iter().filter(|b| b.layer == index && b.at == n) {
-                out.extend(Prim::new(&b.instance, &still, scene.scale, extent, Texels { bytes: &b.bytes, width: b.size[0], height: b.size[1] }, &scene.atlases));
+                out.extend(Prim::new(&b.instance, &still, scene.scale, extent, Texels { bytes: &b.bytes, width: b.size[0], height: b.size[1], blue: false }, &scene.atlases));
             }
             while let Some(b) = breaks.next_if(|b| b.at_instance as usize <= n) {
                 texels = if b.image == ATLAS { scene.atlases[1] } else { l.images.get(b.image as usize).copied().unwrap_or_default() };
@@ -556,7 +560,7 @@ fn region(prims: &[Prim<'_>], ground: [u8; 3], area: [i32; 4], pixels: &mut [u32
 }
 
 /// blur.frag: blocks of 2 or 4 pixels averaged, then a gaussian across and one down.
-fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdrop], threads: usize) -> Option<Backdrop> {
+fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdrop], crew: &Crew, threads: usize) -> Option<Backdrop> {
     let (scale, r) = (scene.scale, blur.rect);
     if !(blur.sigma > 0.0) || (blur.at_instance as usize) >= scene.layers.get(blur.layer)?.instances.len() { return None; }
     let low = |v: f32, most: i32| (v * scale).floor().clamp(0.0, most as f32) as i32;
@@ -585,7 +589,7 @@ fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdr
     let mut first = vec![[0.0f32; 3]; cells];
     let rows = Mutex::new(first.chunks_exact_mut(w as usize).enumerate());
     let block_rows = across * down as usize;
-    each(threads.min(1 + cells / 4_000), block_rows + 3 * (across + 1), &|room| {
+    each(crew, threads.min(1 + cells / 4_000), block_rows + 3 * (across + 1), &|room| {
         let (pixels, sums) = room.split_at_mut(block_rows);
         let sums = sums.as_chunks_mut::<3>().0;
         loop {
@@ -617,7 +621,7 @@ fn backdrop(scene: &Scene<'_>, blur: &BlurOut, extent: [i32; 2], below: &[Backdr
     });
     let mut bytes = vec![255u8; cells * 4];
     let rows = Mutex::new(bytes.chunks_exact_mut(w as usize * 4).enumerate());
-    each(threads.min(1 + cells / 16_000), 3 * w as usize, &|room| {
+    each(crew, threads.min(1 + cells / 16_000), 3 * w as usize, &|room| {
         let sums = room.as_chunks_mut::<3>().0;
         loop {
             let Some((j, out)) = rows.lock().unwrap_or_else(PoisonError::into_inner).next() else { break };

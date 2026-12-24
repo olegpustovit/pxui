@@ -41,6 +41,11 @@ nothing may reach outside this repository (no `../../..` paths past the root).
 
 ## Contracts
 
+- **Text has macOS's font smoothing, on every platform, always.** It is the owner's required default: stems have the weight
+  that CoreText gives them, and light ink more than dark (docs/text-weight.md). Never remove it, never make it an option, a
+  setting or a platform's own affair, and do not take it for unwanted "stem darkening": 7e9338aa removed it by that mistake
+  on 9 December 2026, and text was too thin in every app until it came back on 23 December. `text_has_the_ink_that_coretext_gives_it`
+  (`pxui`) and `gpu_grayscale_glyph_coverage` (`pxui_core`) compare the ink with CoreText's; they are not to be relaxed.
 - Dependencies are std and `cc`. Only `pxui_text` uses cosmic-text, its Swash rasterizer and the skrifa version Swash locks (colour emoji) directly.
 - A warm frame allocates nothing; `mem_sys`'s counting allocator is what the tests assert against. One named exception: shaping a string the text cache has never seen during a fast fling may
   allocate inside the shaping library; it has its own measured workload whose ceiling may only go down (pxui_core
@@ -58,8 +63,9 @@ nothing may reach outside this repository (no `../../..` paths past the root).
   may reuse the slots when the subpixel bins stay fixed. Plain masks can emit directly from those
   slots with the same coordinates and atlas usage as a fresh walk. Mutable node access invalidates
   reused view and positioned-label node templates. One raster everywhere: Swash unhinted grayscale
-  coverage with nearest quarter-pixel horizontal phases and rounded baselines.
-  Both ink polarities use the same mask and coverage blend. Atlas misses reuse a Swash bitmap.
+  coverage with nearest quarter-pixel horizontal phases and rounded baselines, in the weight of macOS (next
+  rule): the mask holds what dark ink has, the painters bend its coverage for light ink, so recoloured glyphs
+  need no other mask. Atlas misses reuse a Swash bitmap.
   Placement and cache replay share the same math. One set of pixel fixtures for all platforms.
   Positioned labels with a default pose and no transition use the same layout memo, culling and
   painted range as regular line-box labels. Theme swaps still run through the normal paint path.
@@ -146,6 +152,8 @@ An app's own AGENTS.md (or CLAUDE.md) carries this rule and the pointer, so its 
 
 > Compose PXUI widgets; a canvas only for custom drawing; when PXUI lacks something, add it to PXUI.
 > Before writing UI, read `pxui/crates/public/pxui/src/guide/SKILL.md` in full (the widget index, input, styling).
+
+After moving an app to a newer PXUI, read "Updating an app to this PXUI" in README.md; whoever changes what an app sees adds to it.
 
 A missing widget, a wrong default or an undocumented trap found while building the app is a change to this repository
 (the widget or doc comment, its test, its guide row), not a workaround in the app.

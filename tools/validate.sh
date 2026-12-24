@@ -44,7 +44,7 @@ cargo run -q -p gate -- abi-header
 cargo run -q -p gate -- abi-snapshot
 cargo t -p gate
 cargo t -p rays-t pxui_packages_run
-for crate in pxui_abi pxui_atspi pxui_core pxui_render pxui_text ogpu_core ogpu_mock ogpu_metal ogpu_vulkan pxui_sdl pxui_wayland input mem_sys metal_sys native_layer_token_sys sdl3 sdl3_sys vulkan_sys cfmt pxui_gallery; do
+for crate in pxui_abi pxui_atspi pxui_core pxui_render pxui_text ogpu_core ogpu_mock ogpu_metal ogpu_vulkan pxui_sdl pxui_wayland input mem_sys metal_sys native_layer_token_sys secure_input_sys sdl3 sdl3_sys vulkan_sys cfmt pxui_gallery; do
     start=$SECONDS
     cargo t -p "$crate"
     echo "validate: $crate passed in $((SECONDS - start)) s"

@@ -13,6 +13,7 @@ use std::{
     time::Instant,
 };
 mod key;
+mod theme;
 
 pub type Error = &'static str;
 /// Presentation interrupted by seat loss. Pump again to receive focus and output changes.
@@ -22,6 +23,27 @@ pub const SESSION_CHANGED: Error = "DRM session changed";
 pub struct Extent {
     pub logical: (i64, i64),
     pub drawable: (i64, i64),
+}
+/// What the screen did with the pointer: commits of its own thread, those of them that took 4 ms or more, the longest,
+/// and frames that carried it. `slow_ahead` of the slow moves were sent while a frame was on its way. The ages are of the
+/// position on the screen at a refresh, from its newest motion, at `ages` refreshes where the pointer changed or motion
+/// waited. `held` moves waited for a refresh, `held_late` of them past it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PointerStats {
+    pub moves: u64,
+    pub pictures: u64,
+    pub slow_moves: u64,
+    pub slow_pictures: u64,
+    pub longest_ns: u64,
+    pub carried: u64,
+    pub slow_ahead: u64,
+    pub ages: u64,
+    pub age_median_ns: u64,
+    pub age_p95_ns: u64,
+    pub age_worst_ns: u64,
+    pub held: u64,
+    pub held_late: u64,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameStats {
@@ -50,6 +72,46 @@ pub enum CursorShape {
     Hidden,
     /// The last `Window::set_cursor_picture`; the default arrow before the first.
     Picture,
+    /// A shape by its wp_cursor_shape_device_v1 code, 1 to 34; others are the arrow. Without a cursor theme the
+    /// nearest of the shapes above.
+    Native(u32),
+}
+impl CursorShape {
+    // The wp_cursor_shape_device_v1 code of a theme's shape.
+    fn code(self) -> u32 {
+        match self {
+            Self::HorizontalResize => 26,
+            Self::VerticalResize => 27,
+            Self::Text => 9,
+            Self::Grab => 16,
+            Self::Grabbing => 17,
+            Self::NwseResize => 29,
+            Self::NeswResize => 28,
+            Self::Native(code) if (1..=34).contains(&code) => code,
+            _ => 1,
+        }
+    }
+}
+// The plane's own numbers: our glyphs for the eight shapes above, in their order, then these.
+const HIDDEN: u32 = 8;
+const PICTURE: u32 = 9;
+const THEMED: u32 = 10;
+// Without a theme: the nearest glyph to a shape.
+fn glyph(code: u32) -> u32 {
+    match code {
+        18 | 25 | 26 | 30 => 1,
+        19 | 22 | 27 | 31 => 2,
+        9 | 10 => 3,
+        16 => 4,
+        17 => 5,
+        21 | 23 | 29 => 6,
+        20 | 24 | 28 => 7,
+        _ => 0,
+    }
+}
+fn upload(host: *mut c_void, image: &theme::Image) -> bool {
+    // SAFETY: a live host and width x height pixels, read during the call.
+    unsafe { pxui_drm_themed(host, image.pixels.as_ptr(), image.width as i32, image.height as i32, image.hot.0, image.hot.1) == 0 }
 }
 /// The fd is a new reference. Import each index once per output generation.
 #[derive(Debug)]
@@ -72,6 +134,7 @@ struct Snapshot {
     width: u32,
     height: u32,
     active: u32,
+    unplugged: u32,
 }
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
@@ -89,9 +152,13 @@ struct Raw {
     mods: [u32; 4],
     steps: [i32; 2],
     text: u32,
+    board: u32,
+    preview: u32,
+    composed: u32,
+    repeats: u32,
 }
 
-pub use input::seat::{Axis, Input};
+pub use input::seat::{Axis, Input, Keyboard};
 
 // The window owns the opaque pointer. Native calls borrow it synchronously on the opening thread.
 unsafe extern "C" {
@@ -99,12 +166,17 @@ unsafe extern "C" {
     fn pxui_drm_now() -> u64;
     fn pxui_drm_vrr(host: *mut c_void, on: i32) -> i32;
     fn pxui_drm_open() -> *mut c_void;
+    fn pxui_drm_set_compose_preview(host: *mut c_void, enabled: i32);
     fn pxui_drm_suspend(host: *mut c_void, suspend: i32);
     fn pxui_drm_close(host: *mut c_void);
     fn pxui_drm_pump(host: *mut c_void, state: *mut Snapshot) -> i32;
     fn pxui_drm_next(host: *mut c_void, event: *mut Raw) -> i32;
-    fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64);
+    fn pxui_drm_wait(host: *mut c_void, wake: i32, extra: i32, watch: i32, ns: i64) -> i32;
     fn pxui_drm_cursor(host: *mut c_void, shape: u32, x: i32, y: i32) -> i32;
+    fn pxui_drm_track(host: *mut c_void, x: f64, y: f64, max_x: f64, max_y: f64, scale: f64, relative: i32, carry: i32);
+    fn pxui_drm_pointer_stats(host: *mut c_void, out: *mut PointerStats);
+    fn pxui_drm_themed(host: *mut c_void, pixels: *const u32, width: i32, height: i32, hot_x: i32, hot_y: i32) -> i32;
+    fn pxui_drm_cursor_side(host: *mut c_void) -> i32;
     fn pxui_drm_picture(host: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, w: i32, h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn pxui_drm_export(
         host: *mut c_void,
@@ -126,6 +198,7 @@ unsafe extern "C" {
 
 #[derive(Default)]
 struct Seat {
+    keyboard: Keyboard,
     modifiers: [u32; 4],
     pos: (f64, f64),
     motion: (f64, f64),
@@ -136,11 +209,32 @@ impl Seat {
     fn dispatch(
         &mut self,
         r: Raw,
-        size: (i64, i64),
+        limit: (f64, f64),
         events: &mut Vec<Event>,
         raw: &mut dyn FnMut(usize, Input, Option<char>),
     ) {
-        let event = self.event(r, size, events);
+        let keyboard = match r.board { 1 => Keyboard::Apple, 2 => Keyboard::Remapped, _ => Keyboard::Pc };
+        if r.kind == 1 && self.keyboard != keyboard {
+            self.keyboard = keyboard;
+            raw(events.len(), Input::Keyboard(keyboard), None);
+        }
+        // A click ends a composition before it lands; a key shows its mark after it.
+        let preview = (r.preview != 0).then(|| {
+            // What is no character, the end of one, shows nothing. It may be a part of a password: no copy of it is left on
+            // the heap.
+            let mut bytes = [0; 4];
+            let text = char::from_u32(r.preview).map_or("", |mark| mark.encode_utf8(&mut bytes));
+            Event::TextEditing { start: i64::from(!text.is_empty()), length: 0, text: text.into() }
+        });
+        let preview = match preview {
+            Some(preview) if r.kind != 1 => {
+                events.push(preview);
+                None
+            }
+            preview => preview,
+        };
+        let event = self.event(r, limit, events);
+        events.extend(preview);
         raw(
             events.len(),
             event,
@@ -152,17 +246,16 @@ impl Seat {
             raw(events.len(), Input::Modifiers(r.mods), None);
         }
     }
-    fn event(&mut self, r: Raw, size: (i64, i64), events: &mut Vec<Event>) -> Input {
+    fn event(&mut self, r: Raw, limit: (f64, f64), events: &mut Vec<Event>) -> Input {
         let time = (r.us / 1000) as u32;
         let pressed = r.down != 0;
         match r.kind {
             1 => {
                 let k = key::key(r.code, r.sym, r.utf32);
-                events.push(if pressed {
-                    Event::KeyPressed(k)
-                } else {
-                    Event::KeyReleased(k)
-                });
+                // A Backspace that only took back a dead key is no Backspace to a field: it is told by its symbol alone, which
+                // a web page, and a compositor for its programs, still has to hear. Programs compose for themselves.
+                let k = if r.composed == 1 { input::Key::Unknown(0xff08) } else { k };
+                events.push(if pressed { Event::KeyPressed(k) } else { Event::KeyReleased(k) });
                 Input::Key {
                     time,
                     key: r.code,
@@ -182,8 +275,8 @@ impl Seat {
                     self.motion.1 += unaccelerated.1;
                 } else {
                     self.pos = (
-                        (x + delta.0).clamp(0., (size.0 - 1).max(0) as f64),
-                        (y + delta.1).clamp(0., (size.1 - 1).max(0) as f64),
+                        (x + delta.0).clamp(0., limit.0),
+                        (y + delta.1).clamp(0., limit.1),
                     );
                     events.push(Event::PointerMoved(self.pos));
                 }
@@ -247,6 +340,64 @@ impl Seat {
                 }
             }
         }
+    }
+}
+/// The press a held key made once more, in the last pump. The seat has no event for it: programs of a compositor repeat keys
+/// themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repeated {
+    /// Which of the pump's events is its KeyPressed.
+    pub at: usize,
+    /// The evdev code.
+    pub key: u32,
+    /// When it was due, in milliseconds on the clock of the seat's events.
+    pub time: u32,
+    /// What it types, as pump_with_text lends it for a press.
+    pub text: Option<char>,
+}
+/// The key that is down and repeats, the last one pressed: libinput sends one press. `wait` sleeps until it is due, so nothing
+/// runs without one.
+struct Repeat {
+    period: u64,
+    delay: u64,
+    held: Raw,
+    due: u64,
+}
+impl Default for Repeat {
+    fn default() -> Self {
+        Repeat { period: 1_000_000_000 / 25, delay: 600_000_000, held: Raw::default(), due: 0 }
+    }
+}
+impl Repeat {
+    /// It may be a letter of a password, which does not stay behind.
+    fn stop(&mut self) {
+        // SAFETY: an exclusive reference to a plain value.
+        unsafe { std::ptr::write_volatile(&mut self.held, Raw::default()) };
+    }
+    fn deadline(&self) -> Option<u64> {
+        (self.held.kind != 0).then_some(self.due)
+    }
+    /// A key as the seat had it. Another press takes over, and Control, Alt or Super let go would make another key of it.
+    fn hear(&mut self, r: &Raw) {
+        const SHIFT_AND_CAPS: u32 = 3;
+        if r.down != 0 {
+            self.stop();
+            if r.repeats != 0 && self.period != 0 {
+                self.held = *r;
+                self.due = r.us * 1000 + self.delay;
+            }
+        } else if self.held.kind != 0 {
+            let (then, now) = (self.held.mods, r.mods);
+            if r.code == self.held.code || (then[0] ^ now[0]) & !SHIFT_AND_CAPS != 0 || then[3] != now[3] {
+                self.stop();
+            }
+        }
+    }
+    /// The held key once it is due. The times are even, whenever the caller comes; one that fell behind gets one, not a burst.
+    fn due(&mut self, now: u64) -> Option<Raw> {
+        let due = self.deadline().filter(|due| now >= *due)?;
+        self.due = if due + self.period > now { due + self.period } else { now + self.period };
+        Some(Raw { us: due / 1000, ..self.held })
     }
 }
 /// Peak render time with gradual decay. Margin tracks deviations from the previous estimate.
@@ -355,6 +506,11 @@ pub struct Window {
     cursor: CursorShape,
     lost_focus: bool,
     cursor_picture: bool,
+    theme: Option<theme::Pointer>,
+    /// The pointer rides each frame: the caller drags something with it.
+    carry: bool,
+    repeat: Repeat,
+    repeated: Option<Repeated>,
 }
 impl Drop for Window {
     fn drop(&mut self) {
@@ -408,6 +564,10 @@ impl Window {
             cursor: CursorShape::Default,
             lost_focus: false,
             cursor_picture: false,
+            carry: false,
+            repeat: Repeat::default(),
+            repeated: None,
+            theme: None,
         };
         window.refresh()?;
         Ok(window)
@@ -452,6 +612,7 @@ impl Window {
         self.pump_with_text(events, &mut |end, event, _| raw(end, event))
     }
     /// As pump_with, also lending the printable xkb character for each key press without an owned string.
+    /// A held key's own press again comes last, with no seat packet: `repeated` has the rest of it.
     pub fn pump_with_text(
         &mut self,
         events: &mut Vec<Event>,
@@ -466,6 +627,8 @@ impl Window {
             return false;
         }
         let next = self.frames.state;
+        self.repeated = None;
+        if old.unplugged != next.unplugged { self.repeat.stop(); }
         let lost = std::mem::take(&mut self.lost_focus);
         if lost || old.active != next.active || old.generation != next.generation {
             if lost || old.active != 0 {
@@ -477,23 +640,52 @@ impl Window {
                 events.push(Event::PixelSizeChanged(self.extent().drawable));
             }
             self.pointer.touching = false;
+            self.repeat.stop();
             // Keys held elsewhere are gone. The layout stays.
             self.pointer.modifiers = [0, 0, 0, self.pointer.modifiers[3]];
         }
         let mut r = Raw::default();
         let pos = self.pointer.pos;
-        // At most one portable event per raw packet. Leave a burst in libinput until the next pump.
+        // At most one portable event per raw packet, and the text of a sequence that names several characters after its key. Leave a burst in libinput until the next pump.
         // Untranslated packets also consume a slot in the caller's seat queue.
+        let mut drained = false;
         for _ in events.len()..events.capacity() {
-            if unsafe { pxui_drm_next(self.host, &mut r) } == 0 {
-                break;
-            }
-            self.pointer.dispatch(self.logical_input(r), self.size(), events, raw);
+            // A key may bring its text along.
+            if events.capacity() - events.len() < 2 { break; }
+            drained = unsafe { pxui_drm_next(self.host, &mut r) } == 0;
+            if drained { break; }
+            self.pointer.dispatch(self.logical_input(r), self.limit(), events, raw);
+            if r.kind == 1 { self.repeat.hear(&r); }
+            if r.composed == 2 && let Some(text) = self.composed() { events.push(Event::TextInput(text)); }
         }
-        if pos != self.pointer.pos || old.generation != next.generation {
+        // Once all that was pressed and let go until now is known.
+        if drained && let Some(held) = self.repeat.due(unsafe { pxui_drm_now() }) {
+            r = held;
+            let text = char::from_u32(r.text).filter(|c| !c.is_control());
+            self.repeated = Some(Repeated { at: events.len(), key: r.code, time: (r.us / 1000) as u32, text });
+            events.push(Event::KeyPressed(key::key(r.code, r.sym, r.utf32)));
+        }
+        // It may be a letter of a password. SAFETY: an exclusive reference to a plain value.
+        unsafe { std::ptr::write_volatile(&mut r, Raw::default()) };
+        self.track();
+        let first = self.frames.stats.presented > 0 && self.theme.as_mut().is_some_and(|theme| std::mem::take(&mut theme.waits));
+        if first || pos != self.pointer.pos || old.generation != next.generation {
             let _ = self.set_cursor(self.cursor);
         }
+        self.animate();
         true
+    }
+    fn composed(&mut self) -> Option<input::EventText> {
+        unsafe extern "C" {
+            fn pxui_drm_composed(host: *mut c_void, text: *mut u8) -> i32;
+        }
+        let mut bytes = [0u8; 256];
+        // SAFETY: a live host, and room for all it holds.
+        let length = unsafe { pxui_drm_composed(self.host, bytes.as_mut_ptr()) } as usize;
+        let text = std::str::from_utf8(&bytes[..length]).ok().filter(|text| !text.contains(char::is_control)).map(Into::into);
+        // It may be a part of a password. SAFETY: an exclusive reference to plain bytes.
+        unsafe { std::ptr::write_volatile(&mut bytes, [0; 256]) };
+        text
     }
     /// Replace the seat's comma-separated XKB layouts and options. Empty options disable layout shortcuts.
     /// A held key returns Ok(false): retry after processing its release. On success take_keymap has new text.
@@ -512,7 +704,10 @@ impl Window {
         opts[..options.len()].copy_from_slice(options.as_bytes());
         // Both arrays are terminated and live through the synchronous xkbcommon call.
         match unsafe { pxui_drm_keymap(self.live()?, names.as_ptr(), opts.as_ptr(), self.pointer.modifiers.as_mut_ptr()) } {
-            0 => Ok(true),
+            0 => {
+                self.repeat.stop();
+                Ok(true)
+            }
             1 => Ok(false),
             _ => Err("could not compile XKB map"),
         }
@@ -550,6 +745,7 @@ impl Window {
         unsafe extern "C" {
             fn pxui_drm_set_layout(host: *mut c_void, group: u32, mods: *mut u32);
         }
+        self.repeat.stop();
         if let Ok(host) = self.live() {
             unsafe { pxui_drm_set_layout(host, group, self.pointer.modifiers.as_mut_ptr()) };
         }
@@ -590,9 +786,26 @@ impl Window {
             _ => Err("atomic monitor power change failed"),
         }
     }
+    /// `set_monitor_power(true)`, but the display stays dark until the next frame: what it had when it went off is never shown.
+    pub fn wake_with_next_frame(&mut self) -> Result<bool, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_wake_drawn(host: *mut c_void) -> i32;
+        }
+        let host = self.live()?;
+        if !self.frames.blanked { return Ok(true); }
+        match unsafe { pxui_drm_wake_drawn(host) } {
+            0 => {
+                self.frames.blanked = false;
+                Ok(true)
+            }
+            1 => Ok(false),
+            _ => Err("could not wake the display"),
+        }
+    }
     /// Forward PrepareForSleep notifications. Pump after waking and reimport on generation change.
     pub fn set_suspended(&mut self, suspended: bool) -> Result<(), Error> {
         unsafe { pxui_drm_suspend(self.live()?, i32::from(suspended)) };
+        self.repeat.stop();
         if suspended {
             self.lost_focus |= self.frames.state.active != 0;
             self.frames.update(Snapshot {
@@ -606,6 +819,7 @@ impl Window {
         self.live()?;
         self.pointer.relative = enabled;
         self.pointer.motion = (0., 0.);
+        self.track();
         Ok(())
     }
     pub fn take_motion(&mut self) -> (f64, f64) {
@@ -613,12 +827,73 @@ impl Window {
     }
     pub fn set_cursor(&mut self, shape: CursorShape) -> Result<(), Error> {
         self.cursor = shape;
-        let (x, y) = self.cursor_pixels();
         let shown = if shape == CursorShape::Picture && !self.cursor_picture { CursorShape::Default } else { shape };
-        if unsafe { pxui_drm_cursor(self.live()?, shown as u32, x, y) } != 0 {
+        let plane = match shown {
+            CursorShape::Hidden => HIDDEN,
+            CursorShape::Picture => PICTURE,
+            shape => self.themed(shape.code())?,
+        };
+        let (x, y) = self.cursor_pixels();
+        if unsafe { pxui_drm_cursor(self.live()?, plane, x, y) } != 0 {
             return Err("cursor plane unavailable");
         }
         Ok(())
+    }
+    /// Draw the pointer's shapes from the Xcursor theme `name` and the themes it inherits, `size` points (KDE's
+    /// cursorSize; 24 is usual), at the output's own pixels: exactly that where the theme ships scalable drawings
+    /// and librsvg is installed, else from its nearest bitmap. Themes are looked for in `XCURSOR_PATH`, else in
+    /// ~/.local/share/icons, ~/.icons and /usr/share/icons. A shape is read when first shown; the first one waits
+    /// for the first frame on screen, so the theme never delays it. An error, keeping the built-in shapes, if there
+    /// is no such theme.
+    pub fn set_cursor_theme(&mut self, name: &str, size: u32) -> Result<(), Error> {
+        self.live()?;
+        self.theme = Some(theme::Pointer::find(name, size, &theme::search_path()).ok_or("no such cursor theme")?);
+        // Without a cursor plane the next set_cursor says so.
+        let _ = self.set_cursor(self.cursor);
+        Ok(())
+    }
+    // What the plane is to show for a theme's shape, having put its picture there if need be.
+    fn themed(&mut self, code: u32) -> Result<u32, Error> {
+        let host = self.live()?;
+        let (scale, now) = (self.scale(), self.time());
+        let Some(theme) = &mut self.theme else { return Ok(glyph(code)) };
+        theme.waits = self.frames.stats.presented == 0;
+        if theme.waits {
+            return Ok(HIDDEN);
+        }
+        // SAFETY: a live host.
+        let side = unsafe { pxui_drm_cursor_side(host) }.max(0) as u32;
+        if side == 0 {
+            return Ok(glyph(code));
+        }
+        Ok(match theme.show(code, scale, side, now) {
+            Ok(None) => THEMED,
+            Ok(Some(image)) if upload(host, image) => THEMED,
+            _ => {
+                theme.forget();
+                glyph(code)
+            }
+        })
+    }
+    // When the next frame of an animated shape is due: only while it is the one being looked at.
+    fn animation_due(&self) -> Option<f64> {
+        let theme = self.theme.as_ref()?;
+        let seen = self.frames.state.active != 0 && !self.frames.blanked
+            && !matches!(self.cursor, CursorShape::Hidden | CursorShape::Picture) && theme.shown == self.cursor.code();
+        theme.due.filter(|_| seen)
+    }
+    fn animate(&mut self) {
+        let now = self.time();
+        if self.host.is_null() || self.animation_due().is_none_or(|due| due > now) {
+            return;
+        }
+        let (x, y) = self.cursor_pixels();
+        if let Some(image) = self.theme.as_mut().and_then(|theme| theme.advance(now))
+            && upload(self.host, image)
+        {
+            // SAFETY: a live host.
+            unsafe { pxui_drm_cursor(self.host, THEMED, x, y) };
+        }
     }
     /// The picture `CursorShape::Picture` shows, replacing the last one at once if it is on screen. `pixels` are
     /// premultiplied ARGB8888 rows `stride` bytes apart, `size` of them at most 256 each way; it covers `logical`
@@ -640,8 +915,36 @@ impl Window {
         self.cursor_picture = true;
         if self.cursor == CursorShape::Picture { self.set_cursor(CursorShape::Picture) } else { Ok(()) }
     }
+    /// How often a held key is pressed again in a second, and after how many milliseconds: 25 and 600 unless set. A rate of 0
+    /// is never. A compositor tells its programs the same.
+    pub fn set_key_repeat(&mut self, rate: u32, delay: u32) {
+        self.repeat.stop();
+        self.repeat.period = 1_000_000_000u64.checked_div(rate.into()).unwrap_or(0);
+        self.repeat.delay = u64::from(delay) * 1_000_000;
+    }
+    /// The evdev code of the key that is down and going to repeat.
+    pub fn repeating(&self) -> Option<u32> {
+        self.repeat.deadline().map(|_| self.repeat.held.code)
+    }
+    /// The held key repeats no more: what it was for is gone, or has it now and repeats it itself.
+    pub fn stop_repeat(&mut self) {
+        self.repeat.stop();
+    }
+    /// Which event of the last pump a held key made.
+    pub fn repeated(&self) -> Option<Repeated> {
+        self.repeated
+    }
     pub fn waker(&self) -> Waker {
         self.wake.clone()
+    }
+    /// Reports dead keys and compose sequences as an input method's composition: TextEditing with a mark while one is
+    /// open, then its character, or an empty TextEditing where the last key does not fit, which then types nothing. For
+    /// what is told of composing, a web page for one; off, only the keys and the text.
+    pub fn set_compose_preview(&mut self, enabled: bool) {
+        if let Ok(host) = self.live() {
+            // SAFETY: a live window.
+            unsafe { pxui_drm_set_compose_preview(host, i32::from(enabled)) };
+        }
     }
     pub fn set_wake_fd(&mut self, fd: i32) {
         self.extra = fd;
@@ -651,9 +954,17 @@ impl Window {
         self.watch = fd;
     }
     pub fn wait(&mut self, deadline: Option<f64>) {
+        let deadline = match self.animation_due() {
+            Some(due) => Some(deadline.map_or(due, |deadline| deadline.min(due))),
+            None => deadline,
+        };
         let Ok(host) = self.live() else { return };
-        let ns = deadline.map_or(-1, |d| ((d - self.time()).max(0.) * 1e9) as i64);
-        unsafe { pxui_drm_wait(host, self.receiver.as_raw_fd(), self.extra, self.watch, ns) };
+        let mut ns = deadline.map_or(-1, |d| ((d - self.time()).max(0.) * 1e9) as i64);
+        if let Some(due) = self.repeat.deadline() {
+            let left = due.saturating_sub(unsafe { pxui_drm_now() }) as i64;
+            if ns < 0 || left < ns { ns = left; }
+        }
+        if unsafe { pxui_drm_wait(host, self.receiver.as_raw_fd(), self.extra, self.watch, ns) } != 0 { self.extra = -1; }
         while self.receiver.recv(&mut [0]).is_ok() {}
     }
     /// Enable variable refresh on the next flip if connector and driver accept it.
@@ -734,11 +1045,43 @@ impl Window {
         if unsafe { pxui_drm_rescale(self.host, next) } != 0 { return Err("could not resize cursor plane"); }
         self.scale120 = next;
         let ratio = f64::from(old) / f64::from(next);
-        let (w, h) = self.size();
-        self.pointer.pos.0 = (self.pointer.pos.0 * ratio).min((w - 1).max(0) as f64);
-        self.pointer.pos.1 = (self.pointer.pos.1 * ratio).min((h - 1).max(0) as f64);
+        let (w, h) = self.limit();
+        self.pointer.pos.0 = (self.pointer.pos.0 * ratio).min(w);
+        self.pointer.pos.1 = (self.pointer.pos.1 * ratio).min(h);
+        self.track();
         let _ = self.set_cursor(self.cursor);
         Ok(old != next)
+    }
+    /// The furthest the pointer goes: the last pixel of the screen, in points.
+    fn limit(&self) -> (f64, f64) {
+        let s = self.frames.state;
+        let last = |pixels: u32| f64::from(pixels.saturating_sub(1)) / self.scale();
+        (last(s.width), last(s.height))
+    }
+    /// The input thread moves the cursor plane itself: tell it where the pointer is and how far it goes.
+    fn track(&self) {
+        let Ok(host) = self.live() else { return };
+        let (x, y) = self.pointer.pos;
+        let (max_x, max_y) = self.limit();
+        unsafe { pxui_drm_track(host, x, y, max_x, max_y, self.scale(), i32::from(self.pointer.relative), i32::from(self.carry)) }
+    }
+    /// While `on`, the pointer goes out with each frame, where the events taken last put it, so it moves as one with what
+    /// it drags; without it the screen moves the pointer on its own, ahead of the frames. With no frame for 25 ms or one and a
+    /// half refreshes (a drag held against an edge) it moves alone anyway, and so it does while frames take longer than that
+    /// to reach the screen or the card refuses them with the pointer. Relative motion is never carried.
+    pub fn carry_pointer(&mut self, on: bool) {
+        if std::mem::replace(&mut self.carry, on) != on {
+            self.track();
+        }
+    }
+    /// What the screen did with the pointer since it was opened: for a log that finds a driver holding commits up.
+    pub fn pointer_stats(&self) -> PointerStats {
+        let mut stats = PointerStats::default();
+        if let Ok(host) = self.live() {
+            // SAFETY: a live host, and a struct of the layout the host fills.
+            unsafe { pxui_drm_pointer_stats(host, &mut stats) }
+        }
+        stats
     }
     fn logical_input(&self, mut r: Raw) -> Raw {
         // libinput accelerated deltas are in logical units. Absolute devices report mode
@@ -801,10 +1144,10 @@ impl Window {
             modifier,
         })
     }
-    /// Submit back_index after rendering. The optional returned sync_file retires the previous front buffer.
     /// A whole picture painted by the processor, for the time the graphics driver takes to open. `paint` gets rows of the given number
     /// of bytes, four bytes a pixel, blue first, in memory that is slow to read; what it held before is undefined. Call it only
-    /// while `frame_ready`. The first `present` replaces the pictures and gives their memory back.
+    /// while `frame_ready`. The first `present` replaces the pictures and gives their memory back. Until then it works also beside
+    /// graphics that are open (Graphics::scanout, add_target): those do not touch the screen.
     /// False when the output cannot show one, and after that frame: go on with the GPU.
     pub fn present_pixels(&mut self, paint: &mut dyn FnMut(&mut [u8], usize)) -> Result<bool, Error> {
         unsafe extern "C" {
@@ -826,6 +1169,7 @@ impl Window {
         self.frames.stats.requests += 1;
         Ok(true)
     }
+    /// Submit back_index after rendering. The optional returned sync_file retires the previous front buffer.
     pub fn present(
         &mut self,
         fence: Option<BorrowedFd<'_>>,
@@ -984,6 +1328,88 @@ mod tests {
         assert!(screen.set_pointer(f64::NAN, true).is_err());
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
+    /// A theme's shapes on a simulated cursor plane: the first after the first frame, a moving one only while it is looked at, and the
+    /// pump of a still one asks for nothing.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn theme_shapes_take_the_plane_and_rest() {
+        let base = std::env::temp_dir().join(format!("pxui-cursor-window-{}", std::process::id()));
+        let shape = |name: &str, delays: &[u32]| {
+            let mut words = vec![u32::from_le_bytes(*b"Xcur"), 16, 0x1_0000, delays.len() as u32];
+            let at = |i: usize| (16 + delays.len() * 12 + i * (36 + 16)) as u32;
+            (0..delays.len()).for_each(|i| words.extend([0xfffd_0002, 24, at(i)]));
+            delays.iter().for_each(|&delay| words.extend([36, 0xfffd_0002, 24, 1, 2, 2, 1, 1, delay, !0, !0, !0, !0]));
+            let path = base.join("moving/cursors").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        };
+        shape("default", &[0]);
+        shape("wait", &[20, 20]);
+        // SAFETY: every test runs in a process of its own, with no other thread.
+        unsafe { std::env::set_var("PXUI_DRM_TEST_CURSOR", "256"); std::env::set_var("XCURSOR_PATH", &base); }
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        assert!(screen.set_cursor_theme("absent", 24).is_err() && screen.theme.is_none());
+        screen.set_cursor_theme("moving", 24).unwrap();
+        // The program shows its own picture before the first frame is up: the theme is asked for nothing, once.
+        screen.set_cursor_picture(&[255; 16], 8, (2, 2), (2, 2), (0, 0)).unwrap();
+        screen.set_cursor(CursorShape::Picture).unwrap();
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        while screen.frame_stats().presented < 1 { assert!(screen.pump(&mut events)); }
+        assert!(screen.pump(&mut events) && screen.theme.as_ref().is_some_and(|t| !t.waits && t.shown == 0));
+        screen.set_cursor(CursorShape::Default).unwrap();
+        assert!(screen.theme.as_ref().is_some_and(|t| t.shown == 1) && screen.animation_due().is_none());
+        screen.set_cursor(CursorShape::Native(6)).unwrap();
+        let due = screen.animation_due().unwrap();
+        mem_sys::local_reset();
+        screen.wait(None);
+        assert!(screen.time() >= due - 0.002);
+        while screen.animation_due() == Some(due) { assert!(screen.pump(&mut events)); }
+        assert!(screen.animation_due().unwrap() > due);
+        for shape in [CursorShape::Hidden, CursorShape::Picture, CursorShape::Native(4)] {
+            screen.set_cursor(shape).unwrap();
+            assert!(screen.animation_due().is_none(), "{shape:?} does not move");
+            if shape == CursorShape::Picture { assert_eq!(mem_sys::local_alloc_count(), 0); }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+    /// The simulated screen reports the pace PXUI_DRM_TEST_HZ gives it, and shows its frames at that pace.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn simulated_refresh_is_the_pace() {
+        for (rate, period) in [(None, 16_666_667), (Some("144"), 6_944_444), (Some("60"), 16_666_666)] {
+            // SAFETY: every test runs in a process of its own, with no other thread.
+            unsafe {
+                match rate { Some(rate) => std::env::set_var("PXUI_DRM_TEST_HZ", rate), None => std::env::remove_var("PXUI_DRM_TEST_HZ") }
+            }
+            let mut screen = Window::test_device().unwrap();
+            assert_eq!(screen.frame_stats().refresh_ns, period, "{rate:?}");
+            let (mut events, mut shown) = (Vec::with_capacity(16), Vec::new());
+            for frame in 1..=3 {
+                screen.request_frame();
+                screen.present(None, None).unwrap();
+                while screen.frame_stats().presented < frame {
+                    assert!(screen.pump(&mut events));
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                shown.push(screen.frame_stats().presented_ns);
+            }
+            assert_eq!(screen.frame_stats().refresh_ns, period, "{rate:?}");
+            assert!(rate.is_none() || shown.iter().all(|at| at % period == 0), "{rate:?}: {shown:?}");
+        }
+    }
+    /// A descriptor whose other end is gone ends one wait, and then the screen sleeps again.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_dead_wake_descriptor_does_not_keep_the_screen_awake() {
+        let mut screen = Window::test_device().unwrap();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        screen.set_wake_fd(ours.as_raw_fd());
+        drop(theirs);
+        let slept = |screen: &mut Window| { let start = screen.time(); screen.wait(Some(start + 0.05)); screen.time() - start >= 0.05 };
+        assert_eq!([slept(&mut screen), slept(&mut screen)], [false, true]);
+    }
     /// Painted pictures alternate between two buffers, the first frame replaces them, and then there are none.
     #[cfg(feature = "test-device")]
     #[test]
@@ -1033,11 +1459,11 @@ mod tests {
             mem_sys::local_reset();
             assert_eq!(screen.extent(), Extent { logical: size, drawable: (3840, 2160) });
             let raw = screen.logical_input(Raw { kind: 3, x: 1920., y: 1080., ..Default::default() });
-            screen.pointer.event(raw, screen.size(), &mut events);
+            screen.pointer.event(raw, screen.limit(), &mut events);
             assert_eq!(screen.pointer.pos, (size.0 as f64 / 2., size.1 as f64 / 2.));
             assert_eq!(screen.cursor_pixels(), (1920, 1080));
             let raw = screen.logical_input(Raw { kind: 2, x: 20., y: 20., dx: 9., dy: 8., ..Default::default() });
-            let event = screen.pointer.event(raw, screen.size(), &mut events);
+            let event = screen.pointer.event(raw, screen.limit(), &mut events);
             assert!(matches!(event, Input::Motion { unaccelerated: (9., 8.), .. }));
             assert_eq!(screen.cursor_pixels().0, 1920 + (20. * screen.scale()) as i32);
             screen.set_suspended(true).unwrap();
@@ -1076,6 +1502,15 @@ mod tests {
         }
         assert!(events.is_empty());
         assert_eq!(screen.frame_stats().presented, 1);
+        // With the next frame: nothing is committed before it, and that one sets the mode.
+        assert!(screen.set_monitor_power(false).unwrap());
+        assert!(screen.wake_with_next_frame().unwrap() && screen.wake_with_next_frame().unwrap());
+        assert!(screen.visible().unwrap() && screen.frame_ready() && !screen.set_monitor_power(false).unwrap());
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        assert!(screen.pump(&mut events));
+        assert_eq!(screen.frame_stats().presented, 2);
+        assert!(screen.set_monitor_power(false).unwrap() && screen.set_monitor_power(true).unwrap());
         assert_eq!(screen.generation(), generation);
         assert_eq!(unsafe { pxui_drm_allocations() }, before);
         assert_eq!(mem_sys::local_alloc_count(), 0);
@@ -1165,7 +1600,7 @@ mod tests {
                     mods: [1, 0, 0, 0],
                     ..Raw::default()
                 },
-                (1, 1),
+                (0., 0.),
                 &mut events,
                 &mut |end, event, _| {
                     packets[n] = Some((end, event));
@@ -1199,6 +1634,20 @@ mod tests {
         assert_eq!(mem_sys::local_alloc_count(), 0);
     }
     #[test]
+    fn the_kind_of_keyboard_comes_before_its_first_key() {
+        let mut seat = Seat::default();
+        let mut events = Vec::with_capacity(4);
+        let mut kinds = Vec::new();
+        for (board, code) in [(0, 30), (1, 31), (1, 32), (2, 33), (0, 34)] {
+            seat.dispatch(Raw { kind: 1, code, down: 1, board, ..Raw::default() }, (0., 0.), &mut events, &mut |end, event, _| match event {
+                Input::Keyboard(kind) => kinds.push((end, kind)),
+                Input::Key { key, .. } => assert_eq!(key, code),
+                _ => {}
+            });
+        }
+        assert_eq!(kinds, [(1, Keyboard::Apple), (3, Keyboard::Remapped), (4, Keyboard::Pc)]);
+    }
+    #[test]
     fn keyboard_group_and_shift() {
         unsafe extern "C" {
             fn pxui_drm_test_layout() -> i32;
@@ -1211,6 +1660,193 @@ mod tests {
             fn pxui_drm_test_picture() -> i32;
         }
         assert_eq!(unsafe { pxui_drm_test_picture() }, 1);
+    }
+    /// A session of its own has no input method: dead keys are composed here, or a password with one cannot be typed.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn dead_keys_are_composed() {
+        unsafe extern "C" {
+            fn pxui_drm_test_compose() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_compose() }, 1);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn the_lights_follow_the_locks() {
+        unsafe extern "C" {
+            fn pxui_drm_test_lights() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_lights() }, 1);
+    }
+    #[test]
+    fn a_held_key_repeats_at_even_times() {
+        const MS: u64 = 1_000_000;
+        let press = |code, us| Raw { kind: 1, code, down: 1, repeats: 1, us, ..Raw::default() };
+        let mut repeat = Repeat::default();
+        assert_eq!(repeat.deadline(), None);
+        repeat.hear(&press(30, 1000));
+        assert!(repeat.deadline() == Some(601 * MS) && repeat.due(601 * MS - 1).is_none());
+        // Asked late, as between two frames, the next time does not move.
+        for (now, us) in [(601, 601_000), (655, 641_000), (681, 681_000), (737, 721_000), (761, 761_000)] {
+            assert_eq!(repeat.due(now * MS).map(|r| (r.code, r.us)), Some((30, us)));
+            assert!(repeat.due(now * MS).is_none(), "one at a time");
+        }
+        // A caller that was held up gets one, and the rhythm begins again from there.
+        assert!(repeat.due(5000 * MS).is_some());
+        assert_eq!(repeat.deadline(), Some(5040 * MS));
+        // Another key let go changes nothing, Shift neither; Control does, the key itself, and any other press.
+        let up = |code, mods| Raw { kind: 1, code, mods, ..Raw::default() };
+        repeat.hear(&up(31, [0; 4]));
+        assert!(repeat.deadline().is_some());
+        repeat.hear(&up(30, [0; 4]));
+        assert!(repeat.deadline().is_none() && repeat.held.code == 0);
+        for (mods, after, goes_on) in [([1, 0, 0, 0], [0; 4], true), ([4, 0, 0, 0], [0; 4], false), ([0; 4], [0, 0, 0, 1], false)] {
+            repeat.hear(&Raw { mods, ..press(14, 0) });
+            repeat.hear(&up(29, after));
+            assert_eq!(repeat.deadline().is_some(), goes_on, "{mods:?}");
+        }
+        repeat.hear(&press(30, 0));
+        repeat.hear(&Raw { repeats: 0, ..press(42, 0) });
+        assert!(repeat.deadline().is_none(), "Shift does not repeat, and ends what did");
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_key_held_on_the_screen_s_own_keyboard_repeats_until_something_ends_it() {
+        unsafe extern "C" {
+            fn pxui_drm_test_key(host: *mut c_void, code: u32, down: u32);
+        }
+        let mut screen = Window::test_device().unwrap();
+        screen.set_keymap("us,ru", "").unwrap();
+        screen.set_key_repeat(100, 50);
+        let mut events = Vec::with_capacity(16);
+        assert!(screen.pump(&mut events));
+        // SAFETY: a live test device; key 0 pulls out a keyboard.
+        let key = |screen: &Window, code: u32, down: bool| unsafe { pxui_drm_test_key(screen.host, code, down.into()) };
+        let turn = |screen: &mut Window, events: &mut Vec<Event>| {
+            events.clear();
+            let mut seat = 0;
+            assert!(screen.pump_with_text(events, &mut |_, _, _| seat += 1));
+            seat
+        };
+        let a = Event::KeyPressed(input::Key::KeyChar('a'));
+        key(&screen, 30, true);
+        assert_eq!(turn(&mut screen, &mut events), 1);
+        assert_eq!((events.as_slice(), screen.repeating(), screen.repeated()), ([a.clone()].as_slice(), Some(30), None));
+        mem_sys::local_reset();
+        let mut times = [0; 12];
+        for time in &mut times {
+            loop {
+                screen.wait(None);
+                assert_eq!(turn(&mut screen, &mut events), 0, "programs hear of none");
+                if let Some(repeated) = screen.repeated() {
+                    assert_eq!((events.as_slice(), repeated.at, repeated.key, repeated.text), ([a.clone()].as_slice(), 0, 30, Some('a')));
+                    *time = repeated.time;
+                    break;
+                }
+            }
+        }
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= 9), "{times:?}");
+        key(&screen, 30, false);
+        turn(&mut screen, &mut events);
+        assert_eq!(screen.repeating(), None);
+        // With nothing held the wait is the caller's own.
+        let start = screen.time();
+        screen.wait(Some(start + 0.12));
+        assert!(screen.time() - start >= 0.12);
+        assert!(turn(&mut screen, &mut events) == 0 && events.is_empty());
+        type End = fn(&mut Window);
+        let ends: [(&str, End); 5] = [
+            ("another layout", |screen| screen.set_layout(1)),
+            ("sleep", |screen| screen.set_suspended(true).unwrap()),
+            ("a keyboard pulled out", |screen| {
+                // SAFETY: as above.
+                unsafe { pxui_drm_test_key(screen.host, 0, 0) }
+            }),
+            ("its caller", |screen| screen.stop_repeat()),
+            ("no repeat", |screen| screen.set_key_repeat(0, 0)),
+        ];
+        for (what, end) in ends {
+            key(&screen, 30, true);
+            turn(&mut screen, &mut events);
+            assert_eq!(screen.repeating(), Some(30), "{what}");
+            end(&mut screen);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            turn(&mut screen, &mut events);
+            assert!(screen.repeating().is_none() && screen.repeated().is_none(), "{what}");
+            screen.set_suspended(false).unwrap();
+            key(&screen, 30, false);
+            turn(&mut screen, &mut events);
+        }
+        key(&screen, 30, true);
+        turn(&mut screen, &mut events);
+        assert_eq!(screen.repeating(), None);
+    }
+    #[test]
+    fn a_backspace_that_took_back_a_dead_key_is_told_by_its_symbol_alone() {
+        let (mut seat, mut events, mut keys) = (Seat::default(), Vec::with_capacity(4), Vec::new());
+        for (down, composed) in [(1, 1), (0, 0), (1, 0)] {
+            seat.dispatch(Raw { kind: 1, code: 14, down, composed, ..Raw::default() }, (0., 0.), &mut events, &mut |end, event, _| keys.push((end, matches!(event, Input::Key { key: 14, .. }))));
+        }
+        assert_eq!(keys, [(1, true), (2, true), (3, true)]);
+        let symbol = input::Key::Unknown(0xff08);
+        assert!(matches!(events[..], [Event::KeyPressed(first), Event::KeyReleased(_), Event::KeyPressed(next)] if first == symbol && next != symbol));
+    }
+    /// Keys spell passwords: the input queue keeps nothing of one taken or dropped.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn typed_keys_do_not_stay_queued() {
+        unsafe extern "C" {
+            fn pxui_drm_test_wipe() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_wipe() }, 1);
+    }
+    /// The plane follows the input while the caller takes none of it.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn cursor_moves_on_its_own_thread() {
+        unsafe extern "C" {
+            fn pxui_drm_test_movement() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_movement() }, 1);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn moves_that_keep_missing_their_refresh_are_held_no_more() {
+        unsafe extern "C" {
+            fn pxui_drm_test_missed() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_missed() }, 1);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_move_behind_a_frame_is_slow_and_shows_an_old_position() {
+        unsafe extern "C" {
+            fn pxui_drm_test_age(hz: i32, late: i32, out: *mut super::PointerStats) -> i32;
+        }
+        for hz in [60, 144] {
+            let [mut now, mut late] = [super::PointerStats::default(); 2];
+            assert_eq!(unsafe { pxui_drm_test_age(hz, 0, &mut now) }, 1, "{hz} Hz: {now:?}");
+            assert_eq!(unsafe { pxui_drm_test_age(hz, 1, &mut late) }, 1, "{hz} Hz: {late:?}");
+            let period = 1_000_000_000 / hz as u64;
+            // Moves sent behind a frame come back with it, and the refresh shows where the first of them was.
+            assert!(now.ages >= 20 && now.age_p95_ns >= period / 2 && now.age_median_ns <= now.age_p95_ns
+                && now.age_p95_ns <= now.age_worst_ns && now.held == 0, "{hz} Hz: {now:?}");
+            assert!(period < 8_000_000 || (now.slow_ahead >= 20 && now.slow_ahead * 2 >= now.slow_moves), "{hz} Hz: {now:?}");
+            // Waiting until shortly before the refresh it shows where the pointer was then.
+            assert!(late.held >= 20 && late.held_late * 4 <= late.held && late.age_median_ns <= 5_000_000
+                && late.age_median_ns < now.age_median_ns && late.age_p95_ns < now.age_p95_ns && late.slow_moves < now.slow_moves / 4 + 3,
+                "{hz} Hz: {late:?}");
+        }
+    }
+
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_dragged_pointer_is_never_lost_nor_pulled_back() {
+        unsafe extern "C" {
+            fn pxui_drm_test_drag() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_drag() }, 1);
     }
     #[test]
     fn mode_and_plane_selection() {
@@ -1269,7 +1905,7 @@ mod tests {
                     steps: [0, 120],
                     ..Default::default()
                 };
-                let event = ptr.event(r, (640, 480), &mut events);
+                let event = ptr.event(r, (639., 479.), &mut events);
                 if kind == 2 {
                     assert!(matches!(
                         event,

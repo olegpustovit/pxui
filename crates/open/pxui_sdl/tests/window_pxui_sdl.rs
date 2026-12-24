@@ -312,6 +312,23 @@ fn two_windows_take_only_their_own_events() {
     assert!(pumped(&mut b, &mut eb) && eb == [Event::FocusLost], "b got {eb:?}");
     assert!(pumped(&mut a, &mut ea) && ea.contains(&Event::FocusGained) && moved(&ea), "a got {ea:?}");
 
+    // text input stays on while another window has the keyboard, so that the first key after the focus returns has its text
+    let area = Some(((1, 2, 20, 12), 7));
+    let on = |window: &Window| sdl3_sys::test_util::text_input_active(window.id());
+    a.set_text_input(area).unwrap();
+    assert!(push(a.id(), unfocus) && pumped(&mut a, &mut ea));
+    a.set_text_input(None).unwrap();
+    assert!(on(&a), "the field is only away");
+    assert!(push(a.id(), focus) && pumped(&mut a, &mut ea));
+    a.set_text_input(area).unwrap();
+    assert!(on(&a));
+    a.set_text_input(None).unwrap();
+    assert!(!on(&a), "the field is gone");
+    a.set_text_input(area).unwrap();
+    assert!(push(a.id(), unfocus) && push(a.id(), focus) && pumped(&mut a, &mut ea));
+    a.set_text_input(None).unwrap();
+    assert!(!on(&a), "no field took the focus back");
+
     // a dialog's outcome returns to the window that opened it, even while another has focus
     assert!(push(a.id(), unfocus) && push(b.id(), focus));
     assert!(pumped(&mut a, &mut ea) && pumped(&mut b, &mut eb));
@@ -682,6 +699,164 @@ fn window_background_api_uses_the_full_metal_view_and_preserves_resize() {
     assert!(sdl3_sys::chrome::background_state(&token).is_none());
 }
 
+/// A click and a letter read at once: the letter comes after the app has shown the field that the click opens, with its text.
+#[cfg(target_os = "macos")]
+fn window_a_key_waits_for_the_field_that_a_press_opens() {
+    use input::{Event, Key};
+    use sdl3_sys::test_util::{key_window, post_input};
+    let mut window = Window::open_with("PXUI late keys", 80, 60, false, true, true).unwrap();
+    let mut other = Window::open_with("PXUI other", 80, 60, false, true, true).unwrap();
+    // AppKit gives a window its number, by which it finds it for an event, with its first place on the screen.
+    sdl3_sys::pacing::test_order_front(&window.token().unwrap(), false);
+    let id = window.id();
+    let pumped = |window: &mut Window| { let mut events = Vec::new(); assert!(window.pump(&mut events)); events };
+    key_window(id, true);
+    pumped(&mut window);
+    pumped(&mut other);
+    let click = || { post_input(id, 0, 0, c""); post_input(id, 1, 0, c""); };
+    let key = |code, text| { post_input(id, 2, code, text); post_input(id, 4, code, text); };
+    let clicked = |events: &[Event]| events.iter().any(|event| matches!(event, Event::PointerPressed(..)));
+    let released = |events: &[Event]| events.iter().any(|event| matches!(event, Event::PointerReleased(..)));
+    // What the keys typed: a letter for a key, and in quotes its text.
+    let typed = |events: &[Event]| -> String { events.iter().map(|event| match event {
+        Event::KeyPressed(Key::KeyChar(key)) => key.to_string(),
+        Event::KeyPressed(Key::Tab) => ">".into(),
+        Event::TextInput(text) => format!("'{}'", text.as_str()),
+        _ => String::new(),
+    }).collect() };
+    let field = Some(((1, 2, 20, 12), 7));
+
+    // The keys come with the field, in order, and no wait sleeps through them.
+    click();
+    key(0, c"a");
+    key(11, c"b");
+    let events = pumped(&mut window);
+    assert!(clicked(&events) && released(&events) && typed(&events).is_empty(), "{events:?}");
+    window.set_text_input(field).unwrap();
+    let started = window.time();
+    window.wait(Some(started + 1.0));
+    assert!(window.time() - started < 0.5, "a wait slept with a key in the queue");
+    assert_eq!(typed(&pumped(&mut window)), "a'a'b'b'");
+
+    // With text input on nothing waits.
+    click();
+    key(0, c"a");
+    let events = pumped(&mut window);
+    assert!(clicked(&events) && typed(&events) == "a'a'", "{events:?}");
+
+    // A press that opens nothing costs a key one pump. Repeats go with their key.
+    window.set_text_input(None).unwrap();
+    click();
+    post_input(id, 2, 0, c"a");
+    post_input(id, 3, 0, c"a");
+    post_input(id, 4, 0, c"a");
+    assert_eq!(typed(&pumped(&mut window)), "");
+    assert_eq!(typed(&pumped(&mut window)), "aa");
+
+    // A key can open a field too. The other window's pump, before the app has seen the first key, does not let the second go.
+    key(48, c"\t");
+    key(0, c"a");
+    pumped(&mut other);
+    pumped(&mut other);
+    assert_eq!(typed(&pumped(&mut window)), ">");
+    window.set_text_input(field).unwrap();
+    assert_eq!(typed(&pumped(&mut window)), "a'a'");
+
+    key_window(id, false);
+    other.destroy().unwrap();
+    window.destroy().unwrap();
+}
+
+/// Secure Keyboard Entry, counted rather than turned: on only while the window with the secret field has the keyboard of the active
+/// app. And keys that type with no input method, as a secret field's neighbours in a web page do.
+#[cfg(target_os = "macos")]
+fn window_a_secret_field_holds_secure_keyboard_entry() {
+    use input::{Event, Key};
+    use pxui_sdl::TextInputOptions;
+    use sdl3_sys::test_util::{app_active, key_window, post_input, refuse_secure_keyboard, secure_keyboard};
+    let mut window = Window::open_with("PXUI secret field", 80, 60, false, true, true).unwrap();
+    let mut other = Window::open_with("PXUI other", 80, 60, false, true, true).unwrap();
+    let (_, ons, offs) = secure_keyboard();
+    sdl3_sys::pacing::test_order_front(&window.token().unwrap(), false);
+    let (id, other_id) = (window.id(), other.id());
+    let pumped = |window: &mut Window| { let mut events = Vec::new(); assert!(window.pump(&mut events)); events };
+    let on = || secure_keyboard().0;
+    let field = Some(((1, 2, 20, 12), 7));
+    let secret = TextInputOptions { secure: true, ..TextInputOptions::default() };
+    app_active(true);
+    key_window(id, true);
+    pumped(&mut window);
+    pumped(&mut other);
+    assert!(!on(), "no secret field yet");
+
+    // macOS refuses once: it is not counted as on, and the next change tries again.
+    refuse_secure_keyboard(1);
+    window.set_text_input_with_options(field, secret).unwrap();
+    assert!(!on(), "the call failed");
+    key_window(id, true);
+    assert!(on());
+    window.set_text_input_with_options(field, secret).unwrap();
+    key_window(id, false);
+    assert!(!on(), "the window lost the keyboard");
+    key_window(id, true);
+    assert!(on());
+    key_window(other_id, true);
+    assert!(!on(), "another window of the app has the keyboard");
+    key_window(other_id, false);
+    key_window(id, true);
+    app_active(false);
+    assert!(!on(), "another app is in front");
+    app_active(true);
+    assert!(on());
+    window.set_text_input(field).unwrap();
+    assert!(!on(), "the field is an ordinary one now");
+    window.set_text_input_with_options(field, secret).unwrap();
+    window.set_text_input(None).unwrap();
+    assert!(!on(), "no field");
+    window.set_text_input_with_options(field, secret).unwrap();
+    // A frame that runs while the window is in the background drops the field all the same.
+    key_window(id, false);
+    pumped(&mut window);
+    window.set_text_input(None).unwrap();
+    key_window(id, true);
+    pumped(&mut window);
+    assert!(!on(), "the field went while the window was away");
+
+    // Keys type without text input: each press carries its character, and none with Command held.
+    let typed = |events: &[Event]| -> String { events.iter().map(|event| match event {
+        Event::KeyPressed(Key::KeyChar(key)) => key.to_string(),
+        Event::TextInput(text) => format!("'{}'", text.as_str()),
+        _ => String::new(),
+    }).collect() };
+    let key = |code, text| { post_input(id, 2, code, text); post_input(id, 4, code, text); };
+    window.set_text_input_with_options(field, secret).unwrap();
+    window.set_key_text(true).unwrap();
+    assert!(!on(), "plain keys are not secret");
+    key(0, c"a");
+    key(11, c"b");
+    // With text input off a second key waits, in case the first opens a field, until every window has had its events.
+    let first = typed(&pumped(&mut window));
+    pumped(&mut other);
+    assert_eq!((first + &typed(&pumped(&mut window))).as_str(), "a'a'b'b'");
+    window.set_key_text(false).unwrap();
+    key(0, c"a");
+    assert_eq!(typed(&pumped(&mut window)), "a");
+    // A field takes over from plain keys, and its text comes once.
+    window.set_key_text(true).unwrap();
+    window.set_text_input(field).unwrap();
+    key(0, c"a");
+    assert_eq!(typed(&pumped(&mut window)), "a'a'");
+
+    window.set_text_input_with_options(field, secret).unwrap();
+    assert!(on());
+    window.destroy().unwrap();
+    assert!(!on(), "the window is gone");
+    other.destroy().unwrap();
+    let (on, turned_on, turned_off) = secure_keyboard();
+    assert!(!on && turned_on > ons && turned_on - ons == turned_off - offs, "{turned_on} on, {turned_off} off");
+    app_active(false);
+}
+
 #[cfg(target_os = "macos")]
 fn window_preferences_snapshot_and_notifications() {
     let mut window = Window::open_with("PXUI preferences", 160, 100, false, true, false).unwrap();
@@ -700,6 +875,10 @@ fn main() {
         fatal_child(&mode);
     }
     common::run(&[
+        #[cfg(target_os = "macos")]
+        ("window_a_key_waits_for_the_field_that_a_press_opens", window_a_key_waits_for_the_field_that_a_press_opens),
+        #[cfg(target_os = "macos")]
+        ("window_a_secret_field_holds_secure_keyboard_entry", window_a_secret_field_holds_secure_keyboard_entry),
         #[cfg(target_os = "macos")]
         ("window_preferences_snapshot_and_notifications", window_preferences_snapshot_and_notifications),
         #[cfg(target_os = "macos")]

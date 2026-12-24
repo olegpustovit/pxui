@@ -72,7 +72,8 @@ export!(pub unsafe fn pxui_ui_set_state(ui: *mut PxuiUi, box_: *const PxuiBox, v
 /// The bytes of the text `event` carries; a file dialog's paths are joined by NUL.
 fn text_len(event: &Event) -> usize {
     match event {
-        Event::TextInput(s) | Event::Paste(s) | Event::OpenUrl(s) | Event::RemoteNotificationError(s) | Event::TextEditing { text: s, .. } | Event::FileDialog { result: Err(s), .. } | Event::FilesDropped { paths: Err(s), .. } => s.len(),
+        Event::TextInput(s) | Event::TextEditing { text: s, .. } => s.len(),
+        Event::Paste(s) | Event::OpenUrl(s) | Event::RemoteNotificationError(s) | Event::FileDialog { result: Err(s), .. } | Event::FilesDropped { paths: Err(s), .. } => s.len(),
         Event::FilesDroppedBytes { paths, .. } => paths.iter().map(Vec::len).sum::<usize>() * 2 + paths.len().saturating_sub(1),
         Event::RemoteNotificationToken(bytes) => bytes.len() * 2,
         Event::FileDialog { result: Ok(paths), .. } | Event::FilesDropped { paths: Ok(paths), .. } => paths.iter().map(String::len).sum::<usize>() + paths.len().saturating_sub(1),
@@ -150,6 +151,8 @@ fn encode(value: &Event, text: &mut String, touches:&mut Vec<pxui_types::Touch>)
         }
         Event::RemoteNotificationError(err) => { out.kind = FfiEvent::REMOTE_NOTIFICATION_ERROR; text.push_str(err); }
         Event::ClipboardMedia(id) => { out.kind = FfiEvent::CLIPBOARD_MEDIA; out.code = *id; }
+        // Kind 0 is none: the app reads a dropped link from its window's events.
+        Event::LinkDropped { .. } => {}
     }
     out
 }

@@ -29,7 +29,7 @@ no shape for.
 | Text editing | NSTextView behaviours | `ui.text_field`, `text_area`, `search_field`: selection, word and line motion, clipboard, undo, IME | an app must use these widgets to get them; a hand-drawn field gets none |
 | Context menus | NSMenu at the click | `Ui::context_at`, `context_clicked`, PXUI-drawn menus | not native NSMenu: no services items, no system look |
 | Menu bar | NSMenu main menu | `Ui::menu_bar` draws an in-window bar | no native application menu beyond SDL's default |
-| File drag and drop | dragging destination with position and types | `FilesDropped`, `FileDragMoved`, `FileDragEnded`, `Ui::drop_target` | files only: no text, URL or image drops; no drag source to other apps |
+| File drag and drop | dragging destination with position and types | `FilesDropped`, `FileDragMoved`, `FileDragEnded`, `Ui::drop_target`; on Wayland `LinkDropped` for one link, read from the window's events | files and, on Wayland, links: no text or image drops; no drag source to other apps |
 | Window resize | live resize, zoom, full screen, tabbing | `Resized`, `PixelSizeChanged`, a live-resize callback that keeps drawing inside AppKit's tracking loop, native zoom and full-screen controls (`Chrome`) | no window tabs; no restoration of frame by the system (an app saves its own size) |
 | Display change | backing scale and colour space notifications | `PixelSizeChanged` and the window's scale on the next pump | colour space changes are not reported |
 | Appearance | light/dark, reduced motion, scroller style | `Window::preferences`, cached by notifications | accent colour and increased contrast are not read |

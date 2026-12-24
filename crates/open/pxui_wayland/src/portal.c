@@ -7,7 +7,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <time.h>
+#include <unistd.h>
 
 #define PD_DEPTH 16
 /* A bus that takes no more than this long to read what we say is alive. */
@@ -133,6 +135,13 @@ int pd_wait_settings(int bus, int stop) {
   int ready;
   do { ready = poll(fds, 2, -1); } while (ready < 0 && errno == EINTR);
   return ready > 0 && !fds[1].revents && fds[0].revents;
+}
+
+/* A descriptor that is readable when something in the folder got a new name or new rights, or -1. */
+int pd_watch_folder(const char *path) {
+  int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+  if (fd >= 0 && inotify_add_watch(fd, path, IN_CREATE | IN_MOVED_TO | IN_ATTRIB | IN_ONLYDIR) < 0) { close(fd); fd = -1; }
+  return fd;
 }
 
 /* Sleep until the bus or `wake` is readable: 1 when `wake` is, 2 when neither was within timeout_ms (-1: no limit). */

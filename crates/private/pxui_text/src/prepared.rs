@@ -39,6 +39,7 @@ impl Text {
         let mut worker = Text::new_with_locale(&[], self.g.fs.locale(), self.atlas_size(AtlasKind::Mask), self.atlas_size(AtlasKind::Color));
         worker.g.fs = FontSystem::new_with_locale_and_db(self.g.fs.locale().into(), self.g.fs.db().clone());
         worker.names.clone_from(&self.names);
+        worker.g.weight = self.g.weight;
         worker.code_font = self.code_font;
         worker.font_metrics.clone_from(&self.font_metrics);
         worker.system = self.system.clone();
@@ -90,9 +91,10 @@ impl Text {
         let capacity = glyphs.checked_mul(parts)?;
         let cache_limit = CACHE_BYTES / size_of::<CachedGlyph>();
         entry.cacheable = capacity <= cache_limit;
-        if entry.cacheable && entry.glyphs.capacity() < capacity {
+        // at least a label's: the storage serves another text once this one is evicted
+        if entry.cacheable && entry.glyphs.capacity() < capacity.max(LABEL_GLYPHS) {
             let growth = entry.glyphs.capacity().saturating_mul(2).min(cache_limit);
-            entry.glyphs.try_reserve_exact(capacity.max(growth)).ok()?;
+            entry.glyphs.try_reserve_exact(capacity.max(growth).max(LABEL_GLYPHS)).ok()?;
         }
         let replaces = previous.replace(key).filter(|old| replace_previous && *old != key);
         Some(Prepared { font_generation: self.font_generation.clone(), key, hash, replaces, entry, spare: Vec::new(), ready: true })
@@ -179,6 +181,25 @@ mod tests {
         for x in [0.0, 0.125, 0.25, 0.375] {
             text.glyphs(key, (x, 0.0), 2.0, &mut |_| {});
         }
+    }
+
+    #[test]
+    fn storage_of_a_short_prepared_text_serves_a_label_without_growing() {
+        let style = Style { size: 13.0, ..Style::default() };
+        let mut ui = Text::new(&[PRAGMASEVKA]);
+        warm_glyphs(&mut ui, &style);
+        let mut record = ui.preparer().prepare("OK", &style, 200.0, &[]).unwrap();
+        assert!(ui.install(&mut record));
+        ui.keys.retain(|&key| key != record.key);
+        let evicted = ui.entries.remove(&record.key).unwrap();
+        ui.retire(evicted);
+        let (value, width) = ("Track 0123456789", 201.0);
+        let key = content_key(&style, width, value, &[]);
+        ui.layout(key, value, &style, width);
+        mem_sys::local_reset();
+        ui.glyphs(key, (0.0, 0.0), 2.0, &mut |_| {});
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        assert!(ui.spare.is_empty(), "the evicted storage was not reused");
     }
 
     #[test]

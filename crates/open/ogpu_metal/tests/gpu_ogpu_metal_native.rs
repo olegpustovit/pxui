@@ -66,6 +66,37 @@ fn gpu_device_error() {
 
 }
 
+/// A device refuses the native texture of another one, also of one that has closed and freed it.
+fn gpu_native_textures_belong_to_their_device() {
+    let texture = |device: &be::Device| be::create_texture(device, TextureDescriptor { label: None, width: 4, height: 4, depth: 1, mip_levels: 1, sample_count: 1,
+        format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureBinding] }).unwrap();
+    let first = be::create_device(backend::create()).unwrap();
+    let old = texture(&first);
+    let left = be::native_texture(&old).unwrap();
+    be::destroy_texture(&old).unwrap();
+    be::destroy_device(&first).unwrap();
+    let device = be::create_device(backend::create()).unwrap();
+    let own = texture(&device);
+    let native = be::native_texture(&own).unwrap();
+    // Another copy of OGPU on this device knows its textures, and exports its own as this device's.
+    let adopted = be::create_device(backend::adopt(be::native_leased(&device).unwrap()).unwrap()).unwrap();
+    let theirs = texture(&adopted);
+    assert_eq!(be::native_texture(&theirs).unwrap().vk_image_view, native.vk_image_view);
+    be::destroy_texture(&theirs).unwrap();
+    for device in [&device, &adopted] {
+        // An app's own texture has no number.
+        for native in [native, be::NativeTexture { vk_image_view: std::ptr::null_mut(), ..native }] {
+            be::destroy_texture(&be::wrap_texture(device, native).unwrap()).unwrap();
+        }
+        for foreign in [left, be::NativeTexture { vk_image_view: left.vk_image_view, ..native }, be::NativeTexture { vk_image_view: be::NO_DEVICE, ..native }] {
+            expect(ErrorKind::CrossDevice, be::wrap_texture(device, foreign).err());
+        }
+    }
+    be::destroy_device(&adopted).unwrap();
+    be::destroy_texture(&own).unwrap();
+    be::destroy_device(&device).unwrap();
+}
+
 fn gpu_foundation() {
     assert_eq!(impl_::BACKEND, "metal");
     let mut unsupported = caps::minimum_m1();
@@ -522,6 +553,7 @@ pub const CASES: &[(&str, fn())] = &[
         ("gpu_device_error", gpu_device_error),
         ("gpu_foundation", gpu_foundation),
         ("gpu_texture", gpu_texture),
+        ("gpu_native_textures_belong_to_their_device", gpu_native_textures_belong_to_their_device),
         ("gpu_capabilities", gpu_capabilities),
         ("gpu_pipeline", gpu_pipeline),
         ("gpu_pipeline_argument_buffer", gpu_pipeline_argument_buffer),

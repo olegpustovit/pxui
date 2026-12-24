@@ -207,7 +207,7 @@ struct NativeGeometry { kind:i32,buffer:*mut c_void,offset:u64,stride:u64,count:
 struct NativeAccelSizes { structure:u64,build_scratch:u64,update_scratch:u64 }
 
 unsafe extern "C" {
-    fn rv_device_create(validation: bool, fatal: bool, rays: bool, cache: *const std::ffi::c_char, out: *mut *mut c_void) -> i32;
+    fn rv_device_create(validation: bool, fatal: bool, rays: bool, cache: *const std::ffi::c_char, other: *const std::ffi::c_char, shaders: u64, out: *mut *mut c_void, second: *mut *mut c_void) -> i32;
     fn rv_device_adopt(native: *const NativeHandles, out: *mut *mut c_void) -> i32;
     fn rv_validation_messages() -> i32;
     fn rv_device_facts(device: *mut c_void, out: *mut NativeFacts) -> i32;
@@ -217,6 +217,9 @@ unsafe extern "C" {
     fn rv_device_memory(device: *mut c_void, held: *mut u64, budget: *mut u64) -> i32;
     fn rv_device_destroy(device: *mut c_void);
     fn rv_trim(device: *mut c_void);
+    fn rv_device_waiting(device: *mut c_void) -> u32;
+    fn rv_device_spare(device: *mut c_void) -> u64;
+    fn rv_hold_reclaim(device: *mut c_void, ms: u32);
     fn rv_device_retire(device: *mut c_void, completed: u64) -> i32;
     fn rv_device_release_check(device: *mut c_void) -> i32;
     fn rv_queue_create(device: *mut c_void, out: *mut *mut c_void) -> i32;
@@ -303,30 +306,106 @@ unsafe extern "C" {
     fn rv_accel_write_compacted(commands:*mut c_void,accel:*mut c_void,buffer:*mut c_void,offset:u64,uint64:u8)->i32;
 }
 
-struct DeviceInner { raw: NonNull<c_void>, /* Vulkan externally synchronizes each VkPipelineCache. */ pipeline_cache: Mutex<()> }
+struct DeviceInner { raw: NonNull<c_void>, /* Vulkan externally synchronizes each VkPipelineCache. */ pipeline_cache: Mutex<()>, /* and whether this is the second */ pair: Option<(Pair, bool)> }
 unsafe impl Send for DeviceInner {}
 unsafe impl Sync for DeviceInner {}
-impl Drop for DeviceInner { fn drop(&mut self) { unsafe { rv_device_destroy(self.raw.as_ptr()) } } }
+impl Drop for DeviceInner {
+    fn drop(&mut self) {
+        if let Some((pair, second)) = &self.pair { pair.closing(*second); }
+        unsafe { rv_device_destroy(self.raw.as_ptr()) }
+        if let Some((pair, _)) = &self.pair { pair.state().closed += 1; }
+    }
+}
+
+/// What is left of the two devices of [`Device::create_two`].
+#[derive(Clone, Default)]
+pub struct Pair(Arc<Mutex<PairState>>);
+#[derive(Default)]
+struct PairState { closed: u32, /* the one that closed the second device */ thread: Option<std::path::PathBuf> }
+impl Pair {
+    fn state(&self) -> std::sync::MutexGuard<'_, PairState> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+    /// Whether both have closed, and with them the driver's device.
+    pub fn closed(&self) -> bool { self.state().closed == 2 }
+
+    /// NVIDIA's driver may wait forever when a thread that used it ends while another closes the driver's device. So the first
+    /// device waits here until the thread that closed the second has ended, which takes no time once it is joined.
+    fn closing(&self, second: bool) {
+        // Linux names each thread by a folder that is there until the thread has quite ended.
+        let own = std::fs::read_link("/proc/thread-self").ok().map(|thread| std::path::Path::new("/proc").join(thread));
+        if second { self.state().thread = own; return; }
+        let Some(thread) = self.state().thread.take().filter(|thread| Some(thread) != own.as_ref()) else { return };
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while thread.exists() {
+            if std::time::Instant::now() > end {
+                debug_assert!(std::thread::panicking(), "join the thread that used the second device before closing the first");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+}
+
+/// Where a device keeps its compiled pipelines for the next process, on Linux.
+pub struct Cache {
+    /// Read when the device opens, and written when it is trimmed or dropped with pipelines the file lacks. Its folder must exist.
+    pub file: std::ffi::CString,
+    /// The file of another program, read when the first has nothing and never written. It counts only with the same shaders.
+    pub other: Option<std::ffi::CString>,
+    /// Which shaders the program has: any number that changes with them. With 0 the file counts only for the same build of the program.
+    pub shaders: u64,
+}
 
 #[derive(Clone)]
 pub struct Device { inner: Arc<DeviceInner> }
 impl Device {
-    /// Gives back upload memory that no submitted work uses, all but a little of it.
+    /// Gives back what no submitted work uses: destroyed objects, also those no submit came after, and all but a little of the upload
+    /// memory. Never waits: uploads not sent yet are sent, and what they use goes with the next call or submit. While commands
+    /// are being recorded, what was destroyed since the last submit stays.
     pub fn trim(&self) { unsafe { rv_trim(self.raw()) } }
-    pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> { Self::create_with_cache(validation, fatal, rays, None) }
-    /// `cache`: a file that keeps compiled pipelines between processes, on Linux. It is read here, and written when the device is
-    /// trimmed or dropped with pipelines the file lacks. One that is missing, damaged or another driver's counts as empty.
-    pub fn create_with_cache(validation: bool, fatal: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<Self, Error> {
-        let mut raw = std::ptr::null_mut();
-        Error::status(unsafe { rv_device_create(validation, fatal, rays, cache.map_or(std::ptr::null(), |c| c.as_ptr()), &mut raw) })?;
-        let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;
-        Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()) }) })
+    /// How many destroyed objects still wait for the GPU, or for a submit or [`Device::trim`] to look.
+    pub fn waiting(&self) -> u32 { unsafe { rv_device_waiting(self.raw()) } }
+    /// The bytes of large upload memory that nothing uses now.
+    pub fn spare(&self) -> u64 { unsafe { rv_device_spare(self.raw()) } }
+    /// Keeps large spare upload memory for `duration` from now: frees wait in the driver while another program is torn down. Only so
+    /// much of it, and none for more than about a thousand submits, however often this is called. [`Device::trim`] frees it all the same.
+    pub fn hold_reclaim(&self, duration: std::time::Duration) {
+        unsafe { rv_hold_reclaim(self.raw(), u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)) }
     }
+    pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> { Self::create_with_cache(validation, fatal, rays, None) }
+    /// With compiled pipelines kept in a file. One that is missing, damaged, another GPU's or another driver's counts as empty.
+    pub fn create_with_cache(validation: bool, fatal: bool, rays: bool, cache: Option<&Cache>) -> Result<Self, Error> {
+        let mut raw = std::ptr::null_mut();
+        let (file, other, shaders) = Self::kept(cache);
+        Error::status(unsafe { rv_device_create(validation, fatal, rays, file, other, shaders, &mut raw, std::ptr::null_mut()) })?;
+        Self::created(raw, None)
+    }
+    /// The same, and a second device for another thread, which takes far less time and memory than opening the driver twice. The
+    /// two share the driver's device and its queue, with a lock around each submit, and nothing else: each has memory and objects of its own,
+    /// and objects of one do not work with the other. What makes the GPU give up on one (`VK_ERROR_DEVICE_LOST`) ends both. The
+    /// second waits for imported fences on the CPU, so that another program's slow work does not hold up the first one's frames. The
+    /// driver's device closes with the last of them. If that is the first, join the thread that used the second before: a debug build
+    /// panics if it still runs. None if memory ran out for the second.
+    pub fn create_two(validation: bool, fatal: bool, rays: bool, cache: Option<&Cache>) -> Result<(Self, Option<Self>), Error> {
+        let (mut raw, mut second) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let (file, other, shaders) = Self::kept(cache);
+        Error::status(unsafe { rv_device_create(validation, fatal, rays, file, other, shaders, &mut raw, &mut second) })?;
+        let pair = (!second.is_null()).then(Pair::default);
+        Ok((Self::created(raw, pair.clone().map(|pair| (pair, false)))?, Self::created(second, pair.map(|pair| (pair, true))).ok()))
+    }
+    fn kept(cache: Option<&Cache>) -> (*const std::ffi::c_char, *const std::ffi::c_char, u64) {
+        let none = std::ptr::null();
+        cache.map_or((none, none, 0), |c| (c.file.as_ptr(), c.other.as_ref().map_or(none, |o| o.as_ptr()), c.shaders))
+    }
+    fn created(raw: *mut c_void, pair: Option<(Pair, bool)>) -> Result<Self, Error> {
+        let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;
+        Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()), pair }) })
+    }
+    /// What tells when both devices of [`Device::create_two`] have closed; None for a device that is alone.
+    pub fn pair(&self) -> Option<Pair> { self.inner.pair.as_ref().map(|(pair, _)| pair.clone()) }
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> {
         let mut raw = std::ptr::null_mut();
         Error::status(unsafe { rv_device_adopt(&native, &mut raw) })?;
-        let raw = NonNull::new(raw).ok_or(Error::InvalidHandle)?;
-        Ok(Self { inner: Arc::new(DeviceInner { raw, pipeline_cache: Mutex::new(()) }) })
+        Self::created(raw, None)
     }
     pub fn validation_messages() -> u32 { unsafe { rv_validation_messages().max(0) as u32 } }
     pub fn facts(&self) -> Result<DeviceFacts, Error> {
@@ -1007,7 +1086,8 @@ mod linux {
             let fd = unsafe { rv_fence_take(self.raw()) };
             (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
         }
-        /// The next submit waits for `fence` on the GPU; without SYNC_FD semaphore import this waits on the CPU now.
+        /// The next submit waits for `fence` on the GPU; without SYNC_FD semaphore import, or on the second device of `create_two`,
+        /// this waits on the CPU now.
         pub fn import_sync_file(&self, fence: OwnedFd) -> Result<(), Error> {
             status(unsafe { rv_sync_file_import(self.raw(), fence.into_raw_fd()) })
         }

@@ -12,8 +12,8 @@ use vulkan_sys as sys;
 
 pub use sys::{
     GeometryKind,
-    AccelerationSizes, Acquire, Binding, BlitDescriptor, BufferKind, DeviceFacts, DeviceMemory, NativeHandles,
-    PipelineDescriptor, Rect, SamplerDescriptor, Size, TextureDescriptor,
+    AccelerationSizes, Acquire, Binding, BlitDescriptor, BufferKind, Cache, DeviceFacts, DeviceMemory, NativeHandles,
+    Pair, PipelineDescriptor, Rect, SamplerDescriptor, Size, TextureDescriptor,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,11 +54,24 @@ fn error(operation: &'static str, error: sys::Error) -> Error {
 
 pub struct Device(sys::Device);
 impl Device {
+    /// See [`sys::Device::trim`].
     pub fn trim(&self) { self.0.trim(); }
+    /// How many destroyed objects still wait for the GPU, or for a submit or [`Device::trim`] to look.
+    pub fn waiting(&self) -> u32 { self.0.waiting() }
+    /// The bytes of large upload memory that nothing uses now.
+    #[cfg(test)]
+    pub(crate) fn spare(&self) -> u64 { self.0.spare() }
+    pub(crate) fn hold_reclaim(&self, duration: std::time::Duration) { self.0.hold_reclaim(duration); }
     pub fn create(validation: bool, fatal_validation: bool, rays: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation, rays).map_err(|failure| error("device_create", failure)).map(Self) }
-    pub fn create_with_cache(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&std::ffi::CStr>) -> Result<Self, Error> {
+    pub fn create_with_cache(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&sys::Cache>) -> Result<Self, Error> {
         sys::Device::create_with_cache(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(Self)
     }
+    /// The same, and a second device over the same driver device and queue for another thread. See [`sys::Device::create_two`].
+    pub fn create_two(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&sys::Cache>) -> Result<(Self, Option<Self>), Error> {
+        sys::Device::create_two(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(|(first, second)| (Self(first), second.map(Self)))
+    }
+    /// What tells when both devices of [`Device::create_two`] have closed; None for a device that is alone.
+    pub fn pair(&self) -> Option<Pair> { self.0.pair() }
     /// A device over the app's handles: it records into the app's command buffers and never submits.
     pub fn adopt(native: NativeHandles) -> Result<Self, Error> { sys::Device::adopt(native).map_err(|failure| error("device_adopt", failure)).map(Self) }
     pub fn native_handles(&self) -> Result<NativeHandles, Error> { self.0.native_handles().map_err(|failure| error("device_native", failure)) }

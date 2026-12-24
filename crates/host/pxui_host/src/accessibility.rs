@@ -38,7 +38,8 @@ impl Accessibility {
 
     /// Call once per frame before `Ui::frame`: follows VoiceOver on/off, publishes the previous frame's
     /// tree when its revision changed, and injects the client's queued actions for the frame's registered `surface`.
-    pub fn frame(&mut self, ui: &mut pxui::Ui, surface: u64) {
+    /// True if it injected some, which the next frame has to do.
+    pub fn frame(&mut self, ui: &mut pxui::Ui, surface: u64) -> bool {
         if self.polls == 0 {
             self.listening = Bridge::voiceover();
         }
@@ -53,7 +54,7 @@ impl Accessibility {
             }
         }
         if !self.enabled {
-            return;
+            return false;
         }
         let pxui::A11yTree { strings, revision, first_child: first_top } = ui.a11y_tree();
         if self.revision != Some(revision) {
@@ -88,6 +89,7 @@ impl Accessibility {
             }
             ui.inject_a11y(&actions[..count]);
         }
+        count > 0
     }
 
     /// NSAccessibility notifications posted so far.

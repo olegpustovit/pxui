@@ -69,6 +69,12 @@ pub fn push_window_event(window: u32, kind: i32) -> bool {
     unsafe { super::ffi::pxui_sdl3_test_push_window_event(window, kind) }
 }
 
+/// SDL gives the keys of SDL window `window` their text.
+pub fn text_input_active(window: u32) -> bool {
+    // SAFETY: an id that names no window reads as inactive.
+    unsafe { super::ffi::pxui_sdl3_test_text_input_active(window) }
+}
+
 pub fn push_numeric_trace() -> bool {
     // SAFETY: the helper queues fixed pointer, keyboard, resize, wheel and pinch events.
     unsafe { super::ffi::pxui_sdl3_test_push_numeric_trace() }
@@ -111,6 +117,25 @@ pub fn dialog_finish_huge(id: i32) -> bool {
     // SAFETY: the helper passes a bounded 5000-entry list to exercise native selection limits.
     unsafe { super::ffi::pxui_sdl3_test_dialog_finish_huge(id) }
 }
+
+/// Gives SDL's keyboard focus to SDL window `window`, or takes it away, without touching the desktop's.
+#[cfg(target_os = "macos")]
+pub fn key_window(window: u32, key: bool) {
+    // SAFETY: posts one AppKit notification about a window, or about none for a stale id.
+    unsafe { super::ffi::pxui_sdl3_test_key_window(window, key) }
+}
+
+/// Queues one AppKit event for SDL window `window`: 0 the right button down in its middle, 1 up, 2 a key down, 3 its repeat, 4 up.
+/// `code` and `text` are the key's virtual code and characters.
+#[cfg(target_os = "macos")]
+pub fn post_input(window: u32, kind: i32, code: u16, text: &std::ffi::CStr) {
+    // SAFETY: the helper copies the text into the event it posts.
+    unsafe { super::ffi::pxui_sdl3_test_post_input(window, kind, code, text.as_ptr()) }
+}
+
+/// Secure Keyboard Entry, counted rather than turned.
+#[cfg(target_os = "macos")]
+pub use secure_input_sys::test_util::{app_active, keyboard as secure_keyboard, refuse as refuse_secure_keyboard};
 
 pub fn post_scroll(points: i32, phase: i32) {
     // SAFETY: the helper posts one native trackpad event; it is a no-op off macOS.

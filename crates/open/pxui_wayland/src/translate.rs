@@ -1,6 +1,6 @@
 //! The pure half of the host: Wayland's raw input facts become `input` events with pxui_sdl's conventions
 //! (logical points, SDL's key naming, wheel y positive away from the user, trackpad deltas in points).
-use input::{Event, Key, MouseButton, ScrollPhase, seat::{Axis, Input}};
+use input::{Event, EventText, Key, MouseButton, ScrollPhase, seat::{Axis, Input}};
 
 /// The key an xkb event names. `sym` is the key's unshifted keysym and `utf32` its character (0 if none), as SDL
 /// names a key by its unshifted keycode; `evdev` is the scancode, the fallback for letters and digits on non-Latin
@@ -110,6 +110,27 @@ pub fn uri_list(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|uri| crate::portal::uri_path(uri).ok()).collect()
 }
 
+/// The longest address taken from a dropped list, which is also the longest a window here gives away.
+const MAX_LINK: usize = 8192;
+
+/// The first address of a dropped list that is not a file's: a scheme, a colon and only the visible ASCII that an
+/// address is made of. Any program can write the list, so nothing that could hide or reorder what is shown gets by.
+fn link(list: &[u8]) -> Option<String> {
+    list.split(|&b| b == b'\n')
+        .map(|line| line.trim_ascii())
+        .filter(|line| line.len() <= MAX_LINK && line.iter().all(u8::is_ascii_graphic))
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .find(|uri| {
+            uri.split_once(':').is_some_and(|(scheme, rest)| {
+                scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+                    && !scheme.eq_ignore_ascii_case("file")
+                    && !rest.is_empty()
+            })
+        })
+        .map(str::to_owned)
+}
+
 pub(super) fn dropped(
     format: i32,
     bytes: &[u8],
@@ -130,7 +151,8 @@ pub(super) fn dropped(
             .collect::<Result<Vec<_>, _>>()
     };
     match paths {
-        Ok(paths) if paths.is_empty() => {}
+        // A list that names no file is a link dragged out of a browser or another program.
+        Ok(paths) if paths.is_empty() => events.extend(link(bytes).map(|uri| Event::LinkDropped { position, uri })),
         Ok(paths) => events.push(Event::files_dropped(position, paths)),
         Err(_) => events.push(Event::FilesDropped { position, paths: Err("The file drop was invalid or too large.".into()) }),
     }
@@ -286,7 +308,7 @@ impl Seat {
                 let delta = (raw.x, raw.y);
                 return Some(Input::Motion { time_us: u64::from(time) * 1000, position: pointer, delta, unaccelerated: delta });
             }
-            crate::BUTTON => return Some(Input::Button { time, button: raw.a as u32, pressed: raw.b != 0 }),
+            crate::BUTTON => return Some(Input::Button { time, button: raw.a as u32, pressed: raw.b > 0 }),
             crate::AXIS => { self.scroll[vertical] += raw.x; self.time = time; }
             crate::AXIS_DISCRETE => self.steps[vertical] += raw.b,
             crate::AXIS_SOURCE => {
@@ -313,14 +335,14 @@ impl Seat {
 pub struct Repeat {
     pub rate: i32,
     pub delay: i32,
-    held: Option<(i32, Key, Option<String>, f64)>,
+    held: Option<(i32, Key, Option<EventText>, f64)>,
 }
 
 impl Repeat {
     pub fn new() -> Repeat {
         Repeat { rate: 25, delay: 600, held: None }
     }
-    pub fn press(&mut self, code: i32, key: Key, text: Option<String>, repeats: bool, now: f64) {
+    pub fn press(&mut self, code: i32, key: Key, text: Option<EventText>, repeats: bool, now: f64) {
         self.held = (repeats && self.rate > 0).then(|| (code, key, text, now + f64::from(self.delay) / 1000.0));
     }
     pub fn release(&mut self, code: i32) {
@@ -337,7 +359,7 @@ impl Repeat {
     }
     /// The key (and its text) to press again if a repeat is due. A host that fell behind gets one repeat,
     /// not a burst.
-    pub fn due(&mut self, now: f64) -> Option<(Key, Option<String>)> {
+    pub fn due(&mut self, now: f64) -> Option<(Key, Option<EventText>)> {
         let interval = 1.0 / f64::from(self.rate.max(1));
         let held = self.held.as_mut().filter(|held| now >= held.3)?;
         held.3 = if held.3 + interval > now { held.3 + interval } else { now + interval };
@@ -494,6 +516,39 @@ mod tests {
             events.clear();
             dropped(1, bad, at, &mut events);
             assert!(matches!(events.as_slice(), [Event::FilesDropped { position, paths: Err(_) }, Event::FileDragEnded] if *position == at));
+        }
+    }
+
+    #[test]
+    fn a_dropped_list_with_no_file_is_a_link() {
+        let at = (12.5, 28.25);
+        let mut events = Vec::new();
+        dropped(1, b"# from a browser\r\nnot an address\r\nhttps://example.org/a%20b?q=1\r\nhttps://example.org/second\r\n", at, &mut events);
+        assert_eq!(events, [Event::LinkDropped { position: at, uri: "https://example.org/a%20b?q=1".into() }, Event::FileDragEnded]);
+        for none in [b"file://remote/x\n".as_slice(), b"just words", b"https:", b"http://two words", b"1http://x", b"https://\xff"] {
+            events.clear();
+            dropped(1, none, at, &mut events);
+            assert_eq!(events, [Event::FileDragEnded], "{none:?}");
+        }
+        // Another program wrote it: too long, or with something that hides or reorders what is shown.
+        let long = |len: usize| format!("https://x/{}", "a".repeat(len - 10));
+        for (list, taken) in [
+            (long(MAX_LINK), true), (long(MAX_LINK + 1), false), ("https://x/\u{202e}moc".into(), false),
+            ("https://x/a\x1bb".into(), false), ("https://x/a\tb".into(), false), ("FILE:///etc/passwd".into(), false),
+        ] {
+            events.clear();
+            dropped(1, list.as_bytes(), at, &mut events);
+            assert_eq!(events.iter().any(|event| matches!(event, Event::LinkDropped { uri, .. } if *uri == list)), taken, "{list:.40}");
+            assert_eq!(events.last(), Some(&Event::FileDragEnded));
+        }
+        // A file beside a link is a drop of files; a byte 0 or a failed transfer is no link.
+        events.clear();
+        dropped(1, b"https://x/\r\nfile:///tmp/a\r\n", at, &mut events);
+        assert!(matches!(events[..], [Event::FilesDropped { .. } | Event::FilesDroppedBytes { .. }, Event::FileDragEnded]), "{events:?}");
+        for bad in [b"https://x/\0".as_slice(), b""] {
+            events.clear();
+            dropped(1, bad, at, &mut events);
+            assert!(!events.iter().any(|event| matches!(event, Event::LinkDropped { .. })));
         }
     }
 

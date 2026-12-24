@@ -22,6 +22,7 @@ Dependencies are std and `cc`; `pxui_text` alone adds cosmic-text for shaping an
 | `ogpu_metal`, `metal_sys` | Metal backend and its Objective-C++ shim |
 | `ogpu_vulkan`, `vulkan_sys` | Vulkan backend and its C++ shim (vendored volk and VMA) |
 | `native_layer_token_sys` | the SDL-free handle between a window and the GPU |
+| `secure_input_sys` | macOS Secure Keyboard Entry while a secret field's window has the keyboard |
 | `input` | key, event and frame-input types |
 | `sdl3`, `sdl3_sys` | SDL3 binding |
 | `mem_sys`, `cfmt` | counting allocator (what the zero-allocation tests assert against), C-style formatting |
@@ -198,6 +199,30 @@ while win.pump(&mut events) {
 ```
 
 Input is data in, output is data out: there are no callbacks into the platform.
+
+## Updating an app to this PXUI
+
+Move the submodule to the new commit, run `cargo check --workspace --all-targets` (it also puts `skrifa` in the app's `Cargo.lock`),
+then the app's own tests. An app that links the library needs the libpxui of the same commit or a later one.
+
+New since ABI 2.38 (`bc029067`), now 2.48; the rows are in [docs/abi.md](docs/abi.md):
+
+- **Text has the weight of macOS on every platform** ([docs/text-weight.md](docs/text-weight.md)). No call, no setting. Advances, line
+  breaks and carets stay as they were.
+- **Fractional scales are exact.** Glyphs, edges and scroll offsets follow the screen's own scale; at 1.65 text used to be drawn at 2 and
+  scaled down.
+- Typing: the first letter after a window or a field gets the keyboard is kept, and an Enter just before it loses the keyboard is heard.
+- Lists prepare their rows once while a window is resized; text that fits on one line is not shaped again.
+- Linux: colour emoji, the system's fonts, rich and primary clipboards, drops of files, tray items of Qt and KDE, a faster first picture.
+- New calls: styled fields and undoable prose edits, `Ui::key_pressed_in`, `Cursor::Pointer`, pictures from video and shared memory.
+
+Nothing public is gone, and no C export changed. What can stop a Rust build: records that grew (`Segmented`, `SelectionList`, `SectionList`,
+`Slider`, `Overlay`) where an app lists every field instead of starting from `DEFAULT`, and a `match` without a wildcard on `input::Event`
+(`FilesDroppedBytes`), `Cursor` and the hosts' `CursorShape` (`Pointer` and others) or `Target` (`Reveal`). `Accessibility::frame` returns a
+`bool`. The second argument of `Instance::light_extra` is the weight (1), no longer the scale.
+
+What moves in an app's tests: every picture with text in it, and sums of glyph coverage. Text has 14 to 18 % more ink when dark and up to
+42 % when light and small, so record them again and look at them once. Remove what made up for thin text, such as a heavier face for body text.
 
 ## Working here
 

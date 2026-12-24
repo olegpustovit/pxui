@@ -1,4 +1,6 @@
 use crate::{ClipboardMedia, Window};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::TextKind;
 use pxui::Error;
 
 /// Native input and platform output for one UI/window pair.
@@ -7,8 +9,10 @@ pub struct Platform {
     applied: Option<(usize, u64)>,
     #[cfg(target_os = "linux")]
     cursor: Option<crate::CursorShape>,
-    #[cfg(target_os = "linux")]
-    text_area: Option<((i64, i64, i64, i64), i64)>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    text_area: Option<(((i64, i64, i64, i64), i64), TextKind)>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    end_composition: bool,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     menu_hash: Option<u64>,
     pending: Vec<input::Event>,
@@ -80,6 +84,14 @@ fn convert_menu_items(items: &[pxui::MenuItem<'_>], flat_index: &mut i64) -> Vec
         });
     }
     out
+}
+
+pub(crate) fn appearance(system: u32) -> pxui::Appearance {
+    match system {
+        1 => pxui::Appearance::Light,
+        2 => pxui::Appearance::Dark,
+        _ => pxui::Appearance::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -268,11 +280,7 @@ impl Platform {
     /// assert_eq!(pxui_host::Platform::default().appearance(), pxui::Appearance::Unknown);
     /// ```
     pub fn appearance(&self) -> pxui::Appearance {
-        match self.appearance {
-            1 => pxui::Appearance::Light,
-            2 => pxui::Appearance::Dark,
-            _ => pxui::Appearance::Unknown,
-        }
+        appearance(self.appearance)
     }
 
     /// Returns the reduced-motion preference cached at construction or by the last pump.
@@ -466,15 +474,31 @@ impl Platform {
     pub fn set_cursor(&mut self, cursor: Option<crate::CursorShape>) { self.cursor = cursor; }
 
     /// Where the host itself takes typed text while no field of the UI does: a region and the caret's x offset in it,
-    /// as in the frame's own IME output. For content PXUI does not edit, such as a terminal. `None` ends it.
+    /// as in the frame's own IME output. For content PXUI does not edit, such as a terminal or a web page. `None` ends it.
+    /// `kind` says what the content takes; a focused field of the UI goes first.
     /// Allocates: never.
     /// Panics: never.
     ///
     /// ```
-    /// pxui_host::Platform::default().set_text_area(Some(((0, 0, 640, 480), 0)));
+    /// pxui_host::Platform::default().set_text_area(Some(((0, 0, 640, 480), 0)), pxui_host::TextKind::Text);
     /// ```
-    #[cfg(target_os = "linux")]
-    pub fn set_text_area(&mut self, area: Option<((i64, i64, i64, i64), i64)>) { self.text_area = area; }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn set_text_area(&mut self, area: Option<((i64, i64, i64, i64), i64)>, kind: TextKind) {
+        self.text_area = area.map(|area| (area, kind));
+    }
+
+    /// Ends what the input method is composing at the next `apply`: the focus moved where the UI does not see it, to
+    /// another field of a web page for one, and what was begun must not go on there.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// pxui_host::Platform::default().end_composition();
+    /// ```
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn end_composition(&mut self) {
+        self.end_composition = true;
+    }
 
     /// Applies the UI text input, cursor, background and clipboard output to its window.
     ///
@@ -485,19 +509,39 @@ impl Platform {
         let ime = (out.has_ime != 0).then(|| {
             ((out.ime_rect[0], out.ime_rect[1], out.ime_rect[2], out.ime_rect[3]), out.ime_caret)
         });
+        // The host's own area, while no field of the UI takes text.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let own = self.text_area.filter(|_| ime.is_none());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if std::mem::take(&mut self.end_composition) {
+            window.reset_text_input().map_err(|_| Error::Host("could not end the composition"))?;
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let options = if ime.is_some() { ui.text_traits() } else { pxui::TextTraits::default() };
-            window.set_text_input_with_options(ime, pxui_sdl::TextInputOptions {
-                autocorrect: options.autocorrects() as u32,
-                capitalization: options.capitalizes() as u32,
-                action: options.return_key() as u32,
-                secure: ime.is_some() && ui.secure_text_input(),
-                email: cfg!(target_os = "ios") && ime.is_some() && ui.email_text_input(),
-            }).map_err(|_| Error::Host("could not set native text input"))?;
+            #[cfg(target_os = "macos")]
+            let (area, keys, secret) = (ime.or(own.map(|(area, _)| area)), matches!(own, Some((_, TextKind::Keys))), matches!(own, Some((_, TextKind::Secret))));
+            #[cfg(target_os = "ios")]
+            let (area, keys, secret) = (ime, false, false);
+            if keys {
+                window.set_key_text(true).map_err(|_| Error::Host("could not set native text input"))?;
+            } else {
+                window.set_key_text(false).map_err(|_| Error::Host("could not set native text input"))?;
+                window.set_text_input_with_options(area, pxui_sdl::TextInputOptions {
+                    autocorrect: (options.autocorrects() && !secret) as u32,
+                    capitalization: if secret { 0 } else { options.capitalizes() as u32 },
+                    action: options.return_key() as u32,
+                    secure: secret || (ime.is_some() && ui.secure_text_input()),
+                    email: cfg!(target_os = "ios") && ime.is_some() && ui.email_text_input(),
+                }).map_err(|_| Error::Host("could not set native text input"))?;
+            }
         }
         #[cfg(target_os = "linux")] {
-            window.set_text_input_with_privacy(ime.or(self.text_area), ime.is_some() && ui.secure_text_input()).map_err(|_| Error::Host("could not set native text input"))?;
+            if matches!(own, Some((_, TextKind::Secret | TextKind::Keys))) {
+                window.set_key_text(true).map_err(|_| Error::Host("could not set native text input"))?;
+            } else {
+                window.set_text_input_with_privacy(ime.or(own.map(|(area, _)| area)), ime.is_some() && ui.secure_text_input()).map_err(|_| Error::Host("could not set native text input"))?;
+            }
             // shortcut: pxui has no host-facing surrounding-text API yet; clear stale IME context when unfocused.
             window.set_surrounding_text(None).map_err(|_| Error::Host("could not clear surrounding text"))?;
             use pxui_wayland::CursorShape;

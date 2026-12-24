@@ -83,6 +83,18 @@ export!(pub unsafe fn pxui_ui_key_pressed(ui: *mut PxuiUi, code: u32, modifiers:
     0
 });
 
+// ABI 2.48: the same for the keys that came while `box_` had the focus, also when it lost it later in the frame.
+export!(pub unsafe fn pxui_ui_key_pressed_in(ui: *mut PxuiUi, box_: *const crate::PxuiBox, code: u32, modifiers: u32, out: *mut u8) -> i32 {
+    let Some(state) = (unsafe { get(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    let Some(k) = key(code) else { return unsafe { fail(ui, "unknown key code") }; };
+    if modifiers > 16 { return unsafe { fail(ui, "invalid modifier mask") }; }
+    if box_.is_null() || out.is_null() { return unsafe { fail(ui, "null key argument") }; }
+    let engine = unsafe { &*state.engine };
+    let Some(box_) = crate::state::live_box(engine, unsafe { *box_ }) else { return unsafe { crate::state::fail_code(ui, "stale key box", crate::PXUI_ERR_STALE) }; };
+    unsafe { out.write(engine.key_pressed_in(&box_, k, modifiers) as u8); }
+    0
+});
+
 #[cfg(test)]
 mod held_key_tests {
     use super::*;

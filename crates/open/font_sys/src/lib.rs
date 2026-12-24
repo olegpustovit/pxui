@@ -67,6 +67,7 @@ mod apple {
         fn CTFontDescriptorCreateWithAttributes(attributes:Ref)->Ref;
         fn CTFontDescriptorCreateMatchingFontDescriptors(descriptor:Ref,mandatory:Ref)->Ref;
         fn CTFontCopyAttribute(font:Ref,attribute:Ref)->Ref;
+        fn CTFontCreateWithName(name:Ref,size:f64,matrix:Ref)->Ref;
         fn CTFontCreateWithGraphicsFont(font:Ref,size:f64,matrix:Ref,attributes:Ref)->Ref;
         fn CTFontGetAscent(font:Ref)->f64;
         fn CTFontGetDescent(font:Ref)->f64;
@@ -137,6 +138,14 @@ mod apple {
         let languages=Owned::new(unsafe { CFArrayCreate(ptr::null(),&language.raw(),1,ptr::null()) })?;
         let cascade=Owned::new(unsafe { CTFontCopyDefaultCascadeListForLanguages(base.raw(),languages.raw()) })?;
         if let Some(path)=select(cascade.raw(),cluster) { return Some(path); }
+        // macOS 27 has PingFang, its first choice for Chinese, only with hvgl outlines, and the registry below no longer names other
+        // faces. These come with every macOS. CTFontCreateWithName answers with another face when one is missing: the checks refuse it.
+        let traditional=["zh-Hant","zh_Hant","zh-TW","zh_TW","zh-HK","zh_HK","zh-MO","zh_MO"].iter().any(|t|locale.starts_with(t));
+        for name in if traditional { ["STHeitiTC-Light","HiraginoSansGB-W3","HiraginoSans-W3"] } else { ["HiraginoSansGB-W3","STHeitiSC-Light","HiraginoSans-W3"] } {
+            let name=Owned::string(name)?;
+            let Some(font)=Owned::new(unsafe { CTFontCreateWithName(name.raw(),14.0,ptr::null()) }) else { continue };
+            if covers(&font,cluster) { if let Some(path)=path(&font) { return Some(path); } }
+        }
         // Ask the OS font registry when the preferred cascade has no supported outline format.
         let charset=Owned::new(unsafe { CFCharacterSetCreateWithCharactersInString(ptr::null(),text.raw()) })?;
         let key=unsafe { kCTFontCharacterSetAttribute };

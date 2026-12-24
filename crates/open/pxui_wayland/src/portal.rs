@@ -7,14 +7,17 @@ use input::Event;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{ErrorKind, Read as _};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+pub(crate) mod dialogs;
 pub(crate) mod disks;
+pub(crate) mod awake;
 pub(crate) mod notifications;
+pub(crate) mod pairing;
 pub(crate) mod settings;
 pub(crate) mod tray;
 
@@ -59,6 +62,7 @@ unsafe extern "C" {
     fn pd_no_reply(m: *mut RawMsg) -> c_int;
     fn pd_limit(c: *mut RawConn, bytes: i64);
     fn pd_wait_either(bus: c_int, wake: c_int, timeout_ms: c_int) -> c_int;
+    fn pd_watch_folder(path: *const c_char) -> c_int;
 }
 
 const METHOD_RETURN: i32 = 2;
@@ -150,10 +154,13 @@ fn valid_path(path: &str) -> bool {
 
 /// Sleeps until the bus has a message or the owner of a service writes to `listen`; false once that has closed it. An error
 /// when neither happens by `until`.
-fn sleep(conn: &Conn, listen: &UnixStream, until: Option<Instant>) -> Result<bool, String> {
+fn sleep(conn: &Conn, listen: &UnixStream, until: Option<Instant>) -> Result<bool, String> { sleep_on(conn.fd(), listen, until) }
+
+/// The same for a bus known by its descriptor, or for none: -1.
+fn sleep_on(bus: i32, listen: &UnixStream, until: Option<Instant>) -> Result<bool, String> {
     let limit = until.map_or(-1, |until| until.saturating_duration_since(Instant::now()).as_millis() as c_int + 1);
     // SAFETY: both descriptors stay open while this waits.
-    match unsafe { pd_wait_either(conn.fd(), listen.as_raw_fd(), limit) } {
+    match unsafe { pd_wait_either(bus, listen.as_raw_fd(), limit) } {
         0 => return Ok(true),
         2 => return Err("the service does not answer".to_owned()),
         _ => {}
@@ -163,6 +170,56 @@ fn sleep(conn: &Conn, listen: &UnixStream, until: Option<Instant>) -> Result<boo
         Ok(0) => Ok(false),
         Err(error) if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Err(error.to_string()),
         _ => Ok(true),
+    }
+}
+
+const CLOSED: &str = "the session bus closed";
+
+/// Keeps a service of the session's own desktop on the bus: `serve` has it from when there is one until it closes, and has the
+/// next one after that. `lost` hears why there is none meanwhile. Nothing polls: the folder of the bus's socket says when it is there.
+fn stay(address: Option<&str>, listen: &UnixStream, serve: &mut dyn FnMut(Conn) -> Result<(), String>, lost: &mut dyn FnMut(String)) -> Result<(), String> {
+    // A bus that has just made its socket may not listen to it yet.
+    const SOON: Duration = Duration::from_millis(50);
+    const SOON_TIMES: u32 = 20;
+    let address = address.map(str::to_owned).or_else(|| std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|a| !a.is_empty()))
+        .or_else(|| Some(format!("unix:path={}", std::path::Path::new(&std::env::var_os("XDG_RUNTIME_DIR")?).join("bus").display())))
+        .ok_or("no session bus")?;
+    let folder = address.strip_prefix("unix:path=").and_then(|rest| rest.split([',', ';']).next())
+        .and_then(|socket| std::path::Path::new(socket).parent()).map_or(-1, |folder| {
+            let folder = cstr(folder.to_str().unwrap_or(""));
+            // SAFETY: a NUL-terminated path.
+            unsafe { pd_watch_folder(folder.as_ptr()) }
+        });
+    // SAFETY: a new descriptor that is ours alone.
+    let mut folder = (folder >= 0).then(|| unsafe { std::fs::File::from_raw_fd(folder) });
+    let (mut said, mut soon) = (false, 0u32);
+    loop {
+        let why = match Conn::open(&address) {
+            Ok(conn) => {
+                soon = 0;
+                let since = Instant::now();
+                let why = match serve(conn) {
+                    Err(why) if folder.is_some() => why,
+                    end => return end,
+                };
+                // One that throws us out at once would do it again: then the folder says when there is another.
+                let again = why == CLOSED && since.elapsed() >= Duration::from_secs(1);
+                lost(why.clone());
+                said = true;
+                if again { continue; }
+                why
+            }
+            Err(why) => why,
+        };
+        let Some(folder) = &mut folder else { return Err(why) };
+        if !std::mem::replace(&mut said, true) { lost(why); }
+        let until = (soon > 0).then(|| Instant::now() + SOON);
+        match sleep_on(folder.as_raw_fd(), listen, until) {
+            Ok(false) => return Ok(()),
+            Ok(true) => if folder.read(&mut [0; 4096]).is_ok() { soon = SOON_TIMES; },
+            Err(_) if until.is_some() => soon -= 1,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -176,7 +233,7 @@ fn clean(text: &str, limit: usize, lines: bool) -> String {
             if lines && ch == '\n' { gap = Some('\n'); } else { gap = gap.or(Some(' ')); }
             continue;
         }
-        if ch.is_control() || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}') { continue; }
+        if ch.is_control() || matches!(ch, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}') { continue; }
         let space = gap.take().filter(|_| !out.is_empty());
         if out.len() + space.map_or(0, char::len_utf8) + ch.len_utf8() > limit { break; }
         out.extend(space);
@@ -303,7 +360,12 @@ const MAX_OPEN: usize = 8;
 
 static NEXT_DIALOG: AtomicI64 = AtomicI64::new(1);
 
-/// One window's portal connection and its open dialogs. A portal that exits while dialogs are open (the
+/// An id no other dialog of this process has.
+pub(crate) fn next_dialog() -> i64 { NEXT_DIALOG.fetch_add(1, Ordering::Relaxed) }
+
+fn too_many() -> String { format!("at most {MAX_OPEN} file dialogs are open at once") }
+
+/// The portal connection of one window, or of the dialogs without one, and its open dialogs. A portal that exits while dialogs are open (the
 /// bus fails only unanswered calls) is seen by its name losing its owner: those dialogs fail.
 pub(crate) struct Portal {
     conn: Conn,
@@ -379,13 +441,12 @@ impl Portal {
         self.conn.buffered()
     }
 
-    /// Asks the portal for a dialog over the window `parent` ("wayland:<handle>", or "") and returns at once with
-    /// its id; `pump` delivers the answer.
-    pub(crate) fn show(&mut self, parent: &str, filters: &[DialogFilter], default_location: Option<&str>, kind: DialogKind) -> Result<i64, Error> {
+    /// Asks the portal for the dialog `id` over the window `parent` ("wayland:<handle>", or "") and returns at once;
+    /// `pump` delivers the answer.
+    pub(crate) fn show(&mut self, id: i64, parent: &str, filters: &[DialogFilter], default_location: Option<&str>, kind: DialogKind) -> Result<(), Error> {
         if self.open.len() >= MAX_OPEN {
-            return Err(format!("at most {MAX_OPEN} file dialogs are open at once"));
+            return Err(too_many());
         }
-        let id = NEXT_DIALOG.fetch_add(1, Ordering::Relaxed);
         let token = format!("pxui_dialog{id}");
         let path = format!("{DESKTOP_PATH}/request/{}/{token}", self.sender);
         // Subscribed before the call: a fast portal answers before its reply names the request.
@@ -434,7 +495,7 @@ impl Portal {
         m.close();
         let serial = self.conn.send(m).ok_or_else(|| "the file dialog request is not valid D-Bus (a NUL or invalid UTF-8)".to_owned())?;
         self.open.push(Open { id, serial, path });
-        Ok(id)
+        Ok(())
     }
 
     /// Appends an `Event::FileDialog` for each dialog the portal answered.

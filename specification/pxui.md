@@ -615,7 +615,8 @@ intent), `dialog(key, title, &[DialogButton], &Dialog, body) -> Chosen` (the key
 each goes `seconds` after it first showed, timed by the engine through `repaint_at_time` and keyed by
 its id, and is returned once for the caller to drop), `icon_button(key, Icon, name, &IconButton) -> Response`,
 `search_field(key, value, &SearchField)` and `image(label, &Image, Fit, w, h)`. Every widget is
-one Tab stop. A click focuses as on macOS: the nearest focusable box at or around the press takes the
+one Tab stop, in reading order. Tab and Shift-Tab also reach a control that is scrolled out of view and scroll every scroll box
+around it as little as shows it; what no scrolling can show is no stop. A click scrolls nothing and focuses as on macOS: the nearest focusable box at or around the press takes the
 keyboard focus unless it is `TAB_ONLY` (buttons, checkboxes, radios, tabs, segments, dropdowns, menus,
 icon buttons: the kit's buttons and toggles keep that rule); text fields, the search field, the slider
 and the list, tree and table (from a press on a row) take it; arrows move inside groups and mirror under `Rtl`. Row text is in
@@ -779,7 +780,8 @@ Home/End, Escape to leave, `?readonly`, `?errors` (gutter marks) and `?spans`
 (tinted ranges). It draws only additive pixels, so no kit fixture changed. Tab inserts (two
 spaces; Shift-Tab takes them off; the box carries `Ui.keep_tab`, so focus traversal leaves it alone),
 `~wrap` (rows of a monospaced line, the gutter numbers logical lines) and `text_area`, which also
-reports Command/Ctrl-Enter (the text pane's apply). `Ui.key_pressed` lets a dialog see its Enter.
+reports Command/Ctrl-Enter (the text pane's apply). `Ui.key_pressed` lets a dialog see its Enter, and `Ui.key_pressed_in` a field
+its own, also when the window lost the keyboard right after.
 A `?language` (`Ui.language`: `colorize`, `brackets`, `indent`, `pairs`) makes it a code editor without
 teaching it a language: coloured runs by byte span, the bracket pair at the caret lit, Enter followed by
 the language's indentation, openers typed in pairs (wrapping a selection), closers stepping over

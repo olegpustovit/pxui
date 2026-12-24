@@ -192,6 +192,8 @@ impl Event {
                 raw(TRACKPAD_SCROLLED, code, *x, *y, *time, "")
             }
             Event::OpenUrl(url) => raw(OPEN_URL, 0, 0.0, 0.0, 0.0, url),
+            // The C ABI has no kind for it: no record, which every reader drops.
+            Event::LinkDropped { .. } => raw(0, 0, 0.0, 0.0, 0.0, ""),
             // shortcut: MenuAction id crosses as f64 (exact to 2^53), matching FILE_DIALOG.
             Event::MenuAction(id) => raw(MENU_ACTION, 0, 0.0, 0.0, *id as f64, ""),
             Event::NotificationPermission(granted) => raw(NOTIFICATION_PERMISSION, 0, 0.0, 0.0, u8::from(*granted) as f64, ""),
@@ -220,9 +222,9 @@ impl Event {
             POINTER_RELEASED => Event::PointerReleased(MouseButton::from_code(e.code)?, (e.x, e.y)),
             POINTER_CANCELLED => Event::PointerCancelled(MouseButton::from_code(e.code)?),
             SCROLLED => Event::Scrolled((e.x, e.y)),
-            TEXT_INPUT => Event::TextInput(s?.to_owned()),
+            TEXT_INPUT => Event::TextInput(s?.into()),
             PASTE => Event::Paste(s?.to_owned()),
-            TEXT_EDITING => Event::TextEditing { text: s?.to_owned(), start: e.x as i64, length: e.y as i64 },
+            TEXT_EDITING => Event::TextEditing { text: s?.into(), start: e.x as i64, length: e.y as i64 },
             FILES_DROPPED => {
                 if !e.x.is_finite() || !e.y.is_finite() {return None;}
                 if e.code == 2 {

@@ -177,6 +177,13 @@ pub fn set_hint(name: &str, value: &str) -> std::result::Result<(), Error> {
     }
 }
 
+/// The character the keyboard layout gives a key with these `KeyModifier` bits, for typed text that goes to no input method.
+pub fn key_character(scancode: u32, modifiers: u8) -> Option<char> {
+    // SAFETY: reads SDL's keymap.
+    let code = unsafe { ffi::pxui_sdl3_key_character(scancode, modifiers.into()) };
+    char::from_u32(code).filter(|character| *character != '\0' && !character.is_control())
+}
+
 pub fn clipboard_set_text(text: &str) -> std::result::Result<(), Error> {
     let text = input(text, "clipboard text")?;
     // SAFETY: the CString lives through SDL's copying call.
@@ -588,12 +595,33 @@ impl Window {
         else {Err(sdl_error(ErrorKind::Sdl,"SDL could not configure text input"))}
     }
 
+    /// Says whether this window's focused field is a secret one. On macOS, Secure Keyboard Entry is then on while the window is the key
+    /// window of the active app; elsewhere this does nothing.
+    pub fn set_secure_keyboard(&self, secure: bool) -> std::result::Result<(), Error> {
+        let raw = self.raw()?;
+        #[cfg(target_os = "macos")]
+        // SAFETY: the window handle is live, so its NSWindow is, or is null.
+        unsafe { secure_input_sys::hold(ffi::pxui_sdl3_cocoa_window(raw.as_ptr()).cast(), secure) };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (raw, secure);
+        Ok(())
+    }
+
     pub fn stop_text_input(&self) -> std::result::Result<(), Error> {
         let raw = self.raw()?;
         clear_error();
         // SAFETY: the window handle is live.
         if unsafe { ffi::pxui_sdl3_stop_text_input(raw.as_ptr()) } { Ok(()) }
         else { Err(sdl_error(ErrorKind::Sdl, "SDL could not stop text input")) }
+    }
+
+    /// Ends what the input method is composing; text input stays on.
+    pub fn clear_composition(&self) -> std::result::Result<(), Error> {
+        let raw = self.raw()?;
+        clear_error();
+        // SAFETY: the window handle is live.
+        if unsafe { ffi::pxui_sdl3_clear_composition(raw.as_ptr()) } { Ok(()) }
+        else { Err(sdl_error(ErrorKind::Sdl, "SDL could not end the composition")) }
     }
 
     pub fn clear_text_input_area(&self)->std::result::Result<(),Error> {
@@ -763,7 +791,8 @@ pub enum Event {
     Quit,
     Window(WindowChange),
     /// `modifiers` is a bitmask of `KeyModifier` values; zero means no modifiers.
-    Key { key: Key, modifiers: u8, down: bool, repeat: bool },
+    /// `scancode` is SDL's, the key's place on the keyboard.
+    Key { key: Key, scancode: u32, modifiers: u8, down: bool, repeat: bool },
     TextInput(String),
     TextEditing { text: String, start: i32, length: i32 },
     MouseMotion { x: f64, y: f64, dx: f64, dy: f64 },
@@ -786,7 +815,8 @@ struct RawEvent {
     a: i32, b: i32, c: i32, d: i32, e: i32,
     /// the SDL window the event names; 0: none
     window: u32,
-    _g: i32, _h: i32,
+    /// a key event's scancode
+    g: i32, _h: i32,
     integer_x: i32,
     integer_y: i32,
     id: i32,
@@ -855,7 +885,7 @@ unsafe fn decode(event: &mut RawEvent) -> Option<Event> {
             8 => WindowChange::Resized(event.b, event.c),
             9 => WindowChange::PixelSizeChanged(event.b, event.c), _ => return None,
         }),
-        2 => Event::Key { key: key(event.a, event.b), modifiers: modifiers(event.c), down: event.d != 0, repeat: event.e != 0 },
+        2 => Event::Key { key: key(event.a, event.b), scancode: event.g as u32, modifiers: modifiers(event.c), down: event.d != 0, repeat: event.e != 0 },
         3 => Event::TextInput(unsafe { event_text(event) }),
         4 => Event::TextEditing { text: unsafe { event_text(event) }, start: event.a, length: event.b },
         5 => Event::MouseMotion { x: event.x, y: event.y, dx: event.z, dy: event.w },
@@ -945,6 +975,14 @@ pub fn wait_event_timeout(timeout_ms: i32) -> bool {
     unsafe { ffi::pxui_sdl3_wait_event_timeout(timeout_ms.max(0)) }
 }
 
+/// Tells the bridge that everything polled so far has reached the app. A key that follows a press the app has not seen waits in
+/// AppKit's queue, because the press may open a text field, and SDL makes a key's text only with text input on.
+#[cfg(target_os = "macos")]
+pub fn presses_seen() {
+    // SAFETY: sets flags of the main thread, on which every host pumps events.
+    unsafe { ffi::pxui_sdl3_presses_seen() }
+}
+
 /// Thread-safe while the caller retains the SDL events subsystem.
 pub fn wake() -> bool {
     // SAFETY: the bridge supplies its own initialized event; SDL_PushEvent is thread-safe.
@@ -1029,8 +1067,12 @@ mod ffi {
         pub fn pxui_sdl3_sync_window(window: *mut SDLWindow) -> bool;
         pub fn pxui_sdl3_set_window_background(window: *mut SDLWindow, red: f64, green: f64, blue: f64);
         pub fn pxui_sdl3_start_text_input(window: *mut SDLWindow) -> bool;
+        #[cfg(target_os = "macos")]
+        pub fn pxui_sdl3_cocoa_window(window: *mut SDLWindow) -> *mut c_void;
+        pub fn pxui_sdl3_key_character(scancode: u32, modifiers: u32) -> u32;
         pub fn pxui_sdl3_start_text_input_with_options(window:*mut SDLWindow,autocorrect:u32,capitalization:u32,action:u32,secure:bool,email:bool)->bool;
         pub fn pxui_sdl3_stop_text_input(window: *mut SDLWindow) -> bool;
+        pub fn pxui_sdl3_clear_composition(window: *mut SDLWindow) -> bool;
         pub fn pxui_sdl3_clear_text_input_area(window:*mut SDLWindow)->bool;
         pub fn pxui_sdl3_set_text_input_area(window: *mut SDLWindow, x: c_int, y: c_int, width: c_int, height: c_int, cursor: c_int) -> bool;
         pub fn pxui_sdl3_show_dialog(window: *mut SDLWindow, kind: c_int, names: *const *const c_char,
@@ -1044,6 +1086,12 @@ mod ffi {
         pub fn pxui_sdl3_event_free(event: *mut super::RawEvent);
         pub fn pxui_sdl3_wait_event_timeout(timeout_ms: c_int) -> bool;
         pub fn pxui_sdl3_wake() -> bool;
+        #[cfg(target_os = "macos")]
+        pub fn pxui_sdl3_presses_seen();
+        #[cfg(all(target_os = "macos", feature = "test-util"))]
+        pub fn pxui_sdl3_test_key_window(window: u32, key: bool);
+        #[cfg(all(target_os = "macos", feature = "test-util"))]
+        pub fn pxui_sdl3_test_post_input(window: u32, kind: c_int, code: u16, text: *const c_char);
         pub fn pxui_sdl3_set_live_resize_callback(callback: Option<extern "C" fn(u32)>);
         #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_polling_event_queue() -> bool;
@@ -1061,6 +1109,8 @@ mod ffi {
         pub fn pxui_sdl3_test_push_numeric_trace() -> bool;
         #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_push_window_event(window: u32, kind: c_int) -> bool;
+        #[cfg(feature = "test-util")]
+        pub fn pxui_sdl3_test_text_input_active(window: u32) -> bool;
         #[cfg(feature = "test-util")]
         pub fn pxui_sdl3_test_touch_mouse_emulation_disabled() -> bool;
         #[cfg(feature = "test-util")]
@@ -1144,13 +1194,13 @@ mod tests {
     #[test]
     fn event_wire_record_decodes_without_exposing_native_tags() {
         let mut raw = RawEvent {
-            tag: 2, a: 0, b: b'a' as i32, c: 1 | 8, d: 1, e: 0, window: 0, _g: 0, _h: 0,
+            tag: 2, a: 0, b: b'a' as i32, c: 1 | 8, d: 1, e: 0, window: 0, g: 4, _h: 0,
             integer_x: 0, integer_y: 0, id: 0, x: 0.0, y: 0.0, z: 0.0, w: 0.0,
             text: std::ptr::null_mut(), text_len: 0,touch_id:0,finger_id:0, dialog_urls: std::ptr::null_mut(),
         };
         // SAFETY: this synthetic record contains no borrowed string pointers.
         assert_eq!(unsafe { decode(&mut raw) }, Some(Event::Key {
-            key: Key::Char('a'), modifiers: KeyModifier::Shift as u8 | KeyModifier::Meta as u8,
+            key: Key::Char('a'), scancode: 4, modifiers: KeyModifier::Shift as u8 | KeyModifier::Meta as u8,
             down: true, repeat: false,
         }));
     }

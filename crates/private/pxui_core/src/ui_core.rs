@@ -181,12 +181,19 @@ const HIT_FLAGS: Flags = Flags::CLICKABLE
     .or(Flags::GESTURES);
 // Selectable text takes primary drags and context presses on an existing selection.
 const SELECT_TEXT: Flags = Flags(1 << 22);
+/// A value field that shows its value: Tab opens its editor, and with `EDITS_ON_CLICK` a click does.
+pub(crate) const EDITS: Flags = Flags(1 << 40);
+pub(crate) const EDITS_ON_CLICK: Flags = Flags(EDITS.0 | 1 << 41);
 
 pub use crate::theme::{Bodies, BodyId, Curve, Font, Look, Part, Ring, Shadow, State, States, Theme, Tokens};
 pub use crate::a11y::{A11yAction, A11yTree, Role};
 use crate::a11y::{actions as a11y_actions, state as a11y_state, Action as A11yKind, NO_PARENT};
 pub use crate::layout::{place_anchored, Align, Along, Anchor, Cell, Direction, Grid, Justify, Placement, Side, Track};
 
+
+/// A press on an editor: how many of the frame's keys came before it, where, which click of a double or triple one, and Shift.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EditPress { pub(crate) keys: usize, pub(crate) point: (f32, f32), pub(crate) clicks: i64, pub(crate) shift: bool }
 
 #[derive(Clone, Copy)]
 struct CustomTextInput {
@@ -480,6 +487,9 @@ struct ViewRec {
     reflow: bool,
     /// `run` in layer `layer` holds its output, painted at frame and time `kept_paint`
     valid: bool,
+    /// `built_rect` with what its output covers outside it: a moat, a shadow. Without the views inside it that have an entry of their own:
+    /// those lie elsewhere once moved, and are damaged by their own change.
+    drawn: Option<Rect>,
     layer: i64,
     run: (u32, u32),
     kept_paint: (i64, f64),
@@ -575,6 +585,7 @@ impl ViewRec {
             verify: false,
             reflow: false,
             valid: false,
+            drawn: None,
             layer: 0,
             run: (0, 0),
             kept_paint: (-1, 0.0),
@@ -981,7 +992,8 @@ impl Slot {
     }
 }
 
-/// A hit rectangle in the coordinates of view `view`'s instances: its entry moves and clips it.
+/// A hit rectangle in the coordinates of view `view`'s instances: its entry moves and clips it. One without an area is a focusable box
+/// that is scrolled out of view: the pointer cannot hit it, Tab scrolls to it.
 #[derive(Clone, Copy)]
 struct HitRec {
     file_target: bool,
@@ -1040,6 +1052,9 @@ fn grid_space(w: f32, h: f32, padding: Edges, sideways: bool) -> (f32, f32) {
 /// What a press, a drag, a scroll or a key did to a box this frame.
 #[derive(Clone)]
 pub struct Accumulator {
+    /// This frame's presses, for an editor; of more than fit, the last.
+    pub(crate) presses: [EditPress; 3],
+    pub(crate) press_count: usize,
     pub pressed: bool,
     pub subtree_press: Option<i64>,
     pub released: bool,
@@ -1082,6 +1097,8 @@ pub struct Accumulator {
     /// `Travel` bits: what the trackpad gesture did this frame
     pub travel_bits: u8,
     pub keys: Vec<(Event, Vec<Key>)>,
+    /// Tab or a click opened its editor (`EDITS`)
+    pub(crate) edit_opened: bool,
     pub press_keys: Vec<Key>,
 }
 
@@ -1523,10 +1540,16 @@ pub struct Ui {
     pub(crate) edit_mask: String,
     pub(crate) text_input_options: pxui_types::TextTraits,
     custom_text_input: Option<CustomTextInput>,
+    /// the press `edit_in_order` is at, when a later one follows it
+    pub(crate) earlier_press: Option<EditPress>,
+    /// the caret and anchor of the focused secure field while another field took this frame's keys: (node, caret, anchor)
+    pub(crate) secure_selection: (i64, usize, usize),
     pub edit_value: String,
     pub(crate) edit_work: String,
     edit_paint_text: String,
     prose_strips: Vec<Rect>,
+    /// The prose layout before the one on screen, whose storage the next change uses.
+    pub(crate) prose_spare: Option<Rc<crate::ui_text::Layout>>,
     /// the text `search_field`, `value_field` and `text_area_submit` return borrowed: valid until the next call on the Ui
     pub(crate) returned: String,
     /// The box of the text input widget (text field, line field, search field, text area, value field) built last.
@@ -1553,9 +1576,9 @@ pub struct Ui {
     pub(crate) text_undo_held: i64,
     /// What the host last charged to its memory ledger for this UI; PXUI never reads it.
     pub charged: Bytes,
-    pub(crate) text_rows_seen: Vec<(Option<usize>, Rc<str>, Rc<Vec<(usize, usize, usize)>>)>,
+    pub(crate) text_rows_seen: Vec<(Option<usize>, Rc<String>, Rc<Vec<(usize, usize, usize)>>)>,
     pub(crate) text_panes: usize,
-    pub(crate) text_colors_seen: Vec<(Tokens, Rc<str>, Option<std::ops::Range<usize>>, Rc<Vec<(i64, i64, Rgba)>>)>,
+    pub(crate) text_colors_seen: Vec<(Tokens, Rc<String>, Option<std::ops::Range<usize>>, Rc<Vec<(i64, i64, Rgba)>>)>,
     pub(crate) edit_redo: std::collections::VecDeque<crate::ui_text::EditDelta>,
     pub(crate) edit_group: Option<(crate::ui_text::EditRun, usize, f64)>,
     pub(crate) edit_serial: u64,
@@ -1675,6 +1698,10 @@ pub struct Ui {
     list_heights: HashMap<i64, RowHeights>,
     list_rows: Vec<(i64, usize, usize)>,
     descendant_reveals: Vec<(usize, usize)>,
+    /// The box that Tab moved the focus to, while its scroll boxes may still have to show it, and the builds left for that.
+    focus_reveal: (i64, u32),
+    /// While painting: where a box can be, or be scrolled to, and be seen.
+    reach: Rect,
     /// sizes a build read before layout (slot, width, height; NaN: not read): layout disagreeing
     /// settles the frame
     expected: std::cell::Cell<Vec<ExpectedSize>>,
@@ -1884,10 +1911,13 @@ impl Ui {
             edit_mask: String::new(),
             text_input_options: pxui_types::TextTraits::default(),
             custom_text_input: None,
+            earlier_press: None,
+            secure_selection: (0, 0, 0),
             edit_value: String::new(),
             edit_work: String::new(),
             edit_paint_text: String::new(),
             prose_strips: Vec::new(),
+            prose_spare: None,
             returned: String::new(),
             input_box: None,
             area_cache: Vec::new(),
@@ -2001,6 +2031,8 @@ impl Ui {
             list_heights: HashMap::new(),
             list_rows: Vec::new(),
             descendant_reveals: Vec::with_capacity(4),
+            focus_reveal: (0, 0),
+            reach: UNBOUNDED,
             expected: std::cell::Cell::new(Vec::new()),
             curve_memo: std::cell::Cell::new([([0; 6], 1.0); 2]), // zero-duration curve at time zero
             a11y_copied: false,
@@ -2949,6 +2981,15 @@ impl Ui {
         self.text.as_mut().expect("Ui: text is out while painting")
     }
 
+    /// How much of CoreText's stem weight text gets: 1, always. Only the tests that measure it draw the bare outline (0), so no
+    /// export leads here (docs/text-weight.md). A change draws everything again.
+    pub fn set_text_weight(&mut self, weight: f32) {
+        if self.text_mut().weight() == weight { return; }
+        self.text_mut().set_weight(weight);
+        self.epoch += 1;
+        self.full_damage = true;
+    }
+
     /// How many keys the retained cache holds (live slots).
     pub fn retained_slots(&self) -> usize {
         self.slots.iter().filter(|s| s.key != 0).count()
@@ -3197,6 +3238,8 @@ impl Ui {
             self.signals.insert(
                 key,
                 Accumulator {
+                    presses: [EditPress::default(); 3],
+                    press_count: 0,
                     pressed: false,
                     subtree_press: None,
                     released: false,
@@ -3217,6 +3260,7 @@ impl Ui {
                     travel_steps: (0.0, 0.0),
                     travel_bits: 0,
                     keys,
+                    edit_opened: false,
                     scroll_wheel: 0.0,
                     scroll_wheel_x: 0.0,
                     scroll_drag: 0.0,
@@ -3237,6 +3281,11 @@ impl Ui {
 
     fn hit_index(&self, key: i64) -> Option<usize> {
         (0..self.hit_count).rev().find(|i| self.hits[*i].key == key)
+    }
+
+    /// `hit_index` of a box that shows.
+    fn shown_hit(&self, key: i64) -> Option<usize> {
+        self.hit_index(key).filter(|index| self.hits[*index].w > 0.0)
     }
 
     /// Calls `f` for `key` and each ancestor in the hit list, innermost first.
@@ -3397,6 +3446,7 @@ impl Ui {
             let index = ((start + direction * distance + n) % n) as usize;
             if self.eligible(index) {
                 self.focus = self.hits[index].key;
+                self.focus_reveal = (self.focus, 8);
                 self.keyboard_focus = true;
                 self.composition.clear();
                 self.edit_group = None;
@@ -3450,12 +3500,17 @@ impl Ui {
         self.gesture_key = 0;
     }
 
-    fn route(&mut self, frame: &rframe::Frame, routing: FrameRouting) {
+    /// Keeps the storage of the last frame's signals for this frame's.
+    fn recycle_signals(&mut self) {
         for (_, mut value) in self.signals.drain() {
             for (_, modifiers) in value.keys.drain(..) { self.spare_modifiers.push(modifiers); }
             if value.keys.capacity() > 0 { self.spare_key_lists.push(std::mem::take(&mut value.keys)); }
             if value.press_keys.capacity() > 0 { self.spare_signals.push(value); }
         }
+    }
+
+    fn route(&mut self, frame: &rframe::Frame, routing: FrameRouting) {
+        self.recycle_signals();
         self.out.cursor = None;
         self.frame_events.clone_from(&frame.input.events);
         // stated per build: this frame's build names it again
@@ -3522,6 +3577,7 @@ impl Ui {
                 if let Event::KeyPressed(Key::Tab) = event {
                     if !command && !self.flags_of_key(self.focus).any(Flags::KEEP_TAB) {
                         self.traverse_focus(modifiers.contains(&Key::Shift));
+                        if self.flags_of_key(self.focus).any(EDITS) { self.open_editor(self.focus); }
                     }
                 }
                 let (owner, delta): (i64, (f64, f64)) = match event {
@@ -3643,6 +3699,8 @@ impl Ui {
                             let pointer = self.pointer;
                             let value = self.accumulator(target);
                             value.pressed = true;
+                            value.press_count = (value.press_count + 1).min(value.presses.len());
+                            value.presses[value.press_count - 1] = EditPress { keys: value.keys.len(), point: pointer, clicks: 1, shift: modifiers.contains(&Key::Shift) };
                             value.press_point = pointer;
                             value.press_keys.clone_from(&modifiers);
                             value.button = Some(*button);
@@ -3670,6 +3728,7 @@ impl Ui {
                                     s.press_y = y;
                                     let value = self.accumulator(target);
                                     value.clicks = count;
+                                    value.presses[value.press_count - 1].clicks = count;
                                     value.double_clicked = count == 2;
                                     self.press_read_row(target, pointer, count, modifiers.contains(&Key::Shift));
                                 }
@@ -3700,6 +3759,12 @@ impl Ui {
                                 }
                                 self.active_keys = active_keys;
                                 self.active = None;
+                                let still = (pointer.0 - active_press.0).abs() < 4.0 && (pointer.1 - active_press.1).abs() < 4.0;
+                                if clicked && still && self.flags_of_key(active).0 & EDITS_ON_CLICK.0 == EDITS_ON_CLICK.0 {
+                                    self.focus = active;
+                                    self.keyboard_focus = false;
+                                    self.open_editor(active);
+                                }
                             }
                         }
                     }
@@ -3831,14 +3896,15 @@ impl Ui {
                         let mut holder = 0;
                         if default_focus != 0 && matches!(event, Event::KeyPressed(_)) {
                             self.hit_ancestors(default_focus, &mut |key| if holder == 0 && self.flags_of_key(key).any(Flags::FOCUSABLE) { holder = key; });
-                            if !self.hit_index(holder).is_some_and(|index| self.eligible(index)) { holder = 0; }
+                            if !self.shown_hit(holder).is_some_and(|index| self.eligible(index)) { holder = 0; }
                         }
                         // it takes the focus while no node holds it; while a widget other than a text editor holds it, the press
                         // falls through to it too, which acts only on a press the focused widget left untaken
                         // shortcut: "left untaken" holds when the focused widget builds before the default target (a sidebar before
                         // its content); a target built first sees the press first. Upgrade if a window builds its default target first.
                         if self.focus == 0 { self.focus = holder; }
-                        let fall = if holder != self.focus && !self.text_input_focused() { holder } else { 0 };
+                        // A text editor there gets none: it acts on every key it is sent.
+                        let fall = if holder != self.focus && !self.text_input_focused() && !self.edits_text(holder) { holder } else { 0 };
                         for target in [self.focus, fall] {
                             if target == 0 { continue; }
                             // Empty release buffers must not displace warmed press capacity.
@@ -3869,7 +3935,8 @@ impl Ui {
                             }
                             match event {
                                 Event::TextEditing { text, start, length } if !self.secure_text_input() => {
-                                    self.composition.clone_from(text);
+                                    self.composition.clear();
+                                    self.composition.push_str(text);
                                     self.composition_selection = (*start, *length);
                                 }
                                 Event::TextInput(_) => self.composition.clear(),
@@ -3927,15 +3994,65 @@ impl Ui {
         self.out.cursor = Some(shape);
     }
 
-    /// A text editor or a custom text input view holds keyboard focus.
+    /// Keys go to `key`'s editor from now on, before the build opens it.
+    fn open_editor(&mut self, key: i64) {
+        self.edit_focus = key;
+        self.edit_group = None;
+        self.accumulator(key).edit_opened = true;
+    }
+
+    /// Whether `key`'s node was last built as a text editor, focused or not.
+    fn edits_text(&self, key: i64) -> bool { self.a11y_states(key) & a11y_state::EDITABLE != 0 }
+
+    fn a11y_states(&self, key: i64) -> u32 { self.table.find(key).and_then(|slot| self.slots.get(slot)).map_or(0, |slot| slot.node.a11y) }
+
+    /// Whether `b` edits this frame: it has the focus, or had it when some of its keys came.
+    pub(crate) fn editing(&self, b: &UiBox) -> bool {
+        self.focused(b) || self.key_events_ref(b).iter().any(|(event, _)| !matches!(event, Event::KeyReleased(_)))
+    }
+
+    /// Whether Tab or a click opened `b`'s editor in this frame's events.
+    pub(crate) fn edit_opened(&self, b: &UiBox) -> bool { self.signals.get(&b.box_key).is_some_and(|signal| signal.edit_opened) }
+
+    /// The presses on `b` this frame (up to three) and how many there were.
+    pub(crate) fn edit_presses(&self, b: &UiBox) -> ([EditPress; 3], usize) { self.signals.get(&b.box_key).map_or_else(Default::default, |signal| (signal.presses, signal.press_count)) }
+
+    /// Runs `f` with each key `b` was sent this frame and, between them, with none where the pointer was pressed (before the keys if
+    /// it was not; `earlier_press` says which press, for any but the last): a frame with several events edits as if each had come in its own. When `f` gives up the focus, the keys up to the
+    /// next press are nobody's, and a focus that has moved on stays where it is.
+    pub(crate) fn edit_in_order(&mut self, b: &UiBox, f: &mut dyn FnMut(&mut Ui, Option<(&Event, &[Key])>)) {
+        let (presses, count) = self.edit_presses(b);
+        let (last, earlier) = presses[..count].split_last().map_or((0, &[][..]), |(last, earlier)| (last.keys, earlier));
+        self.with_key_events(b, &mut |ui, keys| {
+            let mut left = false;
+            for at in 0..=keys.len() {
+                for press in earlier.iter().filter(|press| press.keys == at) {
+                    left = false;
+                    ui.earlier_press = Some(*press);
+                    f(ui, None);
+                    ui.earlier_press = None;
+                }
+                if at == last { left = false; f(ui, None); }
+                let Some((event, modifiers)) = keys.get(at).filter(|_| !left) else { continue };
+                let (focus, by_tab) = (ui.focus, ui.keyboard_focus);
+                f(ui, Some((event, modifiers)));
+                if ui.focus != focus {
+                    left = true;
+                    if at < last || focus != b.box_key { (ui.focus, ui.keyboard_focus) = (focus, by_tab); }
+                }
+            }
+        });
+    }
+
+    /// A text editor or a custom text input view holds keyboard focus: also one that took it in this frame's events, before its build.
     pub fn text_input_focused(&self) -> bool {
-        self.focus != 0 && (self.focus == self.edit_focus
+        self.focus != 0 && (self.focus == self.edit_focus || self.edits_text(self.focus)
             || self.custom_text_input.as_ref().is_some_and(|request| self.focused(&request.node)))
     }
 
     /// Whether the editor holding keyboard focus is secure.
     pub fn secure_text_input(&self) -> bool {
-        self.edit_secure && self.focus != 0 && self.focus == self.edit_focus
+        self.focus != 0 && (self.edit_secure && self.focus == self.edit_focus || self.a11y_states(self.focus) & a11y_state::SECURE != 0)
     }
 
     pub(crate) fn clear_composition(&mut self) {
@@ -3952,7 +4069,7 @@ impl Ui {
     fn refresh_custom_text_input(&mut self) {
         let Some(request) = self.custom_text_input else { return; };
         if !self.live(&request.node) || !self.focused(&request.node)
-            || !self.hit_index(self.focus).is_some_and(|index| self.eligible(index))
+            || !self.shown_hit(self.focus).is_some_and(|index| self.eligible(index))
         {
             self.custom_text_input = None;
             return;
@@ -4024,6 +4141,14 @@ impl Ui {
             }
         }
         false
+    }
+
+    /// Whether `key` was pressed this frame while `b` had the keyboard focus, wherever the focus is now; modifiers as in `key_pressed_mods`.
+    pub fn key_pressed_in(&self, b: &UiBox, key: Key, modifiers: u32) -> bool {
+        self.key_events_ref(b).iter().any(|(event, keys)| {
+            let held = keys.iter().fold(0, |mask, &key| mask | modifier_bit(key));
+            matches!(event, Event::KeyPressed(k) if *k == key) && match modifiers { 16 => true, 0 => held == 0, _ => held & modifiers == modifiers }
+        })
     }
 
     pub fn unfocus(&mut self) {
@@ -5131,11 +5256,19 @@ impl Ui {
     }
 
     pub(crate) fn with_key_events(&mut self, b: &UiBox, f: &mut dyn FnMut(&mut Ui, &[(Event, Vec<Key>)])) {
-        let key = if self.live(b) { b.box_key } else { 0 };
-        let Some(signal) = self.signals.get_mut(&key).filter(|_| key != 0) else { f(self, &[]); return; };
-        let keys = std::mem::take(&mut signal.keys);
+        let keys = self.take_key_events(b);
         f(self, &keys);
-        if let Some(signal) = self.signals.get_mut(&key) { signal.keys = keys; }
+        self.keep_key_events(b, keys);
+    }
+
+    /// The key events of `b`, taken out while its editor reads them; `keep_key_events` puts them back.
+    pub(crate) fn take_key_events(&mut self, b: &UiBox) -> Vec<(Event, Vec<Key>)> {
+        if !self.live(b) { return Vec::new(); }
+        self.signals.get_mut(&b.box_key).map_or_else(Vec::new, |signal| std::mem::take(&mut signal.keys))
+    }
+
+    pub(crate) fn keep_key_events(&mut self, b: &UiBox, keys: Vec<(Event, Vec<Key>)>) {
+        if let Some(signal) = self.signals.get_mut(&b.box_key).filter(|_| !keys.is_empty()) { signal.keys = keys; }
     }
 
     /// Held keys at this box's captured press, retained through release.
@@ -7049,6 +7182,7 @@ impl Paint {
             }
             let fingerprint = memo.get().filter(|(key, _)| node.flags.any(Flags::FIT_TEXT_PIXEL) && self.text.has_text(*key, text))
                 .map_or_else(|| pxui_text::text_hash(text), |(_, fingerprint)| fingerprint);
+            if spans.is_empty() && self.text.serves(text, fingerprint, &style, width) { return; }
             self.text.defer(pxui_text::layout_key(&style, width, fingerprint, spans), text, &style, width, spans);
             return;
         }
@@ -7578,7 +7712,6 @@ impl Paint {
             let (x, y) = ((glyph.rect[0] + glyph.rect[2]) / 2.0, (glyph.rect[1] + glyph.rect[3]) / 2.0);
             if before[marks.clone()].iter().any(|mark| (mark.rect[0]..mark.rect[2]).contains(&x) && (mark.rect[1]..mark.rect[3]).contains(&y)) {
                 glyph.color[..3].copy_from_slice(&ink[..3]);
-                glyph.flags &= !crate::draw::flags::mask::LIGHT;
             }
         }
     }
@@ -7736,6 +7869,35 @@ impl Ui {
         let zone = file_target && (self.payload.is_some() || self.dropped.is_some()) && !flags.any(HIT_FLAGS);
         let rec = HitRec { file_target, key: self.boxes[index].key, parent, flags: if zone { flags.or(Flags::BLOCKING) } else { flags }, x, y, w, h, view: self.paint_xf };
         self.push_hit(rec);
+    }
+
+    /// A focusable box out of view is a Tab stop where scrolling can show it; returns the hit parent of its children.
+    fn record_stop(&mut self, index: usize, parent: i64) -> i64 {
+        let rect = self.screen(index);
+        let seen = rect.intersect(self.reach);
+        if !self.nd(index).flags.any(Flags::FOCUSABLE) || seen.w <= 0.0 || seen.h <= 0.0 { return parent; }
+        self.record_hit(index, parent, Rect::new(rect.x, rect.y, 0.0, 0.0));
+        self.boxes[index].key
+    }
+
+    /// Enters the clip of box `index`: a scroll box shows all of its content on the axes it scrolls. Returns the reach outside it.
+    fn enter_reach(&mut self, paint: &Paint, index: usize) -> Rect {
+        let outer = self.reach;
+        let (flags, slot, screen) = (self.nd(index).flags, self.boxes[index].slot, self.screen(index));
+        let mut inner = outer.intersect(screen);
+        if inner.w > 0.0 && inner.h > 0.0 {
+            let offset = |axis: usize, settled: f32| settled + self.glides[axis][slot].visual as f32;
+            if flags.any(Flags::SCROLL_X) {
+                let (w, offset) = (paint.l_content_w[index].max(screen.w), offset(1, paint.scroll_x[slot]));
+                inner.x = if self.dir == Direction::Rtl { screen.x + screen.w + offset - w } else { screen.x - offset };
+                inner.w = w;
+            }
+            if flags.any(Flags::SCROLL) {
+                (inner.y, inner.h) = (screen.y - offset(0, paint.scroll_y[slot]), paint.l_content[index].max(screen.h));
+            }
+        }
+        self.reach = inner;
+        outer
     }
 
     fn push_hit(&mut self, rec: HitRec) {
@@ -8008,7 +8170,8 @@ impl Ui {
             } else {
                 clip_rect
             };
-            let parent_hit = if has_hit { self.boxes[index].key } else { parent_hit };
+            let parent_hit = if has_hit { self.boxes[index].key } else if interactive { self.record_stop(index, parent_hit) } else { parent_hit };
+            let reach = if flags.any(Flags::CLIP) { self.enter_reach(paint, index) } else { self.reach };
             // a `ROUND_CLIP` node's corner radius rounds its children's clip; a square clip inside a
             // rounded one drops the rounding
             // one radius (the largest corner's) for the clip: the instance's `clip_radius` is its one
@@ -8043,6 +8206,7 @@ impl Ui {
                     child = self.boxes[child].next;
                 }
             }
+            self.reach = reach;
             paint.clip_radius = outer_radius;
             if shown {
                 self.run_painters(self.boxes[index].over.0, slot, screen_rect, clip_rect, paint);
@@ -8067,7 +8231,7 @@ impl Ui {
             }
         } else {
             // Culled: keep retained rectangles current for `rect` queries.
-            self.retain_rects(index, clip_rect);
+            self.retain_rects(paint, index, clip_rect, parent_hit);
             if self.boxes[index].ahead {
                 self.defer_culled(paint, index);
             }
@@ -8091,11 +8255,12 @@ impl Ui {
         }
     }
 
-    fn retain_rects(&mut self, index: usize, clip: Rect) {
+    fn retain_rects(&mut self, paint: &Paint, index: usize, clip: Rect, parent_hit: i64) {
         let rect = self.screen(index);
         let slot = self.boxes[index].slot;
         let s = &mut self.slots[slot];
         (s.rx, s.ry, s.rw, s.rh, s.clip) = (rect.x, rect.y, rect.w, rect.h, clip);
+        let parent = self.record_stop(index, parent_hit);
         let n = self.nd(index);
         let child_clip = if n.flags.any(Flags::CLIP) {
             let p = n.padding;
@@ -8114,15 +8279,37 @@ impl Ui {
                     self.frame_requested = true;
                     self.settle = true;
                 }
+                self.keep_stops(v, parent);
             } else {
                 r.built_rect = rect;
                 r.delta = (0.0, 0.0);
             }
         }
+        let (hit_start, outer) = (self.hit_count, self.reach);
+        if self.nd(index).flags.any(Flags::CLIP) { self.enter_reach(paint, index); }
         let mut child = self.boxes[index].first;
         while child != NONE {
-            self.retain_rects(child, child_clip);
+            self.retain_rects(paint, child, child_clip, parent);
             child = self.boxes[child].next;
+        }
+        self.reach = outer;
+        if v != NO_VIEW && !self.boxes[index].kept {
+            let r = &mut self.views[v as usize];
+            r.hit_parent = parent;
+            r.hits.clear();
+            r.hits.extend_from_slice(&self.hits[hit_start..self.hit_count]);
+        }
+    }
+
+    /// The Tab stops of a kept view that is out of view.
+    fn keep_stops(&mut self, v: u32, parent_hit: i64) {
+        let hit_parent = self.views[v as usize].hit_parent;
+        for k in 0..self.views[v as usize].hits.len() {
+            let mut h = self.views[v as usize].hits[k];
+            if !h.flags.any(Flags::FOCUSABLE) { continue; }
+            if h.parent == hit_parent { h.parent = parent_hit; }
+            (h.w, h.h) = (0.0, 0.0);
+            self.push_hit(h);
         }
     }
 
@@ -8144,6 +8331,7 @@ impl Ui {
         paint.provisional = provisional;
         self.painted = self.frame_number;
         self.views[0].visited = self.painted;
+        self.reach = clip;
         self.visit(&mut paint, 0, clip, 0);
         self.out.ime = paint.ime;
         self.edit_scroll_x = paint.edit_scroll_x;
@@ -8381,6 +8569,12 @@ impl Ui {
             }
         }
         let node_end = (start + fresh.len()) as u32;
+        // a patch may paint further than its view did
+        for new in fresh.iter().filter(|i| i.view != 0) {
+            let Some(b) = bounds(new) else { continue };
+            let v = self.index_owner[new.view as usize] as usize;
+            self.views[v].drawn = Some(union(self.views[v].drawn, b));
+        }
         if !fresh.is_empty() || target.instances.len() != old_len {
             let at = target.runs.partition_point(|run| run.to <= start as u32);
             if target.instances.len() == old_len
@@ -8810,6 +9004,7 @@ impl Ui {
         self.phase(2);
         self.arrange(frame.input.t);
         self.finish_descendant_reveals();
+        self.reveal_focus();
         self.phase(3);
         self.layout_time = self.phases[2] + self.phases[3];
         let measured = self.update_measured_rows();
@@ -9402,6 +9597,29 @@ fn bounds(i: &Instance) -> Option<Rect> {
     (r.w > 0.0 && r.h > 0.0 && r.x.is_finite() && r.y.is_finite()).then_some(r)
 }
 
+/// Box `b` with what view `index` covers outside it in its run, or nothing when it all lies inside.
+// ponytail: not inlined: in `settle`, and with that in `finish_frame`, it cost the loops around it 600 instructions a frame.
+#[inline(never)]
+fn drawn_outside(d: &Layer, index: u16, b: Rect, start: u32, stop: u32) -> Option<Rect> {
+    if index == 0 { return None; }
+    let (mut drawn, mut seen) = (None, [b.x, b.y, b.x + b.w, b.y + b.h]);
+    // nearly all of it lies in the box, which a change of its entry damages anyway
+    let inside = |[x0, y0, x1, y1]: [f32; 4], seen: [f32; 4]| x0 >= seen[0] && y0 >= seen[1] && x1 <= seen[2] && y1 <= seen[3];
+    let first = d.runs.partition_point(|run| run.to <= start);
+    for run in d.runs[first..].iter().take_while(|run| run.from < stop) {
+        if run.view != index || inside(run.bounds, seen) { continue; }
+        let at = run.from as usize..run.to as usize;
+        for (i, &covered) in d.instances[at.clone()].iter().zip(&d.bounds[at]) {
+            if inside(covered, seen) { continue; }
+            if let Some(over) = bounds(i) {
+                let all = union(drawn.or(Some(b)), over);
+                (drawn, seen) = (Some(all), [all.x, all.y, all.x + all.w, all.y + all.h]);
+            }
+        }
+    }
+    drawn
+}
+
 fn shared_mask_clip(old: &Instance, new: &Instance) -> Option<(u16, [i16; 4])> {
     (old.view == new.view && old.kind == crate::draw::kind::MASK
         && new.kind == old.kind && old.clip == new.clip).then_some((new.view, new.clip))
@@ -9429,7 +9647,6 @@ pub fn cull_bounds(i: &Instance) -> [f32; 4] {
         _ => i.rect,
     };
     let pad = match i.kind {
-        kind::MASK if i.flags & flags::mask::LIGHT != 0 => 1.0 / half((i.extra[0] >> 16) as u16).max(1.0),
         // These shaders can write to the edge of the padded vertex quad.
         kind::GRID | kind::SHADOW => 1.0,
         // It may move to the next device pixel.
@@ -9895,7 +10112,9 @@ impl Ui {
             return false;
         }
         if !text.is_empty() {
-            self.text_mut().defer(pxui_text::content_key(style, width, text, &[]), text, style, width, &[]);
+            let (t, fingerprint) = (self.text_mut(), pxui_text::text_hash(text));
+            if t.serves(text, fingerprint, style, width) { return true; }
+            t.defer(pxui_text::layout_key(style, width, fingerprint, &[]), text, style, width, &[]);
         }
         true
     }
@@ -10430,7 +10649,8 @@ impl Ui {
         let tracked = r.index != 0 && r.slot != NONE;
         let old_entry = r.entry();
         let old_cover = (tracked && self.shown(v) && !self.full_damage
-            && (self.promotion.current.is_empty() || !self.promoted_view(r.index))).then(|| r.cover(r.screen));
+            && (self.promotion.current.is_empty() || !self.promoted_view(r.index)))
+            .then(|| (r.cover(r.screen), r.drawn.map(|d| r.window_cover(d))));
         let pxf = self.views[parent as usize].xf;
         let p = &self.views[pxf as usize];
         let (pshift, palpha, pouter) = (p.shift, p.alpha, p.outer);
@@ -10476,10 +10696,15 @@ impl Ui {
         let b = r.built_rect;
         r.screen = Rect::new(b.x + r.shift.0, b.y + r.shift.1, b.w, b.h).intersect(r.outer);
         if tracked && r.entry() != old_entry {
-            if let Some(old_cover) = old_cover {
+            if let Some((old_cover, old_drawn)) = old_cover {
                 let cover = if r.flat { r.screen } else { r.cover(r.screen) };
+                let drawn = r.drawn.map(|d| r.window_cover(d));
                 self.add_damage(old_cover);
                 self.add_damage(cover);
+                // what it paints outside its box moves and fades with it
+                for over in old_drawn.into_iter().chain(drawn) {
+                    self.add_damage(over);
+                }
             }
             self.invalidate_a11y_view(v);
         }
@@ -11397,9 +11622,10 @@ impl Ui {
                     // a break back to the atlas (`None`) is replayed too
                     breaks.push((b.at_instance - start, texture(b)));
                 }
+                let drawn = drawn_outside(d, self.views[v].index, self.views[v].built_rect, start, stop);
                 let r = &mut self.views[v];
                 // the layer moves with the run: until now `verify_runs` reads the kept run where it was
-                (r.layer, r.run, r.valid, r.tex0, r.breaks) = (key, (start, stop), true, tex0, breaks);
+                (r.layer, r.run, r.valid, r.tex0, r.breaks, r.drawn) = (key, (start, stop), true, tex0, breaks, drawn);
                 let mut piece = first;
                 for shape in &mut self.palette_shapes[v][..r.palette_shape_count as usize] {
                     while piece + 1 < end && pieces[piece].b <= shape.at { piece += 1; }

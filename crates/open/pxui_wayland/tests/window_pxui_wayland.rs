@@ -56,6 +56,25 @@ fn window_wayland_present() {
     assert_eq!(presented, 3, "three frames presented");
     assert!(resized, "the next pump announced the programmatic resize");
 
+    let mut full = Window::open_fullscreen("pxui_wayland full screen", 320, 200).unwrap();
+    let screen = full.size();
+    assert!(full.fullscreen().unwrap() && screen.0 > 400 && screen.1 > 260, "the first configure has the screen's size: {screen:?}");
+    // the compositor takes only a window that shows something out of full screen
+    let mut picture = gpu::Gpu::open(&mut full, || ogpu_vulkan::backend::create_with_validation((true, true)));
+    let (mut shown, deadline) = (false, full.time() + 3.0);
+    while full.size() != (320, 200) {
+        assert!(full.time() < deadline, "its own size after full screen: {:?}, shown {shown}", full.size());
+        if picture.frame(&mut full, &[Instance::rect([8.0, 8.0, 40.0, 40.0], [220, 40, 40, 255])]) && !shown {
+            shown = true;
+            full.set_fullscreen(false).unwrap();
+        }
+        full.wait(Some(full.time() + 0.05));
+        full.pump(&mut events);
+    }
+    assert!(!full.fullscreen().unwrap());
+    events.clear();
+    drop((picture, full));
+
     window.set_cursor(CursorShape::Text).unwrap();
     window.set_cursor(CursorShape::HorizontalResize).unwrap();
     // without cursor-shape-v1 (WSLg) the cursor comes from the XCursor theme when one is installed
@@ -168,6 +187,12 @@ fn window_wayland_present() {
 /// parent reads every request it sends. Markers on stderr split the protocol log into phases.
 #[cfg(target_os = "linux")]
 fn damage_pacing_child() {
+    unsafe extern "C" {
+        fn wl_display_create_queue(display: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn wl_event_queue_destroy(queue: *mut std::ffi::c_void);
+        fn wl_display_prepare_read_queue(display: *mut std::ffi::c_void, queue: *mut std::ffi::c_void) -> i32;
+        fn wl_display_read_events(display: *mut std::ffi::c_void) -> i32;
+    }
     use ogpu_core::backend as be;
     use ogpu_core::render_pass::Rect;
     use pxui_render::Instance;
@@ -248,6 +273,27 @@ fn damage_pacing_child() {
     assert!(worst <= 2, "the damage-only canvas differs from a whole redraw by {worst}");
     let stats = gpu::ok(be::present_stats(gpu.surface()));
     assert!(stats.partial >= 4 && stats.regions >= 6, "damaged frames copied and announced only their damage: {stats:?}");
+    // The driver reads the socket for its own queue, our events with it. `wait` must come back when it hands them out, not sleep until the next one.
+    wait_ready(&mut window);
+    eprintln!("R8MARK read by another");
+    assert!(gpu.frame_damage(&mut window, &scene(x), None));
+    let token = window.token().unwrap();
+    let layer = token.borrow_raw(token.owner_id(), token.generation()).unwrap().cast::<native_layer_token_sys::WaylandLayer>();
+    let end = window.time() + 0.3;
+    unsafe {
+        let display = layer.as_ref().display;
+        let queue = wl_display_create_queue(display);
+        while window.time() < end {
+            assert_eq!(wl_display_prepare_read_queue(display, queue), 0);
+            assert_eq!(wl_display_read_events(display), 0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        wl_event_queue_destroy(queue);
+    }
+    assert!(!window.frame_ready(), "nobody has handed out the frame callback yet");
+    let start = window.time();
+    window.wait(Some(start + 1.0));
+    assert!(window.frame_ready() && window.time() - start < 0.5, "slept on events that were there");
     // Idle: nothing changed, so nothing is drawn or committed.
     wait_ready(&mut window);
     eprintln!("R8MARK idle");

@@ -63,7 +63,7 @@ use std::collections::HashMap;
 use pxui_types::geom::hash;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
-use swash::scale::{ScaleContext, image::{Content, Image}};
+use swash::scale::image::Content;
 mod system;
 mod prepared;
 mod queue;
@@ -162,6 +162,8 @@ pub struct Glyph {
     pub atlas: AtlasKind,
     /// An inline foreground override; None inherits the caller's colour.
     pub color: Option<[u8;4]>,
+    /// The first `extra` word of [`Instance::light_extra`]; 0 for a colour glyph.
+    pub light: u32,
 }
 
 /// The shared draw attributes of one text layout's glyphs.
@@ -192,10 +194,15 @@ impl GlyphPaint {
             }
             (draw::kind::IMAGE, [255, 255, 255, color[3]])
         };
-        let page = if matches!(glyph.atlas, AtlasKind::Mask2 | AtlasKind::Color2) { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
         out.push(Instance { rect, color, aux: glyph.atlas_uv, clip: self.clip, view: self.view,
-            kind, flags: page, ..Instance::DEFAULT });
+            kind, flags: glyph_flags(glyph.atlas, glyph.light), extra: [glyph.light, 0], ..Instance::DEFAULT });
     }
+}
+
+#[inline(always)]
+fn glyph_flags(atlas: AtlasKind, light: u32) -> u8 {
+    let page = if matches!(atlas, AtlasKind::Mask2 | AtlasKind::Color2) { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
+    if light != 0 { page | draw::flags::mask::LIGHT } else { page }
 }
 
 #[inline(always)]
@@ -460,6 +467,7 @@ struct Slot {
     h: u32,
     left: i32,
     top: i32,
+    light: u32,
 }
 
 impl Atlas {
@@ -618,8 +626,7 @@ const GLYPH_UPLOAD_RESERVE: usize = 128;
 /// of their own so `glyphs` borrows them beside a layout entry.
 struct Glyphs {
     fs: FontSystem,
-    scaler: ScaleContext,
-    bitmap: Image,
+    raster: raster::Raster,
     atlases: [Atlas; 4],
     slots: HashMap<CacheKey, Slot, Fast>,
     canvas: Vec<Option<canvas::CanvasSlot>>,
@@ -628,6 +635,8 @@ struct Glyphs {
     /// shelves retired while kept output may show them, and glyphs that found no room
     retirements: u64,
     misses: u64,
+    /// `Text::set_weight`
+    weight: f32,
     /// `Text::frame`, for the shelves' use marks
     frame: u32,
     /// shelves emitted from since `Text::set_marks`, and the ones kept output shows (`Text::pin`)
@@ -642,11 +651,11 @@ impl Glyphs {
         if let Some(s) = self.slots.get(&key) {
             return Some(*s);
         }
-        let empty = Slot { kind: AtlasKind::Mask, shelf: 0, generation: 0, x: 0, y: 0, w: 0, h: 0, left: 0, top: 0 };
-        if !raster::render(&mut self.fs, &mut self.scaler, &mut self.bitmap, key) {
+        let empty = Slot { kind: AtlasKind::Mask, shelf: 0, generation: 0, x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, light: 0 };
+        if !raster::render(&mut self.fs, &mut self.raster, key, self.weight) {
             return Some(empty);
         }
-        let img = &self.bitmap;
+        let img = &self.raster.image;
         let (w, h) = (img.placement.width, img.placement.height);
         let (left, top) = (img.placement.left, img.placement.top);
         let (kind, bpp) = match img.content {
@@ -655,8 +664,11 @@ impl Glyphs {
             Content::SubpixelMask => return Some(empty),
         };
         if img.data.len() != (w * h * bpp) as usize { return Some(empty); }
-        // Keep the unhinted outline coverage for both light and dark ink.
-        let mut s = Slot { kind, w, h, left, top, ..empty };
+        // The mask holds the weight of dark ink; the painters add what light ink has more.
+        let light = if kind == AtlasKind::Mask && !key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
+            Instance::light_extra(f32::from_bits(key.font_size_bits), self.weight)[0]
+        } else { 0 };
+        let mut s = Slot { kind, w, h, left, top, light, ..empty };
         let stride = (w * bpp) as usize;
         if w > 0 && h > 0 {
             let second=if kind==AtlasKind::Mask { AtlasKind::Mask2 } else { AtlasKind::Color2 };
@@ -735,6 +747,7 @@ impl Glyphs {
             atlas_uv,
             atlas: slot.kind,
             color,
+            light: slot.light,
         })
     }
 
@@ -799,6 +812,8 @@ struct Entry {
     rich: Vec<TextSpan>,
     is_rich: bool,
     width: u32,
+    /// left-aligned text on one line that nothing cut or wrapped: the width it needs; infinite for any other
+    whole: f32,
     frame: u32,
     /// the virtual list (0: none) and row that last asked for this layout
     list: u64,
@@ -833,6 +848,7 @@ impl Entry {
             self.rich.clear();
             self.is_rich = false;
             self.width = 0;
+            self.whole = f32::INFINITY;
             self.m = Metrics::default();
         }
         self.frame = frame;
@@ -852,7 +868,7 @@ impl Entry {
         Self {
             font_generation: None,
             buf,
-            text: String::new(), style: *style, rich: Vec::new(), is_rich: false, width: 0, frame, list: 0, row: 0, view: 0,
+            text: String::new(), style: *style, rich: Vec::new(), is_rich: false, width: 0, whole: f32::INFINITY, frame, list: 0, row: 0, view: 0,
             m: Metrics::default(), raw_baseline: 0.0, glyphs: Vec::new(), cached: false, cacheable: true,
             cached_scale: 0, cached_origin: (0, 0), cached_translates_x: false, cached_evictions: 0, shelves: [0; 8],
             unpainted_prepared: false,
@@ -903,6 +919,8 @@ pub struct Text {
     queue: Option<Box<queue::Queue>>,
     /// Stable layout slots (`fresh_slot`) for text that changes in place (a text area's caret line, a retained label).
     slot_serial: u64,
+    /// The key of the focused editor's layout (`rekey_edited`).
+    edited: u64,
     /// Debug builds: (text hash, key, style, width) of the last installed prepared layouts, to name a draw that asks for another style.
     #[cfg(debug_assertions)]
     installed: Vec<(u64, u64, Style, f32)>,
@@ -934,8 +952,7 @@ impl Text {
             // not new_with_fonts: that calls load_system_fonts
             g: Glyphs {
                 fs: FontSystem::new_with_locale_and_db(locale.into(), fontdb::Database::new()),
-                scaler: ScaleContext::new(),
-                bitmap: Image::new(),
+                raster: raster::Raster::default(),
                 atlases: [Atlas::new(mask, 1), Atlas::new(color, 4),Atlas::new(mask,1),Atlas::new(color,4)],
                 slots: HashMap::default(),
                 canvas: Vec::new(),
@@ -943,6 +960,7 @@ impl Text {
                 evictions: 0,
                 retirements: 0,
                 misses: 0,
+                weight: 1.0,
                 frame: 1,
                 marks: [0; 8],
                 pinned: [0; 8],
@@ -972,6 +990,7 @@ impl Text {
             font_generation: Arc::new(()),
             queue: None,
             slot_serial: 0,
+            edited: 0,
             #[cfg(debug_assertions)]
             installed: Vec::new(),
             #[cfg(debug_assertions)]
@@ -1117,7 +1136,8 @@ impl Text {
     /// with every line already no wider than `max_width` (`Metrics::w`). Greedy wrapping breaks only where the next word does not fit, and a
     /// word that did not fit W does not fit a narrower width, while every line that fit W and is no wider than `max_width` still fits: the
     /// breaks, and so the glyphs of left-aligned text, are identical. Other alignments place glyphs by the width: only an unbounded layout at
-    /// exactly its natural width, or the width it was laid out at. An ellipsizing style reuses a bounded layout only when it has fewer lines
+    /// exactly its natural width, or the width it was laid out at. Left-aligned text that stood whole on one line also serves every width
+    /// with room for it, wider ones too: a label of a window being resized. An ellipsizing style reuses a bounded layout only when it has fewer lines
     /// than its limit, so nothing was cut. An unwrapped, unellipsized left-aligned layout whose lines run left to right can also
     /// overflow a narrower width without moving its glyphs. None for any other width, style, text, or an uncached key.
     /// Allocates: never.
@@ -1127,7 +1147,7 @@ impl Text {
         let e = self.entries.get_mut(&key)?;
         if e.style != *style || e.text != text || e.is_rich { return None; }
         let built = f32::from_bits(e.width);
-        let fits = if e.m.w > max_width {
+        let fits = if max_width >= e.whole { true } else if e.m.w > max_width {
             style.wrap == Wrap::None && style.ellipsis == Ellipsis::None && style.align == Align::Left
                 && e.buf.lines.iter().all(|line| line.shape_opt().is_some_and(|shape| !shape.rtl))
         } else if built.is_infinite() { style.align == Align::Left || e.m.w == max_width }
@@ -1148,6 +1168,14 @@ impl Text {
     pub fn recent_widths(&self, natural: u64) -> [f32; 2] {
         let slot = &self.recent[natural as usize % RECENT_SLOTS];
         if slot.key == natural { slot.widths } else { [0.0; 2] }
+    }
+
+    /// Whether a cached layout of plain `text` (hash `fingerprint`) is the one a node shows at `width`: its natural one or one of the
+    /// `recent_widths`. Text ahead of need is then prepared once while its list is resized, not at every width. Allocates: never.
+    pub fn serves(&mut self, text: &str, fingerprint: u64, style: &Style, width: f32) -> bool {
+        let natural = layout_key(style, 0.0, fingerprint, &[]);
+        let [a, b] = self.recent_widths(natural).map(|w| if w > 0.0 { layout_key(style, w, fingerprint, &[]) } else { natural });
+        [natural, a, b].into_iter().any(|key| self.reusable_layout(key, text, style, width).is_some())
     }
 
     fn note_width(&mut self, natural: u64, width: f32) {
@@ -1182,6 +1210,15 @@ impl Text {
             self.retire(old);
         } else {
             self.keys.push(to);
+        }
+    }
+
+    /// `key` is what the focused editor lays out now: the layout it had before its text changed moves there, so that a typed letter
+    /// reshapes in place. Not one that other text shows in this frame or in a kept view.
+    pub fn rekey_edited(&mut self, key: u64) {
+        let from = std::mem::replace(&mut self.edited, key);
+        if !self.entries.contains_key(&key) && self.entries.get(&from).is_some_and(|e| e.frame != self.frame && !self.view_owned(e)) {
+            self.rekey(from, key);
         }
     }
 
@@ -1235,7 +1272,8 @@ impl Text {
                     && e.style == *style && e.shaped_with(&self.font_generation))
             } else { None };
             restored = same.is_some();
-            let fit = same.or_else(|| spare.iter().rposition(|e| e.text.capacity() >= text.len())).or(spare.len().checked_sub(1));
+            let fit = same.or_else(|| spare.iter().rposition(|e| e.text.capacity() >= text.len() && e.glyphs.capacity() >= text.len()))
+                .or_else(|| spare.iter().rposition(|e| e.text.capacity() >= text.len())).or(spare.len().checked_sub(1));
             match fit.map(|at| spare.swap_remove(at)) {
                 Some(mut e) => {
                     *cache_bytes += e.glyphs.capacity() * size_of::<CachedGlyph>();
@@ -1401,6 +1439,15 @@ impl Text {
             }
             m.w=rows.iter().fold(m.w,|width,row|width.max(row.3));
         }
+        e.whole = match &b.lines[..] {
+            [line] if m.lines == 1 && style.align == Align::Left && spans.is_empty() => {
+                let needs = line.shape_opt().map_or(f32::INFINITY, |shape| shape.spans.iter().flat_map(|s| &s.words).map(|w| w.width(style.size)).sum::<f32>());
+                // Rounding: the engine adds the same advances in another order.
+                let needs = needs.max(m.w) + 0.01;
+                if needs <= width { needs } else { f32::INFINITY }
+            }
+            _ => f32::INFINITY,
+        };
         if !spans.is_empty() || e.is_rich {
             e.is_rich = true;
             e.rich.clear();
@@ -1643,8 +1690,7 @@ impl Text {
                     let y = (y - s.top) as f32;
                     if y + s.h as f32 <= visible_y[0] || y >= visible_y[1] { continue; }
                     let rect = [x, y, x + s.w as f32, y + s.h as f32].map(|p| p * *inverse);
-                    let page = if s.kind == AtlasKind::Mask2 { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
-                    out.push(Instance { rect, aux: c.atlas_uv, flags: page, ..template });
+                    out.push(Instance { rect, aux: c.atlas_uv, flags: glyph_flags(s.kind, s.light), extra: [s.light, 0], ..template });
                 }
                 return;
             }
@@ -1667,7 +1713,7 @@ impl Text {
                             g.atlases[idx(s.kind)].shelves[s.shelf as usize].used = g.frame;
                             last_shelf = Some(shelf);
                         }
-                        let glyph=Glyph { rect: Rect { x: (x + s.left) as f32, y: (y - s.top) as f32, w: s.w as f32, h: s.h as f32 }, uv: c.uv, atlas_uv: c.atlas_uv, atlas: s.kind, color:c.color };
+                        let glyph=Glyph { rect: Rect { x: (x + s.left) as f32, y: (y - s.top) as f32, w: s.w as f32, h: s.h as f32 }, uv: c.uv, atlas_uv: c.atlas_uv, atlas: s.kind, color:c.color, light: s.light };
                         if c.clip == UNCLIPPED {
                             emit_glyph(glyph, scale, visible_y, &mut draw, f);
                         } else {
@@ -1750,11 +1796,10 @@ impl Text {
                         if y + slot.h as f32 <= visible_y[0] || y >= visible_y[1] { continue; }
                         let rect = [x, y, x + slot.w as f32, y + slot.h as f32].map(|p| p * *inverse);
                         if slot.kind.is_mask() {
-                            let flags = if slot.kind == AtlasKind::Mask2 { draw::flags::mask::GLYPH_PAGE_2 } else { 0 };
-                            out.push(Instance { rect, aux: atlas_uv, flags, clip: paint.clip, view: paint.view,
+                            out.push(Instance { rect, aux: atlas_uv, flags: glyph_flags(slot.kind, slot.light), extra: [slot.light, 0], clip: paint.clip, view: paint.view,
                                 color: paint.color, kind: draw::kind::MASK, ..Instance::DEFAULT });
                         } else {
-                            let glyph = Glyph { rect: Rect { x, y, w: slot.w as f32, h: slot.h as f32 }, uv: g.uv(slot), atlas_uv, atlas: slot.kind, color: None };
+                            let glyph = Glyph { rect: Rect { x, y, w: slot.w as f32, h: slot.h as f32 }, uv: g.uv(slot), atlas_uv, atlas: slot.kind, color: None, light: slot.light };
                             emit_glyph(glyph, scale, visible_y, &mut draw, f);
                         }
                     }
@@ -1780,6 +1825,17 @@ impl Text {
         e.cached_origin = (origin.0.to_bits(), origin.1.to_bits());
         e.cached_translates_x = translates_x;
     }
+
+    /// How much of CoreText's stem weight glyphs get: 1 all of it, which text always has, 0 the bare outline for the tests
+    /// that measure it. Whoever keeps drawn glyphs draws them again after a change.
+    pub fn set_weight(&mut self, weight: f32) {
+        if self.g.weight == weight { return; }
+        self.g.weight = weight;
+        self.g.slots.clear();
+        self.g.evictions += 1;
+    }
+
+    pub fn weight(&self) -> f32 { self.g.weight }
 
     /// Walks through cosmic-text's runs so far (a warm frame of unchanged text adds none).
     pub fn glyph_walks(&self) -> u64 {
@@ -2296,29 +2352,66 @@ mod layout_cache_tests {
     fn fresh_layouts_reuse_evicted_storage_without_warm_allocations() {
         let labels: Vec<String> = (0..4096).map(|i| format!("Track {i:04} - {}", i * 7919 % 10_000)).collect();
         let style = Style::default();
-        let mut text = Text::new(&[PRAGMASEVKA]);
-        let frame = |text: &mut Text, i: usize| {
-            text.layout(i as u64 + 1, &labels[i], &style, 0.0);
-            text.glyphs(i as u64 + 1, (0.0, 0.0), 1.0, &mut |_| {});
+        // Every frame's allocations are counted. A second run then takes backtraces, which cost far more than the frames, only where
+        // the count was unusual and in a few of the others.
+        let mut counts = vec![0u64; labels.len()];
+        let mut usual = 0;
+        for traced in [false, true] {
+            let mut text = Text::new(&[PRAGMASEVKA]);
+            for (i, label) in labels.iter().enumerate() {
+                if i == 1024 { assert!(!text.spare.is_empty() || text.entries.len() < 64); }
+                let scope = (traced && i >= 1024 && (counts[i] != usual || i % 128 == 0)).then(mem_sys::warm_scope);
+                mem_sys::local_reset();
+                text.layout(i as u64 + 1, label, &style, 0.0);
+                text.glyphs(i as u64 + 1, (0.0, 0.0), 1.0, &mut |_| {});
+                text.end_frame();
+                let count = mem_sys::local_alloc_count();
+                if scope.is_none() {
+                    if !traced { counts[i] = count; }
+                    continue;
+                }
+                drop(scope);
+                assert_eq!(count, counts[i], "frame {i} allocates differently the second time");
+                // shaping a string the engine has never seen allocates inside cosmic-text (the named fling
+                // exception); everything the engine itself allocates for a fresh layout must be reused storage
+                let reports = mem_sys::take_reports();
+                assert_eq!(reports.len() as u64, count, "the shaping exception disappeared, or some reports are missing");
+                if let Some(ours) = reports.iter().find(|report| !is_shaping_allocation(report)) { panic!("frame {i} allocates outside the shaping library:\n{ours}"); }
+            }
+            let mut sorted = counts[1024..].to_vec();
+            sorted.sort_unstable();
+            usual = sorted[sorted.len() / 2];
+            assert!(usual != 0, "the shaping exception disappeared: tighten this test");
+            assert!(text.spare.len() <= SPARE_LAYOUTS && text.spare.capacity() <= 2 * SPARE_LAYOUTS);
+            assert!(text.entries.len() < 2 * KEEP_FRAMES as usize + 8);
+        }
+    }
+
+    /// The focused editor's layout moves to its changed text, unless other text shows it in this frame or in a kept view.
+    #[test]
+    fn an_edited_layout_moves_unless_other_text_shows_it() {
+        let style = Style::default();
+        for (shown, moves) in [("nowhere", true), ("this frame", false), ("a kept view", false)] {
+            let mut text = Text::new(&[PRAGMASEVKA]);
+            let key = |value: &str| content_key(&style, 0.0, value, &[]);
+            text.rekey_edited(key("one"));
+            let outer = text.paint_view(3);
+            text.layout(key("one"), "one", &style, 0.0);
+            if shown == "a kept view" { text.glyphs(key("one"), (0.0, 0.0), 1.0, &mut |_| {}); }
+            text.paint_view_end(outer);
             text.end_frame();
-        };
-        for i in 0..1024 {
-            frame(&mut text, i);
+            if shown == "this frame" { text.layout(key("one"), "one", &style, 0.0); }
+            text.rekey_edited(key("once"));
+            let edited = text.layout(key("once"), "once", &style, 0.0);
+            assert_eq!(text.has_layout(key("one")), !moves, "{shown}");
+            assert_eq!(edited, Text::new(&[PRAGMASEVKA]).layout(1, "once", &style, 0.0), "{shown}");
+            // back at text that still has its layout: nothing moves
+            text.end_frame();
+            text.layout(key("one"), "one", &style, 0.0);
+            text.end_frame();
+            text.rekey_edited(key("one"));
+            assert!(text.has_layout(key("one")) && text.has_layout(key("once")), "{shown}");
         }
-        assert!(!text.spare.is_empty() || text.entries.len() < 64);
-        let scope = mem_sys::warm_scope();
-        for i in 1024..4096 {
-            frame(&mut text, i);
-        }
-        drop(scope);
-        // shaping a string the engine has never seen allocates inside cosmic-text (the named fling
-        // exception); everything the engine itself allocates for a fresh layout must be reused storage
-        let reports = mem_sys::take_reports();
-        let ours: Vec<_> = reports.iter().filter(|r| !is_shaping_allocation(r)).collect();
-        assert!(!reports.is_empty(), "the shaping exception disappeared: tighten this test");
-        assert!(ours.is_empty(), "{} of {} warm allocations are not the shaping library's, first:\n{}", ours.len(), reports.len(), ours[0]);
-        assert!(text.spare.len() <= SPARE_LAYOUTS && text.spare.capacity() <= 2 * SPARE_LAYOUTS);
-        assert!(text.entries.len() < 2 * KEEP_FRAMES as usize + 8);
     }
 
     /// A stable slot reuses the Entry/Buffer for changed text: the engine allocates nothing of its own;

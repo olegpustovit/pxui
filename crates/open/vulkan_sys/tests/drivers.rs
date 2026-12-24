@@ -74,13 +74,23 @@ fn an_uncertain_machine_is_left_to_the_loader() {
     missing.file("/usr/share", "nvidia_icd.json", "../lib/relative.so");
     assert_eq!(missing.opens(""), NONE);
     missing.file("/etc", "nvidia_icd.json", "libGLX_nvidia.so.0");
-    assert_eq!(missing.opens(""), ["libGLX_nvidia.so.0", "intel", "intel_hasvk"], "a name for the system to find, in /etc");
+    assert_eq!(missing.opens(""), ["libEGL_nvidia.so.0", "intel", "intel_hasvk"], "a name for the system to find, in /etc");
 
     let optional = Machine::new("no-hasvk", &["i915"]);
     optional.remove("usr/share/vulkan/icd.d/intel_hasvk_icd.x86_64.json");
     assert_eq!(optional.opens(""), ["intel"], "only old GPUs need the other one");
     std::fs::write(optional.0.join("usr/share/vulkan/icd.d/intel_icd.x86_64.json"), "{ \"ICD\": { \"library_path\"").unwrap();
     assert_eq!(optional.opens(""), NONE, "a damaged file");
+}
+
+#[test]
+fn nvidia_opens_without_x11_where_there_is_none() {
+    let machine = Machine::new("lean", &["nvidia"]);
+    for (library, env, opened) in [("/usr/lib64/libGLX_nvidia.so.0", "", "libEGL_nvidia.so.0"), ("/usr/lib64/libGLX_nvidia.so.0", "DISPLAY=", "libEGL_nvidia.so.0"),
+        ("/usr/lib64/libGLX_nvidia.so.0", "DISPLAY=:0", "libGLX_nvidia.so.0"), ("/old/libGLX_nvidia.so.0", "", "libGLX_nvidia.so.0")] {
+        machine.file("/usr/share", "nvidia_icd.x86_64.json", library);
+        assert_eq!(machine.opens(env), [opened], "{library} {env}");
+    }
 }
 
 #[test]

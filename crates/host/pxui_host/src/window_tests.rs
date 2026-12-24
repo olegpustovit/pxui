@@ -369,6 +369,57 @@ fn occluded_window_skips_gpu_and_redraws_on_exposure() {
     window.destroy().unwrap();
 }
 
+/// New graphics draw a Ui that still shows an image of closed ones: it shows nothing, and what is below it is there.
+#[cfg(target_os = "macos")]
+fn window_images_of_closed_graphics_show_nothing() {
+    use crate::Window;
+    use pxui::images::Want;
+    use pxui::{FrameIn, Image, Node, Rect, Rgba, Ui};
+    let mut window = Window::open_with("PXUI closed graphics", 64, 32, false, true, false).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let upload = |graphics: &mut Graphics, color: [u8; 4]| {
+        let epoch = graphics.images().epoch();
+        assert!(graphics.upload_image(Want::new(1, 64).unwrap(), epoch, 1, Some((4, 4, &color.repeat(16)))).unwrap());
+        graphics.images().get(1, "", 64., None).unwrap()
+    };
+    let show = |ui: &mut Ui, images: &[(Image, Rect)]| {
+        ui.frame(&FrameIn::new(64., 32.), &mut |ui: &mut Ui| {
+            for (at, (image, rect)) in images.iter().enumerate() {
+                let image = *image;
+                let node = ui.node(at as u64, Node::stack().at(rect.x, rect.y).w_px(rect.w).h_px(rect.h));
+                ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., 4., 4.), [0.; 4], Rgba::rgb(255, 255, 255)).unwrap());
+            }
+        }).unwrap();
+    };
+    // The middle of the left and of the right half.
+    let halves = |graphics: &mut Graphics, window: &mut Window, ui: &Ui| {
+        let (width, height, pixels) = graphics.screenshot(window, ui).unwrap();
+        [1, 3].map(|quarter| <[u8; 4]>::try_from(&pixels[((height / 2 * width + quarter * width / 4) * 4) as usize..][..4]).unwrap())
+    };
+    let (left, right, all) = (Rect::new(0., 0., 32., 32.), Rect::new(32., 0., 32., 32.), Rect::new(0., 0., 64., 32.));
+
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    show(&mut ui, &[]);
+    let [empty, _] = halves(&mut graphics, &mut window, &ui);
+    let old = upload(&mut graphics, [255, 0, 0, 255]);
+    show(&mut ui, &[(old, left)]);
+    assert_eq!(halves(&mut graphics, &mut window, &ui), [[255, 0, 0, 255], empty]);
+    graphics.close().unwrap();
+
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    // The frame the closed graphics drew last.
+    assert_eq!(halves(&mut graphics, &mut window, &ui), [empty; 2]);
+    let new = upload(&mut graphics, [0, 0, 255, 255]);
+    for _ in 0..3 {
+        show(&mut ui, &[(new, all), (old, left)]);
+        assert_eq!(halves(&mut graphics, &mut window, &ui), [[0, 0, 255, 255]; 2]);
+        show(&mut ui, &[(old, left), (new, right)]);
+        assert_eq!(halves(&mut graphics, &mut window, &ui), [empty, [0, 0, 255, 255]]);
+    }
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn release_keepalive() {}
 
@@ -745,6 +796,88 @@ fn framework_platform_applies_focused_ime_reuses_warm_frames_and_rejects_dead_wi
     assert!(platform.apply(&mut window, &ui).is_err());
 }
 
+/// Tab and a letter read at once, as after a slow frame: the letter is typed in the field that Tab reaches.
+#[cfg(target_os = "macos")]
+fn window_a_letter_read_with_the_key_before_it_reaches_the_field() {
+    use pxui::{FrameIn, Ui};
+    use pxui_sdl::test_util::{key_window, post_input};
+    let mut window = crate::Window::open_with("PXUI late letter", 160, 60, false, true, true).unwrap();
+    pxui_sdl::test_order_front(&window.token().unwrap(), false);
+    let mut platform = crate::Platform::default();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let (mut events, mut encoded, mut value) = (Vec::new(), crate::Events::default(), String::new());
+    let mut frame = |window: &mut crate::Window| {
+        events.clear();
+        assert!(platform.pump(window, &mut events).unwrap());
+        let input = FrameIn::new(160., 60.).time(window.time()).events(encoded.encode(&events));
+        ui.frame(&input, &mut |ui: &mut Ui| {
+            let typed = ui.text_field("Name", &value, &pxui::TextField::DEFAULT).changed.map(str::to_owned);
+            if let Some(typed) = typed { value = typed; }
+        }).unwrap();
+        platform.apply(window, &ui).unwrap();
+        value.clone()
+    };
+    key_window(window.id(), true);
+    assert_eq!(frame(&mut window), "");
+    for (code, text) in [(48, c"\t"), (0, c"a"), (11, c"b")] {
+        post_input(window.id(), 2, code, text);
+        post_input(window.id(), 4, code, text);
+    }
+    assert_eq!([frame(&mut window), frame(&mut window)], ["", "ab"]);
+    key_window(window.id(), false);
+    window.destroy().unwrap();
+}
+
+/// Content that PXUI does not edit, such as a web page, gets typed text through the host's own region, and only then; a secret
+/// one also holds Secure Keyboard Entry.
+#[cfg(target_os = "macos")]
+fn window_a_text_area_of_the_host_takes_typed_text() {
+    use crate::TextKind;
+    use pxui::{FrameIn, Ui};
+    use pxui_sdl::test_util::{app_active, key_window, post_input, secure_keyboard};
+    let mut window = crate::Window::open_with("PXUI text area", 160, 60, false, true, true).unwrap();
+    secure_keyboard();
+    pxui_sdl::test_order_front(&window.token().unwrap(), false);
+    let mut platform = crate::Platform::default();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let (mut events, mut encoded) = (Vec::new(), crate::Events::default());
+    let mut frame = |window: &mut crate::Window, platform: &mut crate::Platform| {
+        events.clear();
+        assert!(platform.pump(window, &mut events).unwrap());
+        let typed: String = events.iter().filter_map(|event| match event {
+            input::Event::TextInput(text) => Some(text.as_str().to_owned()),
+            _ => None,
+        }).collect();
+        let input = FrameIn::new(160., 60.).time(window.time()).events(encoded.encode(&events));
+        ui.frame(&input, &mut |_: &mut Ui| {}).unwrap();
+        platform.apply(window, &ui).unwrap();
+        typed
+    };
+    key_window(window.id(), true);
+    // A frame applies the region to the window; a letter typed after it may take one more pump to come back.
+    let mut typed_after = |window: &mut crate::Window, platform: &mut crate::Platform| {
+        frame(window, platform);
+        post_input(window.id(), 2, 0, c"a");
+        post_input(window.id(), 4, 0, c"a");
+        let first = frame(window, platform);
+        first + &frame(window, platform)
+    };
+    assert_eq!(typed_after(&mut window, &mut platform), "");
+    let area = Some(((0, 0, 160, 60), 0));
+    app_active(true);
+    for (kind, secret) in [(TextKind::Text, false), (TextKind::Secret, true), (TextKind::Keys, false), (TextKind::Text, false), (TextKind::Secret, true)] {
+        platform.set_text_area(area, kind);
+        assert_eq!(typed_after(&mut window, &mut platform), "a", "{kind:?}");
+        assert_eq!(secure_keyboard().0, secret, "{kind:?}");
+    }
+    platform.set_text_area(None, TextKind::Text);
+    assert_eq!(typed_after(&mut window, &mut platform), "");
+    assert!(!secure_keyboard().0);
+    app_active(false);
+    key_window(window.id(), false);
+    window.destroy().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 fn voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged() {
     use pxui::{FrameIn, Ui};
@@ -1069,6 +1202,9 @@ pub(crate) fn main() {
         ("window_voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged",voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged),
         ("window_framework_host_constructor_refusals_release_devices_and_queues",framework_host_constructor_refusals_release_devices_and_queues),
         ("window_framework_host_damage_redraws_only_the_change_and_keeps_the_rest",framework_host_damage_redraws_only_the_change_and_keeps_the_rest),
+        ("window_a_letter_read_with_the_key_before_it_reaches_the_field",window_a_letter_read_with_the_key_before_it_reaches_the_field),
+        ("window_a_text_area_of_the_host_takes_typed_text",window_a_text_area_of_the_host_takes_typed_text),
+        ("window_images_of_closed_graphics_show_nothing",window_images_of_closed_graphics_show_nothing),
         ("window_partial_equals_full",partial_equals_full),
         ("window_display_link_presents_promoted_layers",window_display_link_presents_promoted_layers),
         ("window_occluded_window_skips_gpu_and_redraws_on_exposure",occluded_window_skips_gpu_and_redraws_on_exposure),
@@ -1189,6 +1325,72 @@ fn window_graphics_opened_late_draw_everything() {
     assert!(graphics.verify_canvas(&ui, scale).unwrap(), "the first frame lacks what the painted picture showed");
     let mut again = false;
     assert!(!window.present_pixels(&mut |_, _| again = true).unwrap() && !again, "the graphics have the window now");
+    graphics.close().unwrap();
+    window.destroy().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn window_answer_to_input_takes_the_waiting_frames_place_once() {
+    use crate::{Graphics, Window};
+    use pxui::{Fill, FrameIn, Node, Rgba, Ui};
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        println!("RAYS_TEST_SKIP: pxui_host linux: no compositor");
+        return;
+    }
+    mem_sys::set_peer(pxui::library_counter);
+    let mut window = Window::open_with("PXUI answers input", 160, 100, false, false, false).unwrap();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let mut graphics = Graphics::open(&mut window, &mut ui).unwrap();
+    let mut events = Vec::with_capacity(input::EVENT_RESERVE);
+    let build = |ui: &mut Ui, size: (i64, i64), x: usize| {
+        ui.frame(&FrameIn::new(size.0 as f32, size.1 as f32), &mut |ui| {
+            let node = ui.node("box", Node::stack().at(x as f32, 0.).w_px(16.).h_px(16.));
+            ui.canvas(&node, |paint, rect| paint.fill(rect, Fill::new(Rgba::rgb(200, 90, 40))));
+        }).unwrap();
+    };
+    for round in 0..8 {
+        let until = window.time() + 2.;
+        while !window.frame_ready() {
+            assert!(window.time() < until, "no frame callback in round {round}");
+            assert!(window.pump(&mut events));
+            window.wait(Some(window.time() + 0.01));
+        }
+        let size = window.extent().logical;
+        build(&mut ui, size, round * 4);
+        assert!(graphics.draw(&mut window, &ui, None).unwrap());
+        assert!(!window.frame_ready(), "the frame waits for its callback");
+        build(&mut ui, size, round * 4 + 1);
+        assert!(!graphics.draw(&mut window, &ui, None).unwrap(), "an ordinary frame waits");
+        mem_sys::local_reset();
+        assert!(graphics.draw_now(&mut window, &ui).unwrap(), "the answer does not");
+        if round > 4 { assert_eq!(mem_sys::local_alloc_count(), 0, "a warm answer allocated"); }
+        assert!(graphics.verify_canvas(&ui, window.scale() as f32).unwrap(), "the answer lacks what the held frame changed");
+        assert!(!graphics.draw_now(&mut window, &ui).unwrap(), "nothing new to show");
+        build(&mut ui, size, round * 4 + 2);
+        assert!(!graphics.draw_now(&mut window, &ui).unwrap(), "a second answer waits for the refresh");
+    }
+    // New pixels in a picture already on the window leave the layers and their revision as they were: an answer all the same.
+    let picture = graphics.add_picture(&ui).unwrap();
+    let colors = [[40u8, 40, 200, 255], [40, 200, 40, 255]].map(|color| color.repeat(16 * 16));
+    let show = |graphics: &mut Graphics, ui: &mut Ui, at: usize| {
+        let pixels = crate::Pixels { width: 16, height: 16, fourcc: crate::dmabuf::ARGB8888, stride: 64, bytes: &colors[at] };
+        graphics.show_pixels(ui, picture, &pixels, &[]).unwrap();
+        graphics.wants_render(ui);
+    };
+    show(&mut graphics, &mut ui, 0);
+    let image = graphics.picture(picture).unwrap();
+    while !window.frame_ready() { assert!(window.pump(&mut events)); window.wait(Some(window.time() + 0.01)); }
+    let size = window.extent().logical;
+    ui.frame(&FrameIn::new(size.0 as f32, size.1 as f32), &mut |ui| {
+        ui.image("art", "Art", &image, &pxui::ImageStyle::DEFAULT.w_px(16.).h_px(16.)).unwrap();
+    }).unwrap();
+    assert!(graphics.draw(&mut window, &ui, None).unwrap());
+    let revision = ui.draw_revision();
+    show(&mut graphics, &mut ui, 1);
+    assert_eq!(ui.draw_revision(), revision, "only the pixels changed");
+    assert!(!graphics.draw(&mut window, &ui, None).unwrap(), "an ordinary frame waits");
+    assert!(graphics.draw_now(&mut window, &ui).unwrap(), "new pixels do not");
+    assert!(graphics.verify_canvas(&ui, window.scale() as f32).unwrap(), "the answer lacks the new pixels");
     graphics.close().unwrap();
     window.destroy().unwrap();
 }
@@ -1324,11 +1526,26 @@ pub(crate) fn main() {
         ("gpu_shared_memory_shows_opaque_and_premultiplied_pixels", crate::headless_tests::gpu_shared_memory_shows_opaque_and_premultiplied_pixels),
         ("gpu_covered_windows_cost_no_frame", crate::headless_tests::gpu_covered_windows_cost_no_frame),
         ("gpu_resized_pictures_reuse_their_texture", crate::headless_tests::gpu_resized_pictures_reuse_their_texture),
+        ("gpu_processor_shows_the_same_windows", crate::headless_tests::gpu_processor_shows_the_same_windows),
+        ("gpu_processor_paints_on_until_the_first_frame", crate::headless_tests::gpu_processor_paints_on_until_the_first_frame),
         ("gpu_device_opened_ahead_is_used", crate::headless_tests::gpu_device_opened_ahead_is_used),
+        #[cfg(target_os = "linux")]
+        ("gpu_the_second_device_does_not_wait_for_the_first", crate::headless_tests::gpu_the_second_device_does_not_wait_for_the_first),
+        #[cfg(target_os = "linux")]
+        ("gpu_a_failed_preparation_leaves_the_ui_its_own_device", crate::headless_tests::gpu_a_failed_preparation_leaves_the_ui_its_own_device),
+        #[cfg(target_os = "linux")]
+        ("gpu_a_device_opened_ahead_is_prepared_first", crate::headless_tests::gpu_a_device_opened_ahead_is_prepared_first),
+        ("gpu_images_of_closed_graphics_show_nothing", crate::headless_tests::gpu_images_of_closed_graphics_show_nothing),
+        #[cfg(target_os = "linux")]
+        ("gpu_device_opened_ahead_for_two_threads", crate::headless_tests::gpu_device_opened_ahead_for_two_threads),
+        #[cfg(target_os = "linux")]
+        ("gpu_images_of_closed_graphics_show_nothing_with_two_devices", crate::headless_tests::gpu_images_of_closed_graphics_show_nothing_with_two_devices),
         #[cfg(target_os = "linux")]
         ("gpu_pipelines_are_kept_in_a_file", crate::headless_tests::gpu_pipelines_are_kept_in_a_file),
         #[cfg(target_os = "linux")]
         ("gpu_damaged_pipeline_file_is_replaced", crate::headless_tests::gpu_damaged_pipeline_file_is_replaced),
+        #[cfg(target_os = "linux")]
+        ("gpu_pipelines_of_another_program_are_copied", crate::headless_tests::gpu_pipelines_of_another_program_are_copied),
         ("gpu_windows_hide_others_together", crate::headless_tests::gpu_windows_hide_others_together),
         ("gpu_fractional_scales_copy_every_pixel", crate::headless_tests::gpu_fractional_scales_copy_every_pixel),
         ("gpu_client_dmabufs_show_and_release_by_fence", crate::headless_tests::gpu_client_dmabufs_show_and_release_by_fence),
@@ -1341,6 +1558,7 @@ pub(crate) fn main() {
         ("gpu_fractional_scales_draw_whole_pixels", crate::headless_tests::gpu_fractional_scales_draw_whole_pixels),
         ("gpu_p010_video_shows_in_rgb", crate::headless_tests::gpu_p010_video_shows_in_rgb),
         ("gpu_ten_bit_dmabufs_show", crate::headless_tests::gpu_ten_bit_dmabufs_show),
+        ("gpu_first_partial_frames_and_a_busy_gpu_allocate_nothing", crate::headless_tests::gpu_first_partial_frames_and_a_busy_gpu_allocate_nothing),
         ("gpu_twenty_windows_draw_without_warm_allocations", crate::headless_tests::gpu_twenty_windows_draw_without_warm_allocations),
         (
             "window_hidden_screenshot_draws_new_pixels_and_show_presents",
@@ -1348,6 +1566,7 @@ pub(crate) fn main() {
         ),
         ("linux_host_uploads_exact_rgba_reuses_warm_frames", linux_host_uploads_exact_rgba_reuses_warm_frames),
         ("window_graphics_opened_late_draw_everything", window_graphics_opened_late_draw_everything),
+        ("window_answer_to_input_takes_the_waiting_frames_place_once", window_answer_to_input_takes_the_waiting_frames_place_once),
         ("window_vulkan_presents_without_warm_allocations", window_vulkan_presents_without_warm_allocations),
         ("linux_worker_waker_wakes_idle_window_with_zero_warm_allocations", linux_worker_waker_wakes_idle_window_with_zero_warm_allocations),
     ]);

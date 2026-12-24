@@ -227,6 +227,22 @@ bool pxui_sdl3_start_text_input(SDL_Window *window) {
   return SDL_StartTextInput(window);
 #endif
 }
+void *pxui_sdl3_cocoa_window(SDL_Window *window) {
+#ifdef PXUI_SDL3_MACOS
+  return SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+#else
+  (void)window;
+  return NULL;
+#endif
+}
+uint32_t pxui_sdl3_key_character(uint32_t scancode, uint32_t modifiers) {
+  SDL_Keymod mod = SDL_KMOD_NONE;
+  if (modifiers & MOD_SHIFT) mod |= SDL_KMOD_SHIFT;
+  if (modifiers & MOD_CAPS_LOCK) mod |= SDL_KMOD_CAPS;
+  /* From where the key is: a key code of a layout of another script is a Latin one, which its own map has elsewhere. */
+  SDL_Keycode key = SDL_GetKeyFromScancode((SDL_Scancode)scancode, mod, false);
+  return key & (SDLK_SCANCODE_MASK | SDLK_EXTENDED_MASK) ? 0 : (uint32_t)key;
+}
 bool pxui_sdl3_start_text_input_with_options(SDL_Window *window, uint32_t autocorrect, uint32_t capitalization, uint32_t action, bool secure, bool email) {
   if (autocorrect > 1 || capitalization > 3 || action > 2) return SDL_SetError("invalid text input options");
 #ifdef PXUI_SDL3_IOS
@@ -254,6 +270,7 @@ bool pxui_sdl3_start_text_input_with_options(SDL_Window *window, uint32_t autoco
   return started;
 }
 bool pxui_sdl3_stop_text_input(SDL_Window *window) { return SDL_StopTextInput(window); }
+bool pxui_sdl3_clear_composition(SDL_Window *window) { return SDL_ClearComposition(window); }
 bool pxui_sdl3_clear_text_input_area(SDL_Window *window) { return SDL_SetTextInputArea(window, NULL, 0); }
 bool pxui_sdl3_set_text_input_area(SDL_Window *window,
     int x, int y, int width, int height, int cursor)
@@ -424,6 +441,7 @@ static bool translate_known(const SDL_Event *source, pxui_sdl3_event *event)
     if ((source->key.mod & SDL_KMOD_SCROLL) != 0) event->c |= MOD_SCROLL_LOCK;
     event->d = source->key.down;
     event->e = source->key.repeat;
+    event->g = source->key.scancode;
     return true;
   case SDL_EVENT_TEXT_INPUT:
     event->tag = EVENT_TEXT_INPUT;
@@ -588,6 +606,38 @@ static void begin_pump(void)
   }
 }
 
+#ifdef PXUI_SDL3_MACOS
+/* Main thread only, as AppKit's events are. A host that never says what it has seen holds no keys. */
+enum { HELD_KEYS_MAX = 16 };
+static bool holds_keys, press_unseen;
+static unsigned int held_keys;
+
+/* Everything read so far has reached the app. */
+void pxui_sdl3_presses_seen(void)
+{
+  holds_keys = true;
+  press_unseen = false;
+  held_keys = 0;
+}
+
+/* The running pump has read a press that the app does not know yet: in SDL's queue, or taken from it since. */
+bool pxui_sdl3_press_unseen(void)
+{
+  return holds_keys && pump_depth != 0
+      && (press_unseen || SDL_HasEvent(SDL_EVENT_KEY_DOWN) || SDL_HasEvent(SDL_EVENT_MOUSE_BUTTON_DOWN)
+          || SDL_HasEvent(SDL_EVENT_MOUSE_BUTTON_UP));
+}
+
+/* Whether the next key waits. The bound lets keys through to a host that stops saying what it has seen. */
+bool pxui_sdl3_hold_key(void)
+{
+  SDL_Window *focus = SDL_GetKeyboardFocus();
+  if (focus == NULL || SDL_TextInputActive(focus) || held_keys >= HELD_KEYS_MAX) return false;
+  held_keys++;
+  return true;
+}
+#endif
+
 static bool take_app_event(pxui_sdl3_event *event)
 {
   pxui_sdl3_app_event item;
@@ -640,6 +690,10 @@ bool pxui_sdl3_poll_event(pxui_sdl3_event *event)
     if (native_event.type == SDL_EVENT_USER && native_event.user.data1 == &wake_pending) {
       atomic_store_explicit(&wake_pending, false, memory_order_release);
     }
+#endif
+#ifdef PXUI_SDL3_MACOS
+    if ((native_event.type == SDL_EVENT_KEY_DOWN && !native_event.key.repeat) || native_event.type == SDL_EVENT_MOUSE_BUTTON_DOWN
+        || native_event.type == SDL_EVENT_MOUSE_BUTTON_UP) press_unseen = true;
 #endif
     if (translate_event(&native_event, event)) {
       pump_depth--;

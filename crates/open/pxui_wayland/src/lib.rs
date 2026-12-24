@@ -19,8 +19,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod portal;
+pub use portal::dialogs::FileDialogs;
 pub use portal::disks::{Disk, DiskNews, Disks};
+pub use portal::awake::Awake;
 pub use portal::notifications::{Notification, NotificationEnd, Notifications};
+pub use portal::pairing::{FoundDevice, PairNumber, PairState, Pairing};
+pub use portal::settings::Preferences;
 pub use portal::tray::{Tray, TrayItem, TrayMenu, TrayRow};
 pub mod translate;
 
@@ -207,7 +211,7 @@ struct ClipboardFormat {
 }
 
 unsafe extern "C" {
-    fn rw_open(title: *const c_char, width: i32, height: i32, error: *mut i32) -> *mut c_void;
+    fn rw_open(title: *const c_char, width: i32, height: i32, fullscreen: i32, error: *mut i32) -> *mut c_void;
     fn rw_close(window: *mut c_void);
     fn rw_display(window: *mut c_void) -> *mut c_void;
     fn rw_surface(window: *mut c_void) -> *mut c_void;
@@ -234,9 +238,13 @@ unsafe extern "C" {
     fn rw_set_cursor(window: *mut c_void, shape: i32) -> i32;
     fn rw_set_cursor_picture(window: *mut c_void, pixels: *const u8, stride: usize, width: i32, height: i32, logical_w: i32, logical_h: i32, hot_x: i32, hot_y: i32) -> i32;
     fn rw_set_text_input(window: *mut c_void, enabled: i32, x: i32, y: i32, width: i32, height: i32, secure: i32) -> i32;
+    fn rw_set_compose_preview(window: *mut c_void, enabled: i32);
+    fn rw_reset_text_input(window: *mut c_void);
     fn rw_set_surrounding(window: *mut c_void, text: *const c_char, cursor: i32, anchor: i32) -> i32;
     fn rw_clipboard_set_formats(window: *mut c_void, formats: *const ClipboardFormat, count: usize) -> i32;
     fn rw_clipboard_set(window: *mut c_void, bytes: *const c_char, len: usize, mime: *const c_char) -> i32;
+    fn rw_start_uri_drag(window: *mut c_void, bytes: *const c_char, len: usize) -> i32;
+    fn rw_take_uri_drag_result(window: *mut c_void) -> i32;
     fn rw_forward_selection(window: *mut c_void, mimes: *const c_char) -> i32;
     fn rw_take_request(window: *mut c_void, mime: *mut *mut c_char) -> i32;
     fn rw_take_selection(window: *mut c_void, mimes: *mut *const c_char) -> i32;
@@ -329,6 +337,8 @@ pub struct Window {
     modifiers: input::Modifiers,
     repeat: translate::Repeat,
     text_input: bool,
+    /// see `set_key_text`
+    key_text: bool,
     pasted_media: Option<file_access_sys::ClipboardMedia>,
     dropped_image: Option<((f64, f64), file_access_sys::ClipboardMedia)>,
     cursor_shape: Option<CursorShape>,
@@ -343,7 +353,7 @@ pub struct Window {
     started: Instant,
     /// The desktop portal's bus, from the first file dialog on.
     portal: Option<portal::Portal>,
-    system_preferences: Option<Option<portal::settings::Preferences>>,
+    system_preferences: Option<Option<Preferences>>,
     /// The surrounding text last sent to the input method and the cursor's byte offset in it.
     surrounding: Option<(String, usize)>,
 }
@@ -357,6 +367,16 @@ impl Window {
     /// `high_density` false keeps the drawable at the logical size. A `hidden` window reports `visible() == false`
     /// until `show`; any Wayland window appears with its first present.
     pub fn open_with(title: &str, width: i64, height: i64, vsync: bool, hidden: bool, high_density: bool) -> Result<Window, Error> {
+        Window::open_as(title, width, height, vsync, hidden, high_density, false)
+    }
+
+    /// `open`, but it covers an output of the compositor's choice from the first frame on, so nothing is drawn at
+    /// another size first. `width` and `height` are for when it leaves full screen.
+    pub fn open_fullscreen(title: &str, width: i64, height: i64) -> Result<Window, Error> {
+        Window::open_as(title, width, height, true, false, true, true)
+    }
+
+    fn open_as(title: &str, width: i64, height: i64, vsync: bool, hidden: bool, high_density: bool, fullscreen: bool) -> Result<Window, Error> {
         let (w, h) = (dimension(width)?, dimension(height)?);
         let title = CString::new(title).map_err(|_| "title contains a NUL byte".to_owned())?;
         let mut error = 0;
@@ -367,7 +387,7 @@ impl Window {
             inner: Arc::new(WakeInner { sender, alive: AtomicBool::new(true), pending: AtomicBool::new(false) }),
         };
         // SAFETY: plain values in; the shim returns an owned window or NULL with an error code.
-        let raw = NonNull::new(unsafe { rw_open(title.as_ptr(), w, h, &mut error) }).ok_or_else(|| {
+        let raw = NonNull::new(unsafe { rw_open(title.as_ptr(), w, h, i32::from(fullscreen), &mut error) }).ok_or_else(|| {
             match error {
                 1 => "no Wayland compositor (WAYLAND_DISPLAY / XDG_RUNTIME_DIR)",
                 2 => "the compositor lacks wl_compositor or xdg_wm_base",
@@ -407,6 +427,7 @@ impl Window {
             modifiers: input::Modifiers::default(),
             repeat: translate::Repeat::new(),
             text_input: false,
+            key_text: false,
             pasted_media: None,
             dropped_image: None,
             cursor_shape: None,
@@ -490,15 +511,11 @@ impl Window {
                 unsafe { rw_event_free(event.text) };
                 continue;
             }
-            let text = if event.text.is_null() {
-                String::new()
-            } else {
-                let copied = unsafe { CStr::from_ptr(event.text) }.to_string_lossy().into_owned();
-                unsafe { rw_event_free(event.text) };
-                copied
-            };
+            let text = if event.text.is_null() { "".into() } else { unsafe { CStr::from_ptr(event.text) }.to_string_lossy() };
             let native = self.seat.event(&event, self.pointer);
-            open &= self.translate(&event, text, now, events);
+            open &= self.translate(&event, &text, now, events);
+            drop(text);
+            unsafe { rw_event_free(event.text) };
             if let Some(native) = native { seat(events.len(), native); }
         }
         if let Some(portal) = &mut self.portal {
@@ -524,16 +541,20 @@ impl Window {
         open
     }
 
-    fn translate(&mut self, raw: &RawEvent, text: String, now: f64, events: &mut Vec<input::Event>) -> bool {
+    fn translate(&mut self, raw: &RawEvent, text: &str, now: f64, events: &mut Vec<input::Event>) -> bool {
         use input::Event;
         match raw.kind {
+            // A Backspace that only took back a dead key is no Backspace to a field: it is told by its symbol alone, which a
+            // web page, and a compositor for its programs, still has to hear. Programs compose for themselves.
+            KEY if raw.y != 0. => events.push(Event::KeyPressed(input::Key::Unknown(0xff08))),
             KEY => {
                 let key = translate::key(raw.b as u32, raw.c as u32, raw.x as u32);
-                // Behind another press its text comes in any case: that one may be a shortcut to a text field.
-                let wanted = self.text_input || events.iter().any(|event| matches!(event, Event::KeyPressed(_)));
+                // Text is for a field that has the focus. What came just before may give it to one, which no frame has shown yet: a press
+                // that is a shortcut, a click, the keyboard's return to the window.
+                let wanted = self.text_input || events.iter().any(|event| matches!(event, Event::KeyPressed(_) | Event::PointerPressed(..) | Event::FocusGained));
                 self.modifiers.key(key, raw.e as u8, raw.a != 0, events);
                 if raw.a != 0 {
-                    let typed = translate::typed(&text, raw.e).filter(|_| wanted).map(str::to_owned);
+                    let typed = translate::typed(text, raw.e).filter(|_| wanted).map(input::EventText::from);
                     if let Some(typed) = &typed {
                         events.push(Event::TextInput(typed.clone()));
                     }
@@ -551,7 +572,11 @@ impl Window {
             }
             BUTTON => {
                 if let Some(button) = translate::button(raw.a) {
-                    events.push(if raw.b != 0 { Event::PointerPressed(button, self.pointer) } else { Event::PointerReleased(button, self.pointer) });
+                    events.push(match raw.b {
+                        0 => Event::PointerReleased(button, self.pointer),
+                        1 => Event::PointerPressed(button, self.pointer),
+                        _ => Event::PointerCancelled(button),
+                    });
                 }
             }
             PINCH => translate::pinch(&mut self.pinch_scale, raw.a != 0, raw.x, events),
@@ -571,11 +596,11 @@ impl Window {
                 return false;
             }
             PREEDIT => {
-                let (start, length) = translate::preedit(&text, raw.a, raw.b);
-                events.push(Event::TextEditing { text, start, length });
+                let (start, length) = translate::preedit(text, raw.a, raw.b);
+                events.push(Event::TextEditing { text: text.into(), start, length });
             }
-            COMMIT => events.push(Event::TextInput(text)),
-            PASTE => events.push(Event::Paste(text)),
+            COMMIT => events.push(Event::TextInput(text.into())),
+            PASTE => events.push(Event::Paste(text.to_owned())),
             RELATIVE => self.motion = (self.motion.0 + raw.x, self.motion.1 + raw.y),
             DRAG => events.push(Event::FileDragMoved((raw.x, raw.y))),
             DRAG_END => events.push(Event::FileDragEnded),
@@ -612,7 +637,7 @@ impl Window {
         self.waker.clone()
     }
 
-    /// Also wake `wait` when `fd` (the accessibility bus connection) is readable; -1 stops.
+    /// Also wake `wait` when `fd` (the accessibility bus connection) is readable; -1 stops, and so does the other end when it closes.
     pub fn set_wake_fd(&mut self, fd: i32) {
         if let Ok(raw) = self.live() {
             // SAFETY: a live window; the shim only polls the descriptor.
@@ -747,7 +772,8 @@ impl Window {
 
     /// A whole picture of the window painted by the processor, for the time the graphics driver takes to open. `paint` gets rows of
     /// the given number of bytes, four bytes a pixel, blue first, at `extent().drawable`; what they held before is undefined. Call
-    /// it only while `frame_ready`; it asks for the next frame callback itself.
+    /// it only while `frame_ready`; it asks for the next frame callback itself. Not once graphics are open on this window: a driver
+    /// that synchronises the surface explicitly has made such a picture a protocol error, which ends the connection.
     /// False when it cannot show one now, or any more; the next frame of the GPU then shows everything.
     /// Allocates: the first time, and after a resize.
     pub fn present_pixels(&mut self, paint: &mut dyn FnMut(&mut [u8], usize)) -> Result<bool, Error> {
@@ -961,6 +987,16 @@ impl Window {
         Ok(())
     }
 
+    /// Reports the dead keys and compose sequences this window composes itself as an input method's composition:
+    /// TextEditing with a mark while one is open, then its text, or an empty TextEditing where the last key does not fit,
+    /// which then types nothing. For what is told of composing, a web page for one; off, only the keys and the text.
+    pub fn set_compose_preview(&mut self, enabled: bool) {
+        if let Ok(raw) = self.live() {
+            // SAFETY: a live window.
+            unsafe { rw_set_compose_preview(raw, i32::from(enabled)) };
+        }
+    }
+
     /// Text input runs only while a text field has focus: `Some((region, cursor))` (logical points, `cursor` an
     /// x offset into the region) starts it and places the input method's caret there, `None` stops it. Typed
     /// text arrives as TextInput, the input method's composition as TextEditing and its result as TextInput. A key read
@@ -969,11 +1005,38 @@ impl Window {
         self.set_text_input_with_privacy(area, false)
     }
 
+    /// Typed text without an input method: while on, the input method is off and the keys give their own characters as
+    /// TextInput. For a secret field, and for a place that takes typing but must not be composed in, such as a web page
+    /// with no field focused. Dead keys and compose sequences are composed by xkbcommon, as the locale spells them.
+    /// `set_text_input` turns it off.
+    pub fn set_key_text(&mut self, on: bool) -> Result<(), Error> {
+        let raw = self.live()?;
+        if on {
+            self.text_input = true;
+            self.key_text = true;
+            // SAFETY: a live window.
+            unsafe { rw_set_text_input(raw, 0, 0, 0, 1, 1, 0) };
+        } else if std::mem::take(&mut self.key_text) {
+            self.text_input = false;
+        }
+        Ok(())
+    }
+
+    /// Ends what the input method is composing, for a focus that moved where PXUI does not see it, another field of a web
+    /// page for one. Text input stays as it is; the composition shown arrives as an empty TextEditing.
+    pub fn reset_text_input(&mut self) -> Result<(), Error> {
+        let raw = self.live()?;
+        // SAFETY: a live window.
+        unsafe { rw_reset_text_input(raw) };
+        Ok(())
+    }
+
     /// Password input requests sensitive, hidden text and withholds surrounding text.
     pub fn set_text_input_with_privacy(&mut self, area: Option<((i64, i64, i64, i64), i64)>, secure: bool) -> Result<(), Error> {
         let raw = self.live()?;
         let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         self.text_input = area.is_some();
+        self.key_text = false;
         let ((x, y, _, height), cursor) = area.unwrap_or(((0, 0, 0, 0), 0));
         // SAFETY: a live window.
         unsafe { rw_set_text_input(raw, i32::from(area.is_some()), clamp(x.saturating_add(cursor)), clamp(y), 1, clamp(height), i32::from(secure)) };
@@ -1041,6 +1104,29 @@ impl Window {
     /// Offers `text` as the clipboard selection. Fails without a data device.
     pub fn clipboard_set_text(&mut self, text: &str) -> Result<(), Error> {
         clipboard_set(self.live()?, text.as_bytes(), None)
+    }
+
+    /// Drags a link out of the window: `uri` goes to other programs as a URI list and as text, for them to copy. Call while the left
+    /// button is held and the pointer has moved far enough. The drag takes the pointer, so the press ends with a
+    /// `PointerCancelled` in the next `pump` and never as a click.
+    ///
+    /// False when no drag began: no button is held, a drag is under way, or `uri` is empty, over 8 KiB or has a line break.
+    /// Allocates: a copy of `uri`.
+    pub fn start_uri_drag(&mut self, uri: &str) -> bool {
+        self.live().is_ok_and(|window| {
+            // SAFETY: the live window copies these bytes before returning.
+            unsafe { rw_start_uri_drag(window, uri.as_ptr().cast(), uri.len()) != 0 }
+        })
+    }
+
+    /// Whether the last link dragged out was taken, once: true when a program took it, false when it was dropped where nothing takes
+    /// it, was called off, or the system refused the drag. None until then. Ask after each `pump`.
+    /// Allocates: never.
+    pub fn take_uri_drag_result(&mut self) -> Option<bool> {
+        let window = self.live().ok()?;
+        // SAFETY: the window is live and confined to this event thread.
+        let result = unsafe { rw_take_uri_drag_result(window) };
+        (result != 0).then_some(result > 0)
     }
 
     /// Offers an encoded image as the clipboard selection, of the type `mime` ("image/png").
@@ -1225,11 +1311,12 @@ impl Window {
     /// ```
     pub fn system_preferences(&mut self) -> (u32, bool) {
         if self.raw.is_none() { return (0, false); }
-        if self.system_preferences.as_ref().is_none_or(|monitor| monitor.as_ref().is_some_and(portal::settings::Preferences::ended)) {
-            self.system_preferences = Some(portal::settings::Preferences::open(self.waker()));
+        if self.system_preferences.as_ref().is_none_or(|monitor| monitor.as_ref().is_some_and(Preferences::ended)) {
+            let waker = self.waker();
+            self.system_preferences = Some(Preferences::open(Box::new(move || waker.wake())).ok());
         }
         self.system_preferences.as_ref().and_then(Option::as_ref)
-            .map_or((0, false), portal::settings::Preferences::snapshot)
+            .map_or((0, false), Preferences::snapshot)
     }
 
     /// Opens a file dialog through the XDG desktop portal and returns at once with its id, as pxui_sdl does; a later
@@ -1245,7 +1332,8 @@ impl Window {
         // SAFETY: a live window; the handle string is copied before anything else touches the window.
         let handle = unsafe { rw_exported_handle(raw) };
         let parent = if handle.is_null() { String::new() } else { format!("wayland:{}", unsafe { CStr::from_ptr(handle) }.to_string_lossy()) };
-        let id = portal.show(&parent, filters, default_location, kind)?;
+        let id = portal::next_dialog();
+        portal.show(id, &parent, filters, default_location, kind)?;
         // SAFETY: a live window; the shim only polls the descriptor, which the portal keeps open with the window.
         unsafe { rw_set_portal_fd(raw, portal.fd()) };
         Ok(id)

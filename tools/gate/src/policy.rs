@@ -28,7 +28,8 @@ pub fn direct_allowlist() -> HashMap<&'static str, &'static [&'static str]> {
         ("input", &[][..]),
         ("font_sys", &[][..]),
         ("file_access_sys", &[][..]),
-        ("sdl3_sys", &["native_layer_token_sys", "file_access_sys"][..]),
+        ("secure_input_sys", &[][..]),
+        ("sdl3_sys", &["native_layer_token_sys", "file_access_sys", "secure_input_sys"][..]),
         ("sdl3", &["sdl3_sys", "native_layer_token_sys"][..]),
         ("metal_sys", &["ogpu_core", "native_layer_token_sys"][..]),
         ("vulkan_sys", &["ogpu_core"][..]),
@@ -43,7 +44,7 @@ pub fn direct_allowlist() -> HashMap<&'static str, &'static [&'static str]> {
         ("pxui_render", &["ogpu_core", "pxui_core", "pxui_types"][..]),
         // The window hosts are leaves: SDL, the input types and the native layer token.
         ("pxui_sdl", &["sdl3", "input", "native_layer_token_sys"][..]),
-        ("pxui_host", &["pxui", "pxui_sdl", "pxui_wayland", "pxui_drm", "file_access_sys", "input", "mem_sys", "ogpu_core", "ogpu_metal", "ogpu_vulkan", "metal_sys"][..]),
+        ("pxui_host", &["pxui", "pxui_sdl", "pxui_wayland", "pxui_drm", "file_access_sys", "secure_input_sys", "input", "mem_sys", "ogpu_core", "ogpu_metal", "ogpu_vulkan", "metal_sys"][..]),
         // pxui_wayland links libwayland-client, libxkbcommon and (file dialogs through the desktop portal) libdbus-1
         // through its own C shims, like pxui_atspi.
         ("pxui_wayland", &["input", "native_layer_token_sys", "file_access_sys"][..]),
@@ -122,6 +123,7 @@ pub const UNSAFE_FILES: &[(&str, &str)] = &[
     ("crates/private/pxui_abi/src/trusted.rs", "the entries the static wrapper calls without the C checks: raw handles in, the same bodies the exports run"),
     ("crates/private/pxui_abi/src/state.rs", "the Ui handle's shared state and the helpers that decode caller-owned C pointers"),
     ("crates/private/pxui_abi/src/ui.rs", "creates and frees the Ui and decodes caller-owned frame, theme and event buffers at the C ABI boundary"),
+    ("crates/private/pxui_abi/src/painters.rs", "waiting threads run a borrowed closure: the job is taken back before the borrow ends, as std's scoped threads do"),
     ("crates/private/pxui_abi/src/safety.rs", "tests the exports through raw C handles"),
     ("crates/private/pxui_abi/src/fuzz.rs", "calls every export through raw C handles with garbage arguments"),
     ("crates/private/pxui_core/src/arena.rs", "frame bump arena: canvas closures are written into raw bytes and called through type-erased records"),

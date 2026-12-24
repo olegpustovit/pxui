@@ -1,7 +1,7 @@
 //! The desktop's side of the tray: programs that register an `org.kde.StatusNotifierItem`, by name and not by picture, and
 //! their `com.canonical.dbusmenu` menus, one level at a time. All bus I/O stays on one thread asleep in poll. It hears only
 //! what may change a name, so a program that animates its icon wakes nobody.
-use super::{Conn, DBUS, ERROR, METHOD_RETURN, Msg, SIGNAL, clean, session_address, sleep, valid_path};
+use super::{CLOSED, Conn, DBUS, ERROR, METHOD_RETURN, Msg, SIGNAL, clean, session_address, sleep, stay, valid_path};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
@@ -21,6 +21,7 @@ const ROWS: usize = 64;
 const NAME: usize = 40;
 const LABEL: usize = 96;
 const BACKLOG: i64 = 16 << 20;
+const TAKEN: &str = "another program already shows it";
 
 const INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node><interface name="org.kde.StatusNotifierWatcher">
@@ -77,6 +78,8 @@ struct Shared {
     menu: Option<TrayMenu>,
     wishes: Vec<Wish>,
     failure: Option<String>,
+    /// The newest item's id. The next bus goes on from it, so a late wish never means another program.
+    last: u32,
 }
 
 /// The tray of a desktop. Dropping it gives the name back.
@@ -90,7 +93,13 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> { shared.lock().unwrap
 impl Tray {
     /// Keeps the tray of the bus at `address` (`None`: the session bus). Returns at once; `wake` runs on the bus thread when
     /// one of the `take`s has something. It never takes the name from a tray that is already there.
-    pub fn serve(address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> {
+    pub fn serve(address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> { Self::start(address, false, wake) }
+
+    /// The same, but where there is a tray already, this one follows when that ends, and it has the bus when that comes, or
+    /// comes back. Not for a program inside another desktop, which would lose its tray for good when that only starts again.
+    pub fn serve_next(address: Option<&str>, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> { Self::start(address, true, wake) }
+
+    fn start(address: Option<&str>, next: bool, wake: Box<dyn Fn() + Send>) -> std::io::Result<Tray> {
         let (signal, listen) = UnixStream::pair()?;
         signal.set_nonblocking(true)?;
         listen.set_nonblocking(true)?;
@@ -98,13 +107,20 @@ impl Tray {
         let (published, address) = (shared.clone(), address.map(str::to_owned));
         std::thread::Builder::new().name("tray".to_owned()).spawn(move || {
             let wake: Rc<dyn Fn() + Send> = Rc::from(wake);
-            if let Err(error) = run(address, &listen, &published, &wake) {
+            let lost = |error| {
                 let mut shared = lock(&published);
                 (shared.failure, shared.changed, shared.menu) = (Some(error), true, None);
                 shared.items.clear();
                 drop(shared);
                 wake();
-            }
+            };
+            let end = if next {
+                stay(address.as_deref(), &listen, &mut |conn| run(conn, true, &listen, &published, &wake), &mut |why| lost(why))
+            } else {
+                address.or_else(session_address).ok_or("no session bus".to_owned()).and_then(|address| Conn::open(&address))
+                    .and_then(|conn| run(conn, false, &listen, &published, &wake))
+            };
+            if let Err(error) = end { lost(error); }
         })?;
         Ok(Tray { shared, signal })
     }
@@ -118,7 +134,7 @@ impl Tray {
     /// The newest menu that arrived since the last call.
     pub fn take_menu(&self) -> Option<TrayMenu> { lock(&self.shared).menu.take() }
 
-    /// Why there is no tray, once.
+    /// Why there is no tray, or not yet, once.
     pub fn take_failure(&self) -> Option<String> { lock(&self.shared).failure.take() }
 
     fn wish(&self, wish: Wish) {
@@ -153,14 +169,13 @@ impl Item {
     }
 }
 
-enum Ask { Properties, Process, Shown(i32), Rows(i32) }
+enum Ask { Owner, Properties, Process, Shown(i32), Rows(i32) }
 
 struct Service {
     conn: Conn,
     shared: Arc<Mutex<Shared>>,
     wake: Rc<dyn Fn() + Send>,
     items: Vec<Item>,
-    last: u32,
     /// Calls without an answer yet: the serial, the item and what was asked.
     asked: Vec<(u32, u32, Ask)>,
 }
@@ -169,14 +184,16 @@ fn owner_rule(bus: &str) -> String {
     format!("type='signal',sender='{DBUS}',interface='{DBUS}',member='NameOwnerChanged',arg0='{bus}'")
 }
 
-fn run(address: Option<String>, listen: &UnixStream, shared: &Arc<Mutex<Shared>>, wake: &Rc<dyn Fn() + Send>) -> Result<(), String> {
-    let address = address.or_else(session_address).ok_or("no session bus")?;
-    let conn = Conn::open(&address)?;
+fn run(conn: Conn, next: bool, listen: &UnixStream, shared: &Arc<Mutex<Shared>>, wake: &Rc<dyn Fn() + Send>) -> Result<(), String> {
     conn.limit(BACKLOG);
     let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
-    request.s(WATCHER).u(4); // Fail rather than queue behind another owner.
-    if conn.call(request, 5000)?.read_u32() != Some(1) { return Err("another program already shows it".to_owned()); }
-    let mut service = Service { conn, shared: shared.clone(), wake: wake.clone(), items: Vec::new(), last: 0, asked: Vec::new() };
+    request.s(WATCHER).u(if next { 0 } else { 4 }); // The bus keeps us in line, or we fail rather than wait there.
+    match conn.call(request, 5000)?.read_u32() {
+        Some(1) => {}
+        Some(2) => { lock(shared).failure = Some(TAKEN.to_owned()); wake(); }
+        _ => return Err(TAKEN.to_owned()),
+    }
+    let mut service = Service { conn, shared: shared.clone(), wake: wake.clone(), items: Vec::new(), asked: Vec::new() };
     loop {
         // Taken before the loop, which would hold the lock that an answer needs.
         let wishes = std::mem::take(&mut lock(shared).wishes);
@@ -184,7 +201,7 @@ fn run(address: Option<String>, listen: &UnixStream, shared: &Arc<Mutex<Shared>>
         match service.conn.pop() {
             Ok(Some(message)) => { service.hear(message); continue; }
             Ok(None) => {}
-            Err(()) => return Err("the session bus closed".to_owned()),
+            Err(()) => return Err(CLOSED.to_owned()),
         }
         if !sleep(&service.conn, listen, None)? { return Ok(()); }
     }
@@ -223,8 +240,14 @@ impl Service {
             (WATCHER | "", "RegisterStatusNotifierItem") => {
                 let bus = call.sender().to_owned();
                 let Some(service) = call.read_str() else { return call.refuse(INVALID, "expected s") };
-                // Some programs name their object and some their connection.
-                let path = if service.starts_with('/') { service } else { "/StatusNotifierItem" }.to_owned();
+                // Some programs name their object and some the connection it is on, which may be another than this one: Qt and KDE do that.
+                if !service.starts_with('/') {
+                    let mut owner = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "GetNameOwner");
+                    owner.s(service);
+                    self.ask(0, owner, Ask::Owner);
+                    return call.reply();
+                }
+                let path = service.to_owned();
                 if !valid_path(&path) { return call.refuse(INVALID, "not an object path"); }
                 match self.admit(bus, path) {
                     Ok(()) => call.reply(),
@@ -281,13 +304,17 @@ impl Service {
         }
         let own = self.items.iter().filter(|item| item.bus == bus).count();
         if self.items.len() >= ITEMS || own >= ITEMS_PER_PROGRAM { return Err("too many tray items"); }
-        self.last = self.last.wrapping_add(1).max(1);
-        let item = Item { shown: TrayItem { id: self.last, ..TrayItem::default() }, bus, path, menu: None, tooltip: false, known: false };
+        let id = {
+            let mut shared = lock(&self.shared);
+            shared.last = shared.last.wrapping_add(1).max(1);
+            shared.last
+        };
+        let item = Item { shown: TrayItem { id, ..TrayItem::default() }, bus, path, menu: None, tooltip: false, known: false };
         if own == 0 && self.conn.add_match(&owner_rule(&item.bus)).is_err() { return Err("no such program"); }
         for member in ["NewTitle", "NewStatus", "NewMenu"] { let _ = self.conn.add_match(&item.rule(member)); }
         self.announce("StatusNotifierItemRegistered", &item);
         self.items.push(item);
-        self.read(self.last);
+        self.read(id);
         Ok(())
     }
 
@@ -342,8 +369,13 @@ impl Service {
 
     fn answered(&mut self, id: u32, ask: Ask, m: &mut Msg) {
         let error = m.kind() == ERROR;
+        if let Ask::Owner = ask {
+            if !error && let Some(bus) = m.read_str() { let _ = self.admit(bus.to_owned(), "/StatusNotifierItem".to_owned()); }
+            return;
+        }
         let Some(item) = self.items.iter_mut().find(|item| item.shown.id == id) else { return };
         match ask {
+            Ask::Owner => {}
             Ask::Properties => {
                 let read = if error { Properties::default() } else { properties(m) };
                 (item.shown.passive, item.shown.opens) = (read.passive, read.opens);
@@ -362,7 +394,9 @@ impl Service {
                 }
             }
             Ask::Process => {
-                let process = m.read_u32().filter(|_| !error).and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok());
+                // It left before we could hear of that.
+                if error { let bus = item.bus.clone(); return self.remove(&bus); }
+                let process = m.read_u32().and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok());
                 let name = clean(process.as_deref().unwrap_or(""), NAME, false);
                 item.shown.name = if name.is_empty() { "Program".to_owned() } else { name };
                 item.known = true;

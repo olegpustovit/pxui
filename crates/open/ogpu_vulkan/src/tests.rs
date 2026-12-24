@@ -118,6 +118,341 @@ fn gpu_compute_recording_replays_with_updated_uniforms() {
     device.release_check().unwrap();
 }
 
+/// Dispatches, uploads and reads back on this device alone, and drops objects the GPU has just used.
+fn work_alone(device: &crate::vulkan::Device, seed: u32, rounds: u32) {
+    use crate::vulkan as vk;
+    let queue = device.queue().unwrap();
+    let module = device.shader(&shader_bytes("scale2")).unwrap();
+    let pipeline = vk::Pipeline::compute(device, &module, "scale2", &[
+        vk::Binding { binding: 0, kind: 1 },
+        vk::Binding { binding: 1, kind: 0 },
+    ]).unwrap();
+    for round in 0..rounds {
+        let mut values = device.buffer(1 << 16, vk::BufferKind::DeviceLocal).unwrap();
+        let mut bias = device.buffer(4, vk::BufferKind::Shared).unwrap();
+        let start = seed + round;
+        values.write(0, &start.to_le_bytes().repeat(1 << 14)).unwrap();
+        bias.write(0, &seed.to_le_bytes()).unwrap();
+        let mut commands = queue.begin_compute_recording().unwrap();
+        commands.set_pipeline(&pipeline).unwrap();
+        commands.set_buffer_range(0, 0, 8, &values).unwrap();
+        commands.set_buffer(1, 0, &bias).unwrap();
+        commands.dispatch(1, 1, 1);
+        let recording = commands.finish();
+        queue.wait(recording.submit().unwrap()).unwrap();
+        let mut bytes = [0; 12];
+        values.read(0, &mut bytes).unwrap();
+        assert_eq!(bytes[..4], (2 * start + seed).to_le_bytes());
+        assert_eq!(bytes[4..8], (2 * start + seed).to_le_bytes());
+        assert_eq!(bytes[8..], start.to_le_bytes());
+    }
+}
+
+/// Submits work and lets go of all it uses, without waiting for the GPU.
+fn leave_working(device: &crate::vulkan::Device) {
+    let queue = device.queue().unwrap();
+    let mut source = device.buffer(1 << 26, crate::vulkan::BufferKind::DeviceLocal).unwrap();
+    for round in 0..8 {
+        source.zero().unwrap();
+        source.write(0, &[round; 1 << 16]).unwrap();
+        queue.begin().unwrap().commit().unwrap();
+    }
+}
+
+/// What is destroyed goes when the device is trimmed, with no frame after it; not while commands that may use it are being recorded.
+#[test]
+fn gpu_trim_frees_what_was_destroyed_without_a_frame() {
+    use ogpu_core::validation::{admit_texture, TextureProfile};
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    let queue = device.queue().unwrap();
+    let caps = device.facts().unwrap().capabilities();
+    let texture = || {
+        let usage = vec![TextureUsage::TextureCopySrc, TextureUsage::TextureCopyDst];
+        let profile = TextureProfile::descriptor_2d(TextureFormat::Rgba8Unorm, 64, 64, types::StorageMode::Private, usage, None);
+        device.texture(&admit_texture(&caps, profile).unwrap()).unwrap()
+    };
+    let submit = || { let epoch = queue.begin().unwrap().commit().unwrap(); queue.wait(epoch).unwrap(); };
+    let soon = |what: &str| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while { device.trim(); device.waiting() > 0 } { assert!(std::time::Instant::now() < end, "{what}: {} wait for a frame", device.waiting()); }
+    };
+
+    // Drawn with, and done with: gone at once.
+    let old = texture();
+    submit();
+    drop(old);
+    assert_eq!(device.waiting(), 1);
+    device.trim();
+    assert_eq!(device.waiting(), 0, "nothing can use it any more");
+
+    // A program that makes new ones for ever while nothing is drawn: their first layout transitions are never sent by a frame.
+    for _ in 0..200 {
+        drop(texture());
+        device.trim();
+        assert!(device.waiting() < 100, "they pile up");
+    }
+    soon("made and dropped");
+
+    // Another command is being recorded. It may read the texture, until it is submitted or dropped.
+    for submitted in [true, false] {
+        let (from, to) = (texture(), texture());
+        submit();
+        let commands = queue.begin().unwrap();
+        drop(from);
+        drop(texture());
+        for _ in 0..3 { device.trim(); }
+        assert_eq!(device.waiting(), 2, "commands being recorded may use them");
+        if submitted { let epoch = commands.commit().unwrap(); queue.wait(epoch).unwrap(); } else { drop(commands); }
+        soon("after the commands");
+        drop(to);
+        soon("the last one");
+    }
+    drop((queue, device));
+    assert_eq!(crate::vulkan::Device::validation_messages(), 0);
+}
+
+/// Large upload memory that no frame needs again goes after some frames. A hold keeps it, but not for good, not without a limit and not
+/// from a program that has stopped drawing.
+#[test]
+fn gpu_held_upload_memory_is_bounded() {
+    use std::time::Duration;
+    const MIB: usize = 1 << 20;
+    const LONG: Duration = Duration::from_secs(600);
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    let queue = device.queue().unwrap();
+    let mut target = device.buffer(64 * MIB as u64, crate::vulkan::BufferKind::DeviceLocal).unwrap();
+    let bytes = vec![7; 64 * MIB];
+    let frames = |count: usize| for _ in 0..count { let epoch = queue.begin().unwrap().commit().unwrap(); queue.wait(epoch).unwrap(); };
+    let mut upload = |mib: usize| { target.write(0, &bytes[..mib * MIB]).unwrap(); frames(2); };
+    let spare = || device.spare() as usize / MIB;
+
+    upload(4);
+    assert_eq!(spare(), 4, "ready for the next frames");
+    frames(20);
+    assert_eq!(spare(), 0, "no frame needed it");
+
+    device.hold_reclaim(LONG);
+    upload(4);
+    frames(100);
+    assert_eq!(spare(), 4, "held");
+    upload(3);
+    assert_eq!(spare(), 4, "and in use meanwhile");
+    device.trim();
+    assert_eq!(spare(), 0, "nothing is drawn, so nothing waits");
+
+    // Programs that end all the time.
+    upload(4);
+    for _ in 0..1100 { device.hold_reclaim(LONG); frames(1); }
+    assert_eq!(spare(), 0, "not for good");
+    for mib in [40, 48, 56, 64] { upload(mib); }
+    assert_eq!(spare(), 208);
+    for _ in 0..40 { device.hold_reclaim(LONG); frames(1); }
+    assert_eq!(spare(), 120, "the oldest went");
+    device.trim();
+    drop((target, queue, device));
+
+    // It ends by itself.
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    let queue = device.queue().unwrap();
+    let mut target = device.buffer(4 * MIB as u64, crate::vulkan::BufferKind::DeviceLocal).unwrap();
+    let frames = |count: usize| for _ in 0..count { let epoch = queue.begin().unwrap().commit().unwrap(); queue.wait(epoch).unwrap(); };
+    device.hold_reclaim(Duration::from_millis(1));
+    target.write(0, &bytes[..4 * MIB]).unwrap();
+    frames(2);
+    std::thread::sleep(Duration::from_millis(2));
+    frames(20);
+    assert_eq!(device.spare(), 0, "over");
+    drop((target, queue, device));
+    assert_eq!(crate::vulkan::Device::validation_messages(), 0);
+}
+
+#[test]
+fn gpu_a_device_without_ray_tracing_is_valid() {
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    work_alone(&device, 3, 3);
+}
+
+/// Two threads use one driver device and queue at once, and whichever goes first leaves the other working.
+#[test]
+fn gpu_two_threads_share_a_driver_device() {
+    use crate::vulkan as vk;
+    for first_goes_first in [true, false] {
+        let (first, second) = vk::Device::create_two(true, true, true, None).unwrap();
+        let native = first.native_handles().unwrap();
+        let second = second.unwrap();
+        let other = second.native_handles().unwrap();
+        assert_eq!(native.device, other.device);
+        assert_eq!(native.queue, other.queue, "each queue takes NVIDIA's driver 45 ms");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            work_alone(&second, 1000, 200);
+            if first_goes_first {
+                while wait.try_recv().is_err() { work_alone(&second, 3000, 5); } // the other closes meanwhile
+                work_alone(&second, 3000, 20);
+            }
+            leave_working(&second);
+            second.release_check().unwrap();
+        });
+        work_alone(&first, 2000, 200);
+        first.release_check().unwrap();
+        if first_goes_first {
+            leave_working(&first);
+            drop(first);
+            go.send(()).unwrap();
+            thread.join().unwrap();
+        } else {
+            thread.join().unwrap();
+            work_alone(&first, 4000, 20);
+        }
+    }
+    // Asked for one, there is one.
+    let one = vk::Device::create(true, true, true).unwrap();
+    work_alone(&one, 7, 3);
+}
+
+/// One thread draws into a dma-buf, and the other reads each picture as soon as the fence of the first says.
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_pictures_go_from_one_thread_to_the_other() {
+    use crate::vulkan as vk;
+    use ogpu_core::{caps::Caps, dmabuf::{self, Dmabuf, Plane}, validation::{admit_texture, StorageMode, TextureProfile}};
+    use std::os::fd::AsFd;
+    const SIZE: u32 = 256;
+    fn import(device: &vk::Device, caps: &Caps, buffer: &gbm::Buffer, render: bool) -> vk::Texture {
+        let usage = vec![if render { TextureUsage::RenderAttachment } else { TextureUsage::TextureBinding }, TextureUsage::TextureCopySrc];
+        let profile = TextureProfile::descriptor_2d(dmabuf::texture_format(buffer.fourcc).unwrap(), SIZE as usize, SIZE as usize, StorageMode::Private, usage, None);
+        let planes = [Plane { fd: buffer.fd.as_fd(), offset: buffer.offset, stride: buffer.stride }];
+        let shape = Dmabuf { width: SIZE, height: SIZE, fourcc: buffer.fourcc, modifier: buffer.modifier, planes: &planes };
+        device.import_dmabuf(&admit_texture(caps, profile).unwrap(), &shape, render).unwrap()
+    }
+    let (first, second) = vk::Device::create_two(true, true, false, None).unwrap();
+    let second = second.unwrap();
+    let hooks = first.external();
+    if !(hooks.dmabuf && hooks.sync_file_export && hooks.sync_file_import) { eprintln!("skip: no dma-buf or fences"); return }
+    let layouts: Vec<u64> = first.dmabuf_formats().unwrap().iter().filter(|f| f.fourcc == dmabuf::ABGR8888).flat_map(|f| &f.modifiers)
+        .filter(|m| m.texture && m.render && m.planes == 1).map(|m| m.modifier).collect();
+    let Some(buffer) = gbm::allocate(SIZE, SIZE, dmabuf::ABGR8888, &layouts) else { eprintln!("skip: no buffer from GBM"); return };
+    let buffer = std::sync::Arc::new(buffer);
+    let caps = first.facts().unwrap().capabilities();
+    let (drawn, pictures) = std::sync::mpsc::channel();
+    let (seen, next) = std::sync::mpsc::channel::<()>();
+    let theirs = buffer.clone();
+    let thread = std::thread::spawn(move || {
+        let queue = second.queue().unwrap();
+        let caps = second.facts().unwrap().capabilities();
+        let target = import(&second, &caps, &theirs, true);
+        for round in 0..100u32 {
+            leave_working(&second); // so that the fence is not done when the other gets it
+            let mut commands = queue.begin().unwrap();
+            let clear = [f64::from(round) / 255., 1., 0., 1.];
+            commands.render_begin(&[vk::ColorAttachment { texture: target.clone(), resolve: None, load: 1, store: 0, clear }], None, vk::Size { width: SIZE, height: SIZE }).unwrap();
+            commands.render_end();
+            second.fence_next_commit().unwrap();
+            commands.commit().unwrap();
+            drawn.send(second.take_fence().unwrap()).unwrap();
+            next.recv().unwrap();
+        }
+    });
+    let picture = import(&first, &caps, &buffer, false);
+    for round in 0..100u32 {
+        first.import_sync_file(pictures.recv().unwrap()).unwrap();
+        let mut bytes = vec![0; (SIZE * SIZE * 4) as usize];
+        picture.read(&mut bytes, u64::from(SIZE) * 4, 4).unwrap();
+        assert!(bytes.chunks_exact(4).all(|pixel| pixel == [round as u8, 255, 0, 255]), "picture {round}");
+        seen.send(()).unwrap();
+    }
+    thread.join().unwrap();
+}
+
+/// What the second thread waits for, another program's drawing, does not hold up the first one: the two have one queue.
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_a_slow_program_holds_up_only_the_second_thread() {
+    use std::{io::Write, sync::atomic::{AtomicBool, Ordering}};
+    let (first, second) = crate::vulkan::Device::create_two(true, true, false, None).unwrap();
+    let second = second.unwrap();
+    // A pipe stands in for the fence of a page that draws for a long time.
+    let (fence, mut page) = std::io::pipe().unwrap();
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let told = done.clone();
+    let (go, started) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        go.send(()).unwrap();
+        second.import_sync_file(fence.into()).unwrap();
+        told.store(true, Ordering::SeqCst);
+        work_alone(&second, 1, 3);
+    });
+    started.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    work_alone(&first, 2, 20);
+    assert!(!done.load(Ordering::SeqCst), "the second waits for the page");
+    page.write_all(&[1]).unwrap();
+    thread.join().unwrap();
+}
+
+/// The first device closes only once the thread that closed the second has ended, or says that nobody joined it.
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_closing_waits_for_the_other_thread_to_end() {
+    use crate::vulkan as vk;
+    let (first, second) = vk::Device::create_two(true, true, false, None).unwrap();
+    let second = second.unwrap();
+    let pair = first.pair().unwrap();
+    let (send, closed) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        work_alone(&second, 1, 3);
+        drop(second);
+        send.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
+    closed.recv().unwrap();
+    assert!(!pair.closed());
+    drop(first);
+    assert!(pair.closed() && thread.is_finished());
+
+    let (first, second) = vk::Device::create_two(true, true, false, None).unwrap();
+    let (end, wait) = std::sync::mpsc::channel::<()>();
+    let (send, closed) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || { drop(second); send.send(()).unwrap(); let _ = wait.recv(); });
+    closed.recv().unwrap();
+    let caught = std::thread::spawn(move || drop(first)).join();
+    assert_eq!(caught.is_err(), cfg!(debug_assertions));
+    drop(end);
+    thread.join().unwrap();
+}
+
+/// A device refuses the native view of another one, also of one that has closed and may have had the same handles.
+#[test]
+fn gpu_native_textures_belong_to_their_device() {
+    let texture = |device: &Device| be::create_texture(device, TextureDescriptor { label: None, width: 4, height: 4, depth: 1, mip_levels: 1, sample_count: 1,
+        format: TextureFormat::Rgba8Unorm, usage: vec![TextureUsage::TextureBinding] }).unwrap();
+    let Some(first) = open() else { return };
+    let old = texture(&first);
+    let left = be::native_texture(&old).unwrap();
+    be::destroy_texture(&old).unwrap();
+    be::destroy_device(&first).unwrap();
+    let device = open().unwrap();
+    let own = texture(&device);
+    let native = be::native_texture(&own).unwrap();
+    // Another copy of OGPU on this device knows its textures, and exports its own as this device's.
+    let adopted = be::create_device(crate::adopt(be::native_leased(&device).unwrap()).unwrap()).unwrap();
+    let theirs = texture(&adopted);
+    assert_eq!(be::native_texture(&theirs).unwrap().mtl_texture, native.mtl_texture);
+    be::destroy_texture(&theirs).unwrap();
+    for device in [&device, &adopted] {
+        // An app's own view has no number.
+        for native in [native, be::NativeTexture { mtl_texture: std::ptr::null_mut(), ..native }] {
+            be::destroy_texture(&be::wrap_texture(device, native).unwrap()).unwrap();
+        }
+        for foreign in [left, be::NativeTexture { mtl_texture: left.mtl_texture, ..native }, be::NativeTexture { mtl_texture: be::NO_DEVICE, ..native }] {
+            assert!(matches!(be::wrap_texture(device, foreign), Err(error) if error.kind == ErrorKind::CrossDevice));
+        }
+    }
+    be::destroy_device(&adopted).unwrap();
+    be::destroy_texture(&own).unwrap();
+    be::destroy_device(&device).unwrap();
+}
+
 #[test]
 fn gpu_compute_storage_range_keeps_neighbouring_storage() {
     let Some(device) = open() else { return };

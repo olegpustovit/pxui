@@ -184,6 +184,12 @@ pub struct Window {
     text_input: bool,
     text_input_options: TextInputOptions,
     ime_area: Option<((i64, i64, i64, i64), i64)>,
+    /// see `set_key_text`
+    key_text: bool,
+    /// the focused field is a secret one (`TextInputOptions::secure`)
+    secure: bool,
+    /// another window has the keyboard
+    away: bool,
     changed: change_flag::ChangeFlag,
     /// window coordinates per logical point: SDL's display scale over its pixel density
     unit: f64,
@@ -201,6 +207,9 @@ pub struct Window {
     polled: Vec<sdl3::Event>,
     modifiers: input::Modifiers,
     drops: drops::Drops,
+    /// a drag of a link out of the window took the pointer since the last pump
+    #[cfg(target_os = "macos")]
+    dragged_out: bool,
     dialog_selections: Vec<(i64, Vec<FileSelection>)>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     system_preferences: Option<Option<Preferences>>,
@@ -407,6 +416,9 @@ impl Window {
                 text_input: false,
                 text_input_options: TextInputOptions::default(),
                 ime_area: None,
+                key_text: false,
+                secure: false,
+                away: false,
                 changed: change_flag::create(),
                 unit,
                 extent,
@@ -420,6 +432,8 @@ impl Window {
                 polled: Vec::with_capacity(256),
                 modifiers: input::Modifiers::default(),
                 drops: drops::Drops::default(),
+                #[cfg(target_os = "macos")]
+                dragged_out: false,
                 dialog_selections: Vec::with_capacity(8),
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 system_preferences: None,
@@ -444,6 +458,8 @@ impl Window {
     pub fn pump(&mut self, events: &mut Vec<input::Event>) -> bool {
         self.waker.state.pending.swap(false, Ordering::AcqRel);
         self.dialog_selections.clear();
+        #[cfg(target_os = "macos")]
+        if std::mem::take(&mut self.dragged_out) { events.push(input::Event::PointerCancelled(input::MouseButton::LeftButton)); }
         let mut open = true;
         #[cfg(target_os = "macos")]
         let poll = if self.events_polled { Ok(()) } else { router::poll() };
@@ -465,15 +481,19 @@ impl Window {
                             self.dialog_selections.push((i64::from(id), files));
                             Some(input::Event::FileDialog { id: i64::from(id), result: Ok(paths) })
                         }
-                        sdl3::Event::Key { key, modifiers, down, .. } => {
+                        sdl3::Event::Key { key, scancode, modifiers, down, .. } => {
                             self.modifiers.key(translate::key(key), modifiers, down, events);
-                            None
+                            if down && self.key_text && !self.text_input { translate::typed(key, scancode, modifiers) } else { None }
                         }
                         raw => self.drops.translate(translate::in_points(self.unit, raw)),
                     };
                     if let Some(event) = event {
                         open &= !matches!(event, input::Event::Closed);
-                        if matches!(event, input::Event::FocusLost) { self.modifiers = Default::default(); }
+                        match event {
+                            input::Event::FocusLost => { self.modifiers = Default::default(); self.away = true; }
+                            input::Event::FocusGained => self.away = false,
+                            _ => {}
+                        }
                         events.push(event);
                     }
                 }
@@ -565,6 +585,8 @@ impl Window {
         if self.waker.state.pending.load(Ordering::Acquire) || router::pending(self.id) {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        let _ = router::seen(); // a wait on the wrong thread fails by itself
         Some(deadline.map_or(i32::MAX, |at| ((at - self.time()).max(0.0) * 1000.0).ceil().min(f64::from(i32::MAX)) as i32))
     }
 
@@ -606,6 +628,27 @@ impl Window {
     pub fn token(&mut self) -> Result<Token, Error> {
         self.live()?;
         self.view.layer().map_err(fail)
+    }
+
+    /// Drags a link out of the window: `uri` goes to other programs as a URI list and as text, for them to copy. Call while the left
+    /// button is held and the pointer has moved far enough. The drag takes the pointer, so the press ends with a
+    /// `PointerCancelled` in the next `pump` and never as a click.
+    ///
+    /// False when no drag began: no button is held, a drag is under way, or `uri` is empty, over 8 KiB or has a line break.
+    /// Allocates: a copy of `uri`.
+    #[cfg(target_os = "macos")]
+    pub fn start_uri_drag(&mut self, uri: &str) -> bool {
+        let started = self.token().is_ok_and(|layer| sdl3::chrome::start_uri_drag(&layer, uri));
+        self.dragged_out |= started;
+        started
+    }
+
+    /// Whether the last link dragged out was taken, once: true when a program took it, false when it was dropped where nothing takes
+    /// it, was called off, or the system refused the drag. None until then. Ask after each `pump`.
+    /// Allocates: never.
+    #[cfg(target_os = "macos")]
+    pub fn take_uri_drag_result(&mut self) -> Option<bool> {
+        sdl3::chrome::take_uri_drag_result(&self.token().ok()?)
     }
 
     /// Drawable pixels per logical point as the display reports it.
@@ -772,12 +815,52 @@ impl Window {
     pub fn set_text_input(&mut self, area: Option<((i64, i64, i64, i64), i64)>) -> Result<(), Error> {
         self.set_text_input_with_options(area, TextInputOptions::default())
     }
+    /// Ends what the input method is composing, for a focus that moved where PXUI does not see it, another field of a web
+    /// page for one. Text input stays as it is.
+    pub fn reset_text_input(&mut self) -> Result<(), Error> {
+        self.live()?;
+        if self.text_input { sdl3::text_input::clear_composition(&self.handle).map_err(fail)?; }
+        Ok(())
+    }
+
+    /// Typed text without an input method: while on, text input is stopped and each key pressed without Control, Alt or Command
+    /// also gives the layout's character as text. For a place that takes typing but must not be composed in or corrected, such as a
+    /// web page with no field focused. `set_text_input` with an area turns it off.
+    pub fn set_key_text(&mut self, on: bool) -> Result<(), Error> {
+        self.live()?;
+        if on {
+            self.secure_keyboard(false)?;
+            // Also while another window has the keyboard: the keys that come back with the focus give their text all the same.
+            if self.text_input {
+                sdl3::text_input::stop(&self.handle).map_err(fail)?;
+                self.text_input = false;
+                self.ime_area = None;
+            }
+        }
+        self.key_text = on;
+        Ok(())
+    }
+
+    fn secure_keyboard(&mut self, secure: bool) -> Result<(), Error> {
+        if secure != self.secure {
+            self.handle.set_secure_keyboard(secure).map_err(fail)?;
+            self.secure = secure;
+        }
+        Ok(())
+    }
+
+    /// With `options.secure` and an area, macOS also has Secure Keyboard Entry on while this window is the key window of the
+    /// active app.
     pub fn set_text_input_with_options(&mut self, area: Option<((i64, i64, i64, i64), i64)>, options: TextInputOptions) -> Result<(), Error> {
         self.live()?;
         if options.autocorrect>1 || options.capitalization>3 || options.action>2 {return Err("Invalid text input options".into());}
+        self.secure_keyboard(area.is_some() && options.secure)?;
+        if area.is_some() { self.key_text = false; }
         match area {
             None => {
-                if self.text_input {
+                // Not while another window has the keyboard: SDL gives a key its text only with text input on, and the first keys after
+                // the focus comes back may arrive with it, before a frame shows the field again. iOS would show its keyboard for nothing.
+                if self.text_input && (!self.away || cfg!(target_os = "ios")) {
                     sdl3::text_input::stop(&self.handle).map_err(fail)?;
                     self.text_input = false;
                     self.ime_area = None;
@@ -963,6 +1046,9 @@ impl Window {
                 failure.get_or_insert(e.to_string());
             }
         };
+        if self.secure {
+            record(self.handle.set_secure_keyboard(false));
+        }
         if self.text_input {
             record(sdl3::text_input::stop(&self.handle));
         }

@@ -2,6 +2,8 @@ mod modifiers;
 pub use modifiers::Modifiers;
 pub mod frame;
 pub mod seat;
+mod text;
+pub use text::EventText;
 pub mod wire;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,10 +88,10 @@ pub enum Event {
     /// (-x, y) steps, so a scroll offset changes by (x, -y). A trackpad's two-finger gesture arrives as these steps too, next to
     /// its `TrackpadScrolled` events: the two describe one motion, and a frame that has the precise form ignores this copy.
     Scrolled((f64, f64)),
-    TextInput(String),
+    TextInput(EventText),
     /// The clipboard's text, sent by the host with the frame after the UI asked for it.
     Paste(String),
-    TextEditing { text: String, start: i64, length: i64 },
+    TextEditing { text: EventText, start: i64, length: i64 },
     /// A completed host drop; transport failures reject the whole set.
     FilesDropped { position: (f64, f64), paths: Result<Vec<String>, String> },
     /// A completed drop with at least one path outside UTF-8. Bytes exclude the terminating NUL.
@@ -115,6 +117,11 @@ pub enum Event {
     TrackpadScrolled { delta: (f64, f64), phase: ScrollPhase, time: f64 },
     /// The host opened a URL scheme or notification link for this application.
     OpenUrl(String),
+    /// A link let go on the window, from a browser or another program: the address it names, which is not a file. It is
+    /// for the app, which reads it from the window's events; the UI is not told and it has no wire kind. Any program can
+    /// send any scheme (`javascript:` and `data:` too), so an app checks the address before it opens it. The host has
+    /// seen to it that it is visible ASCII and at most 8 KiB, and of several addresses this is the first.
+    LinkDropped { position: (f64, f64), uri: String },
     /// The user chose an item in the native menu bar (its explicit id or flat index).
     MenuAction(i64),
     /// Result of a platform notification permission request (`true` when granted).
@@ -267,7 +274,7 @@ pub fn keys_before_into(previous: &[Key], held: &[Key], events: &[Event], keys: 
 
 pub fn validate(v: &Frame) -> Result<(), String> {
     let event_valid = |event: &Event| match event {
-        Event::PointerMoved(p) | Event::Scrolled(p) | Event::FileDragMoved(p) | Event::FilesDropped { position: p, .. } | Event::FilesDroppedBytes { position: p, .. } => finite_pair(*p),
+        Event::PointerMoved(p) | Event::Scrolled(p) | Event::FileDragMoved(p) | Event::FilesDropped { position: p, .. } | Event::FilesDroppedBytes { position: p, .. } | Event::LinkDropped { position: p, .. } => finite_pair(*p),
         Event::PointerPressed(_, p) | Event::PointerReleased(_, p) => finite_pair(*p),
         Event::Pinched(f) => f.is_finite(),
         Event::TrackpadScrolled { delta, time, .. } => finite_pair(*delta) && time.is_finite(),
@@ -443,6 +450,7 @@ fn put_event(out: &mut String, event: &Event) {
             put_f64(out, *time);
         }
         Event::OpenUrl(url) => { put_byte(out, 26); put_str(out, url); }
+        Event::LinkDropped { position, uri } => { put_byte(out, 33); put_pair(out, *position); put_str(out, uri); }
         Event::MenuAction(id) => { put_byte(out, 27); put_int(out, *id); }
         Event::NotificationPermission(granted) => { put_byte(out, 28); put_byte(out, u8::from(*granted)); }
         Event::RemoteNotificationToken(bytes) => {
@@ -468,7 +476,8 @@ fn event_eq(a: &Event, b: &Event) -> bool {
         (PointerMoved(a), PointerMoved(b)) | (Scrolled(a), Scrolled(b)) | (FileDragMoved(a), FileDragMoved(b)) => pair_eq(*a, *b),
         (PointerPressed(ab, ap), PointerPressed(bb, bp)) | (PointerReleased(ab, ap), PointerReleased(bb, bp)) => ab == bb && pair_eq(*ap, *bp),
         (PointerCancelled(a), PointerCancelled(b)) => a == b,
-        (TextInput(a), TextInput(b)) | (Paste(a), Paste(b)) | (OpenUrl(a), OpenUrl(b)) | (RemoteNotificationError(a), RemoteNotificationError(b)) => a == b,
+        (TextInput(a), TextInput(b)) => a == b,
+        (Paste(a), Paste(b)) | (OpenUrl(a), OpenUrl(b)) | (RemoteNotificationError(a), RemoteNotificationError(b)) => a == b,
         (RemoteNotificationToken(a), RemoteNotificationToken(b)) => a == b,
         (ClipboardMedia(a), ClipboardMedia(b)) => a == b,
         (TextEditing { text: at, start: as_, length: al }, TextEditing { text: bt, start: bs, length: bl }) => at == bt && as_ == bs && al == bl,
@@ -477,6 +486,7 @@ fn event_eq(a: &Event, b: &Event) -> bool {
         (FileDialog { id: ai, result: ar }, FileDialog { id: bi, result: br }) => ai == bi && ar == br,
         (FilesDroppedBytes { position: a, paths: ap }, FilesDroppedBytes { position: b, paths: bp }) => pair_eq(*a, *b) && ap == bp,
         (FilesDropped { position: a, paths: ap }, FilesDropped { position: b, paths: bp }) => pair_eq(*a, *b) && ap == bp,
+        (LinkDropped { position: a, uri: au }, LinkDropped { position: b, uri: bu }) => pair_eq(*a, *b) && au == bu,
         (DialogOpened(a), DialogOpened(b)) | (MenuAction(a), MenuAction(b)) => a == b,
         (Resized(a), Resized(b)) | (PixelSizeChanged(a), PixelSizeChanged(b)) => a == b,
         (VisibilityChanged(a), VisibilityChanged(b)) | (NotificationPermission(a), NotificationPermission(b)) => a == b,
@@ -595,7 +605,7 @@ mod tests {
         }
     }
     fn presses(key: Key) -> Frame {
-        input(vec![key], vec![], (10.0, 10.0), vec![Event::KeyPressed(key), Event::TextInput(key_name(key))])
+        input(vec![key], vec![], (10.0, 10.0), vec![Event::KeyPressed(key), Event::TextInput(key_name(key).into())])
     }
     fn sees(frame: &Frame, key: Key) -> bool {
         frame.keys.contains(&key) || frame.events.contains(&Event::KeyPressed(key))
@@ -757,7 +767,7 @@ mod tests {
         frame.size = (0, 0);
         frame.events = vec![
             Event::Resized((0, 0)),
-            Event::TextEditing { text: String::new(), start: 0, length: 0 },
+            Event::TextEditing { text: "".into(), start: 0, length: 0 },
             Event::PixelSizeChanged((-1, -1)),
         ];
         assert_eq!(validate(&frame), Ok(()));
@@ -776,7 +786,7 @@ mod tests {
         invalid = at_time(0.0);
         invalid.events = vec![Event::PointerMoved((f64::NAN, 0.0))];
         assert_eq!(validate(&invalid), Err(facts_error.into()));
-        invalid.events = vec![Event::TextEditing { text: String::new(), start: -1, length: 0 }];
+        invalid.events = vec![Event::TextEditing { text: "".into(), start: -1, length: 0 }];
         assert_eq!(validate(&invalid), Err(facts_error.into()));
         invalid.events = vec![Event::Resized((0, -1))];
         assert_eq!(validate(&invalid), Err(facts_error.into()));

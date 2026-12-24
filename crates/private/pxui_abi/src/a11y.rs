@@ -156,7 +156,7 @@ mod tests {
     // Real private D-Bus integration: service startup and protocol round trips are the work under test.
     #[test]
     fn c_bridge_routes_equal_node_ids_by_surface_and_removes_closed_trees() {
-        let mut bus = Bus(Command::new("dbus-daemon").args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+        let mut bus = Bus(Command::new("dbus-daemon").arg(concat!("--config-file=", env!("CARGO_MANIFEST_DIR"), "/../../open/pxui_wayland/src/portal/test-bus.conf")).args(["--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("dbus-daemon is required for Linux accessibility qualification"));
         let mut address = String::new();
         BufReader::new(bus.0.stdout.take().unwrap()).read_line(&mut address).unwrap();

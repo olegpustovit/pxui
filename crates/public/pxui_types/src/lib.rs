@@ -962,9 +962,10 @@ impl Default for Pass {
 pub struct Image {
     /// Size of this record in bytes.
     pub size: u32,
-    /// Vulkan image view sampled by the renderer.
+    /// Vulkan image view sampled by the renderer. With Metal it is null, or the number of the device that made the texture, when both
+    /// come from OGPU's `native_texture` and the renderer's `Gpu` from `native_leased`: images of another device then show nothing.
     pub vk_image_view: *mut core::ffi::c_void,
-    /// Metal texture sampled by the renderer.
+    /// Metal texture sampled by the renderer. With Vulkan it is null or the device's number, in the same way.
     pub mtl_texture: *mut core::ffi::c_void,
     /// Native texture width in pixels.
     pub width: u32,
@@ -1173,7 +1174,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 46;
+pub const ABI_BUILT: u32 = (2 << 16) | 48;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]
