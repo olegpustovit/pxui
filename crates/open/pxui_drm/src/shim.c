@@ -119,12 +119,15 @@ static bool planes(int fd, struct output *o, int index) {
     return true;
 }
 
-static bool discover(int fd, struct output *o, bool probe) {
+// The first screen that can show us, but `home` before any other.
+static bool discover(int fd, struct output *o, bool probe, uint32_t home) {
     if (drmSetClientCap(fd,DRM_CLIENT_CAP_ATOMIC,1)) return false;
     drmModeResPtr r=drmModeGetResources(fd);
     if (!r) return false;
     bool ok=false;
-    for (int i=0;i<r->count_connectors && !ok;i++) {
+    for (int n=home?-r->count_connectors:0;n<r->count_connectors && !ok;n++) {
+        int i=n<0?n+r->count_connectors:n;
+        if (home && (r->connectors[i]==home)!=(n<0)) continue;
         drmModeConnectorPtr c=probe?drmModeGetConnector(fd,r->connectors[i]):drmModeGetConnectorCurrent(fd,r->connectors[i]);
         if (!c) continue;
         int mode=preferred(c->modes,c->count_modes);
@@ -172,7 +175,7 @@ static struct gbm_bo *allocate(struct gbm_device *dev, const struct output *o) {
 int pxui_drm_probe(int card,int render,uint32_t *info,uint64_t *modifier) {
     struct output o={0};
     if (card<0) { o.timing.hdisplay=3840; o.timing.vdisplay=2160; }
-    else if (!discover(card,&o,false)) return -1;
+    else if (!discover(card,&o,false,0)) return -1;
     else
     fprintf(stderr,"%s@%u crtc=%u primary=%u cursor=%u overlay=%u modifiers=%u in=%u out=%u damage=%u vrr=%d\n",
         o.timing.name,o.timing.vrefresh,o.crtc,o.primary.id,o.cursor.id,o.overlay.id,o.count,
@@ -305,6 +308,9 @@ struct host {
     bool failed,started,pending,suspended;
     struct device card;
     struct output output;
+    uint32_t home; // the screen we began on
+    uint64_t others;
+    char where[256]; // its card
     drmModeCrtcPtr saved;
     struct gbm_device *gbm;
     uint32_t mode,generation;
@@ -1248,10 +1254,37 @@ static void disconnect(struct host *s) {
     drop_output(s);
     pthread_mutex_unlock(&s->kms);
 }
+// The other connected screens, a bit each. `same`, for which every screen is asked: ours still is, with the mode we chose.
+static uint64_t screens(int fd,const struct output *o,bool *same) {
+    uint64_t others=0;
+    drmModeResPtr r=drmModeGetResources(fd);
+    for (int i=0;r && i<r->count_connectors;i++) {
+        drmModeConnectorPtr c=same?drmModeGetConnector(fd,r->connectors[i]):drmModeGetConnectorCurrent(fd,r->connectors[i]);
+        if (!c) continue;
+        if (c->connection==DRM_MODE_CONNECTED) {
+            int mode=preferred(c->modes,c->count_modes);
+            if (c->connector_id!=o->conn) others|=1ull<<(i&63);
+            else if (same) *same=mode>=0 && !memcmp(&c->modes[mode],&o->timing,sizeof(o->timing));
+        }
+        drmModeFreeConnector(c);
+    }
+    if (r) drmModeFreeResources(r);
+    return others;
+}
+// A second screen came or went and ours is as it was: nothing on it has to change. Any other news may be about ours, also
+// when it is back already, and the one we began on is wanted back when it returns.
+static bool elsewhere(struct host *s) {
+    if (s->card.fd<0 || s->output.conn!=s->home) return false;
+    bool same=false;
+    uint64_t before=s->others;
+    s->others=screens(s->card.fd,&s->output,&same);
+    return same && s->others!=before;
+}
 static bool setup(struct host *s) {
     int fd=s->card.fd;
     struct output *o=&s->output;
-    if (!discover(fd,o,true)) return false;
+    if (!discover(fd,o,true,s->home)) return false;
+    s->others=screens(fd,o,NULL);
     s->saved=drmModeGetCrtc(fd,o->crtc);
     s->gbm=gbm_create_device(fd);
     if (!s->saved || !s->gbm || drmModeCreatePropertyBlob(fd,&o->timing,sizeof(o->timing),&s->mode)) return false;
@@ -1295,8 +1328,14 @@ static bool connect_output(struct host *s) {
     if (!dir) return false;
     claim(s);
     struct dirent *entry;
-    while ((entry=readdir(dir))) {
-        if (strncmp(entry->d_name,"card",4)) continue;
+    // The card we know comes first.
+    for (bool known=s->where[0];;) {
+        if (!(entry=readdir(dir))) {
+            if (!known) break;
+            known=false; rewinddir(dir);
+            continue;
+        }
+        if (strncmp(entry->d_name,"card",4) || (s->where[0] && !strcmp(entry->d_name,s->where)!=known)) continue;
         char path[300];
         snprintf(path,sizeof(path),"/dev/dri/%s",entry->d_name);
         pthread_mutex_lock(&s->seats);
@@ -1304,7 +1343,10 @@ static bool connect_output(struct host *s) {
         pthread_mutex_unlock(&s->seats);
         if (id<0) continue;
         s->card=(struct device){id,fd};
-        if (setup(s)) break;
+        if (setup(s)) {
+            if (!s->where[0]) { snprintf(s->where,sizeof(s->where),"%s",entry->d_name); s->home=s->output.conn; }
+            break;
+        }
         drop_output(s);
     }
     closedir(dir);
@@ -1499,7 +1541,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
         if (!activate(s)) return -1;
         changed=true;
     }
-    if (changed && s->enabled && !s->suspended) {
+    if (changed && s->enabled && !s->suspended && !elsewhere(s)) {
         disconnect(s);
         // No connector is a resting state. The monitor wakes us when one reappears.
         connect_output(s);
