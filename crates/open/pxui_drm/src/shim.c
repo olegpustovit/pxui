@@ -283,8 +283,9 @@ enum { HOLD_NS=50000000 };
 enum { CARRY_NS=25000000, SLOW_NS=4000000 };
 // The ages' histogram, in quarters of a millisecond; and for how long a refresh is still reckoned from the last flip.
 enum { AGES=200, AGE_STEP_NS=250000 };
-// How long before the refresh a move that waited behind a frame goes out.
-enum { LATE_NS=2000000 };
+// How long before the refresh a move that waited behind a frame goes out; more than LATES missing theirs within a minute
+// end the waiting.
+enum { LATE_NS=2000000, LATES=5 };
 static const uint64_t GRID_NS=60000000000;
 // What the pointer's thread committed, and how long the slow ones took: on some drivers a commit waits a refresh.
 // `slow_ahead` counts the slow moves sent while a frame was on its way. The ages are of the position on the screen at a
@@ -386,9 +387,10 @@ struct host {
     // refresh it should make, 0 unknown.
     uint64_t grid,interval,due;
     bool flying;
-    // PXUI_DRM_LATE_POINTER; the refresh a move is waiting for, or 0; and until when none waits, after one missed it.
+    // Whether moves wait (see hold); the refresh one is waiting for, or 0; until when none waits, after one missed it; and
+    // when the last LATES missed theirs.
     bool late_pointer;
-    uint64_t held_for,hold_off;
+    uint64_t held_for,hold_off,misses[LATES];
     // Times of motion: the newest, the newest the caller took, the first the plane does not have, and the newest of the
     // position that `age_due` shows.
     uint64_t moved_at,taken_at,unshown,aged,age_due,age_worst;
@@ -651,12 +653,22 @@ static void flying(struct host *s,uint64_t at) {
 }
 // Whether frames take the pointer along.
 static bool riding(const struct host *s) { return s->carry && !s->late && !s->refused; }
-// With PXUI_DRM_LATE_POINTER a move behind a frame waits until shortly before the refresh that frame should make: it then
-// comes back soon, and that refresh shows where the pointer was just before it. 0: it goes at once, as it does when that
-// refresh is unknown or past, or a move that waited missed its own within the last second. Under `in`.
+// A move behind a frame waits until shortly before the refresh that frame should make: it then comes back soon, and that
+// refresh shows where the pointer was just before it. PXUI_DRM_LATE_POINTER=0 switches that off. 0: it goes at once, as
+// it does when that refresh is unknown or past, or a move that waited missed its own within the last second (see missed).
+// Under `in`.
 static uint64_t hold(const struct host *s,uint64_t now) {
     if (!s->late_pointer || !s->flying || !s->due || riding(s) || now<s->hold_off || now+LATE_NS>=s->due) return 0;
     return s->due-LATE_NS;
+}
+// A move that waited went out at `now`, past its refresh: none waits for a second, and none ever again once more than
+// LATES did so within a minute, as on a machine that does not wake in time. True when that has happened. Under `in`.
+static bool missed(struct host *s,uint64_t now) {
+    s->hold_off=now+1000000000;
+    uint64_t n=s->stats.held_late++,*at=&s->misses[n%LATES];
+    if (n>=LATES && now-*at<60000000000) s->late_pointer=false;
+    *at=now;
+    return !s->late_pointer;
 }
 // Puts on the plane what was last asked for. The commit is of the cursor alone: shown at once, and back after any
 // frame on its way, which no frame's commit waits for in turn (NVIDIA queues no flip for a cursor that only moves,
@@ -667,6 +679,7 @@ static void show(struct host *s,bool now) {
     pthread_mutex_lock(&s->in);
     bool go=s->want && s->live && s->output.cursor.id,waiting=false;
     s->want=s->want && !s->live; // kept for when frames are shown again
+    s->held_for=0; // a move that waited goes now, on whoever's account
     struct placed p={0};
     uint32_t crtc=s->output.crtc;
     bool picture=false;
@@ -738,20 +751,25 @@ static void *cursor_thread(void *data) {
                 pthread_cond_timedwait(&s->moved,&s->in,&at);
                 continue;
             }
+            bool no_more=false;
             if (s->held_for) {
                 s->stats.held++;
-                if (now>=s->held_for) { s->stats.held_late++; s->hold_off=now+1000000000; }
+                if (now>=s->held_for) no_more=missed(s,now);
                 s->held_for=0;
             }
             pthread_mutex_unlock(&s->in);
             show(s,false);
+            if (no_more) fprintf(stderr,"pointer: more than %d moves held for a refresh missed it within a minute; none is held now\n",LATES);
             pthread_mutex_lock(&s->in);
-        } else if ((s->parked || carried) && s->live) {
-            uint64_t due=s->parked?s->parked+HOLD_NS:UINT64_MAX;
-            if (carried && s->waited+s->carry_ns<due) due=s->waited+s->carry_ns;
-            struct timespec until={due/1000000000,due%1000000000};
-            pthread_cond_timedwait(&s->moved,&s->in,&until);
-        } else pthread_cond_wait(&s->moved,&s->in);
+        } else {
+            s->held_for=0; // the screen went off: what waited is not late
+            if ((s->parked || carried) && s->live) {
+                uint64_t due=s->parked?s->parked+HOLD_NS:UINT64_MAX;
+                if (carried && s->waited+s->carry_ns<due) due=s->waited+s->carry_ns;
+                struct timespec until={due/1000000000,due%1000000000};
+                pthread_cond_timedwait(&s->moved,&s->in,&until);
+            } else pthread_cond_wait(&s->moved,&s->in);
+        }
     }
     pthread_mutex_unlock(&s->in);
     return NULL;
@@ -2108,7 +2126,7 @@ static bool start_threads(struct host *s) {
     pthread_sigmask(SIG_SETMASK,&all,&old);
     s->threads=true;
     const char *late=getenv("PXUI_DRM_LATE_POINTER");
-    s->late_pointer=late && atoi(late)>0;
+    s->late_pointer=!late || strcmp(late,"0");
     bool ok=!pthread_create(&s->reader,NULL,input_thread,s);
     if (ok && pthread_create(&s->mover,NULL,cursor_thread,s)) {
         pthread_mutex_lock(&s->in); s->quit=true; pthread_mutex_unlock(&s->in);
@@ -2419,7 +2437,7 @@ out:
     return step;
 }
 // Sixty frames at `hz`, each due at the next refresh, a mouse moving every 2 ms beside them: what the stats then say.
-// With `late` moves wait for the refresh, whatever the environment says.
+// With `late` 0 no move waits for the refresh; otherwise they do as by default.
 int pxui_drm_test_age(int hz,int late,struct pxui_drm_pointer_stats *out) {
     int pipes[2],step=0,fence=-1;
     struct host *s=calloc(1,sizeof(*s));
@@ -2427,7 +2445,7 @@ int pxui_drm_test_age(int hz,int late,struct pxui_drm_pointer_stats *out) {
     init_locks(s);
     s->card.fd=-1; s->committing=-1; s->script=pipes[0]; s->output.crtc=3; s->output.cursor.id=8; s->started=s->live=true;
     if (!simulated_cursor(s,64) || !start_threads(s)) return 0;
-    s->late_pointer=late;
+    if (!late) s->late_pointer=false;
     s->pace=1000000000/hz;
     s->output.primary.id=7;
     for (int i=0;i<=H;i++) s->output.primary.prop[i]=i+1;
@@ -2453,6 +2471,24 @@ int pxui_drm_test_age(int hz,int late,struct pxui_drm_pointer_stats *out) {
 out:
     close(pipes[1]);
     pxui_drm_close(s);
+    return step;
+}
+// Held moves that miss their refresh: any number spread wider than LATES to a minute leave the waiting on, and so do
+// LATES close together; one more ends it.
+int pxui_drm_test_missed(void) {
+    const uint64_t second=1000000000;
+    struct host *s=calloc(1,sizeof(*s));
+    if (!s) return 0;
+    s->late_pointer=true;
+    uint64_t now=second;
+    int step=2;
+    for (int i=0;i<20;i++) if (missed(s,now+=12*second) || s->hold_off!=now+second) goto out;
+    step=3; now+=100*second;
+    for (int i=0;i<LATES;i++) if (missed(s,now+=second)) goto out;
+    step=4; if (!missed(s,now+=second) || s->late_pointer || s->stats.held_late!=20+LATES+1) goto out;
+    step=1;
+out:
+    free(s);
     return step;
 }
 // A caller that takes nothing: the plane still goes where the input says, within the caller's bounds, and past a

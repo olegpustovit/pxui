@@ -1575,6 +1575,14 @@ mod tests {
     }
     #[cfg(feature = "test-device")]
     #[test]
+    fn moves_that_keep_missing_their_refresh_are_held_no_more() {
+        unsafe extern "C" {
+            fn pxui_drm_test_missed() -> i32;
+        }
+        assert_eq!(unsafe { pxui_drm_test_missed() }, 1);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
     fn a_move_behind_a_frame_is_slow_and_shows_an_old_position() {
         unsafe extern "C" {
             fn pxui_drm_test_age(hz: i32, late: i32, out: *mut super::PointerStats) -> i32;
