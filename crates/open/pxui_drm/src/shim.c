@@ -281,13 +281,21 @@ enum { HOLD_NS=50000000 };
 // How long a move waits for a frame to carry it, while the caller drags, on a screen that is not slower (see carry_ns);
 // a commit this long held its caller up.
 enum { CARRY_NS=25000000, SLOW_NS=4000000 };
+// The ages' histogram, in quarters of a millisecond; and for how long a refresh is still reckoned from the last flip.
+enum { AGES=200, AGE_STEP_NS=250000 };
+static const uint64_t GRID_NS=60000000000;
 // What the pointer's thread committed, and how long the slow ones took: on some drivers a commit waits a refresh.
-struct pxui_drm_pointer_stats { uint64_t moves,pictures,slow_moves,slow_pictures,longest_ns,carried; };
+// `slow_ahead` counts the slow moves sent while a frame was on its way. The ages are of the position on the screen at a
+// refresh, from its newest motion, at the refreshes where the pointer changed or motion waited: `ages` of them.
+// `held` moves waited for a refresh, `held_late` of them past it.
+struct pxui_drm_pointer_stats { uint64_t moves,pictures,slow_moves,slow_pictures,longest_ns,carried,
+    slow_ahead,ages,age_median_ns,age_p95_ns,age_worst_ns,held,held_late; };
 // The pointer as the input thread follows it, in logical points, between bounds the caller gave.
 struct track { double x,y,max_x,max_y,scale; bool relative; };
 // What a cursor plane shows: fb 0 nothing.
 // `heard` is the last motion it has followed.
-struct placed { uint32_t fb; int x,y,hot_x,hot_y; unsigned shape,side; int slot; const uint8_t *map; uint64_t heard; };
+// `moved` is when that motion happened.
+struct placed { uint32_t fb; int x,y,hot_x,hot_y; unsigned shape,side; int slot; const uint8_t *map; uint64_t heard,moved; };
 struct host;
 // Keys spell what was typed, a password at the lock screen too: nothing of them stays behind.
 static void forget(struct raw *r,size_t n) { explicit_bzero(r,n*sizeof(*r)); }
@@ -372,6 +380,14 @@ struct host {
     uint64_t heard,taken; // motions read, and those of them the caller had when it last said where the pointer is
     uint64_t waited; // since when a move has waited for a frame, or 0
     struct pxui_drm_pointer_stats stats;
+    // Under `in`: the last flip and the time between refreshes, 0 if that varies; whether a frame is on its way and the
+    // refresh it should make, 0 unknown.
+    uint64_t grid,interval,due;
+    bool flying;
+    // Times of motion: the newest, the newest the caller took, the first the plane does not have, and the newest of the
+    // position that `age_due` shows.
+    uint64_t moved_at,taken_at,unshown,aged,age_due,age_worst;
+    uint32_t ages[AGES];
 #ifdef PXUI_DRM_TEST_DEVICE
     uint64_t pace, vblank; // ns between simulated refreshes, 0 for a flip that completes at the next pump, and the one a flip waits for
     int script; // a FIFO of input lines, or -1
@@ -538,7 +554,7 @@ static void drop_early(struct host *s) {
 }
 // What the plane is to show now.
 static struct placed placement(const struct host *s) {
-    struct placed p={.shape=s->shape,.slot=-1,.heard=s->heard};
+    struct placed p={.shape=s->shape,.slot=-1,.heard=s->heard,.moved=s->moved_at};
     if (s->shape>=PICTURE && s->side) {
         bool themed=s->shape==THEMED;
         const struct picture *from=&s->pictures[s->slot];
@@ -590,6 +606,44 @@ static int simulated_move(struct host *s,const struct placed *p) {
     return 0;
 }
 #endif
+// The first refresh after `at`, reckoned from the last flip, or 0 where that is further than `within` from `at` or
+// refreshes are not even. `at` may lie before it: a call that waited for a flip is back after that flip was taken. Under `in`.
+static uint64_t refresh_after(const struct host *s,uint64_t at,uint64_t within) {
+    if (!s->interval || (at<s->grid?s->grid-at:at-s->grid)>within) return 0;
+    if (at<s->grid) return s->grid-(s->grid-at-1)/s->interval*s->interval;
+    return s->grid+((at-s->grid)/s->interval+1)*s->interval;
+}
+static void sample(struct host *s,uint64_t age) {
+    uint64_t i=age/AGE_STEP_NS;
+    s->ages[i<AGES?i:AGES-1]++;
+    if (age>s->age_worst) s->age_worst=age;
+}
+// A position with motion up to `moved` is about to go on the plane: since when motion it does not have the older one
+// showed, or 0. What comes from now on is the next one's. Under `in`.
+static uint64_t taken_up(struct host *s,uint64_t moved) {
+    if (moved<=s->aged) return 0;
+    uint64_t since=s->unshown;
+    s->unshown=0;
+    return since;
+}
+// That position went on the plane at `at`: it shows from the next refresh on. Under `in`.
+static void aged(struct host *s,uint64_t at,uint64_t moved,uint64_t since) {
+    uint64_t due=moved>s->aged?refresh_after(s,at,GRID_NS):0;
+    if (!due) return;
+    if (s->age_due && due>s->age_due) {
+        sample(s,s->age_due-s->aged);
+        // Refreshes in between showed that position still, while motion waited.
+        for (uint64_t k=due-s->interval; since && k>s->age_due && k>=since && due-k<=8*s->interval; k-=s->interval)
+            sample(s,k-s->aged);
+    }
+    s->age_due=due; s->aged=moved;
+}
+// A frame went to the screen at `at`.
+static void flying(struct host *s,uint64_t at) {
+    pthread_mutex_lock(&s->in);
+    s->flying=true; s->due=refresh_after(s,at,1000000000);
+    pthread_mutex_unlock(&s->in);
+}
 // Whether frames take the pointer along.
 static bool riding(const struct host *s) { return s->carry && !s->late && !s->refused; }
 // Puts on the plane what was last asked for. The commit is of the cursor alone: shown at once, and back after any
@@ -619,13 +673,15 @@ static void show(struct host *s,bool now) {
             if (waiting) {
                 // Until a frame takes the new picture along, the old one follows the pointer.
                 p=s->shown; p.slot=-1;
-                if (p.fb) { p.x=s->x-p.hot_x; p.y=s->y-p.hot_y; }
+                if (p.fb) { p.x=s->x-p.hot_x; p.y=s->y-p.hot_y; p.moved=s->moved_at; }
             }
         }
         s->committing=p.slot;
         picture=p.fb!=s->shown.fb || crtc!=s->shown_crtc;
         go=picture || p.x!=s->shown.x || p.y!=s->shown.y;
     }
+    bool ahead=s->flying;
+    uint64_t since=go?taken_up(s,p.moved):0;
     pthread_mutex_unlock(&s->in);
     int rc=-1;
     uint64_t from=pxui_drm_now();
@@ -643,10 +699,10 @@ static void show(struct host *s,bool now) {
     }
     uint64_t took=pxui_drm_now()-from;
     pthread_mutex_lock(&s->in);
-    if (!rc) cursor_shown(s,&p);
+    if (!rc) { cursor_shown(s,&p); aged(s,from,p.moved,since); }
     if (go) {
         if (picture) { s->stats.pictures++; if (took>=SLOW_NS) s->stats.slow_pictures++; }
-        else { s->stats.moves++; if (took>=SLOW_NS) s->stats.slow_moves++; }
+        else { s->stats.moves++; if (took>=SLOW_NS) { s->stats.slow_moves++; s->stats.slow_ahead+=ahead; } }
         if (took>s->stats.longest_ns) s->stats.longest_ns=took;
     }
     if (!waiting) s->parked=0;
@@ -711,6 +767,7 @@ static void unwait(struct host *s) {
 static void landed(struct host *s,uint64_t stamp) {
     s->pending=false; s->flips++; s->stamp=stamp;
     pthread_mutex_lock(&s->in);
+    s->grid=stamp; s->interval=s->vrr?0:period(s); s->flying=false;
     bool late=s->carry && stamp>s->sent && stamp-s->sent>=s->carry_ns;
     if (late!=s->late) { s->late=late; unwait(s); }
     pthread_mutex_unlock(&s->in);
@@ -748,9 +805,22 @@ void pxui_drm_track(struct host *s,double x,double y,double max_x,double max_y,d
     if (!moving(s)) { s->at.x=x; s->at.y=y; aim(s); }
     pthread_mutex_unlock(&s->in);
 }
+// The age that `percent` of the samples do not pass, to a quarter of a millisecond. Under `in`.
+static uint64_t age_of(const struct host *s,uint64_t samples,unsigned percent) {
+    uint64_t seen=0;
+    for (unsigned i=0;i<AGES;i++) {
+        seen+=s->ages[i];
+        uint64_t top=(uint64_t)(i+1)*AGE_STEP_NS;
+        if (seen*100>=samples*percent) return i==AGES-1 || top>s->age_worst?s->age_worst:top;
+    }
+    return 0;
+}
 void pxui_drm_pointer_stats(struct host *s,struct pxui_drm_pointer_stats *out) {
     pthread_mutex_lock(&s->in);
     *out=s->stats;
+    for (unsigned i=0;i<AGES;i++) out->ages+=s->ages[i];
+    if (out->ages) { out->age_median_ns=age_of(s,out->ages,50); out->age_p95_ns=age_of(s,out->ages,95); }
+    out->age_worst_ns=s->age_worst;
     pthread_mutex_unlock(&s->in);
 }
 int pxui_drm_rescale(struct host *s,unsigned scale120) {
@@ -870,6 +940,7 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     // Otherwise its moves are its own thread's.
     struct placed pointer={.slot=-1};
     bool with=false,rides=false;
+    uint64_t since=0;
     if (o->cursor.id) {
         pthread_mutex_lock(&s->in);
         with=!s->started || (s->live && (riding(s) || placement(s).fb!=s->shown.fb));
@@ -887,8 +958,10 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
             pointer.x=(ahead?s->shown.x+s->shown.hot_x:s->carry_x)-pointer.hot_x;
             pointer.y=(ahead?s->shown.y+s->shown.hot_y:s->carry_y)-pointer.hot_y;
             pointer.heard=ahead?s->shown.heard:s->taken;
+            pointer.moved=ahead?s->shown.moved:s->taken_at;
         }
         s->committing=pointer.slot;
+        since=taken_up(s,pointer.moved);
         pthread_mutex_unlock(&s->in);
         cursor_props(o,&b,&pointer);
     }
@@ -934,11 +1007,12 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     }
     if (!rc) { s->sent=pxui_drm_now(); s->flip_deadline=s->sent+2000000000ULL; }
     if (blob) drmModeDestroyPropertyBlob(fd,blob);
-    if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; }
+    if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; flying(s,s->sent); }
     if (with) {
         pthread_mutex_lock(&s->in);
         if (!rc) {
             cursor_shown(s,&pointer); s->parked=0; s->lapsed=false;
+            aged(s,s->sent,pointer.moved,since);
             // Motion since the caller drew this frame waits for the next one, which may not come.
             bool behind=rides && pointer.fb && (pointer.x!=s->x-pointer.hot_x || pointer.y!=s->y-pointer.hot_y);
             s->waited=behind?pxui_drm_now():0;
@@ -1185,7 +1259,7 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
         // A client buffer gets the size and format checks of a real card, but no import.
         if (client) {
             if (s->refuse==1 || client->overlay || !eligible(&s->output,client) || (client->fence>=0 && !readable(client->fence,1000))) return -1;
-            s->front=3; s->started=s->pending=true; s->sent=pxui_drm_now();
+            s->front=3; s->started=s->pending=true; s->sent=pxui_drm_now(); flying(s,s->sent);
         } else if (next_frame(s,index,fence,damage,count,out,NULL,simulated_flip)) return -1;
         if (s->pace) simulated_wait(s);
         if (s->log) fprintf(stderr,"flip %s %llu\n",client?"client":"drawn",(unsigned long long)pxui_drm_now());
@@ -1257,7 +1331,8 @@ static void drop_output(struct host *s) {
     int fd=s->card.fd;
     if (fd<0) return;
     pthread_mutex_lock(&s->in);
-    s->live=s->late=s->refused=s->lapsed=false; s->waited=0; s->shown=(struct placed){0}; s->width=s->height=0;
+    s->live=s->late=s->refused=s->lapsed=s->flying=false; s->grid=s->age_due=0; s->waited=0; s->shown=(struct placed){0};
+    s->width=s->height=0;
     pthread_mutex_unlock(&s->in);
     if (s->enabled) restore(s);
     s->pending=s->started=s->blanked=false;
@@ -1497,7 +1572,7 @@ static void disable(struct libseat *seat,void *data) {
 void pxui_drm_suspend(struct host *s,int suspend) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat && s->suspended && !suspend) { s->generation++; fresh_keys(s); }
-    if (!s->seat && suspend) s->pending=s->started=s->blanked=false;
+    if (!s->seat && suspend) { s->pending=s->started=s->blanked=false; pthread_mutex_lock(&s->in); s->flying=false; pthread_mutex_unlock(&s->in); }
 #endif
     s->suspended=suspend;
     if (!suspend) return;
@@ -1925,7 +2000,11 @@ static void follow(struct host *s,const struct raw *r) {
     double x=r->kind==2?t->x+r->x:r->x/t->scale, y=r->kind==2?t->y+r->y:r->y/t->scale;
     s->at.x=x<0?0:x>t->max_x?t->max_x:x;
     s->at.y=y<0?0:y>t->max_y?t->max_y:y;
+    int px=s->x,py=s->y;
     aim(s);
+    if (s->x==px && s->y==py) return;
+    s->moved_at=r->us*1000;
+    if (!s->unshown) s->unshown=s->moved_at;
 }
 static void drop_input(struct host *s) {
     forget(s->queue,QUEUE);
@@ -2034,6 +2113,7 @@ int pxui_drm_next(struct host *s,struct raw *r) {
         pthread_mutex_lock(&s->in);
         bool got=s->count>0;
         if (got) { *r=s->queue[s->head]; forget(&s->queue[s->head],1); s->head=(s->head+1)%QUEUE; s->count--; }
+        if (got && motion(r)) s->taken_at=r->us*1000;
         if (!s->count && s->threads) hush(s->ready);
         if (s->full && s->threads) { s->full=false; tell(s->kick); }
         pthread_mutex_unlock(&s->in);
@@ -2307,6 +2387,41 @@ int pxui_drm_test_drag(void) {
     step=1;
 #undef TAKE
 #undef FRAME
+out:
+    close(pipes[1]);
+    pxui_drm_close(s);
+    return step;
+}
+// Sixty frames at `hz`, each due at the next refresh, a mouse moving every 2 ms beside them: what the stats then say.
+int pxui_drm_test_age(int hz,struct pxui_drm_pointer_stats *out) {
+    int pipes[2],step=0,fence=-1;
+    struct host *s=calloc(1,sizeof(*s));
+    if (!s || pipe2(pipes,O_NONBLOCK|O_CLOEXEC)) return 0;
+    init_locks(s);
+    s->card.fd=-1; s->committing=-1; s->script=pipes[0]; s->output.crtc=3; s->output.cursor.id=8; s->started=s->live=true;
+    if (!simulated_cursor(s,64) || !start_threads(s)) return 0;
+    s->pace=1000000000/hz;
+    s->output.primary.id=7;
+    for (int i=0;i<=H;i++) s->output.primary.prop[i]=i+1;
+    pxui_drm_track(s,0,0,3000,3000,1,0,0);
+    pxui_drm_cursor(s,0,0,0);
+    struct raw r;
+    for (int frame=0,x=0;frame<60;frame++) {
+        step=2; if (commit(s,1,-1,NULL,0,&fence,NULL,simulated_flip)) goto out;
+        simulated_wait(s);
+        while (pxui_drm_now()+1000000<s->vblank) {
+            char line[32];
+            int n=snprintf(line,sizeof(line),"m %d %d 0\n",x%2000,x%2000);
+            x+=3;
+            step=3; if (write(pipes[1],line,n)!=n) goto out;
+            usleep(2000);
+        }
+        while (pxui_drm_now()<s->vblank) usleep(100);
+        landed(s,s->vblank);
+        while (pxui_drm_next(s,&r)) {}
+    }
+    pxui_drm_pointer_stats(s,out);
+    step=1;
 out:
     close(pipes[1]);
     pxui_drm_close(s);

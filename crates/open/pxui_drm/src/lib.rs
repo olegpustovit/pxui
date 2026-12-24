@@ -25,7 +25,9 @@ pub struct Extent {
     pub drawable: (i64, i64),
 }
 /// What the screen did with the pointer: commits of its own thread, those of them that took 4 ms or more, the longest,
-/// and frames that carried it.
+/// and frames that carried it. `slow_ahead` of the slow moves were sent while a frame was on its way. The ages are of the
+/// position on the screen at a refresh, from its newest motion, at `ages` refreshes where the pointer changed or motion
+/// waited. `held` moves waited for a refresh, `held_late` of them past it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PointerStats {
@@ -35,6 +37,13 @@ pub struct PointerStats {
     pub slow_pictures: u64,
     pub longest_ns: u64,
     pub carried: u64,
+    pub slow_ahead: u64,
+    pub ages: u64,
+    pub age_median_ns: u64,
+    pub age_p95_ns: u64,
+    pub age_worst_ns: u64,
+    pub held: u64,
+    pub held_late: u64,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameStats {
@@ -1564,6 +1573,23 @@ mod tests {
         }
         assert_eq!(unsafe { pxui_drm_test_movement() }, 1);
     }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_move_behind_a_frame_is_slow_and_shows_an_old_position() {
+        unsafe extern "C" {
+            fn pxui_drm_test_age(hz: i32, out: *mut super::PointerStats) -> i32;
+        }
+        for hz in [60, 144] {
+            let mut stats = super::PointerStats::default();
+            assert_eq!(unsafe { pxui_drm_test_age(hz, &mut stats) }, 1, "{hz} Hz: {stats:?}");
+            let period = 1_000_000_000 / hz as u64;
+            // Moves sent behind a frame come back with it, and the refresh shows where the first of them was.
+            assert!(stats.ages >= 20 && stats.age_p95_ns >= period / 2 && stats.age_median_ns <= stats.age_p95_ns
+                && stats.age_p95_ns <= stats.age_worst_ns && stats.held == 0, "{hz} Hz: {stats:?}");
+            assert!(period < 8_000_000 || (stats.slow_ahead >= 20 && stats.slow_ahead * 2 >= stats.slow_moves), "{hz} Hz: {stats:?}");
+        }
+    }
+
     #[cfg(feature = "test-device")]
     #[test]
     fn a_dragged_pointer_is_never_lost_nor_pulled_back() {
