@@ -1077,11 +1077,30 @@ int pxui_drm_power(struct host *s,int on) {
         return check_seat(s)>0 ? 1 : -1;
     }
     s->blanked=!on;
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (s->log) fprintf(stderr,"power %s %llu\n",on?"on with the picture before":"off",(unsigned long long)pxui_drm_now());
+#endif
     pthread_mutex_lock(&s->in);
     s->live=s->started && on;
     if (on) ask(s);
     pthread_mutex_unlock(&s->in);
     pthread_mutex_unlock(&s->kms);
+    return 0;
+}
+// On again with the next frame, which sets the mode as the first one did: what the screen had when it went off is not shown.
+int pxui_drm_wake_drawn(struct host *s) {
+    if (!s->blanked || s->pending || s->suspended) return 1;
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (s->seat)
+#endif
+    {
+        int status=check_seat(s);
+        if (status) return status;
+    }
+    s->started=s->blanked=false;
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (s->log) fprintf(stderr,"power on with the next %llu\n",(unsigned long long)pxui_drm_now());
+#endif
     return 0;
 }
 // Memory for a picture of the whole screen that needs no graphics driver, until the first frame of the GPU.
