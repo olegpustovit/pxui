@@ -34,9 +34,11 @@ impl Drop for Daemon {
     }
 }
 
+/// A bus without the installed services: `--session` would offer to start the machine's own.
 fn private_bus() -> Option<(Daemon, String)> {
     let mut child = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+        .arg(concat!("--config-file=", env!("CARGO_MANIFEST_DIR"), "/../../open/pxui_wayland/src/portal/test-bus.conf"))
+        .args(["--nofork", "--nopidfile", "--print-address=1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

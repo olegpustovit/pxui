@@ -72,7 +72,7 @@ mod preferences;
 pub use preferences::Preferences;
 
 #[cfg(target_os = "linux")]
-pub use pxui_wayland::{CursorShape, DialogFilter, DialogKind, Disk, DiskNews, Disks, FileDialogs, Notification, NotificationEnd, Notifications, Tray, TrayItem, TrayMenu, TrayRow, Waker, Window, keep_drivers_off_the_bus};
+pub use pxui_wayland::{Awake, CursorShape, DialogFilter, DialogKind, Disk, DiskNews, Disks, FileDialogs, FoundDevice, Notification, NotificationEnd, Notifications, PairNumber, PairState, Pairing, Tray, TrayItem, TrayMenu, TrayRow, Waker, Window, keep_drivers_off_the_bus};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod graphics;

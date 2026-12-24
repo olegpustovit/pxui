@@ -236,7 +236,7 @@ impl Service {
 }
 
 /// Calls `each` with the key of every entry of an `a{sX}` or `a{oX}`, the cursor on its value.
-fn entries(m: &mut Msg, each: &mut dyn FnMut(&str, &mut Msg)) {
+pub(super) fn entries(m: &mut Msg, each: &mut dyn FnMut(&str, &mut Msg)) {
     if m.arg() != b'a' || !m.enter() { return; }
     while m.arg() == b'e' && m.enter() {
         let key = m.read_str().unwrap_or("").to_owned();

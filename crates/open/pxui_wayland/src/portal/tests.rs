@@ -975,3 +975,205 @@ fn disks_are_listed_opened_and_ejected() {
     let end = Instant::now() + Duration::from_secs(5);
     while disks.take_failure().is_none() { assert!(Instant::now() < end); std::thread::sleep(Duration::from_millis(5)); }
 }
+
+/// A program holds the display on, by either of the two paths, until it lets go or leaves.
+#[test]
+fn the_display_stays_on_while_a_program_holds_it() {
+    use super::awake::Awake;
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland holding the display: no dbus-daemon");
+        return;
+    };
+    let (send, woken) = std::sync::mpsc::channel();
+    let awake = Awake::serve_next(Some(&address), Box::new(move || { let _ = send.send(()); })).unwrap();
+    let (film, call) = (Conn::open(&address).unwrap(), Conn::open(&address).unwrap());
+    let end = Instant::now() + Duration::from_secs(5);
+    let hold = |conn: &Conn, path: &str| loop {
+        let mut inhibit = Msg::call("org.freedesktop.ScreenSaver", path, "org.freedesktop.ScreenSaver", "Inhibit");
+        inhibit.s("Player").s("Playing");
+        match conn.call(inhibit, 2000) { Ok(mut m) => return m.read_u32().unwrap(), Err(why) => assert!(Instant::now() < end, "{why}") }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let release = |conn: &Conn, id: u32| {
+        let mut release = Msg::call("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "UnInhibit");
+        release.u(id);
+        conn.call(release, 2000).unwrap();
+    };
+    assert!(!awake.held());
+    let first = hold(&film, "/ScreenSaver");
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(awake.held());
+    let second = hold(&call, "/org/freedesktop/ScreenSaver");
+    assert_ne!(first, second);
+    release(&call, first); // not its own
+    release(&call, second);
+    assert!(awake.held() && woken.try_recv().is_err());
+    release(&film, first);
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!awake.held());
+    hold(&call, "/ScreenSaver");
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(call); // it crashed
+    woken.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!awake.held());
+}
+
+/// A Bluetooth service with one adapter, a paired mouse, devices of another day and what is said around it.
+struct Bluez { conn: Conn, agent: Option<(String, String)>, calls: Vec<String> }
+
+const HCI: &str = "/org/bluez/hci0";
+fn bluez_device(m: &mut Msg, name: &str, near: bool, paired: bool) {
+    m.open(b'a', "{sa{sv}}").open(b'e', "").s("org.bluez.Device1").open(b'a', "{sv}");
+    option(m, "Alias", "s", &mut |m| { m.s(if name.is_empty() { "AA-BB" } else { name }); });
+    if !name.is_empty() { option(m, "Name", "s", &mut |m| { m.s(name); }); }
+    if near { option(m, "RSSI", "n", &mut |m| { m.put(b'n', (&-60_i16 as *const i16).cast(), 0); }); }
+    option(m, "Paired", "b", &mut |m| { m.b(paired); });
+    m.close().close().close();
+}
+
+impl Bluez {
+    fn new(address: &str) -> Self {
+        let conn = Conn::open(address).unwrap();
+        let mut request = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "RequestName");
+        request.s("org.bluez").u(4);
+        conn.call(request, 2000).unwrap();
+        Self { conn, agent: None, calls: Vec::new() }
+    }
+    fn finds(&self, id: &str, name: &str) {
+        let mut m = Msg::signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded");
+        let path = format!("{HCI}/{id}");
+        m.put(b'o', path.as_ptr().cast(), path.len());
+        bluez_device(&mut m, name, true, false);
+        self.conn.send(m).unwrap();
+    }
+    /// The next call of one of these names, answered except for `Pair`; the others are answered on the way.
+    fn until(&mut self, member: &str) -> Msg {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < end, "no {member}: {:?}", self.calls);
+            let Ok(Some(mut call)) = self.conn.pop() else { std::thread::sleep(Duration::from_millis(1)); continue };
+            if call.kind() != 1 { continue; }
+            let name = call.member().to_owned();
+            self.calls.push(name.clone());
+            if name == "Pair" && member == "Pair" { return call; }
+            let mut reply = call.reply();
+            match name.as_str() {
+                "GetManagedObjects" => {
+                    reply.open(b'a', "{oa{sa{sv}}}");
+                    reply.open(b'e', "").put(b'o', HCI.as_ptr().cast(), HCI.len()).open(b'a', "{sa{sv}}").open(b'e', "").s("org.bluez.Adapter1").open(b'a', "{sv}");
+                    option(&mut reply, "Powered", "b", &mut |m| { m.b(true); });
+                    reply.close().close().close().close();
+                    for (id, name, near, paired) in [("dev_1", "Mouse", true, true), ("dev_2", "Of another day", false, false)] {
+                        let path = format!("{HCI}/{id}");
+                        reply.open(b'e', "").put(b'o', path.as_ptr().cast(), path.len());
+                        bluez_device(&mut reply, name, near, paired);
+                        reply.close();
+                    }
+                    reply.close();
+                }
+                "RegisterAgent" => { let path = call.read_str().unwrap().to_owned(); self.agent = Some((call.sender().to_owned(), path)); assert_eq!(call.read_str(), Some("KeyboardDisplay")); }
+                _ => {}
+            }
+            self.conn.send(reply).unwrap();
+            if name == member { return call; }
+        }
+    }
+    fn agent(&self, member: &str, device: &str) -> Msg {
+        let (bus, path) = self.agent.clone().unwrap();
+        let mut call = Msg::call(&bus, &path, "org.bluez.Agent1", member);
+        let device = format!("{HCI}/{device}");
+        call.put(b'o', device.as_ptr().cast(), device.len());
+        call
+    }
+}
+
+#[test]
+fn a_bluetooth_device_is_found_and_paired() {
+    use super::pairing::{PairNumber, PairState, Pairing};
+    let Some((_daemon, address)) = private_bus() else {
+        println!("RAYS_TEST_SKIP: pxui_wayland pairing: no dbus-daemon to serve on");
+        return;
+    };
+    let state = |pairing: &Pairing, wanted: &dyn Fn(&PairState) -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut last = None;
+        loop {
+            if let Some(state) = pairing.take() { if wanted(&state) { return state; } last = Some(state); }
+            assert!(Instant::now() < end, "{last:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let names = |state: &PairState| state.found.iter().map(|found| found.name.clone()).collect::<Vec<_>>();
+    // No service.
+    let none = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+    assert!(state(&none, &|state| state.end.is_some()).end.unwrap().is_err());
+
+    let mut bluez = Bluez::new(&address);
+    let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+    bluez.until("StartDiscovery");
+    bluez.finds("dev_3", "");
+    bluez.finds("dev_4", "Keyboard\nK380");
+    bluez.finds("dev_5", "Phone");
+    // One found before without a signal is there again.
+    let mut near = Msg::signal(&format!("{HCI}/dev_2"), "org.freedesktop.DBus.Properties", "PropertiesChanged");
+    near.s("org.bluez.Device1").open(b'a', "{sv}");
+    option(&mut near, "RSSI", "n", &mut |m| { m.put(b'n', (&-50_i16 as *const i16).cast(), 0); });
+    near.close().open(b'a', "s").close();
+    bluez.conn.send(near).unwrap();
+    let found = state(&pairing, &|state| state.found.len() == 3);
+    assert_eq!(names(&found), ["Keyboard K380", "Phone", "Of another day"], "no paired one, none without a name, in the order they came");
+
+    // Nobody chose anything yet, and nobody but the service may ask.
+    assert!(bluez.conn.call(bluez.agent("RequestAuthorization", "dev_5"), 2000).err().unwrap().contains("nobody asked"));
+    let stranger = Conn::open(&address).unwrap();
+    assert!(stranger.call(bluez.agent("RequestPinCode", "dev_4"), 2000).is_err());
+
+    pairing.choose(&found.found[0].id);
+    let pair = bluez.until("Pair");
+    assert_eq!(pair.path(), format!("{HCI}/dev_4"));
+    assert!(bluez.calls.contains(&"StopDiscovery".to_owned()));
+    assert_eq!(state(&pairing, &|state| state.connecting.is_some()).connecting.unwrap().name, "Keyboard K380");
+    assert_eq!(bluez.conn.call(bluez.agent("RequestPinCode", "dev_4"), 2000).unwrap().read_str(), Some("0000"));
+    assert!(bluez.conn.call(bluez.agent("RequestPinCode", "dev_5"), 2000).is_err(), "another device in between");
+    let mut shows = bluez.agent("DisplayPasskey", "dev_4");
+    shows.u(4711).put(b'q', (&0_u16 as *const u16).cast(), 0);
+    bluez.conn.call(shows, 2000).unwrap();
+    assert_eq!(state(&pairing, &|state| state.number.is_some()).number, Some(PairNumber { text: "004711".into(), asks: false }));
+    bluez.conn.send(pair.reply()).unwrap();
+    let mut trust = bluez.until("Set");
+    assert_eq!((trust.path().to_owned(), trust.read_str().map(str::to_owned), trust.read_str()), (format!("{HCI}/dev_4"), Some("org.bluez.Device1".into()), Some("Trusted")));
+    bluez.until("Connect");
+    let done = state(&pairing, &|state| state.end.is_some());
+    assert_eq!((done.end, done.number), (Some(Ok(())), None));
+    drop(pairing);
+
+    // Two numbers to compare. Not the same.
+    let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+    bluez.until("StartDiscovery");
+    bluez.finds("dev_5", "Phone");
+    pairing.choose(&state(&pairing, &|state| !state.found.is_empty()).found[0].id);
+    let pair = bluez.until("Pair");
+    let mut asks = bluez.agent("RequestConfirmation", "dev_5");
+    asks.u(123_456);
+    let asked = bluez.conn.send(asks).unwrap();
+    assert_eq!(state(&pairing, &|state| state.number.is_some()).number, Some(PairNumber { text: "123456".into(), asks: true }));
+    pairing.answer(false);
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < end);
+        if let Ok(Some(m)) = bluez.conn.pop() && m.reply_serial() == asked { assert_eq!(m.error_name(), "org.bluez.Error.Rejected"); break; }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    bluez.conn.send(pair.refuse("org.bluez.Error.AuthenticationFailed", "Authentication Failed")).unwrap();
+    assert_eq!(state(&pairing, &|state| state.end.is_some()).end, Some(Err("The two did not agree on the number.".into())));
+    drop(pairing);
+
+    // The person stops in the middle.
+    let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+    bluez.until("StartDiscovery");
+    bluez.finds("dev_5", "Phone");
+    pairing.choose(&state(&pairing, &|state| !state.found.is_empty()).found[0].id);
+    bluez.until("Pair");
+    drop(pairing);
+    bluez.until("CancelPairing");
+}

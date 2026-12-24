@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod dialogs;
 pub(crate) mod disks;
+pub(crate) mod awake;
 pub(crate) mod notifications;
+pub(crate) mod pairing;
 pub(crate) mod settings;
 pub(crate) mod tray;
 

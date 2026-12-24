@@ -664,6 +664,22 @@ impl Window {
             _ => Err("atomic monitor power change failed"),
         }
     }
+    /// `set_monitor_power(true)`, but the display stays dark until the next frame: what it had when it went off is never shown.
+    pub fn wake_with_next_frame(&mut self) -> Result<bool, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_wake_drawn(host: *mut c_void) -> i32;
+        }
+        let host = self.live()?;
+        if !self.frames.blanked { return Ok(true); }
+        match unsafe { pxui_drm_wake_drawn(host) } {
+            0 => {
+                self.frames.blanked = false;
+                Ok(true)
+            }
+            1 => Ok(false),
+            _ => Err("could not wake the display"),
+        }
+    }
     /// Forward PrepareForSleep notifications. Pump after waking and reimport on generation change.
     pub fn set_suspended(&mut self, suspended: bool) -> Result<(), Error> {
         unsafe { pxui_drm_suspend(self.live()?, i32::from(suspended)) };
@@ -1331,6 +1347,15 @@ mod tests {
         }
         assert!(events.is_empty());
         assert_eq!(screen.frame_stats().presented, 1);
+        // With the next frame: nothing is committed before it, and that one sets the mode.
+        assert!(screen.set_monitor_power(false).unwrap());
+        assert!(screen.wake_with_next_frame().unwrap() && screen.wake_with_next_frame().unwrap());
+        assert!(screen.visible().unwrap() && screen.frame_ready() && !screen.set_monitor_power(false).unwrap());
+        screen.request_frame();
+        screen.present(None, None).unwrap();
+        assert!(screen.pump(&mut events));
+        assert_eq!(screen.frame_stats().presented, 2);
+        assert!(screen.set_monitor_power(false).unwrap() && screen.set_monitor_power(true).unwrap());
         assert_eq!(screen.generation(), generation);
         assert_eq!(unsafe { pxui_drm_allocations() }, before);
         assert_eq!(mem_sys::local_alloc_count(), 0);
