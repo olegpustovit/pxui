@@ -241,10 +241,10 @@ impl Seat {
         match r.kind {
             1 => {
                 let k = key::key(r.code, r.sym, r.utf32);
-                // A key that only took back a dead key does nothing else. Programs of a compositor compose for themselves and get it.
-                if r.composed != 1 {
-                    events.push(if pressed { Event::KeyPressed(k) } else { Event::KeyReleased(k) });
-                }
+                // A Backspace that only took back a dead key is no Backspace to a field: it is told by its symbol alone, which
+                // a web page, and a compositor for its programs, still has to hear. Programs compose for themselves.
+                let k = if r.composed == 1 { input::Key::Unknown(0xff08) } else { k };
+                events.push(if pressed { Event::KeyPressed(k) } else { Event::KeyReleased(k) });
                 Input::Key {
                     time,
                     key: r.code,
@@ -1565,13 +1565,14 @@ mod tests {
         assert_eq!(unsafe { pxui_drm_test_lights() }, 1);
     }
     #[test]
-    fn a_key_that_took_back_a_dead_key_is_only_a_seat_event() {
+    fn a_backspace_that_took_back_a_dead_key_is_told_by_its_symbol_alone() {
         let (mut seat, mut events, mut keys) = (Seat::default(), Vec::with_capacity(4), Vec::new());
         for (down, composed) in [(1, 1), (0, 0), (1, 0)] {
             seat.dispatch(Raw { kind: 1, code: 14, down, composed, ..Raw::default() }, (0., 0.), &mut events, &mut |end, event, _| keys.push((end, matches!(event, Input::Key { key: 14, .. }))));
         }
-        assert_eq!(keys, [(0, true), (1, true), (2, true)]);
-        assert!(matches!(events[..], [Event::KeyReleased(_), Event::KeyPressed(_)]));
+        assert_eq!(keys, [(1, true), (2, true), (3, true)]);
+        let symbol = input::Key::Unknown(0xff08);
+        assert!(matches!(events[..], [Event::KeyPressed(first), Event::KeyReleased(_), Event::KeyPressed(next)] if first == symbol && next != symbol));
     }
     /// Keys spell passwords: the input queue keeps nothing of one taken or dropped.
     #[cfg(feature = "test-device")]

@@ -544,8 +544,9 @@ impl Window {
     fn translate(&mut self, raw: &RawEvent, text: &str, now: f64, events: &mut Vec<input::Event>) -> bool {
         use input::Event;
         match raw.kind {
-            // It only took back a dead key. Programs of a compositor compose for themselves and get it.
-            KEY if raw.y != 0. => {}
+            // A Backspace that only took back a dead key is no Backspace to a field: it is told by its symbol alone, which a
+            // web page, and a compositor for its programs, still has to hear. Programs compose for themselves.
+            KEY if raw.y != 0. => events.push(Event::KeyPressed(input::Key::Unknown(0xff08))),
             KEY => {
                 let key = translate::key(raw.b as u32, raw.c as u32, raw.x as u32);
                 // Text is for a field that has the focus. What came just before may give it to one, which no frame has shown yet: a press
