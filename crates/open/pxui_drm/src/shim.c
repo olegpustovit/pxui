@@ -274,6 +274,7 @@ struct raw {
     uint32_t board; // input::seat::Keyboard, of a key
     uint32_t preview; // what an open sequence shows from this event on: a mark, ENDED, or 0 for no news
     uint32_t composed; // 1: the key only took back a dead key; 2: it types what pxui_drm_composed has
+    uint32_t repeats; // a pressed key that repeats while it is down
 };
 // A shown sequence ended and typed nothing.
 enum { ENDED=0x7fffffff };
@@ -304,6 +305,7 @@ struct host {
     struct device devices[128];
     struct libinput_device *pointers[128],*keyboards[128];
     enum libinput_led leds; // what the keyboards' lights show
+    _Atomic uint32_t unplugged; // keyboards gone so far
     double speed;
     bool natural,configured;
     unsigned held;
@@ -980,7 +982,7 @@ static void init_locks(struct host *s) {
 // "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them),
 // "d KIND 0" for the keyboard the next keys are from (0 a PC's, 1 Apple's, 2 a remapper's), and
 // "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0", and "v 1 0" to
-// leave for another virtual terminal until "v 0 0".
+// leave for another virtual terminal until "v 0 0", and "u 0 0" to pull out a keyboard.
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
     void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -1446,7 +1448,7 @@ static void keyboard_added(struct host *s,struct libinput_device *dev) {
 static void device_removed(struct host *s,struct libinput_device *dev) {
     for (unsigned i=0;i<COUNT(s->pointers);i++) {
         if (s->pointers[i]==dev) forget_device(s,&s->pointers[i]);
-        if (s->keyboards[i]==dev) forget_device(s,&s->keyboards[i]);
+        if (s->keyboards[i]==dev) { forget_device(s,&s->keyboards[i]); s->unplugged++; }
     }
 }
 // The kernel leaves the lights to who reads the keys.
@@ -1612,14 +1614,14 @@ static bool hotplug(struct host *s) {
     }
     return changed;
 }
-struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,active; };
+struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,active,unplugged; };
 int pxui_drm_pump(struct host *s,struct snapshot *state) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
         uint64_t now=pxui_drm_now();
         if (s->pending && now>=s->vblank) landed(s,s->pace?s->vblank:now);
         if (s->replaced && !s->pending) drop_early(s);
-        *state=(struct snapshot){s->flips,s->stamp,s->pace?s->pace:16666667,s->generation,3840,2160,!s->suspended};
+        *state=(struct snapshot){s->flips,s->stamp,s->pace?s->pace:16666667,s->generation,3840,2160,!s->suspended,s->unplugged};
         return 0;
     }
 #endif
@@ -1646,7 +1648,7 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
         return -1;
     }
     const drmModeModeInfo *m=&s->output.timing;
-    *state=(struct snapshot){s->flips,s->stamp,period(s),s->generation,m->hdisplay,m->vdisplay,s->card.fd>=0};
+    *state=(struct snapshot){s->flips,s->stamp,period(s),s->generation,m->hdisplay,m->vdisplay,s->card.fd>=0,s->unplugged};
     return 0;
 }
 static bool queued(struct host *s) {
@@ -1759,11 +1761,11 @@ int pxui_drm_composed(struct host *s,char *text) {
     return length;
 }
 // What a pressed key types once composed: nothing while a sequence is open or when the key cancels it, its result when it closes,
-// else its own. Backspace takes back a sequence that is open, and nothing before it.
-static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
+// else its own. Backspace takes back a sequence that is open, and nothing before it. True: the sequence took the key.
+static bool compose(struct host *s,struct raw *r,xkb_keycode_t key) {
     xkb_keysym_t sym=xkb_state_key_get_one_sym(s->keys,key);
     bool starts=(sym>=XKB_KEY_dead_grave && sym<=XKB_KEY_dead_greek) || sym==XKB_KEY_Multi_key;
-    if (!s->compose && !starts) return;
+    if (!s->compose && !starts) return false;
     struct xkb_compose_state *c=composer(s);
     if (c && sym==XKB_KEY_BackSpace && xkb_compose_state_get_status(c)==XKB_COMPOSE_COMPOSING) {
         xkb_compose_state_reset(c);
@@ -1771,15 +1773,15 @@ static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
         r->composed=1;
         if (s->compose_shown) r->preview=ENDED;
         s->compose_shown=false;
-        return;
+        return true;
     }
-    if (!c || xkb_compose_state_feed(c,sym)!=XKB_COMPOSE_FEED_ACCEPTED) return;
+    if (!c || xkb_compose_state_feed(c,sym)!=XKB_COMPOSE_FEED_ACCEPTED) return false;
     enum xkb_compose_status status=xkb_compose_state_get_status(c);
-    if (status==XKB_COMPOSE_NOTHING) return;
+    if (status==XKB_COMPOSE_NOTHING) return false;
     if (status==XKB_COMPOSE_COMPOSING) {
         if (s->compose_preview) { r->preview=compose_mark(sym,r->text); s->compose_shown=true; }
         r->text=0;
-        return;
+        return true;
     }
     r->text=0;
     // A key carries one character. A sequence, one of the person's own (~/.XCompose) above all, may name more.
@@ -1793,18 +1795,21 @@ static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
     // The text ends the composition shown, several characters of it too; with none to type, it has to be ended.
     if (s->compose_shown && !r->text && r->composed!=2) r->preview=ENDED;
     s->compose_shown=false;
+    return true;
 }
 static void keyboard(struct host *s,struct raw *r) {
     if (r->down) s->held++;
     else if (s->held) s->held--;
     unsigned key=r->code+8;
+    bool taken=false;
     r->sym=shortcut_symbol(s->map,key,xkb_state_key_get_layout(s->keys,key));
     r->utf32=xkb_keysym_to_utf32(r->sym);
     if (r->down && xkb_state_mod_names_are_active(s->keys,XKB_STATE_MODS_EFFECTIVE,
         XKB_STATE_MATCH_ANY|XKB_STATE_MATCH_NON_EXCLUSIVE,XKB_MOD_NAME_CTRL,XKB_MOD_NAME_ALT,XKB_MOD_NAME_LOGO,NULL)==0) {
         r->text=xkb_state_key_get_utf32(s->keys,key);
-        compose(s,r,key);
+        taken=compose(s,r,key);
     }
+    r->repeats=r->down && !taken && xkb_keymap_key_repeats(s->map,key);
     xkb_state_update_key(s->keys,key,r->down?XKB_KEY_DOWN:XKB_KEY_UP);
     modifiers(s,r->mods);
     lights(s);
@@ -1981,6 +1986,7 @@ static void take_script(struct host *s) {
         if (!n || sscanf(line,"%c %lf %lf",&kind,&a,&b)!=3) return;
         struct raw r={.us=pxui_drm_now()/1000};
         if (kind=='d') { s->board=(unsigned)a; continue; }
+        if (kind=='u') { s->unplugged++; continue; }
         if (kind=='r') r.code=a; // kind 0: for the caller
         else if (kind=='v') r.code=a!=0?8:9;
         else if (kind=='m') { r.kind=3; r.x=a; r.y=b; }
@@ -2518,6 +2524,13 @@ static void press(struct host *s,uint32_t code) {
         pthread_mutex_lock(&s->in); receive(s,&in); pthread_mutex_unlock(&s->in);
         pxui_drm_next(s,&got);
     }
+}
+// A key of the simulated keyboard; key 0 pulls one out.
+void pxui_drm_test_key(struct host *s,uint32_t code,uint32_t down) {
+    pthread_mutex_lock(&s->in);
+    if (code) receive(s,&(struct raw){.kind=1,.code=code,.down=down,.us=pxui_drm_now()/1000});
+    else s->unplugged++;
+    pthread_mutex_unlock(&s->in);
 }
 // The keyboards' lights follow the locks: on a change alone, on a keyboard that comes later, and afresh after a pause.
 int pxui_drm_test_lights(void) {
