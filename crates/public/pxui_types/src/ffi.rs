@@ -830,7 +830,7 @@ pub struct PxuiProseAreaResult {
     pub caret: Rect,
     /// 1 when text changed, 0 otherwise.
     pub changed: u8,
-    /// 1 for a Command- or Ctrl-Enter submit, 0 otherwise.
+    /// 1 for a Command-Enter submit (Ctrl-Enter where the platform is not Apple's), 0 otherwise.
     pub submitted: u8,
     /// Reserved; written as zero.
     pub reserved: [u8; 6],

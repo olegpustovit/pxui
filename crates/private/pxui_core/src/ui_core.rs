@@ -3219,6 +3219,10 @@ impl Ui {
         input::command_held(self.platform, keys)
     }
 
+    pub(crate) fn chord_modifiers(&self, keys: &[Key]) -> bool {
+        input::chord_held(self.platform, keys)
+    }
+
     /// Command moves and deletes by lines on Apple only; elsewhere Ctrl is the word modifier.
     pub(crate) fn line_modifiers(&self, keys: &[Key]) -> bool {
         self.platform == Platform::Apple && self.command_modifiers(keys)
@@ -3573,9 +3577,9 @@ impl Ui {
             let actions = self.touch_events(original);
             for (step, event) in std::iter::once(original).chain(actions.iter().flatten()).enumerate() {
                 input::update_keys(&mut modifiers, event);
-                let command = self.command_modifiers(&modifiers);
+                let chord = self.chord_modifiers(&modifiers);
                 if let Event::KeyPressed(Key::Tab) = event {
-                    if !command && !self.flags_of_key(self.focus).any(Flags::KEEP_TAB) {
+                    if !chord && !self.flags_of_key(self.focus).any(Flags::KEEP_TAB) {
                         self.traverse_focus(modifiers.contains(&Key::Shift));
                         if self.flags_of_key(self.focus).any(EDITS) { self.open_editor(self.focus); }
                     }
@@ -3605,7 +3609,7 @@ impl Ui {
                         };
                         (target, (0.0, 0.0))
                     }
-                    Event::KeyPressed(Key::Tab) if !command => {
+                    Event::KeyPressed(Key::Tab) if !chord => {
                         (if self.focus == 0 { ROOT_KEY } else { self.focus }, (0.0, 0.0))
                     }
                     Event::KeyPressed(_) | Event::KeyReleased(_) | Event::TextInput(_) | Event::TextEditing { .. } | Event::Paste(_) => {
@@ -3928,7 +3932,7 @@ impl Ui {
                             let control = step == 0 && !self.text_input_focused() && self.flags_of_key(focus).any(Flags::CLICKABLE);
                             let value = self.accumulator(focus);
                             if let Event::KeyPressed(Key::Enter) | Event::KeyPressed(Key::Space) | Event::KeyPressed(Key::KeyChar(' ')) = event {
-                                if !command {
+                                if !chord {
                                     value.clicked = true;
                                     if control { self.taken[event_index].set(true); }
                                 }

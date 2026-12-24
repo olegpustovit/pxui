@@ -2405,7 +2405,7 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
 #[allow(clippy::too_many_arguments)]
 fn handle_keys_body(this: &mut Ui, body: &UiBox, keys: &[(Event, Vec<Key>)], pressed: bool, cfg: Wrap, page: i64, language: &Option<Language>, suggest: &UiBox, open: i64, items: &[Completion], shown: usize, st: &mut AreaState, edit: &mut TextEdit) {
     for (event, modifiers) in keys {
-        let command = this.command_modifiers(modifiers);
+        let (command, chord) = (this.command_modifiers(modifiers), this.chord_modifiers(modifiers));
         let shift = modifiers.contains(&Key::Shift);
         st.pasted |= matches!(event, Event::Paste(_));
         // Up and Down keep the column they started from across shorter rows
@@ -2423,7 +2423,7 @@ fn handle_keys_body(this: &mut Ui, body: &UiBox, keys: &[(Event, Vec<Key>)], pre
                 st.chosen = true;
                 st.selected = (st.selected + if *key == Key::ArrowUp { n - 1 } else { 1 }) % n;
             }
-            Event::KeyPressed(Key::Tab) if listing && !command => {
+            Event::KeyPressed(Key::Tab) if listing && !chord => {
                 let c = items[st.selected].clone();
                 this.accept_completion(edit, suggest, st, &c);
             }
@@ -2515,7 +2515,7 @@ fn handle_keys_body(this: &mut Ui, body: &UiBox, keys: &[(Event, Vec<Key>)], pre
                 replace_text(edit, "");
                 st.typed = true;
             }
-            Event::KeyPressed(Key::Tab) if !command && edit.caret != edit.anchor => {
+            Event::KeyPressed(Key::Tab) if !chord && edit.caret != edit.anchor => {
                 // Tab and Shift-Tab with a selection indent and dedent every line it touches
                 let (a, b) = text_selection(edit);
                 let (first, stop) = line_block(&edit.text, a, b);
@@ -2541,7 +2541,7 @@ fn handle_keys_body(this: &mut Ui, body: &UiBox, keys: &[(Event, Vec<Key>)], pre
                     keep_selection(edit, first, first + shifted.len());
                 }
             }
-            Event::KeyPressed(Key::Tab) if !command => {
+            Event::KeyPressed(Key::Tab) if !chord => {
                 if !shift {
                     this.change(edit, st);
                     replace_text(edit, "  ");
@@ -2704,7 +2704,7 @@ fn numeric_editor_body(this: &mut Ui, p: &NumParams, accept: &dyn Fn(&str) -> bo
                 if at == press { this.point_text_caret(p.size, &mut edit, signal, shift, left, (cx + cw - 2) as f32); }
                 let Some((event, modifiers)) = keys.get(at) else { break };
                 match event {
-                    Event::KeyPressed(Key::Enter) if !this.command_modifiers(modifiers) => match parse(&edit.text) {
+                    Event::KeyPressed(Key::Enter) if !this.chord_modifiers(modifiers) => match parse(&edit.text) {
                         Some(value) => committed = Some(value),
                         None => state = 0,
                     },
@@ -2752,7 +2752,7 @@ fn numeric_editor_body(this: &mut Ui, p: &NumParams, accept: &dyn Fn(&str) -> bo
                 && (signal.release_point.1 - signal.press_point.1).abs() < 4.0;
             let platform = this.platform();
             let enter = move |(event, modifiers): &(Event, Vec<Key>)| {
-                matches!(event, Event::KeyPressed(Key::Enter)) && !input::command_held(platform, modifiers)
+                matches!(event, Event::KeyPressed(Key::Enter)) && !input::chord_held(platform, modifiers)
             };
             let enter_pressed = keys.iter().position(enter);
             // Its editor also opens for the keys that came after Tab or a click, when the focus has moved on since.
@@ -2946,7 +2946,7 @@ fn text_field_body(this: &mut Ui, key: &str, text: &str, value: &str, options: p
             };
             ui.edit_text_event(false, &mut edit, &|_| true, modifiers, event);
             if options.return_key() == pxui_types::ReturnKey::Done && matches!(event, Event::KeyPressed(Key::Enter))
-                && !ui.command_modifiers(modifiers) && ui.composition().is_empty() {
+                && !ui.chord_modifiers(modifiers) && ui.composition().is_empty() {
                 ui.unfocus();
             }
         });

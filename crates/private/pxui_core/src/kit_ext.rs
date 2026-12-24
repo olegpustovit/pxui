@@ -1050,7 +1050,7 @@ impl Ui {
             let shift = self.press_shift(&field);
             self.edit_in_order(&field, &mut |ui, key| match key {
                 None => ui.point_text_caret(None, &mut edit, &signal, shift, (fx + 2) as f32, (fx + fw - 2) as f32),
-                Some((Event::KeyPressed(Key::Enter), modifiers)) if !ui.command_modifiers(modifiers) => {
+                Some((Event::KeyPressed(Key::Enter), modifiers)) if !ui.chord_modifiers(modifiers) => {
                     step = if modifiers.contains(&Key::Shift) { LineStep::Previous } else { LineStep::Next };
                 }
                 Some((Event::KeyPressed(Key::ArrowDown), _)) => step = LineStep::Next,

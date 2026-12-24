@@ -138,19 +138,19 @@ fn key_selection(this: &Ui, frame: &Handle, count: usize, page: i64, flags: &mut
             this.take_key(*key);
             continue;
         }
-        // the keys the list handles are its own (`Ui::key_pressed` no longer reports them); Command chords stay the app's
-        let command = this.command_modifiers(mods);
+        // the keys the list handles are its own (`Ui::key_pressed` no longer reports them); chords stay the app's
+        let (command, chord) = (this.command_modifiers(mods), this.chord_modifiers(mods));
         let to = match key {
-            Key::ArrowDown if !command => Some(clamp_step(c, 1, count)),
-            Key::ArrowUp if !command => Some(clamp_step(c, -1, count)),
-            Key::PageDown if !command => Some(clamp_step(c, page, count)),
-            Key::PageUp if !command => Some(clamp_step(c, -page, count)),
-            Key::Home if !command => Some(0),
-            Key::End if !command => Some(count.saturating_sub(1)),
-            Key::Enter if !command => { enter = true; None }
-            Key::Space | Key::KeyChar(' ') if space_selects && selects && !command => { space = true; None }
+            Key::ArrowDown if !chord => Some(clamp_step(c, 1, count)),
+            Key::ArrowUp if !chord => Some(clamp_step(c, -1, count)),
+            Key::PageDown if !chord => Some(clamp_step(c, page, count)),
+            Key::PageUp if !chord => Some(clamp_step(c, -page, count)),
+            Key::Home if !chord => Some(0),
+            Key::End if !chord => Some(count.saturating_sub(1)),
+            Key::Enter if !chord => { enter = true; None }
+            Key::Space | Key::KeyChar(' ') if space_selects && selects && !chord => { space = true; None }
             Key::KeyChar('a' | 'A') if multi && command => { all = true; None }
-            Key::Escape if multi && !command && !this.reordering() && flags.iter().any(|f| *f & SELECTED != 0) => { clear = true; None }
+            Key::Escape if multi && !chord && !this.reordering() && flags.iter().any(|f| *f & SELECTED != 0) => { clear = true; None }
             _ => continue,
         };
         this.take_key(*key);

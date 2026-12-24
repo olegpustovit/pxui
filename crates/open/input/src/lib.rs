@@ -526,11 +526,15 @@ pub fn primary(platform: Platform) -> Key {
         Platform::Other => Key::Ctrl,
     }
 }
+/// Whether the key that commands is held: Command on Apple, Control elsewhere. A Mac's Control is not a second Command:
+/// it copies, pastes, selects and undoes nothing.
 pub fn command_held(platform: Platform, keys: &[Key]) -> bool {
-    match platform {
-        Platform::Apple => keys.contains(&Key::Meta) || keys.contains(&Key::Ctrl),
-        Platform::Other => keys.contains(&Key::Ctrl),
-    }
+    keys.contains(&primary(platform))
+}
+/// Whether a key pressed now is part of a shortcut, so that Tab does not move the focus and Enter does not commit. On
+/// Apple that is Control's as well as Command's.
+pub fn chord_held(platform: Platform, keys: &[Key]) -> bool {
+    keys.contains(&Key::Ctrl) || command_held(platform, keys)
 }
 pub fn word_held(platform: Platform, keys: &[Key]) -> bool {
     keys.contains(&match platform { Platform::Apple => Key::Alt, Platform::Other => Key::Ctrl })
@@ -751,8 +755,10 @@ mod tests {
         assert_eq!(primary(apple), Key::Meta);
         assert_eq!(primary(Platform::Other), Key::Ctrl);
         assert!(command_held(apple, &[Key::Meta]));
-        assert!(command_held(apple, &[Key::Ctrl]));
+        assert!(!command_held(apple, &[Key::Ctrl]));
         assert!(!command_held(apple, &[Key::Alt]));
+        assert!(chord_held(apple, &[Key::Ctrl]) && chord_held(apple, &[Key::Meta]) && !chord_held(apple, &[Key::Shift]));
+        assert!(chord_held(Platform::Other, &[Key::Ctrl]) && !chord_held(Platform::Other, &[Key::Meta]));
         assert!(command_held(Platform::Other, &[Key::Ctrl]));
         assert!(!command_held(Platform::Other, &[Key::Meta]));
         assert!(word_held(apple, &[Key::Alt]));

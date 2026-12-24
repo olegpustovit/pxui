@@ -423,10 +423,19 @@ pub fn text_area_1(rig: &mut Rig) {
         fail("Command-Enter did not report an apply");
     }
     rig.expect("Command-Enter inserts nothing", "xab  ");
-    rig.keyed(vec![Key::Ctrl], vec![key_down(Key::Enter)]);
-    if !rig.submitted {
-        fail("Control-Enter did not report an apply");
+    // A Mac's Control is no second Command: with it nothing is selected, copied, cut, pasted, undone or applied, and
+    // Tab stays the app's.
+    for key in ['a', 'c', 'x', 'v', 'z', 'y'] {
+        rig.keyed(vec![Key::Ctrl], vec![key_down(kc(key))]);
+        if rig.submitted || rig.ui.output().platform.clipboard.is_some() || rig.ui.output().platform.paste != 0 {
+            fail(&format!("Control-{key} commanded the text area"));
+        }
     }
+    rig.keyed(vec![Key::Ctrl], vec![key_down(Key::Tab)]);
+    rig.plain(vec![Event::TextInput("y".into())]);
+    rig.expect("Control edits nothing", "xyab  ");
+    rig.plain(vec![key_down(Key::Backspace)]);
+    rig.expect("the letter goes again", "xab  ");
     // soft wrapping: one long line is several rows, the caret and Up/Down follow the rows, and
     // nothing scrolls sideways
     rig.area = "a".repeat(100);

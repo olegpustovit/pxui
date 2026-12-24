@@ -219,7 +219,7 @@ On the frame that accepts a mention or a toolbar edit, call `text_area_prose_rep
 the replacement string. This inserts at the caret or replaces the selection as one undo step. Add the area's origin
 to the returned `caret` rectangle to anchor a popup in window points.
 
-Tab traverses by default. Give the node `Flags::KEEP_TAB` to let the app handle Tab. Command/Ctrl-Enter reports
+Tab traverses by default. Give the node `Flags::KEEP_TAB` to let the app handle Tab. Command-Enter (Ctrl-Enter where the platform is not Apple's) reports
 `submitted` without inserting a newline. A popup that takes a key first can check `ui.key_pressed` and set
 `ProseArea::menu_input` to suspend editor input for that frame.
 

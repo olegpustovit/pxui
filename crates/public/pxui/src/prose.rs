@@ -98,7 +98,7 @@ pub struct ProseAreaResponse<'a> {
     /// Add the origin of `ui.rect(&response.handle)` for a popup in window points.
     /// During a build that origin comes from the previous layout.
     pub caret: Rect,
-    /// Command-Enter or Ctrl-Enter was pressed.
+    /// Command-Enter was pressed (Ctrl-Enter where the platform is not Apple's).
     pub submitted: bool,
 }
 
@@ -131,7 +131,7 @@ impl Ui {
     /// the next frame to accept it. Controlled selections and marks address the input value.
     /// A column with Fit height grows with wrapped lines up to `max_h`, then scrolls.
     /// Tab moves focus by default. Give the node `Flags::KEEP_TAB` to leave Tab to
-    /// the app without inserting text. Command/Ctrl-Enter submits without adding a newline.
+    /// the app without inserting text. Command-Enter (Ctrl-Enter elsewhere) submits without adding a newline.
     /// Check `ui.key_pressed` first and set `menu_input` to suppress the
     /// editor's pointer and keyboard handling for a frame when a popup handles the input.
     /// Invalid geometry, UTF-8 offsets and styles return an error.
@@ -430,6 +430,7 @@ mod tests {
     #[test]
     fn prose_replace_undo_restores_direction_and_keeps_insertions_separate() {
         let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+        let command = if ui.platform() == crate::Platform::Apple { KeyCode::Meta } else { KeyCode::Ctrl };
         let node = Node::column().w_px(160.0).h_px(80.0);
         let mut value = String::from("a片b");
         let mut selection = Some([4, 1]);
@@ -454,10 +455,10 @@ mod tests {
             (value.clone(), selection.unwrap())
         };
         let undo = [
-            Event::key(Event::KEY_PRESSED, KeyCode::Ctrl.wire()),
+            Event::key(Event::KEY_PRESSED, command.wire()),
             Event::key(Event::KEY_PRESSED, u32::from('z')),
             Event::key(Event::KEY_RELEASED, u32::from('z')),
-            Event::key(Event::KEY_RELEASED, KeyCode::Ctrl.wire()),
+            Event::key(Event::KEY_RELEASED, command.wire()),
         ];
         assert_eq!(step(Some("x"), &[], false), ("a片b".into(), [4, 1]));
         assert_eq!(step(Some("é"), &[], true), ("aéb".into(), [3, 3]));
@@ -537,10 +538,11 @@ mod tests {
     fn prose_tab_and_submit_can_be_left_to_the_app() {
         use crate::{Flags, Mods};
         let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+        let (command, held) = if ui.platform() == crate::Platform::Apple { (KeyCode::Meta, Mods::META) } else { (KeyCode::Ctrl, Mods::CTRL) };
         let mut step = |events: &[Event], flags, focus, intercept| {
             let mut result = (false, false, false);
             crate::testing::frame(&mut ui, events, &mut |ui| {
-                let chord = ui.key_pressed(KeyCode::Enter, Mods::CTRL);
+                let chord = ui.key_pressed(KeyCode::Enter, held);
                 let options = ProseArea {
                     focus,
                     menu_input: intercept && chord,
@@ -559,10 +561,10 @@ mod tests {
             result
         };
         let submit = [
-            Event::key(Event::KEY_PRESSED, KeyCode::Ctrl.wire()),
+            Event::key(Event::KEY_PRESSED, command.wire()),
             Event::key(Event::KEY_PRESSED, KeyCode::Enter.wire()),
             Event::key(Event::KEY_RELEASED, KeyCode::Enter.wire()),
-            Event::key(Event::KEY_RELEASED, KeyCode::Ctrl.wire()),
+            Event::key(Event::KEY_RELEASED, command.wire()),
         ];
         let tab = [
             Event::key(Event::KEY_PRESSED, KeyCode::Tab.wire()),
