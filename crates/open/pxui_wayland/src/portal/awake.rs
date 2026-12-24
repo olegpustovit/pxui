@@ -46,7 +46,7 @@ fn run(conn: Conn, listen: &UnixStream, tell: &dyn Fn(bool)) -> Result<(), Strin
             Ok(Some(mut m)) => {
                 match m.kind() {
                     METHOD_RETURN | ERROR => {}
-                    SIGNAL => if m.member() == "NameOwnerChanged" && m.interface() == DBUS && let Some(gone) = m.read_str().map(str::to_owned) {
+                    SIGNAL => if m.member() == "NameOwnerChanged" && m.sender() == DBUS && let Some(gone) = m.read_str().map(str::to_owned) {
                         let before = holds.len();
                         holds.retain(|(_, program)| *program != gone);
                         if holds.len() != before { forget(&conn, &gone); }

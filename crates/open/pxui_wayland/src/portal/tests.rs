@@ -1157,7 +1157,8 @@ fn a_bluetooth_device_is_found_and_paired() {
     asks.u(123_456);
     let asked = bluez.conn.send(asks).unwrap();
     assert_eq!(state(&pairing, &|state| state.number.is_some()).number, Some(PairNumber { text: "123456".into(), asks: true }));
-    pairing.answer(false);
+    pairing.answer("654321", true); // to a question that was there before
+    pairing.answer("123456", false);
     let end = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < end);

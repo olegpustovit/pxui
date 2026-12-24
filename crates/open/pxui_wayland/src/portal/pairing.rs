@@ -44,7 +44,7 @@ pub struct PairState {
     pub end: Option<Result<(), String>>,
 }
 
-enum Wish { Choose(String), Answer(bool) }
+enum Wish { Choose(String), Answer(String, bool) }
 #[derive(Default)]
 struct Shared { state: PairState, changed: bool, wishes: Vec<Wish> }
 
@@ -85,8 +85,8 @@ impl Pairing {
     }
     /// Pairs and connects. The first choice counts.
     pub fn choose(&self, id: &str) { self.wish(Wish::Choose(id.to_owned())); }
-    /// Whether the other device shows the same number.
-    pub fn answer(&self, same: bool) { self.wish(Wish::Answer(same)); }
+    /// Whether the other device shows `number`, the text the person saw. By now it may ask about another, which this does not answer.
+    pub fn answer(&self, number: &str, same: bool) { self.wish(Wish::Answer(number.to_owned(), same)); }
 }
 
 #[derive(Default)]
@@ -211,7 +211,8 @@ impl Service<'_> {
                 self.ask(Msg::call(BLUEZ, &id, DEVICE, "Pair"), Ask::Pair);
                 self.state.connecting = Some(device);
             }
-            Wish::Answer(same) => {
+            Wish::Answer(number, same) => {
+                if self.state.number.as_ref().is_none_or(|asked| !asked.asks || asked.text != number) { return; }
                 let Some(call) = self.question.take() else { return };
                 self.conn.send(if same { call.reply() } else { call.refuse(REFUSED, "not the same number") });
                 self.state.number = None;
@@ -227,6 +228,8 @@ impl Service<'_> {
                 let (_, ask) = self.asked.remove(at);
                 self.answered(ask, &mut m);
             }
+            // Any program on the bus can send a signal here directly.
+            SIGNAL if m.sender() != self.owner && m.sender() != DBUS => {}
             SIGNAL if m.member() == "NameOwnerChanged" && m.interface() == DBUS => if self.state.end.is_none() { return Err("The Bluetooth service ended.".to_owned()); },
             SIGNAL if m.member() == "InterfacesAdded" && m.interface() == OBJECTS => if let Some(path) = m.read_str().map(str::to_owned) { self.object(&path, &mut m); },
             SIGNAL if m.member() == "PropertiesChanged" && m.interface() == PROPERTIES => {

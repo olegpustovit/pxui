@@ -233,7 +233,7 @@ fn clean(text: &str, limit: usize, lines: bool) -> String {
             if lines && ch == '\n' { gap = Some('\n'); } else { gap = gap.or(Some(' ')); }
             continue;
         }
-        if ch.is_control() || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}') { continue; }
+        if ch.is_control() || matches!(ch, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}') { continue; }
         let space = gap.take().filter(|_| !out.is_empty());
         if out.len() + space.map_or(0, char::len_utf8) + ch.len_utf8() > limit { break; }
         out.extend(space);
