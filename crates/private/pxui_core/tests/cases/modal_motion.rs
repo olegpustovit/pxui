@@ -148,7 +148,64 @@ fn modal_motion_allocates_nothing_warm() {
     }
 }
 
+fn modal_motion_slides_a_centred_sheet_that_the_keyboard_pushes() {
+    let mut p = Page::new(Presentation::Centered, true);
+    p.open = true;
+    p.settle();
+    let rest = p.y();
+    p.ui.set_environment(pxui_types::Environment { safe_area: [0.0, 0.0, 100.0, 0.0], ..p.ui.environment() });
+    p.step(0.1, &[]);
+    p.step(0.05, &[]);
+    let between = p.y();
+    p.settle();
+    assert!(p.y() < between && between < rest, "from {rest} through {between} to {}", p.y());
+    // pushed while it still arrives, it arrives whole
+    let mut q = Page::new(Presentation::Centered, true);
+    q.open = true;
+    q.step(0.1, &[]);
+    q.step(0.05, &[]);
+    q.ui.set_environment(p.ui.environment());
+    q.settle();
+    let faded = |p: &Page| p.ui.output().views.iter().any(|(_, v)| v.opacity < 1.0);
+    assert!(!faded(&p) && !faded(&q) && q.shown());
+}
+
+fn modal_motion_moves_a_menu_without_a_backdrop() {
+    let mut ui = new_ui(None);
+    let mut theme = Theme::default();
+    (theme.tokens.motion.normal, theme.popup.idle.fill) = (0.2, RED);
+    ui.set_theme(theme);
+    ui.set_a11y(true);
+    ui.modal_motion = Some(Rgba::rgba(0, 0, 0, 100));
+    let items = [MenuItem::new("One"), MenuItem::new("Two")];
+    let mut step = |time: f64, open: bool, events: &[Event]| {
+        let mut chosen = Chosen::default();
+        ui.frame(&frame_at(vec![], 2.0, time, events.to_vec()), &mut |ui| {
+            if open { chosen = ui.menu("menu".into(), pxui_types::geom::Point::new(20.0, 40.0), &items, &Menu::DEFAULT); }
+        });
+        let out = ui.output();
+        let sheet = out.draw.iter().flat_map(|l| l.instances.iter()).find(|i| i.color[..3] == [200, 0, 0]).map(|i| i.rect);
+        (sheet, out.a11y.nodes.iter().find(|n| n.role == Role::MenuItem).map(|n| n.rect), out.draw.iter().flat_map(|l| l.instances.iter()).any(|i| i.color == [0, 0, 0, 100]), chosen)
+    };
+    step(0.0, true, &[]);
+    let early = step(0.05, true, &[]).1.expect("on its way in");
+    for i in 1..6 { step(0.05 + 0.1 * i as f64, true, &[]); }
+    let (rest, read, backdrop, _) = step(0.7, true, &[]);
+    let row = read.expect("read out");
+    assert!(early.y < row.y && rest.is_some() && !backdrop, "it drops from {early:?} to {row:?}");
+    let first = ((row.x + 30.0) as i64, (row.y + 10.0) as i64);
+    step(0.8, true, &[move_to(first), press(first)]);
+    assert_eq!(step(0.9, true, &[release(first)]).3.chosen, Some(0));
+    step(0.95, false, &[]);
+    let (leaving, read, ..) = step(1.0, false, &[]);
+    assert!(leaving.is_some() && read.is_none(), "it fades out by itself, no longer read");
+    step(2.0, false, &[]);
+    assert!(step(2.1, false, &[]).0.is_none(), "gone");
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("modal_motion_slides_a_centred_sheet_that_the_keyboard_pushes", modal_motion_slides_a_centred_sheet_that_the_keyboard_pushes),
+    ("modal_motion_moves_a_menu_without_a_backdrop", modal_motion_moves_a_menu_without_a_backdrop),
     ("modal_motion_arrives_and_leaves_by_itself", modal_motion_arrives_and_leaves_by_itself),
     ("modal_motion_gives_input_to_the_page_at_once", modal_motion_gives_input_to_the_page_at_once),
     ("modal_motion_turns_back_when_it_opens_again", modal_motion_turns_back_when_it_opens_again),

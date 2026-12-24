@@ -110,6 +110,7 @@ impl ThemeHandle {
     }
 
     /// Makes modals and dialogs move while the theme is installed: each arrives and leaves over `backdrop`, which fades with it.
+    /// Menus drop into place and fade away, without a backdrop; one with `Menu::context` keeps its own motion.
     ///
     /// A bottom or full-screen sheet rises from below, one at the top drops down, a centred one lifts into place, over the theme's
     /// `motion.slow`. The way out takes `motion.normal` and needs nothing from the app: once the app stops declaring the modal, its

@@ -870,9 +870,12 @@ impl Ui {
         let min_width = if opts.role == Role::Menu { 0.0 } else { 180.0 };
         let kind = if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup };
         let style = (opts.present, opts.dismiss);
-        let root = match self.modal_motion.filter(|_| opts.role == Role::Dialog) {
-            Some(backdrop) => {
-                let nodes = self.enter_modal_stage(key, backdrop);
+        let layer = if opts.role == Role::Dialog { LayerRole::Modal } else { LayerRole::Popup };
+        // a menu moves as a modal does; a submenu is part of the menu it hangs from
+        let moves = self.modal_motion.is_some() && (opts.role == Role::Dialog || opts.role == Role::Menu && !opts.attached);
+        let root = match moves {
+            true => {
+                let nodes = self.enter_modal_stage(key, layer);
                 let mut root = nodes.1;
                 let ((across, window), content) = (self.view_size(), self.content_rect());
                 // a sheet of an edge reaches the window's edge: past the content area (the status bar, the home indicator) it is ground
@@ -890,19 +893,21 @@ impl Ui {
                 });
                 self.leave(saved);
                 let travel = match opts.present {
+                    _ if opts.role == Role::Menu => Some(ModalWay { y: -12.0, fades: true }),
                     Presentation::Bottom if height <= 0.0 => None,
                     Presentation::Bottom => Some(ModalWay { y: window - y, fades: false }),
                     Presentation::Full => Some(ModalWay { y: window, fades: false }),
                     Presentation::Top => Some(ModalWay { y: -48.0, fades: true }),
                     Presentation::Centered => Some(ModalWay { y: 24.0, fades: true }),
                 };
-                self.arrive_modal(key, travel, nodes);
+                // only a centred sheet has a place that moves with the room around it
+                self.arrive_modal(key, layer, if opts.present == Presentation::Centered { y } else { 0.0 }, travel, nodes);
                 root
             }
-            None => {
+            false => {
                 let root = self.sheet(&popts, kind, label, name, Some((opts.role, modal)), style, min_width, f);
                 self.leave(saved);
-                self.push_overlay(index, if opts.role == Role::Dialog { LayerRole::Modal } else { LayerRole::Popup });
+                self.push_overlay(index, layer);
                 root
             }
         };

@@ -1,5 +1,5 @@
-//! Modals that arrive and leave (`ThemeHandle::modal_motion`). A moving modal's sheet is built in a view that fills the window, its
-//! stage, over a backdrop that fades. The application only stops declaring the modal: the engine then keeps the stage as last built,
+//! Modals and menus that arrive and leave (`ThemeHandle::modal_motion`). A moving modal's sheet is built in a view that fills the window, its
+//! stage, over a backdrop that fades (a menu has none). The application only stops declaring the modal: the engine then keeps the stage as last built,
 //! out of reach of input, focus and accessibility, until its way out has run. Built again before that, it turns back.
 use super::*;
 use pxui_types::ui::{Keyframe, Keyframes};
@@ -9,9 +9,10 @@ use pxui_types::ui::{Keyframe, Keyframes};
 #[derive(Clone, Copy)]
 pub(crate) struct ModalWay { pub(crate) y: f32, pub(crate) fades: bool }
 
-/// A modal on screen: its sheet's key, the frame that declared it last, its place among that frame's overlays, its way and what it is at.
+/// A modal on screen: its sheet's key, the frame that declared it last, its place among that frame's overlays, its way, where it rests and
+/// what it is at.
 #[derive(Clone, Copy)]
-pub(super) struct Staged { key: i64, seen: i64, at: usize, travel: ModalWay, phase: Phase }
+pub(super) struct Staged { key: i64, seen: i64, at: usize, role: LayerRole, travel: ModalWay, y: f32, phase: Phase }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase { /// kept out of sight until its first layout gives its height
@@ -21,30 +22,31 @@ fn stage_key(modal: i64) -> i64 { key_of(modal, "modal-stage") }
 
 impl Ui {
     /// Enters the stage of the modal `key`; `arrive_modal` moves it once its view is built.
-    pub(crate) fn enter_modal_stage(&mut self, key: i64, backdrop: Rgba) -> (Handle, Handle) {
+    pub(crate) fn enter_modal_stage(&mut self, key: i64, role: LayerRole) -> (Handle, Handle) {
         let at = self.overlays.len();
-        let nodes = self.modal_nodes(key, backdrop, at);
+        let nodes = self.modal_nodes(key, role, at);
         self.parents.push(nodes.1.index);
         nodes
     }
 
-    fn modal_nodes(&mut self, key: i64, backdrop: Rgba, at: usize) -> (Handle, Handle) {
+    fn modal_nodes(&mut self, key: i64, role: LayerRole, at: usize) -> (Handle, Handle) {
+        let backdrop = self.modal_motion.filter(|_| role == LayerRole::Modal).unwrap_or(Rgba::rgba(0, 0, 0, 0));
         let window = Node { w: Size::Px(self.view_w), h: Size::Px(self.view_h), at: Some((0.0, 0.0)).into(), ..Node::DEFAULT };
         let behind = self.node_keyed(key_of(key, "modal-backdrop"), Node { look: Look::NONE.fill(backdrop), ..window });
         let stage = self.node_keyed(stage_key(key), window);
-        self.overlays.insert(at, (behind.index, LayerRole::Modal));
-        self.overlays.insert(at + 1, (stage.index, LayerRole::Modal));
+        self.overlays.insert(at, (behind.index, role));
+        self.overlays.insert(at + 1, (stage.index, role));
         (behind, stage)
     }
 
     /// `travel` is `None` for a sheet that has not been laid out yet and moves by its own height: it waits, unseen, for the next build.
-    pub(crate) fn arrive_modal(&mut self, key: i64, travel: Option<ModalWay>, (behind, stage): (Handle, Handle)) {
+    pub(crate) fn arrive_modal(&mut self, key: i64, role: LayerRole, y: f32, travel: Option<ModalWay>, (behind, stage): (Handle, Handle)) {
         self.popup_passive(stage.index, false);
         let (seen, at) = (self.frame_number, self.overlays.iter().position(|o| o.0 == behind.index).unwrap_or(0));
         let known = self.staged.iter_mut().find(|s| s.key == key);
-        let was = known.as_ref().map(|s| s.phase);
+        let (was, rested) = (known.as_ref().map(|s| s.phase), known.as_ref().map_or(y, |s| s.y));
         let phase = if travel.is_none() && was.is_none_or(|p| p == Phase::Unmeasured) { Phase::Unmeasured } else { Phase::Shown };
-        let now = Staged { key, seen, at, travel: travel.unwrap_or(ModalWay { y: 0.0, fades: true }), phase };
+        let now = Staged { key, seen, at, role, travel: travel.unwrap_or(ModalWay { y: 0.0, fades: true }), y, phase };
         match known { Some(s) => *s = now, None => self.staged.push(now) }
         let (moves, motion) = (self.theme().tokens.moves(), self.theme().tokens.motion);
         let curve = |duration| Curve::Bezier { duration, points: motion.ease };
@@ -55,18 +57,26 @@ impl Ui {
             return;
         }
         match was {
-            Some(Phase::Shown) => {}
+            // a sheet that moved far at once (a keyboard came up under it) slides to its new place
+            Some(Phase::Shown) => if role == LayerRole::Modal && (rested - y).abs() >= 24.0 {
+                let way = curve(motion.normal);
+                // its arrival may still be running: this run finishes that too
+                self.animate_keys(&stage, &[
+                    Keyframe::offset(0.0, 0.0, rested - y), Keyframe::offset(motion.normal, 0.0, 0.0).curve(way), Keyframe::opacity(motion.normal, 1.0).curve(way),
+                ], &Keyframes::DEFAULT);
+            },
             Some(Phase::Leaving) => {
                 self.animate(&behind, Target::Opacity(1.0), curve(motion.normal));
                 self.animate(&stage, Target::Opacity(1.0), curve(motion.normal));
                 self.animate(&stage, Target::Offset(0.0, 0.0), curve(motion.normal));
             }
             _ => {
-                let slow = curve(motion.slow);
-                self.animate_keys(&behind, &[Keyframe::opacity(0.0, 0.0), Keyframe::opacity(motion.slow, 1.0).curve(slow)], &Keyframes::DEFAULT);
+                let time = if role == LayerRole::Modal { motion.slow } else { motion.normal };
+                let way = curve(time);
+                self.animate_keys(&behind, &[Keyframe::opacity(0.0, 0.0), Keyframe::opacity(time, 1.0).curve(way)], &Keyframes::DEFAULT);
                 self.animate_keys(&stage, &[
                     Keyframe::opacity(0.0, if now.travel.fades { 0.0 } else { 1.0 }), Keyframe::offset(0.0, 0.0, now.travel.y),
-                    Keyframe::opacity(motion.slow, 1.0).curve(slow), Keyframe::offset(motion.slow, 0.0, 0.0).curve(slow),
+                    Keyframe::opacity(time, 1.0).curve(way), Keyframe::offset(time, 0.0, 0.0).curve(way),
                 ], &Keyframes::DEFAULT);
             }
         }
@@ -86,7 +96,8 @@ impl Ui {
     }
 
     fn leave_modal(&mut self, modal: Staged) -> bool {
-        let (Some(backdrop), tokens) = (self.modal_motion, self.theme().tokens) else { return false };
+        let tokens = self.theme().tokens;
+        if self.modal_motion.is_none() { return false; }
         let Some(slot) = self.table.find(stage_key(modal.key)) else { return false };
         let v = self.slots[slot].view;
         if v == NO_VIEW || !tokens.moves() || modal.phase == Phase::Unmeasured || modal.phase == Phase::Leaving && self.tween_of(slot).is_none() { return false; }
@@ -94,7 +105,7 @@ impl Ui {
         let r = &self.views[v as usize];
         if r.built < 0 || !r.valid || r.escapes || r.reflow || r.epoch != self.epoch || r.theme != self.theme_id { return false; }
         let saved = self.enter_root();
-        let (behind, stage) = self.modal_nodes(modal.key, backdrop, modal.at.min(self.overlays.len()));
+        let (behind, stage) = self.modal_nodes(modal.key, modal.role, modal.at.min(self.overlays.len()));
         self.leave(saved);
         let r = &mut self.views[v as usize];
         (r.dirty, r.parent, r.kept) = (false, 0, self.frame_number);
