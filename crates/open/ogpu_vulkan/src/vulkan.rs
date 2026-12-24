@@ -54,7 +54,10 @@ fn error(operation: &'static str, error: sys::Error) -> Error {
 
 pub struct Device(sys::Device);
 impl Device {
+    /// See [`sys::Device::trim`].
     pub fn trim(&self) { self.0.trim(); }
+    /// How many destroyed objects still wait for the GPU, or for a submit or [`Device::trim`] to look.
+    pub fn waiting(&self) -> u32 { self.0.waiting() }
     pub fn create(validation: bool, fatal_validation: bool, rays: bool) -> Result<Self, Error> { sys::Device::create(validation, fatal_validation, rays).map_err(|failure| error("device_create", failure)).map(Self) }
     pub fn create_with_cache(validation: bool, fatal_validation: bool, rays: bool, cache: Option<&sys::Cache>) -> Result<Self, Error> {
         sys::Device::create_with_cache(validation, fatal_validation, rays, cache).map_err(|failure| error("device_create", failure)).map(Self)

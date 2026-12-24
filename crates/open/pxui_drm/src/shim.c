@@ -959,7 +959,8 @@ static void init_locks(struct host *s) {
 // PXUI_DRM_TEST_INPUT names a FIFO of input lines: "k CODE DOWN", "b BUTTON DOWN", "m X Y" in pixels,
 // "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them),
 // "d KIND 0" for the keyboard the next keys are from (0 a PC's, 1 Apple's, 2 a remapper's), and
-// "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0".
+// "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0", and "v 1 0" to
+// leave for another virtual terminal until "v 0 0".
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
     void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -1768,6 +1769,7 @@ static void take_script(struct host *s) {
         struct raw r={.us=pxui_drm_now()/1000};
         if (kind=='d') { s->board=(unsigned)a; continue; }
         if (kind=='r') r.code=a; // kind 0: for the caller
+        else if (kind=='v') r.code=a!=0?8:9;
         else if (kind=='m') { r.kind=3; r.x=a; r.y=b; }
         else if (kind=='w') { r.kind=5; r.steps[0]=(int)a; r.steps[1]=(int)b; r.x=a/8; r.y=b/8; }
         else if (kind=='s') { r.kind=6; r.x=a; r.y=b; }
@@ -1852,7 +1854,11 @@ int pxui_drm_next(struct host *s,struct raw *r) {
         pthread_mutex_unlock(&s->in);
         if (!got) return 0;
 #ifdef PXUI_DRM_TEST_DEVICE
-        if (!r->kind) { s->refuse=r->code; continue; }
+        if (!r->kind) {
+            if (r->code<8) s->refuse=r->code;
+            else { pxui_drm_suspend(s,r->code==8); tell(s->ready); } // for the next pump, now
+            continue;
+        }
 #endif
         if (r->kind==1) keyboard(s,r);
         return 1;

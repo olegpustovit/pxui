@@ -116,6 +116,7 @@ struct Command {
   bool borrowed{};
   bool reusable{}, sealed{}, pending{};
   uint32_t target_width{}, target_height{};
+  bool open{};  // counted in its device's `recording`
   uint64_t external_mark{};
   VkImage external_images[2]{};
   uint32_t external_image_count{};
@@ -190,6 +191,7 @@ struct Device {
   bool fence_wanted{};
   int fence_fd{-1};
   Garbage *garbage{}, *spare_garbage{};
+  uint32_t recording{};  // commands begun and not submitted or dropped yet, which may use what is garbage already
   Command *spare_adopted{};
   Chunk *free_chunks{};
   QueueLock qlock;
@@ -841,6 +843,7 @@ Command *cmd_take(Queue *q, bool reusable = false, bool only_listed = false) {
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = reusable ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   if (q->secondary) bi.pInheritanceInfo = &inherit;
   if (vkBeginCommandBuffer(c->cb, &bi) != VK_SUCCESS) return nullptr;
+  if (q != d->upload_queue) { std::lock_guard<QueueLock> lock(d->qlock); ++d->recording; c->open = true; }
   vkCmdResetQueryPool(c->cb, c->timestamps, 0, 2); vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, c->timestamps, 0);
   if (reusable) {
     // All recordings using the shared scratch arena run on this queue.
@@ -851,7 +854,13 @@ Command *cmd_take(Queue *q, bool reusable = false, bool only_listed = false) {
   }
   return c;
 }
+// Its use of anything is now known by the tick of its submit, or will never be.
+void cmd_close(Command *c) {
+  if (!c->open) return;
+  Device *d = c->queue->device; std::lock_guard<QueueLock> lock(d->qlock); --d->recording; c->open = false;
+}
 void cmd_recycle(Command *c) {
+  cmd_close(c);
   Queue *q = c->queue; chunks_release(q->device, c->chunks); c->chunks = nullptr;
   if (c->attached_upload) { cmd_recycle(c->attached_upload); c->attached_upload = nullptr; }
   c->next = q->free_list; q->free_list = c;
@@ -966,7 +975,7 @@ int64_t commit_cmd(Command *c, VkSemaphore wait, VkSemaphore signal) {
     c->sealed = true;
   }
   uint64_t epoch = q->next_epoch;
-  { std::lock_guard<QueueLock> lock(d->qlock); r = submit_locked(d, q, c, epoch, wait, signal, &c->tick); }
+  { std::lock_guard<QueueLock> lock(d->qlock); r = submit_locked(d, q, c, epoch, wait, signal, &c->tick); if (r == VK_SUCCESS) cmd_close(c); }
   if (r != VK_SUCCESS) return r; q->next_epoch = epoch + 1; c->epoch = epoch; c->next = nullptr; c->pending = true;
   if (q->flight_tail) q->flight_tail->next = c; else q->flight_head = c; q->flight_tail = c; return static_cast<int64_t>(epoch);
 }
@@ -1086,10 +1095,24 @@ int32_t rv_device_memory(void *handle, uint64_t *held, uint64_t *budget) {
   *budget = 0; for (uint32_t i = 0; i < m.memoryHeapCount; ++i) if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) *budget += b[i].budget;
   *held = static_cast<uint64_t>(d->held.load(std::memory_order_relaxed)); return VK_SUCCESS;
 }
+// How many destroyed objects still wait for the GPU.
+uint32_t rv_device_waiting(void *handle) {
+  auto *d = static_cast<Device *>(handle); std::lock_guard<QueueLock> lock(d->qlock);
+  uint32_t n = 0; for (Garbage *g = d->garbage; g; g = g->next) ++n; return n;
+}
 static void destroy_pipeline_now(Device *d, void *payload);
-// Gives spare upload memory back, for a program that has stopped drawing: drain_garbage does so only as frames go by.
+// What was destroyed since the last submit waits for the next one, as uploads not sent yet do. For a program that has stopped
+// drawing there may be none: this sends those uploads, or finds that nothing can use the garbage any more.
+void settle_garbage(Device *d) {
+  std::lock_guard<QueueLock> lock(d->qlock);
+  if (d->borrowed_device || d->recording) return;
+  uint64_t tick{};
+  if (d->upload) { submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); return; }  // failed: it stays for the next submit
+  for (Garbage *g = d->garbage; g && g->tick == d->next_tick; g = g->next) --g->tick;  // newest first
+}
+// Gives memory back, for a program that has stopped drawing: otherwise that happens only as frames go by.
 void rv_trim(void *device) {
-  auto *d = static_cast<Device *>(device); drain_garbage(d);
+  auto *d = static_cast<Device *>(device); settle_garbage(d); drain_garbage(d); reap_uploads(d);
 #ifdef __linux__
   cache_write(d);
 #endif

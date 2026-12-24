@@ -159,6 +159,58 @@ fn leave_working(device: &crate::vulkan::Device) {
     }
 }
 
+/// What is destroyed goes when the device is trimmed, with no frame after it; not while commands that may use it are being recorded.
+#[test]
+fn gpu_trim_frees_what_was_destroyed_without_a_frame() {
+    use ogpu_core::validation::{admit_texture, TextureProfile};
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    let queue = device.queue().unwrap();
+    let caps = device.facts().unwrap().capabilities();
+    let texture = || {
+        let usage = vec![TextureUsage::TextureCopySrc, TextureUsage::TextureCopyDst];
+        let profile = TextureProfile::descriptor_2d(TextureFormat::Rgba8Unorm, 64, 64, types::StorageMode::Private, usage, None);
+        device.texture(&admit_texture(&caps, profile).unwrap()).unwrap()
+    };
+    let submit = || { let epoch = queue.begin().unwrap().commit().unwrap(); queue.wait(epoch).unwrap(); };
+    let soon = |what: &str| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while { device.trim(); device.waiting() > 0 } { assert!(std::time::Instant::now() < end, "{what}: {} wait for a frame", device.waiting()); }
+    };
+
+    // Drawn with, and done with: gone at once.
+    let old = texture();
+    submit();
+    drop(old);
+    assert_eq!(device.waiting(), 1);
+    device.trim();
+    assert_eq!(device.waiting(), 0, "nothing can use it any more");
+
+    // A program that makes new ones for ever while nothing is drawn: their first layout transitions are never sent by a frame.
+    for _ in 0..200 {
+        drop(texture());
+        device.trim();
+        assert!(device.waiting() < 100, "they pile up");
+    }
+    soon("made and dropped");
+
+    // Another command is being recorded. It may read the texture, until it is submitted or dropped.
+    for submitted in [true, false] {
+        let (from, to) = (texture(), texture());
+        submit();
+        let commands = queue.begin().unwrap();
+        drop(from);
+        drop(texture());
+        for _ in 0..3 { device.trim(); }
+        assert_eq!(device.waiting(), 2, "commands being recorded may use them");
+        if submitted { let epoch = commands.commit().unwrap(); queue.wait(epoch).unwrap(); } else { drop(commands); }
+        soon("after the commands");
+        drop(to);
+        soon("the last one");
+    }
+    drop((queue, device));
+    assert_eq!(crate::vulkan::Device::validation_messages(), 0);
+}
+
 #[test]
 fn gpu_a_device_without_ray_tracing_is_valid() {
     let device = crate::vulkan::Device::create(true, true, false).unwrap();

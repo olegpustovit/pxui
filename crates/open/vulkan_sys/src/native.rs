@@ -217,6 +217,7 @@ unsafe extern "C" {
     fn rv_device_memory(device: *mut c_void, held: *mut u64, budget: *mut u64) -> i32;
     fn rv_device_destroy(device: *mut c_void);
     fn rv_trim(device: *mut c_void);
+    fn rv_device_waiting(device: *mut c_void) -> u32;
     fn rv_device_retire(device: *mut c_void, completed: u64) -> i32;
     fn rv_device_release_check(device: *mut c_void) -> i32;
     fn rv_queue_create(device: *mut c_void, out: *mut *mut c_void) -> i32;
@@ -355,8 +356,12 @@ pub struct Cache {
 #[derive(Clone)]
 pub struct Device { inner: Arc<DeviceInner> }
 impl Device {
-    /// Gives back upload memory that no submitted work uses, all but a little of it.
+    /// Gives back what no submitted work uses: destroyed objects, also those no submit came after, and all but a little of the upload
+    /// memory. Never waits: uploads not sent yet are sent, and what they use goes with the next call or submit. While commands
+    /// are being recorded, what was destroyed since the last submit stays.
     pub fn trim(&self) { unsafe { rv_trim(self.raw()) } }
+    /// How many destroyed objects still wait for the GPU, or for a submit or [`Device::trim`] to look.
+    pub fn waiting(&self) -> u32 { unsafe { rv_device_waiting(self.raw()) } }
     pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> { Self::create_with_cache(validation, fatal, rays, None) }
     /// With compiled pipelines kept in a file. One that is missing, damaged, another GPU's or another driver's counts as empty.
     pub fn create_with_cache(validation: bool, fatal: bool, rays: bool, cache: Option<&Cache>) -> Result<Self, Error> {
