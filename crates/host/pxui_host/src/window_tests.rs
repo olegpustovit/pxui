@@ -828,6 +828,46 @@ fn window_a_letter_read_with_the_key_before_it_reaches_the_field() {
     window.destroy().unwrap();
 }
 
+/// Content that PXUI does not edit, such as a web page, gets typed text through the host's own region, and only then.
+#[cfg(target_os = "macos")]
+fn window_a_text_area_of_the_host_takes_typed_text() {
+    use pxui::{FrameIn, Ui};
+    use pxui_sdl::test_util::{key_window, post_input};
+    let mut window = crate::Window::open_with("PXUI text area", 160, 60, false, true, true).unwrap();
+    pxui_sdl::test_order_front(&window.token().unwrap(), false);
+    let mut platform = crate::Platform::default();
+    let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
+    let (mut events, mut encoded) = (Vec::new(), crate::Events::default());
+    let mut frame = |window: &mut crate::Window, platform: &mut crate::Platform| {
+        events.clear();
+        assert!(platform.pump(window, &mut events).unwrap());
+        let typed: String = events.iter().filter_map(|event| match event {
+            input::Event::TextInput(text) => Some(text.as_str().to_owned()),
+            _ => None,
+        }).collect();
+        let input = FrameIn::new(160., 60.).time(window.time()).events(encoded.encode(&events));
+        ui.frame(&input, &mut |_: &mut Ui| {}).unwrap();
+        platform.apply(window, &ui).unwrap();
+        typed
+    };
+    key_window(window.id(), true);
+    // A frame applies the region to the window; a letter typed after it may take one more pump to come back.
+    let mut typed_after = |window: &mut crate::Window, platform: &mut crate::Platform| {
+        frame(window, platform);
+        post_input(window.id(), 2, 0, c"a");
+        post_input(window.id(), 4, 0, c"a");
+        let first = frame(window, platform);
+        first + &frame(window, platform)
+    };
+    assert_eq!(typed_after(&mut window, &mut platform), "");
+    platform.set_text_area(Some(((0, 0, 160, 60), 0)));
+    assert_eq!(typed_after(&mut window, &mut platform), "a");
+    platform.set_text_area(None);
+    assert_eq!(typed_after(&mut window, &mut platform), "");
+    key_window(window.id(), false);
+    window.destroy().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 fn voiceover_bridge_maps_nodes_round_trips_actions_and_stays_quiet_when_unchanged() {
     use pxui::{FrameIn, Ui};
@@ -1153,6 +1193,7 @@ pub(crate) fn main() {
         ("window_framework_host_constructor_refusals_release_devices_and_queues",framework_host_constructor_refusals_release_devices_and_queues),
         ("window_framework_host_damage_redraws_only_the_change_and_keeps_the_rest",framework_host_damage_redraws_only_the_change_and_keeps_the_rest),
         ("window_a_letter_read_with_the_key_before_it_reaches_the_field",window_a_letter_read_with_the_key_before_it_reaches_the_field),
+        ("window_a_text_area_of_the_host_takes_typed_text",window_a_text_area_of_the_host_takes_typed_text),
         ("window_images_of_closed_graphics_show_nothing",window_images_of_closed_graphics_show_nothing),
         ("window_partial_equals_full",partial_equals_full),
         ("window_display_link_presents_promoted_layers",window_display_link_presents_promoted_layers),

@@ -7,7 +7,7 @@ pub struct Platform {
     applied: Option<(usize, u64)>,
     #[cfg(target_os = "linux")]
     cursor: Option<crate::CursorShape>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     text_area: Option<((i64, i64, i64, i64), i64)>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     menu_hash: Option<u64>,
@@ -477,7 +477,7 @@ impl Platform {
     /// ```
     /// pxui_host::Platform::default().set_text_area(Some(((0, 0, 640, 480), 0)));
     /// ```
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn set_text_area(&mut self, area: Option<((i64, i64, i64, i64), i64)>) { self.text_area = area; }
 
     /// Applies the UI text input, cursor, background and clipboard output to its window.
@@ -492,7 +492,11 @@ impl Platform {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let options = if ime.is_some() { ui.text_traits() } else { pxui::TextTraits::default() };
-            window.set_text_input_with_options(ime, pxui_sdl::TextInputOptions {
+            #[cfg(target_os = "macos")]
+            let area = ime.or(self.text_area);
+            #[cfg(target_os = "ios")]
+            let area = ime;
+            window.set_text_input_with_options(area, pxui_sdl::TextInputOptions {
                 autocorrect: options.autocorrects() as u32,
                 capitalization: options.capitalizes() as u32,
                 action: options.return_key() as u32,
