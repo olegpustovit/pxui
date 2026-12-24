@@ -22,6 +22,10 @@ impl Events {
         self.bytes.clear();
         self.touches.clear();
         for event in events {
+            // The C ABI has no kind for a dropped link: the app reads it from its window's events.
+            if matches!(event, input::Event::LinkDropped { .. }) {
+                continue;
+            }
             if let input::Event::Touch(t) = event {
                 self.touches.push(pxui::Touch::new(t.device, t.finger, [t.point.0, t.point.1], t.time, t.pressure, t.phase.code()));
                 self.wire.push(pxui::Event {
