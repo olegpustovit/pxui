@@ -660,8 +660,10 @@ static bool riding(const struct host *s) { return s->carry && !s->late && !s->re
 // A move behind a frame waits until shortly before the refresh that frame should make: it then comes back soon, and that
 // refresh shows where the pointer was just before it. PXUI_DRM_LATE_POINTER=0 switches that off. 0: it goes at once, as
 // it does when that refresh is unknown or past, or a move that waited missed its own within the last second (see missed).
-// Under `in`.
+// A move that woke past the refresh it waited for goes too: the next frame may be on its way already, and waiting for that
+// one would show the pointer late again and count nothing. Under `in`.
 static uint64_t hold(const struct host *s,uint64_t now) {
+    if (s->held_for && now>=s->held_for) return 0;
     if (!s->late_pointer || !s->flying || !s->due || riding(s) || now<s->hold_off || now+LATE_NS>=s->due) return 0;
     return s->due-LATE_NS;
 }
@@ -2518,6 +2520,11 @@ int pxui_drm_test_missed(void) {
     step=3; now+=100*second;
     for (int i=0;i<LATES;i++) if (missed(s,now+=second)) goto out;
     step=4; if (!missed(s,now+=second) || s->late_pointer || s->stats.held_late!=20+LATES+1) goto out;
+    // It woke late, and the next frame is on its way: it goes now, where one that has not waited yet does wait.
+    step=5; s->late_pointer=s->flying=true; s->hold_off=0; s->due=now+16000000;
+    if (hold(s,now)!=s->due-LATE_NS) goto out;
+    s->held_for=now-1000000; if (hold(s,now)) goto out;
+    s->held_for=s->due; if (hold(s,now)!=s->due-LATE_NS) goto out;
     step=1;
 out:
     free(s);
