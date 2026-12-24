@@ -683,8 +683,8 @@ static struct xkb_compose_state *composer(rw *w) {
   xkb_compose_table_unref(table);
   return w->compose;
 }
-/* What a pressed key types once composed: nothing while a sequence is open, its result when it closes, else what it typed
-   already. Says whether the sequence took the key, which then does not repeat. */
+/* What a pressed key types once composed: nothing while a sequence is open or when the key cancels it, its result when it closes,
+   else what it typed already. Says whether the sequence took the key, which then does not repeat. */
 static int compose_key(rw *w, xkb_keycode_t code, char *text, size_t size) {
   xkb_keysym_t sym = xkb_state_key_get_one_sym(w->xkb_state, code);
   int starts = (sym >= XKB_KEY_dead_grave && sym <= XKB_KEY_dead_greek) || sym == XKB_KEY_Multi_key;
@@ -693,7 +693,8 @@ static int compose_key(rw *w, xkb_keycode_t code, char *text, size_t size) {
   if (!compose || xkb_compose_state_feed(compose, sym) != XKB_COMPOSE_FEED_ACCEPTED) return 0;
   enum xkb_compose_status status = xkb_compose_state_get_status(compose);
   if (status == XKB_COMPOSE_NOTHING) return 0;
-  if (status == XKB_COMPOSE_COMPOSING) { text[0] = 0; return 1; }
+  text[0] = 0;
+  if (status == XKB_COMPOSE_COMPOSING) return 1;
   if (status == XKB_COMPOSE_COMPOSED) xkb_compose_state_get_utf8(compose, text, size);
   xkb_compose_state_reset(compose);
   return status == XKB_COMPOSE_COMPOSED;

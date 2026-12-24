@@ -1676,7 +1676,8 @@ static struct xkb_compose_state *composer(struct host *s) {
     xkb_compose_table_unref(table);
     return s->compose;
 }
-// What a pressed key types once composed: nothing while a sequence is open, its result when it closes, else its own.
+// What a pressed key types once composed: nothing while a sequence is open or when the key cancels it, its result when it closes,
+// else its own.
 static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
     xkb_keysym_t sym=xkb_state_key_get_one_sym(s->keys,key);
     bool starts=(sym>=XKB_KEY_dead_grave && sym<=XKB_KEY_dead_greek) || sym==XKB_KEY_Multi_key;
@@ -1685,7 +1686,8 @@ static void compose(struct host *s,struct raw *r,xkb_keycode_t key) {
     if (!c || xkb_compose_state_feed(c,sym)!=XKB_COMPOSE_FEED_ACCEPTED) return;
     enum xkb_compose_status status=xkb_compose_state_get_status(c);
     if (status==XKB_COMPOSE_NOTHING) return;
-    if (status==XKB_COMPOSE_COMPOSING) { r->text=0; return; }
+    r->text=0;
+    if (status==XKB_COMPOSE_COMPOSING) return;
     // A key carries one character: every sequence of the locales' tables that makes one names its symbol.
     if (status==XKB_COMPOSE_COMPOSED) r->text=xkb_keysym_to_utf32(xkb_compose_state_get_one_sym(c));
     xkb_compose_state_reset(c);
@@ -2345,7 +2347,7 @@ int pxui_drm_test_compose(void) {
         {1,13,0},{1,18,0xe9}, // dead acute, e
         {1,18,'e'},
         {1,13,0},{1,13,0xb4}, // the accent itself
-        {1,13,0},{1,32,'d'},  // a sequence there is not
+        {1,13,0},{1,32,0},{1,32,'d'}, // a sequence there is not types nothing
         {1,13,0},{4,0x110,0},{1,18,'e'}, // a click in between
     };
     int ok=1;

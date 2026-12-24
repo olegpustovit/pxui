@@ -181,7 +181,8 @@ fn dead_keys_and_compose_type(ordinary: bool) {
     assert_eq!(typed(&[E]), "e");
     assert_eq!(typed(&[COMPOSE, APOSTROPHE, E]), "é");
     assert_eq!(typed(&[DEAD_ACUTE, code('o'), DEAD_ACUTE, code('c')]), "óć");
-    assert_eq!(typed(&[DEAD_ACUTE, code('d')]), "d", "a sequence there is not leaves the key its own text");
+    assert_eq!(typed(&[DEAD_ACUTE, code('d')]), "", "a sequence there is not types nothing");
+    assert_eq!(typed(&[code('d')]), "d");
     // What was begun elsewhere does not end here.
     typed(&[DEAD_ACUTE]);
     compositor.button(1, PRESSED);
