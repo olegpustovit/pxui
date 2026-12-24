@@ -192,6 +192,8 @@ impl Event {
                 raw(TRACKPAD_SCROLLED, code, *x, *y, *time, "")
             }
             Event::OpenUrl(url) => raw(OPEN_URL, 0, 0.0, 0.0, 0.0, url),
+            // The C ABI has no kind for it: no record, which every reader drops.
+            Event::LinkDropped { .. } => raw(0, 0, 0.0, 0.0, 0.0, ""),
             // shortcut: MenuAction id crosses as f64 (exact to 2^53), matching FILE_DIALOG.
             Event::MenuAction(id) => raw(MENU_ACTION, 0, 0.0, 0.0, *id as f64, ""),
             Event::NotificationPermission(granted) => raw(NOTIFICATION_PERMISSION, 0, 0.0, 0.0, u8::from(*granted) as f64, ""),

@@ -110,6 +110,21 @@ pub fn uri_list(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|uri| crate::portal::uri_path(uri).ok()).collect()
 }
 
+/// The first address of a dropped list that is not a file's: a scheme, a colon and no space or control character.
+fn link(list: &[u8]) -> Option<String> {
+    list.split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line.trim_ascii()).ok())
+        .find(|uri| {
+            uri.split_once(':').is_some_and(|(scheme, rest)| {
+                scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+                    && !scheme.eq_ignore_ascii_case("file")
+                    && !rest.is_empty()
+            }) && !uri.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+        .map(str::to_owned)
+}
+
 pub(super) fn dropped(
     format: i32,
     bytes: &[u8],
@@ -130,7 +145,8 @@ pub(super) fn dropped(
             .collect::<Result<Vec<_>, _>>()
     };
     match paths {
-        Ok(paths) if paths.is_empty() => {}
+        // A list that names no file is a link dragged out of a browser or another program.
+        Ok(paths) if paths.is_empty() => events.extend(link(bytes).map(|uri| Event::LinkDropped { position, uri })),
         Ok(paths) => events.push(Event::files_dropped(position, paths)),
         Err(_) => events.push(Event::FilesDropped { position, paths: Err("The file drop was invalid or too large.".into()) }),
     }
@@ -494,6 +510,19 @@ mod tests {
             events.clear();
             dropped(1, bad, at, &mut events);
             assert!(matches!(events.as_slice(), [Event::FilesDropped { position, paths: Err(_) }, Event::FileDragEnded] if *position == at));
+        }
+    }
+
+    #[test]
+    fn a_dropped_list_with_no_file_is_a_link() {
+        let at = (12.5, 28.25);
+        let mut events = Vec::new();
+        dropped(1, b"# from a browser\r\nnot an address\r\nhttps://example.org/a%20b?q=1\r\nhttps://example.org/second\r\n", at, &mut events);
+        assert_eq!(events, [Event::LinkDropped { position: at, uri: "https://example.org/a%20b?q=1".into() }, Event::FileDragEnded]);
+        for none in [b"file://remote/x\n".as_slice(), b"just words", b"https:", b"http://two words", b"1http://x", b"https://\xff"] {
+            events.clear();
+            dropped(1, none, at, &mut events);
+            assert_eq!(events, [Event::FileDragEnded], "{none:?}");
         }
     }
 
