@@ -42,6 +42,9 @@ required-features = ["sdl"]
 [lints]
 workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+secure_input_sys = { path = "../../open/secure_input_sys" }
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 metal_sys = { path = "../../open/metal_sys", features = ["test-util"] }
 pxui_sdl = { path = "../../open/pxui_sdl", features = ["test-util"] }

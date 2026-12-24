@@ -125,6 +125,33 @@ fn a_dead_wake_descriptor_does_not_keep_the_window_awake() {
 }
 
 #[test]
+fn keys_give_their_text_without_an_input_method() {
+    let (mut window, compositor, server) = open("key-text");
+    compositor.keymap('o');
+    compositor.enter(&[]);
+    read(&mut window);
+    window.set_text_input(None).unwrap();
+    compositor.types("o");
+    assert_eq!(text(&read(&mut window)), "", "no field has the focus");
+    window.set_key_text(true).unwrap();
+    compositor.types("o");
+    assert_eq!(text(&read(&mut window)), "o");
+    compositor.types("orchid");
+    assert_eq!(text(&read(&mut window)), "orchid");
+    window.set_key_text(false).unwrap();
+    compositor.types("o");
+    assert_eq!(text(&read(&mut window)), "");
+    // A field takes over, and what turns it off turns off the plain keys too.
+    window.set_key_text(true).unwrap();
+    window.set_text_input(Some(((0, 0, 10, 10), 0))).unwrap();
+    window.set_text_input(None).unwrap();
+    compositor.types("o");
+    assert_eq!(text(&read(&mut window)), "");
+    drop(window);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_key_held_as_the_keyboard_comes_is_not_typed_here() {
     let (mut window, compositor, server) = open("held-key");
     compositor.keymap('o');

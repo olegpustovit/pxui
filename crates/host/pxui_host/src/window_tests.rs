@@ -828,12 +828,15 @@ fn window_a_letter_read_with_the_key_before_it_reaches_the_field() {
     window.destroy().unwrap();
 }
 
-/// Content that PXUI does not edit, such as a web page, gets typed text through the host's own region, and only then.
+/// Content that PXUI does not edit, such as a web page, gets typed text through the host's own region, and only then; a secret
+/// one also holds Secure Keyboard Entry.
 #[cfg(target_os = "macos")]
 fn window_a_text_area_of_the_host_takes_typed_text() {
+    use crate::TextKind;
     use pxui::{FrameIn, Ui};
-    use pxui_sdl::test_util::{key_window, post_input};
+    use pxui_sdl::test_util::{app_active, key_window, post_input, secure_keyboard};
     let mut window = crate::Window::open_with("PXUI text area", 160, 60, false, true, true).unwrap();
+    secure_keyboard();
     pxui_sdl::test_order_front(&window.token().unwrap(), false);
     let mut platform = crate::Platform::default();
     let mut ui = Ui::new(&pxui::UiDesc::DEFAULT).unwrap();
@@ -860,10 +863,17 @@ fn window_a_text_area_of_the_host_takes_typed_text() {
         first + &frame(window, platform)
     };
     assert_eq!(typed_after(&mut window, &mut platform), "");
-    platform.set_text_area(Some(((0, 0, 160, 60), 0)));
-    assert_eq!(typed_after(&mut window, &mut platform), "a");
-    platform.set_text_area(None);
+    let area = Some(((0, 0, 160, 60), 0));
+    app_active(true);
+    for (kind, secret) in [(TextKind::Text, false), (TextKind::Secret, true), (TextKind::Keys, false), (TextKind::Text, false), (TextKind::Secret, true)] {
+        platform.set_text_area(area, kind);
+        assert_eq!(typed_after(&mut window, &mut platform), "a", "{kind:?}");
+        assert_eq!(secure_keyboard().0, secret, "{kind:?}");
+    }
+    platform.set_text_area(None, TextKind::Text);
     assert_eq!(typed_after(&mut window, &mut platform), "");
+    assert!(!secure_keyboard().0);
+    app_active(false);
     key_window(window.id(), false);
     window.destroy().unwrap();
 }

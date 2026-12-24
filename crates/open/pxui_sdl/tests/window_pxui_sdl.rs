@@ -767,6 +767,92 @@ fn window_a_key_waits_for_the_field_that_a_press_opens() {
     window.destroy().unwrap();
 }
 
+/// Secure Keyboard Entry, counted rather than turned: on only while the window with the secret field has the keyboard of the active
+/// app. And keys that type with no input method, as a secret field's neighbours in a web page do.
+#[cfg(target_os = "macos")]
+fn window_a_secret_field_holds_secure_keyboard_entry() {
+    use input::{Event, Key};
+    use pxui_sdl::TextInputOptions;
+    use sdl3_sys::test_util::{app_active, key_window, post_input, secure_keyboard};
+    let mut window = Window::open_with("PXUI secret field", 80, 60, false, true, true).unwrap();
+    let mut other = Window::open_with("PXUI other", 80, 60, false, true, true).unwrap();
+    let (_, ons, offs) = secure_keyboard();
+    sdl3_sys::pacing::test_order_front(&window.token().unwrap(), false);
+    let (id, other_id) = (window.id(), other.id());
+    let pumped = |window: &mut Window| { let mut events = Vec::new(); assert!(window.pump(&mut events)); events };
+    let on = || secure_keyboard().0;
+    let field = Some(((1, 2, 20, 12), 7));
+    let secret = TextInputOptions { secure: true, ..TextInputOptions::default() };
+    app_active(true);
+    key_window(id, true);
+    pumped(&mut window);
+    pumped(&mut other);
+    assert!(!on(), "no secret field yet");
+
+    window.set_text_input_with_options(field, secret).unwrap();
+    assert!(on());
+    window.set_text_input_with_options(field, secret).unwrap();
+    key_window(id, false);
+    assert!(!on(), "the window lost the keyboard");
+    key_window(id, true);
+    assert!(on());
+    key_window(other_id, true);
+    assert!(!on(), "another window of the app has the keyboard");
+    key_window(other_id, false);
+    key_window(id, true);
+    app_active(false);
+    assert!(!on(), "another app is in front");
+    app_active(true);
+    assert!(on());
+    window.set_text_input(field).unwrap();
+    assert!(!on(), "the field is an ordinary one now");
+    window.set_text_input_with_options(field, secret).unwrap();
+    window.set_text_input(None).unwrap();
+    assert!(!on(), "no field");
+    window.set_text_input_with_options(field, secret).unwrap();
+    // A frame that runs while the window is in the background drops the field all the same.
+    key_window(id, false);
+    pumped(&mut window);
+    window.set_text_input(None).unwrap();
+    key_window(id, true);
+    pumped(&mut window);
+    assert!(!on(), "the field went while the window was away");
+
+    // Keys type without text input: each press carries its character, and none with Command held.
+    let typed = |events: &[Event]| -> String { events.iter().map(|event| match event {
+        Event::KeyPressed(Key::KeyChar(key)) => key.to_string(),
+        Event::TextInput(text) => format!("'{}'", text.as_str()),
+        _ => String::new(),
+    }).collect() };
+    let key = |code, text| { post_input(id, 2, code, text); post_input(id, 4, code, text); };
+    window.set_text_input_with_options(field, secret).unwrap();
+    window.set_key_text(true).unwrap();
+    assert!(!on(), "plain keys are not secret");
+    key(0, c"a");
+    key(11, c"b");
+    // With text input off a second key waits, in case the first opens a field, until every window has had its events.
+    let first = typed(&pumped(&mut window));
+    pumped(&mut other);
+    assert_eq!((first + &typed(&pumped(&mut window))).as_str(), "a'a'b'b'");
+    window.set_key_text(false).unwrap();
+    key(0, c"a");
+    assert_eq!(typed(&pumped(&mut window)), "a");
+    // A field takes over from plain keys, and its text comes once.
+    window.set_key_text(true).unwrap();
+    window.set_text_input(field).unwrap();
+    key(0, c"a");
+    assert_eq!(typed(&pumped(&mut window)), "a'a'");
+
+    window.set_text_input_with_options(field, secret).unwrap();
+    assert!(on());
+    window.destroy().unwrap();
+    assert!(!on(), "the window is gone");
+    other.destroy().unwrap();
+    let (on, turned_on, turned_off) = secure_keyboard();
+    assert!(!on && turned_on > ons && turned_on - ons == turned_off - offs, "{turned_on} on, {turned_off} off");
+    app_active(false);
+}
+
 #[cfg(target_os = "macos")]
 fn window_preferences_snapshot_and_notifications() {
     let mut window = Window::open_with("PXUI preferences", 160, 100, false, true, false).unwrap();
@@ -787,6 +873,8 @@ fn main() {
     common::run(&[
         #[cfg(target_os = "macos")]
         ("window_a_key_waits_for_the_field_that_a_press_opens", window_a_key_waits_for_the_field_that_a_press_opens),
+        #[cfg(target_os = "macos")]
+        ("window_a_secret_field_holds_secure_keyboard_entry", window_a_secret_field_holds_secure_keyboard_entry),
         #[cfg(target_os = "macos")]
         ("window_preferences_snapshot_and_notifications", window_preferences_snapshot_and_notifications),
         #[cfg(target_os = "macos")]

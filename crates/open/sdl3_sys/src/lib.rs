@@ -177,6 +177,13 @@ pub fn set_hint(name: &str, value: &str) -> std::result::Result<(), Error> {
     }
 }
 
+/// The character the keyboard layout gives a key with these `KeyModifier` bits, for typed text that goes to no input method.
+pub fn key_character(keycode: u32, modifiers: u8) -> Option<char> {
+    // SAFETY: reads SDL's keymap.
+    let code = unsafe { ffi::pxui_sdl3_key_character(keycode, modifiers.into()) };
+    char::from_u32(code).filter(|character| *character != '\0' && !character.is_control())
+}
+
 pub fn clipboard_set_text(text: &str) -> std::result::Result<(), Error> {
     let text = input(text, "clipboard text")?;
     // SAFETY: the CString lives through SDL's copying call.
@@ -586,6 +593,18 @@ impl Window {
         clear_error();
         if unsafe {ffi::pxui_sdl3_start_text_input_with_options(raw.as_ptr(),options.autocorrect,options.capitalization,options.action,options.secure,options.email)} {Ok(())}
         else {Err(sdl_error(ErrorKind::Sdl,"SDL could not configure text input"))}
+    }
+
+    /// Says whether this window's focused field is a secret one. On macOS, Secure Keyboard Entry is then on while the window is the key
+    /// window of the active app; elsewhere this does nothing.
+    pub fn set_secure_keyboard(&self, secure: bool) -> std::result::Result<(), Error> {
+        let raw = self.raw()?;
+        #[cfg(target_os = "macos")]
+        // SAFETY: the window handle is live, so its NSWindow is, or is null.
+        unsafe { secure_input_sys::hold(ffi::pxui_sdl3_cocoa_window(raw.as_ptr()).cast(), secure) };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (raw, secure);
+        Ok(())
     }
 
     pub fn stop_text_input(&self) -> std::result::Result<(), Error> {
@@ -1037,6 +1056,9 @@ mod ffi {
         pub fn pxui_sdl3_sync_window(window: *mut SDLWindow) -> bool;
         pub fn pxui_sdl3_set_window_background(window: *mut SDLWindow, red: f64, green: f64, blue: f64);
         pub fn pxui_sdl3_start_text_input(window: *mut SDLWindow) -> bool;
+        #[cfg(target_os = "macos")]
+        pub fn pxui_sdl3_cocoa_window(window: *mut SDLWindow) -> *mut c_void;
+        pub fn pxui_sdl3_key_character(keycode: u32, modifiers: u32) -> u32;
         pub fn pxui_sdl3_start_text_input_with_options(window:*mut SDLWindow,autocorrect:u32,capitalization:u32,action:u32,secure:bool,email:bool)->bool;
         pub fn pxui_sdl3_stop_text_input(window: *mut SDLWindow) -> bool;
         pub fn pxui_sdl3_clear_text_input_area(window:*mut SDLWindow)->bool;

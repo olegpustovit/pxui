@@ -25,6 +25,8 @@ use std::fmt;
 use native_layer_token_sys::portable::Token as NativeLayerToken;
 use sdl3_sys as sys;
 
+pub use sdl3_sys::key_character;
+
 pub use sdl3_sys::{
     TextInputOptions, NativeMenu, NativeMenuItem,
     DialogFilter, DialogKind, DialogOutcome, FileSelection, DropChange, Event, Key, KeyModifier, MouseButton,
@@ -401,6 +403,9 @@ pub mod window {
         pub fn start_text_input_with_options(&self, options: super::TextInputOptions) -> std::result::Result<(), Error> {
             self.native("SDL3.Text_input.start_with_options")?.start_text_input_with_options(options)
                 .map_err(|failure|native_error("SDL3.Text_input.start_with_options",failure))
+        }
+        pub fn set_secure_keyboard(&self, secure: bool) -> std::result::Result<(), Error> {
+            self.native("SDL3.Window.set_secure_keyboard")?.set_secure_keyboard(secure).map_err(|failure| native_error("SDL3.Window.set_secure_keyboard", failure))
         }
         pub fn stop_text_input(&self) -> std::result::Result<(), Error> {
             self.native("SDL3.Text_input.stop")?.stop_text_input().map_err(|failure| native_error("SDL3.Text_input.stop", failure))

@@ -227,6 +227,21 @@ bool pxui_sdl3_start_text_input(SDL_Window *window) {
   return SDL_StartTextInput(window);
 #endif
 }
+void *pxui_sdl3_cocoa_window(SDL_Window *window) {
+#ifdef PXUI_SDL3_MACOS
+  return SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
+#else
+  (void)window;
+  return NULL;
+#endif
+}
+uint32_t pxui_sdl3_key_character(uint32_t keycode, uint32_t modifiers) {
+  SDL_Keymod mod = SDL_KMOD_NONE;
+  if (modifiers & MOD_SHIFT) mod |= SDL_KMOD_SHIFT;
+  if (modifiers & MOD_CAPS_LOCK) mod |= SDL_KMOD_CAPS;
+  SDL_Keycode key = SDL_GetKeyFromScancode(SDL_GetScancodeFromKey((SDL_Keycode)keycode, NULL), mod, false);
+  return key & (SDLK_SCANCODE_MASK | SDLK_EXTENDED_MASK) ? 0 : (uint32_t)key;
+}
 bool pxui_sdl3_start_text_input_with_options(SDL_Window *window, uint32_t autocorrect, uint32_t capitalization, uint32_t action, bool secure, bool email) {
   if (autocorrect > 1 || capitalization > 3 || action > 2) return SDL_SetError("invalid text input options");
 #ifdef PXUI_SDL3_IOS

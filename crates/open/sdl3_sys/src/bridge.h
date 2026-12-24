@@ -112,6 +112,10 @@ bool pxui_sdl3_press_unseen(void);
 bool pxui_sdl3_hold_key(void);
 void pxui_sdl3_keys_install(void);
 #endif
+/* An SDL window's NSWindow; null off macOS. */
+void *pxui_sdl3_cocoa_window(SDL_Window *window);
+/* The character the layout gives a key with these modifiers: for text that goes to no input method. */
+uint32_t pxui_sdl3_key_character(uint32_t keycode, uint32_t modifiers);
 void pxui_sdl3_event_free(pxui_sdl3_event *event);
 bool pxui_sdl3_scroll_take(double *x, double *y, int *phase, double *seconds);
 

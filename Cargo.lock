@@ -363,6 +363,7 @@ dependencies = [
  "pxui",
  "pxui_sdl",
  "pxui_wayland",
+ "secure_input_sys",
 ]
 
 [[package]]
@@ -476,6 +477,14 @@ dependencies = [
  "cc",
  "file_access_sys",
  "native_layer_token_sys",
+ "secure_input_sys",
+]
+
+[[package]]
+name = "secure_input_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

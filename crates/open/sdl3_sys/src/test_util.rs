@@ -133,6 +133,10 @@ pub fn post_input(window: u32, kind: i32, code: u16, text: &std::ffi::CStr) {
     unsafe { super::ffi::pxui_sdl3_test_post_input(window, kind, code, text.as_ptr()) }
 }
 
+/// Secure Keyboard Entry, counted rather than turned.
+#[cfg(target_os = "macos")]
+pub use secure_input_sys::test_util::{app_active, keyboard as secure_keyboard};
+
 pub fn post_scroll(points: i32, phase: i32) {
     // SAFETY: the helper posts one native trackpad event; it is a no-op off macOS.
     unsafe { super::ffi::pxui_sdl3_test_post_scroll(points, phase) }
