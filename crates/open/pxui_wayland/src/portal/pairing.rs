@@ -19,6 +19,7 @@ const FOUND: usize = 64;
 const KNOWN: usize = 512;
 const NAME: usize = 64;
 const REASON: usize = 160;
+const OFF: &str = "Bluetooth is off or not there.";
 /// What old headphones and the like want.
 const OLD_PIN: &str = "0000";
 
@@ -108,11 +109,12 @@ struct Service {
     state: PairState,
     /// The call that waits for the person's answer.
     question: Option<Msg>,
+    /// The device has shown a number, or wanted one typed.
+    numbered: bool,
     asked: Vec<(u32, Ask)>,
 }
 
 fn run(address: Option<String>, listen: &UnixStream, shared: Arc<Mutex<Shared>>, wake: Rc<dyn Fn()>) -> Result<(), String> {
-    const OFF: &str = "Bluetooth is off or not there.";
     let address = address.or_else(|| std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok().filter(|address| !address.is_empty()))
         .unwrap_or_else(|| "unix:path=/run/dbus/system_bus_socket".to_owned());
     let conn = Conn::open(&address)?;
@@ -122,7 +124,7 @@ fn run(address: Option<String>, listen: &UnixStream, shared: Arc<Mutex<Shared>>,
     let mut owner = Msg::call(DBUS, "/org/freedesktop/DBus", DBUS, "GetNameOwner");
     owner.s(BLUEZ);
     let owner = conn.call(owner, 5000).ok().and_then(|mut m| m.read_str().map(str::to_owned)).ok_or(OFF)?;
-    let mut service = Service { conn, owner, shared, wake, adapter: String::new(), known: Vec::new(), state: PairState::default(), question: None, asked: Vec::new() };
+    let mut service = Service { conn, owner, shared, wake, adapter: String::new(), known: Vec::new(), state: PairState::default(), question: None, numbered: false, asked: Vec::new() };
     let mut objects = service.conn.call(Msg::call(BLUEZ, "/", OBJECTS, "GetManagedObjects"), 5000)?;
     service.objects(&mut objects);
     if service.adapter.is_empty() { return Err(OFF.to_owned()); }
@@ -268,11 +270,12 @@ impl Service {
             "DisplayPinCode" => self.state.number = call.read_str().map(|text| PairNumber { text: clean(text, 16, false), asks: false }),
             "DisplayPasskey" => self.state.number = number(call).map(|text| PairNumber { text, asks: false }),
             "RequestConfirmation" => if let Some(text) = number(call) {
-                self.state.number = Some(PairNumber { text, asks: true });
+                (self.state.number, self.numbered) = (Some(PairNumber { text, asks: true }), true);
                 return None;
             },
             _ => return Some(call.refuse(REFUSED, "not possible here")),
         }
+        self.numbered |= self.state.number.is_some();
         Some(call.reply())
     }
 
@@ -280,12 +283,12 @@ impl Service {
         let failed = (m.kind() == ERROR).then(|| (m.error_name().to_owned(), clean(m.read_str().unwrap_or(""), REASON, false)));
         let Some(device) = self.state.connecting.as_ref().map(|device| device.id.clone()) else {
             // Another program may search already, and that finds it too.
-            if let Some((name, why)) = failed && name != "org.bluez.Error.InProgress" { self.end(Err(reason(&name, why))); }
+            if let Some((name, why)) = failed && name != "org.bluez.Error.InProgress" { self.end(Err(if name == "org.bluez.Error.NotReady" { OFF.to_owned() } else { why })); }
             return;
         };
         match (ask, failed) {
             (Ask::Search, _) => {}
-            (Ask::Pair, Some((name, why))) if name != "org.bluez.Error.AlreadyExists" => self.end(Err(reason(&name, why))),
+            (Ask::Pair, Some((name, why))) if name != "org.bluez.Error.AlreadyExists" => self.end(Err(reason(&name, &why, self.numbered))),
             // It may come back by itself, as it does after a pairing anywhere else.
             (Ask::Pair, _) => {
                 self.state.number = None;
@@ -295,7 +298,7 @@ impl Service {
             }
             (Ask::Trust, _) => self.ask(Msg::call(BLUEZ, &device, DEVICE, "Connect"), Ask::Connect),
             // A phone is paired and has nothing to be connected for.
-            (Ask::Connect, Some((name, why))) if !why.contains("profile-unavailable") && name != "org.bluez.Error.AlreadyConnected" => self.end(Err(reason(&name, why))),
+            (Ask::Connect, Some((name, why))) if !why.contains("profile-unavailable") && name != "org.bluez.Error.AlreadyConnected" => self.end(Err(reason(&name, &why, self.numbered))),
             (Ask::Connect, _) => self.end(Ok(())),
         }
     }
@@ -306,12 +309,13 @@ impl Service {
     }
 }
 
-/// The service's reasons are names for programmers.
-fn reason(name: &str, why: String) -> String {
+/// The service's reasons are names for programmers. `numbered`: a number was shown, which may be why the device refused.
+fn reason(name: &str, why: &str, numbered: bool) -> String {
     match name.strip_prefix("org.bluez.Error.").unwrap_or("") {
-        "AuthenticationFailed" | "AuthenticationRejected" | "AuthenticationCanceled" => "The two did not agree on the number.".to_owned(),
-        "AuthenticationTimeout" | "ConnectionAttemptFailed" => "It did not answer. Turn on pairing on the device and try again.".to_owned(),
-        _ if why.contains("page-timeout") || why.contains("host is down") => "It did not answer. Turn on pairing on the device and try again.".to_owned(),
-        _ => why,
-    }
+        "AuthenticationFailed" | "AuthenticationRejected" | "AuthenticationCanceled" if numbered => "The number was not accepted.",
+        "AuthenticationFailed" | "AuthenticationRejected" | "AuthenticationCanceled" => "Turn on pairing on the device and try again.",
+        "AuthenticationTimeout" | "ConnectionAttemptFailed" => "It did not answer. Turn on pairing on the device and try again.",
+        _ if why.contains("page-timeout") || why.contains("host is down") => "It did not answer. Turn on pairing on the device and try again.",
+        _ => "It failed without saying why.",
+    }.to_owned()
 }

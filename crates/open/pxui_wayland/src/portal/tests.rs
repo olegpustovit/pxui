@@ -1166,8 +1166,19 @@ fn a_bluetooth_device_is_found_and_paired() {
         std::thread::sleep(Duration::from_millis(1));
     }
     bluez.conn.send(pair.refuse("org.bluez.Error.AuthenticationFailed", "Authentication Failed")).unwrap();
-    assert_eq!(state(&pairing, &|state| state.end.is_some()).end, Some(Err("The two did not agree on the number.".into())));
+    assert_eq!(state(&pairing, &|state| state.end.is_some()).end, Some(Err("The number was not accepted.".into())));
     drop(pairing);
+
+    // Refused before any number, and for a reason that is no use to anyone.
+    for (error, why) in [("AuthenticationFailed", "Turn on pairing on the device and try again."), ("Failed", "It failed without saying why.")] {
+        let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
+        bluez.until("StartDiscovery");
+        bluez.finds("dev_5", "Phone");
+        pairing.choose(&state(&pairing, &|state| !state.found.is_empty()).found[0].id);
+        let pair = bluez.until("Pair");
+        bluez.conn.send(pair.refuse(&format!("org.bluez.Error.{error}"), "br-connection-unknown")).unwrap();
+        assert_eq!(state(&pairing, &|state| state.end.is_some()).end, Some(Err(why.into())));
+    }
 
     // The person stops in the middle.
     let pairing = Pairing::start(Some(&address), Box::new(|| {})).unwrap();
