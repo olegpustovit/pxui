@@ -1131,6 +1131,35 @@ static int64_t until_retry(const struct host *s,int64_t ns) {
     int64_t left=s->retry_at>now?(int64_t)(s->retry_at-now):0;
     return ns<0 || ns>left?left:ns;
 }
+// The framebuffers that may hold a picture of the desktop's.
+enum { PICTURE_FBS=8 };
+static unsigned picture_fbs(const struct host *s,uint32_t *fbs) {
+    unsigned n=0;
+    for (unsigned i=0;i<2;i++) if (s->frames[i].fb) fbs[n++]=s->frames[i].fb;
+    for (unsigned i=0;i<2;i++) if (s->early[i].buffer.fb) fbs[n++]=s->early[i].buffer.fb;
+    for (unsigned i=0;i<COUNT(s->imports);i++) if (s->imports[i].buffer.fb) fbs[n++]=s->imports[i].buffer.fb;
+    return n;
+}
+// Whether a screen that is on shows one of these, asked of the card. One that cannot be asked counts as showing one.
+static bool scanned(const struct host *s,const uint32_t *fbs,unsigned n) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) return s->sim_on && s->sim_fb && s->sim_fb!=CONSOLE;
+#endif
+    int fd=s->card.fd;
+    drmModePlaneResPtr planes=drmModeGetPlaneResources(fd);
+    if (!planes) return true;
+    bool found=false;
+    for (uint32_t i=0;!found && i<planes->count_planes;i++) {
+        uint64_t fb=0,crtc=0,on=0;
+        if (!property(fd,planes->planes[i],DRM_MODE_OBJECT_PLANE,"FB_ID",&fb) ||
+            !property(fd,planes->planes[i],DRM_MODE_OBJECT_PLANE,"CRTC_ID",&crtc)) { found=true; break; }
+        bool ours=false;
+        for (unsigned j=0;j<n;j++) ours|=fbs[j]==fb;
+        if (ours && crtc) found=!property(fd,crtc,DRM_MODE_OBJECT_CRTC,"ACTIVE",&on) || on;
+    }
+    drmModeFreePlaneResources(planes);
+    return found;
+}
 #ifdef PXUI_DRM_TEST_DEVICE
 // No seat or card. Export real render-node buffers and acknowledge each commit on the next pump, or
 // at the next refresh when PXUI_DRM_TEST_HZ gives a rate.
@@ -1331,6 +1360,7 @@ int pxui_drm_wake_drawn(struct host *s) {
 #endif
     return 0;
 }
+static void events(struct host *s);
 #ifdef PXUI_DRM_TEST_DEVICE
 static void simulated_log(const struct host *s,const char *what) {
     if (s->log) fprintf(stderr,"%s %llu\n",what,(unsigned long long)pxui_drm_now());
@@ -1553,35 +1583,6 @@ static void restore(struct host *s) {
         (!mode || drmModeSetCrtc(fd,o->crtc,s->saved->buffer_id,s->saved->x,s->saved->y,&o->conn,1,&s->saved->mode)))
         fprintf(stderr,"PxUI: could not put the screen back as it was: %s\n",strerror(errno));
     if (mode) drmModeDestroyPropertyBlob(fd,mode);
-}
-// The framebuffers that may hold a picture of the desktop's.
-enum { PICTURE_FBS=8 };
-static unsigned picture_fbs(const struct host *s,uint32_t *fbs) {
-    unsigned n=0;
-    for (unsigned i=0;i<2;i++) if (s->frames[i].fb) fbs[n++]=s->frames[i].fb;
-    for (unsigned i=0;i<2;i++) if (s->early[i].buffer.fb) fbs[n++]=s->early[i].buffer.fb;
-    for (unsigned i=0;i<COUNT(s->imports);i++) if (s->imports[i].buffer.fb) fbs[n++]=s->imports[i].buffer.fb;
-    return n;
-}
-// Whether a screen that is on shows one of these, asked of the card. One that cannot be asked counts as showing one.
-static bool scanned(const struct host *s,const uint32_t *fbs,unsigned n) {
-#ifdef PXUI_DRM_TEST_DEVICE
-    if (!s->seat) return s->sim_on && s->sim_fb && s->sim_fb!=CONSOLE;
-#endif
-    int fd=s->card.fd;
-    drmModePlaneResPtr planes=drmModeGetPlaneResources(fd);
-    if (!planes) return true;
-    bool found=false;
-    for (uint32_t i=0;!found && i<planes->count_planes;i++) {
-        uint64_t fb=0,crtc=0,on=0;
-        if (!property(fd,planes->planes[i],DRM_MODE_OBJECT_PLANE,"FB_ID",&fb) ||
-            !property(fd,planes->planes[i],DRM_MODE_OBJECT_PLANE,"CRTC_ID",&crtc)) { found=true; break; }
-        bool ours=false;
-        for (unsigned j=0;j<n;j++) ours|=fbs[j]==fb;
-        if (ours && crtc) found=!property(fd,crtc,DRM_MODE_OBJECT_CRTC,"ACTIVE",&on) || on;
-    }
-    drmModeFreePlaneResources(planes);
-    return found;
 }
 // With `kms` held.
 static void drop_output(struct host *s) {
