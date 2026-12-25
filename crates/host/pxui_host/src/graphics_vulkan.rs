@@ -855,6 +855,8 @@ impl Graphics {
     }
 
     fn retire_images(&mut self, completed: u64) -> Result<(), pxui::Error> {
+        // A renderer whose frame never ran still counts what that frame read as in use: the next one lets it go.
+        if self.stale { return Ok(()); }
         let renderer = self.renderer.as_mut().expect("Live graphics renderer");
         self.surfaces.retire(completed, renderer)?;
         self.images.retire_completed(completed, renderer)

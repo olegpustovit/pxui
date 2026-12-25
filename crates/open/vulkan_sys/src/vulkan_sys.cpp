@@ -100,6 +100,12 @@ struct Pipeline {
 };
 struct DispatchTiming { uint64_t tag, epoch; double seconds; };
 constexpr uint32_t MAX_PROFILED_DISPATCHES = 4096;
+// One thing the upload buffer is to do. A command buffer that would not end holds nothing that can be sent; this says it again.
+struct Recorded {
+  enum Kind { TO_TEXTURE, TO_BUFFER, ZERO, BARRIER } kind{};
+  VkBuffer from{}, to{}; VkImage image{};
+  VkBufferImageCopy texels{}; VkBufferCopy span{}; VkImageMemoryBarrier2 barrier{};
+};
 struct Command {
   Command *next{}, *all{};
   Queue *queue{};
@@ -118,6 +124,7 @@ struct Command {
   bool rendering{};
   bool borrowed{};
   bool reusable{}, sealed{}, pending{};
+  bool broken{};  // it would not end, so it is invalid; the upload buffer is then recorded anew
   uint32_t target_width{}, target_height{};
   bool open{};  // counted in its device's `recording`
   uint64_t external_mark{};
@@ -202,6 +209,7 @@ struct Device {
   Queue *upload_queue{};
   Command *upload{};
   uint64_t upload_bytes{};
+  std::vector<Recorded> journal;  // what `upload` records, for a buffer that would not end
   // The adopted command buffer (outside a pass) the app is recording now: a texture made while it is open takes its
   // layout transition there, since the secondary upload buffer only runs at the next adoption.
   Command *adopted_open{};
@@ -842,7 +850,7 @@ Command *cmd_take(Queue *q, bool reusable = false, bool only_listed = false) {
     if (vkCreateQueryPool(d->device, &qi, nullptr, &c->timestamps) != VK_SUCCESS) { vkFreeCommandBuffers(d->device, q->pool, 1, &c->cb); q->commands = c->all; delete c; return nullptr; }
   }
   c->dispatch_tags.clear(); c->pending_tag = 0;
-  c->reusable = reusable; c->sealed = c->pending = false;
+  c->reusable = reusable; c->sealed = c->pending = c->broken = false;
   c->only_listed_externals = only_listed; c->external_image_count = 0;
   memset(c->slots, 0, sizeof c->slots); c->pipeline = nullptr; c->dirty = c->dispatched = false; c->rendering = false; c->index_buffer = VK_NULL_HANDLE;
   VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
@@ -880,13 +888,39 @@ Queue *queue_new(Device *d, VkResult *error) {
   *error = vkCreateCommandPool(d->device, &pi, nullptr, &q->pool);
   if (*error != VK_SUCCESS) { vkDestroySemaphore(d->device, q->timeline, nullptr); delete q; return nullptr; } return q;
 }
+void transfer_barrier(VkCommandBuffer cb);
+static void full_barrier_of(VkCommandBuffer cb, const Recorded &r) {
+  if (r.kind == Recorded::TO_TEXTURE) full_barrier(cb); else if (r.kind != Recorded::BARRIER) transfer_barrier(cb);
+}
+static void put(VkCommandBuffer cb, const Recorded &r) {
+  full_barrier_of(cb, r);
+  if (r.kind == Recorded::TO_TEXTURE) vkCmdCopyBufferToImage(cb, r.from, r.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r.texels);
+  else if (r.kind == Recorded::TO_BUFFER) vkCmdCopyBuffer(cb, r.from, r.to, 1, &r.span);
+  else if (r.kind == Recorded::ZERO) vkCmdFillBuffer(cb, r.to, 0, VK_WHOLE_SIZE, 0);
+  else { VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.imageMemoryBarrierCount = 1; info.pImageMemoryBarriers = &r.barrier; vkCmdPipelineBarrier2(cb, &info); }
+}
+// Into `c`, and kept when that is the upload buffer. What it names lives until a submit has taken it.
+static void record(Device *d, Command *c, const Recorded &r) { put(c->cb, r); if (c == d->upload) d->journal.push_back(r); }
+static VkResult begin_again(Device *d, Command *u) {
+  if (!u->broken) return VK_SUCCESS;
+  VkResult r = vkResetCommandBuffer(u->cb, 0); if (r != VK_SUCCESS) return r;
+  VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if (u->queue->secondary) bi.pInheritanceInfo = &inherit;
+  r = vkBeginCommandBuffer(u->cb, &bi); if (r != VK_SUCCESS) return r;
+  full_barrier(u->cb);
+  for (uint32_t i = 0; i < u->external_image_count; ++i) { Recorded take{}; take.kind = Recorded::BARRIER; take.barrier = external_barrier(d, u->external_images[i], true, VK_IMAGE_LAYOUT_GENERAL); put(u->cb, take); }
+  for (const Recorded &again : d->journal) put(u->cb, again);
+  u->broken = false; return VK_SUCCESS;
+}
 VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaphore wait, VkSemaphore signal, uint64_t *tick);
 // The upload buffer to record into. One that a refused submit left ended goes first, on its own; while that is refused
 // too there is none, and the caller says out of memory.
 Command *upload_cmd(Device *d) {
   if (d->upload && d->upload->sealed) { uint64_t tick{}; submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); if (d->upload) return nullptr; }
   if (!d->upload) { if (!d->upload_queue) { VkResult e{}; d->upload_queue = queue_new(d, &e); if (!d->upload_queue) return nullptr; d->upload_queue->secondary = d->borrowed_device; }
-    d->upload = cmd_take(d->upload_queue, false, true); if (d->upload) full_barrier(d->upload->cb); }
+    d->journal.clear(); d->upload = cmd_take(d->upload_queue, false, true); if (d->upload) full_barrier(d->upload->cb); }
+  if (d->upload && begin_again(d, d->upload) != VK_SUCCESS) return nullptr;
   return d->upload;
 }
 // The sync_file of a semaphore whose signal is submitted; the export leaves the semaphore unsignalled for its next use.
@@ -908,9 +942,10 @@ void fence_lost(Device *d, uint64_t tick) {
 VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaphore wait, VkSemaphore signal, uint64_t *tick) {
   if (d->borrowed_device) return static_cast<VkResult>(RV_BORROWED);
   VkCommandBufferSubmitInfo cbs[2]{}; uint32_t cbn = 0; Command *upload = d->upload;
-  if (upload && !upload->sealed) { full_barrier(upload->cb); external_barriers(upload, false); VkResult r = vkEndCommandBuffer(upload->cb);
-    // A buffer that would not end cannot be submitted ever: what it holds is lost, and the next one starts anew.
-    if (r != VK_SUCCESS) { cmd_recycle(upload); d->upload = nullptr; d->upload_bytes = 0; return r; }
+  if (upload && !upload->sealed) { VkResult r = begin_again(d, upload); if (r != VK_SUCCESS) return r;
+    full_barrier(upload->cb); external_barriers(upload, false); r = vkEndCommandBuffer(upload->cb);
+    // A buffer that would not end cannot be submitted ever: the next try records it anew.
+    if (r != VK_SUCCESS) { upload->broken = true; return r; }
     upload->sealed = true; }
   if (upload) {
     cbs[cbn] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; cbs[cbn++].commandBuffer = upload->cb; }
@@ -996,7 +1031,7 @@ int64_t commit_cmd(Command *c, VkSemaphore wait, VkSemaphore signal) {
     vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, c->timestamps, 1);
     if (!c->reusable) external_barriers(c, false);
     r = vkEndCommandBuffer(c->cb);
-    if (r != VK_SUCCESS) return r;
+    if (r != VK_SUCCESS) { c->broken = true; return r; }  // invalid now: not to be ended again
     c->sealed = true;
   }
   uint64_t epoch = q->next_epoch;
@@ -1037,7 +1072,8 @@ void transfer_barrier(VkCommandBuffer cb) {
 VkResult staged_write(Buffer *b, VkDeviceSize offset, const void *src, VkDeviceSize length) {
   if (!length) return VK_SUCCESS; Device *d = b->device; std::lock_guard<QueueLock> lock(d->qlock);
   Command *u = upload_cmd(d); VkBuffer chunk{}; VkDeviceSize at{}; char *room = u ? arena(u, length, 16, &chunk, &at) : nullptr;
-  if (!room) return VK_ERROR_OUT_OF_DEVICE_MEMORY; memcpy(room, src, length); VkBufferCopy r{at, offset, length}; transfer_barrier(u->cb); vkCmdCopyBuffer(u->cb, chunk, b->buffer, 1, &r); return VK_SUCCESS;
+  if (!room) return VK_ERROR_OUT_OF_DEVICE_MEMORY; memcpy(room, src, length);
+  Recorded copy{}; copy.kind = Recorded::TO_BUFFER; copy.from = chunk; copy.to = b->buffer; copy.span = {at, offset, length}; record(d, u, copy); return VK_SUCCESS;
 }
 }
 
@@ -1171,7 +1207,7 @@ void rv_device_destroy(void *handle) {
   cache_write(d);
 #endif
   free(d->cache_file);
-  if (d->upload) { if (!d->upload->sealed) vkEndCommandBuffer(d->upload->cb); cmd_recycle(d->upload); d->upload = nullptr; }
+  if (d->upload) { if (!d->upload->sealed && !d->upload->broken) vkEndCommandBuffer(d->upload->cb); cmd_recycle(d->upload); d->upload = nullptr; }
   reap_uploads(d);
   while (d->garbage) { Garbage *g = d->garbage; d->garbage = g->next; g->destroy(d, g->payload); delete g; }
   while (d->spare_garbage) { Garbage *g = d->spare_garbage; d->spare_garbage = g->next; delete g; }
@@ -1256,7 +1292,8 @@ int32_t rv_commands_adopt(void *queue, void *command_buffer, uint64_t serial, bo
   c->queue = q; c->cb = reinterpret_cast<VkCommandBuffer>(command_buffer); c->borrowed = true; c->rendering = inside_pass;
   d->adopted_serial = serial;
   if (!inside_pass && d->upload) {
-    Command *u = d->upload; full_barrier(u->cb); VkResult r = vkEndCommandBuffer(u->cb);
+    Command *u = d->upload; VkResult r = begin_again(d, u);
+    if (r == VK_SUCCESS) { full_barrier(u->cb); r = vkEndCommandBuffer(u->cb); u->broken = r != VK_SUCCESS; }
     if (r != VK_SUCCESS) { delete c; return r; }
     vkCmdExecuteCommands(c->cb, 1, &u->cb); full_barrier(c->cb);
     d->upload = nullptr; defer(d, recycle_upload_now, u);  // stamped `serial`: runs in this frame
@@ -1284,7 +1321,7 @@ void rv_commands_abandon(void *commands) {
     c->reusable = false;
     return;
   }
-  if (!c->sealed) {
+  if (!c->sealed && !c->broken) {
     if (c->rendering) vkCmdEndRendering(c->cb);
     vkEndCommandBuffer(c->cb);
   }
@@ -1315,7 +1352,7 @@ void rv_buffer_destroy(void *buffer) { auto *b = static_cast<Buffer *>(buffer); 
 void rv_buffer_destroy_immediate(void *buffer) { auto *b = static_cast<Buffer *>(buffer); b->device->held.fetch_sub(static_cast<int64_t>(b->size), std::memory_order_relaxed); destroy_buffer_now(b->device, b); }
 int32_t rv_buffer_zero(void *buffer) {
   auto *b = static_cast<Buffer *>(buffer); Device *d = b->device; std::lock_guard<QueueLock> lock(d->qlock);
-  Command *u = upload_cmd(d); if (!u) return VK_ERROR_OUT_OF_HOST_MEMORY; transfer_barrier(u->cb); vkCmdFillBuffer(u->cb, b->buffer, 0, VK_WHOLE_SIZE, 0); return VK_SUCCESS;
+  Command *u = upload_cmd(d); if (!u) return VK_ERROR_OUT_OF_HOST_MEMORY; Recorded zero{}; zero.kind = Recorded::ZERO; zero.to = b->buffer; record(d, u, zero); return VK_SUCCESS;
 }
 int32_t rv_buffer_write(void *buffer, uint64_t offset, const void *data, uint64_t length) {
   auto *b = static_cast<Buffer *>(buffer); if (offset > b->size || length > b->size - offset) return VK_ERROR_VALIDATION_FAILED_EXT;
@@ -1412,7 +1449,7 @@ static VkResult image_to_general(Device *d, Texture *t) {
   b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT; b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   b.newLayout = VK_IMAGE_LAYOUT_GENERAL; b.image = t->image; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   b.subresourceRange = {t->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
-  VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.imageMemoryBarrierCount = 1; info.pImageMemoryBarriers = &b; vkCmdPipelineBarrier2(u->cb, &info);
+  Recorded ready{}; ready.kind = Recorded::BARRIER; ready.barrier = b; record(d, u, ready);
   return VK_SUCCESS;
 }
 int32_t rv_shader_create(void *device, const void *bytes, uint64_t length, void **out) {
@@ -1667,8 +1704,8 @@ static int32_t record_texture_write(Command *u, Texture *t, const void *bytes, c
   if (a->bytes_per_row == row) memcpy(room, bytes, total);
   else for (VkDeviceSize y = 0; y < rows; ++y) memcpy(room + y * row, static_cast<const char *>(bytes) + y * a->bytes_per_row, row);
   VkBufferImageCopy r{}; r.bufferOffset = at; r.bufferRowLength = a->width; r.imageSubresource = {t->aspect,a->mip,0,1};
-  r.imageOffset = {a->x,a->y,a->z}; r.imageExtent = {a->width,a->height,a->depth}; full_barrier(u->cb);
-  vkCmdCopyBufferToImage(u->cb,chunk,t->image,VK_IMAGE_LAYOUT_GENERAL,1,&r); return VK_SUCCESS;
+  r.imageOffset = {a->x,a->y,a->z}; r.imageExtent = {a->width,a->height,a->depth};
+  Recorded copy{}; copy.kind = Recorded::TO_TEXTURE; copy.from = chunk; copy.image = t->image; copy.texels = r; record(u->queue->device, u, copy); return VK_SUCCESS;
 }
 int32_t rv_texture_write(void *texture, const void *bytes, const rv_blit_desc *a) {
   auto *t = static_cast<Texture *>(texture); Device *d = t->device; std::lock_guard<QueueLock> lock(d->qlock);
@@ -2127,7 +2164,7 @@ int32_t rv_dmabuf_import(void *device, const rv_dmabuf *a, bool render, void **o
   Command *u = upload_cmd(d); if (!u) { vkDestroyImageView(d->device, t->view, nullptr); return fail(VK_ERROR_OUT_OF_HOST_MEMORY); }
   VkImageLayout old = render || a->modifier == 0 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
   VkImageMemoryBarrier2 first[2] = {external_barrier(d, t->image, true, old), external_barrier(d, t->image, false, VK_IMAGE_LAYOUT_GENERAL)};
-  for (VkImageMemoryBarrier2 &b : first) { VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.imageMemoryBarrierCount = 1; info.pImageMemoryBarriers = &b; vkCmdPipelineBarrier2(u->cb, &info); }
+  for (VkImageMemoryBarrier2 &b : first) { Recorded handover{}; handover.kind = Recorded::BARRIER; handover.barrier = b; record(d, u, handover); }
   t->serial = ++d->external_serial; t->next_external = d->externals; d->externals = t;
   *out = t; return VK_SUCCESS;
 }

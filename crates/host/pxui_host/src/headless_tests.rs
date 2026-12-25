@@ -1,6 +1,8 @@
 //! A compositor's drawing without a screen: client buffers in, scanout buffers out.
 #[path = "../../../../tools/t/gbm.rs"]
 mod gbm;
+#[path = "refusal_tests.rs"]
+pub(crate) mod refusal;
 
 use crate::dmabuf::{self, Dmabuf, Plane};
 use crate::{BufferId, Graphics, PictureId, Pixels, TargetId};
