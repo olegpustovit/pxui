@@ -2,7 +2,7 @@
 //! and for a while. The step it was part of fails as [`Error::OutOfMemory`] (or does without it), and the same step again, when
 //! there is memory, leaves the picture a host that never ran short holds.
 use super::*;
-use pxui::Error;
+use pxui::{Error, Label, Point};
 use std::{collections::BTreeMap, path::PathBuf, process::Command};
 
 /// The layer is picked when the Vulkan instance is made, so the test proper runs in a process of its own.
@@ -32,6 +32,11 @@ impl Card {
     /// Of the calls of `name` from now on, `after` go through and the next `count` are refused.
     fn refuse(&self, name: &str, after: usize, count: usize) { std::fs::write(self.dir.join("refuse"), format!("{name} {after} {count}")).unwrap(); }
     fn give(&self) { std::fs::write(self.dir.join("refuse"), "").unwrap(); }
+    /// While busy, the card says of no frame that it is done unless it is waited for.
+    fn busy(&self, busy: bool) {
+        let file = self.dir.join("busy");
+        if busy { std::fs::write(file, "").unwrap(); } else { std::fs::remove_file(file).unwrap(); }
+    }
     /// How often each call was made since the last look; `refused` ones are counted under `!name`.
     fn calls(&self) -> BTreeMap<String, usize> {
         let path = self.dir.join("calls");
@@ -58,6 +63,8 @@ struct Desk {
     turn: u8,
     /// Of the window's texture, what was shown last: it may be larger.
     size: u32,
+    /// The word beside the window as it was before anything failed.
+    word: Vec<u8>,
 }
 
 const SIDE: u32 = 32;
@@ -69,6 +76,9 @@ impl Desk {
         self.ui.frame(&FrameIn::new(size.0, size.1), &mut |ui| {
             let node = ui.node("window", Node::stack().at(8., 8.).w_px(SIDE as f32).h_px(SIDE as f32));
             ui.canvas(&node, move |paint, rect| paint.image_region(rect, &image, Rect::new(0., 0., shown, shown), [0.; 4], WHITE).unwrap());
+            // Text, from the renderer's glyphs: a new renderer has to hold them all again.
+            let node = ui.node("word", Node::stack().at(40., 44.).w_px(24.).h_px(18.));
+            ui.canvas(&node, |paint, rect| { paint.text(Point::new(rect.x, rect.y), Label::BODY, 0., "Ag"); });
         }).unwrap();
     }
     /// The window's new pixels, in ordinary memory.
@@ -81,11 +91,18 @@ impl Desk {
     fn draw(&mut self) -> Result<(), Error> {
         match self.target { Some(target) => self.graphics.render_to(&self.ui, target).map(drop), None => self.graphics.render(&self.ui).map(drop) }
     }
-    /// The picture is the one of the colour painted last.
+    /// The picture is the one of the colour painted last, with the word beside it.
     #[track_caller]
     fn check(&mut self, what: &str) {
         let [blue, green, red, alpha] = self.color();
         assert_eq!(pixel(&mut self.graphics, 20, 20), [red, green, blue, alpha], "{what}");
+        let (width, _, pixels) = self.graphics.read_canvas().unwrap();
+        let word: Vec<u8> = (44..62).flat_map(|row| pixels[(row * width as usize + 40) * 4..][..24 * 4].iter().copied()).collect();
+        if self.word.is_empty() {
+            assert!(word.chunks_exact(4).any(|pixel| pixel != [0x20, 0x40, 0x60, 255]), "{what}: the word is not there");
+            self.word = word.clone();
+        }
+        assert!(word == self.word, "{what}: the word is not as it was");
     }
 }
 
@@ -143,6 +160,26 @@ fn new_target(d: &mut Desk) -> Result<(), Error> {
     Ok(())
 }
 
+/// A frame fails while the one before may still run: its renderer may not go before that is done.
+fn behind_a_running_frame(d: &mut Desk, card: &Card, name: &str) {
+    card.busy(true);
+    d.turn = d.turn.wrapping_add(1);
+    d.paint().unwrap();
+    frame(d).unwrap();
+    d.turn = d.turn.wrapping_add(1);
+    d.paint().unwrap();
+    card.calls();
+    card.refuse(name, 0, 1);
+    assert_eq!(frame(d), Err(Error::OutOfMemory), "{name}");
+    card.give();
+    frame(d).unwrap();
+    card.busy(false);
+    let made = card.calls();
+    assert!(made.contains_key(&format!("!{name}")), "{name} was not called");
+    assert!(!made.contains_key("early"), "after a refused {name}, what a running frame reads was destroyed: {made:?}");
+    d.check(name);
+}
+
 fn every_call_in_turn(card: &Card) {
     card.give();
     let canvas: [Case; 6] = [
@@ -166,7 +203,7 @@ fn every_call_in_turn(card: &Card) {
         let Some(client) = buffer(&graphics, (SIDE, SIDE), dmabuf::ARGB8888) else { return };
         let screen = buffer(&graphics, (64, 64), dmabuf::XRGB8888).unwrap();
         let window = graphics.add_picture(&ui).unwrap();
-        let mut d = Desk { ui, graphics, window, buffer: client, screen, target: None, turn: 0, size: SIDE };
+        let mut d = Desk { ui, graphics, window, buffer: client, screen, target: None, turn: 0, size: SIDE, word: Vec::new() };
         if straight { new_target(&mut d).unwrap(); }
         let cases = if straight { &scanout[..] } else { &canvas[..] };
         // Each case some times over, and the blocks of memory held after it.
@@ -177,6 +214,8 @@ fn every_call_in_turn(card: &Card) {
             card.blocks.get()
         };
         let before = held(&mut d);
+        d.check("before anything failed");
+        for name in ["vkQueueSubmit2", "vkEndCommandBuffer"] { behind_a_running_frame(&mut d, card, name); }
         for &(what, steps) in cases {
             // Warm, then see which calls one round makes.
             for _ in 0..4 { d.turn = d.turn.wrapping_add(1); for step in steps { step(&mut d).unwrap(); } }

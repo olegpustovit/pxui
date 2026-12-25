@@ -149,11 +149,12 @@ impl Surfaces {
         }
     }
 
-    pub(crate) fn retire(&mut self, completed: u64, renderer: &mut pxui::Renderer) -> Result<(), Error> {
+    /// `renderer`: none where it is gone, and with it all it knew of the buffers.
+    pub(crate) fn retire(&mut self, completed: u64, mut renderer: Option<&mut pxui::Renderer>) -> Result<(), Error> {
         for at in 0..self.buffers.len() {
             let Some(buffer) = self.buffers[at].as_ref().filter(|b| b.forgotten && b.used <= completed) else { continue; };
             if self.pictures.iter().any(|p| p.buffer == Some(at) || p.video == Some(at)) { continue; }
-            renderer.forget_image(&buffer.image, completed)?;
+            if let Some(renderer) = renderer.as_deref_mut() { renderer.forget_image(&buffer.image, completed)?; }
             buffer.destroy();
             self.buffers[at] = None;
         }

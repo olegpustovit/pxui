@@ -162,7 +162,8 @@ fn offscreen(device: &be::Device, (w, h): (i64, i64), format: TextureFormat) -> 
 impl Graphics {
     /// A hidden Wayland window still has a drawable offscreen canvas.
     pub fn can_draw(&self) -> bool {
-        self.renderer.is_some()
+        // Without one after a frame that failed: the next frame makes it.
+        self.renderer.is_some() || self.stale
     }
 
     pub fn open(window: &mut Window, ui: &mut Ui) -> Result<Self, Error> {
@@ -620,9 +621,13 @@ impl Graphics {
         Ok(())
     }
 
-    /// Another renderer for one that recorded a frame which never ran. The old one stays until there is room for it.
+    /// Another renderer for one that recorded a frame which never ran. The old one goes first, once nothing runs that reads its
+    /// memory: with it, and with the pictures no frame needs any more, goes what may be the only room for the next.
     fn renew(&mut self, ui: &Ui) -> Result<(), Error> {
         if !self.stale { return Ok(()); }
+        self.finish()?;
+        self.renderer = None;
+        self.retire_images(self.completed)?;
         let native = be::native_leased(&self.device).map_err(|failure| refused(Error::Host("could not lease graphics device"), failure))?;
         let format = if self.format == TextureFormat::Rgba8Unorm { TARGET_RGBA8 } else { TARGET_BGRA8 };
         let mut renderer = Renderer::new_with_target_record(ui, gpu(native), PxuiTargetDesc { format, ..PxuiTargetDesc::default() })?;
@@ -855,10 +860,10 @@ impl Graphics {
     }
 
     fn retire_images(&mut self, completed: u64) -> Result<(), pxui::Error> {
-        // A renderer whose frame never ran still counts what that frame read as in use: the next one lets it go.
-        if self.stale { return Ok(()); }
-        let renderer = self.renderer.as_mut().expect("Live graphics renderer");
-        self.surfaces.retire(completed, renderer)?;
+        // A renderer whose frame never ran still counts what that frame read as in use: it goes first, see `renew`.
+        if self.stale && self.renderer.is_some() { return Ok(()); }
+        let mut renderer = self.renderer.as_mut();
+        self.surfaces.retire(completed, renderer.as_deref_mut())?;
         self.images.retire_completed(completed, renderer)
     }
     pub fn sync_images(&mut self, namespace: usize) -> Result<bool, pxui::Error> {
