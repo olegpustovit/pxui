@@ -1531,6 +1531,7 @@ mod tests {
     unsafe extern "C" {
         fn pxui_drm_test_plug(host: *mut c_void, refusals: i32);
         fn pxui_drm_test_refuse_flips(host: *mut c_void, no_memory: i32, count: i32);
+        fn pxui_drm_test_refuse_power(host: *mut c_void, no_memory: i32, count: i32);
         fn pxui_drm_test_retry_wait(host: *mut c_void) -> u32;
     }
     /// A simulated screen with one picture shown.
@@ -1613,6 +1614,18 @@ mod tests {
         assert!(screen.pump(&mut events) && !screen.visible().unwrap());
         assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 250);
         until_back(&mut screen, &mut events);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_refused_power_off_leaves_the_screen_lit_and_says_so() {
+        let (mut screen, _) = lit();
+        unsafe { pxui_drm_test_refuse_power(screen.host, 1, 2) };
+        for _ in 0..2 { assert!(!screen.set_monitor_power(false).unwrap() && screen.visible().unwrap() && screen.frame_ready()); }
+        unsafe { pxui_drm_test_refuse_power(screen.host, 0, 1) };
+        assert!(screen.set_monitor_power(false).is_err() && screen.visible().unwrap());
+        assert!(screen.set_monitor_power(false).unwrap() && !screen.visible().unwrap());
+        // Woken for the next picture it shows nothing yet, and says "not turned off" to who asks: it has nothing to turn off.
+        assert!(screen.wake_with_next_frame().unwrap() && !screen.set_monitor_power(false).unwrap());
     }
     #[cfg(feature = "test-device")]
     #[test]

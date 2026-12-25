@@ -415,9 +415,9 @@ struct host {
     bool log;
     int refuse;
     // Stand-ins for the card's refusals: a screen not set up, setups still to refuse (less than 0: nothing is plugged in),
-    // and flips still to refuse with flip_error.
+    // flips still to refuse with flip_error, and turnings off with off_error.
     bool dark;
-    int setups_to_refuse,flips_to_refuse,flip_error;
+    int setups_to_refuse,flips_to_refuse,flip_error,offs_to_refuse,off_error;
     uint32_t dumped;
     enum libinput_led lit[4]; // the first keyboards' lights, and how often any were set
     unsigned lit_times;
@@ -1129,7 +1129,7 @@ static int64_t until_retry(const struct host *s,int64_t ns) {
 // "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0", and "v 1 0" to
 // leave for another virtual terminal until "v 0 0", and "u 0 0" to pull out a keyboard.
 // "h N 0" plugs the screen in again, its next N setups refused, or with N -1 pulls it out; "f E N" refuses the next N flips
-// of our own frames, for lack of memory with E 1 and as not valid with E 0.
+// of our own frames, for lack of memory with E 1 and as not valid with E 0. "p E N" refuses to turn the screen off, the same way.
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
     void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -1207,12 +1207,13 @@ static void simulated_connect(struct host *s) {
     else if (s->setups_to_refuse<0) s->retry_ms=0; // nothing is plugged in: the news of it brings it back
     else s->generation++;
 }
-// "h N 0" and "f E N" of the input script.
+// "h N 0", "f E N" and "p E N" of the input script.
 void pxui_drm_test_plug(struct host *s,int refusals) {
     s->setups_to_refuse=refusals; s->retry_ms=0;
     simulated_drop(s); simulated_connect(s);
 }
 void pxui_drm_test_refuse_flips(struct host *s,int no_memory,int count) { s->flip_error=no_memory?ENOMEM:EINVAL; s->flips_to_refuse=count; }
+void pxui_drm_test_refuse_power(struct host *s,int no_memory,int count) { s->off_error=no_memory?ENOMEM:EINVAL; s->offs_to_refuse=count; }
 uint32_t pxui_drm_test_retry_wait(struct host *s) { return s->retry_at?s->retry_ms:0; }
 #endif
 // A pause can arrive while rendering or race the ioctl. Leave the transition visible to
@@ -1250,6 +1251,11 @@ int pxui_drm_power(struct host *s,int on) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
         if (b.used!=1 || b.objects[0]!=3 || b.keys[0]!=5 || b.values[0]!=(unsigned)on) return -1;
+        if (!on && s->offs_to_refuse) {
+            s->offs_to_refuse--;
+            if (s->log) fprintf(stderr,"power off refused %llu\n",(unsigned long long)pxui_drm_now());
+            return s->off_error==ENOMEM?1:-1; // as a commit that failed
+        }
     } else
 #endif
     {
@@ -2213,6 +2219,7 @@ static void take_script(struct host *s) {
         else if (kind=='v') r.code=a!=0?8:9;
         else if (kind=='h') { r.code=10; r.x=a; }
         else if (kind=='f') { r.code=11; r.x=a; r.y=b; }
+        else if (kind=='p') { r.code=12; r.x=a; r.y=b; }
         else if (kind=='m') { r.kind=3; r.x=a; r.y=b; }
         else if (kind=='w') { r.kind=5; r.steps[0]=(int)a; r.steps[1]=(int)b; r.x=a/8; r.y=b/8; }
         else if (kind=='s') { r.kind=6; r.x=a; r.y=b; }
@@ -2303,6 +2310,7 @@ int pxui_drm_next(struct host *s,struct raw *r) {
         if (!r->kind) {
             if (r->code<8) { s->refuse=r->code; continue; }
             if (r->code==11) { pxui_drm_test_refuse_flips(s,r->x!=0,(int)r->y); continue; }
+            if (r->code==12) { pxui_drm_test_refuse_power(s,r->x!=0,(int)r->y); continue; }
             if (r->code==10) pxui_drm_test_plug(s,(int)r->x);
             else pxui_drm_suspend(s,r->code==8);
             tell(s->ready); // the next pump has the news, now
