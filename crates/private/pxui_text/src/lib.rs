@@ -1302,7 +1302,8 @@ impl Text {
         self.layouts = self.layouts.saturating_add(1);
         e.cached = false;
         e.cacheable = true;
-        let appended = if e.width == width.to_bits() && e.style == *style && e.rich.is_empty() && spans.is_empty()
+        // Text that can be cut may hold a space without width, as below.
+        let appended = if e.width == width.to_bits() && e.style == *style && style.ellipsis == Ellipsis::None && e.rich.is_empty() && spans.is_empty()
             && !e.text.is_empty() && e.shaped_with(&self.font_generation) {
             text.strip_prefix(e.text.as_str())
         } else {
@@ -1401,6 +1402,29 @@ impl Text {
                 if over.is_nan() || over <= 0.01 || narrow <= 0.0 { break; }
                 b.set_size(Some(narrow), height);
                 b.shape_until_scroll(&mut self.g.fs, true);
+            }
+        }
+        // cosmic-text begins the last line that an ellipsis may cut with the space it wrapped at. That space gets no width. Where its word
+        // would then fit on the line before, the character before the space gets that width, which holds the word off as the space did.
+        if style.ellipsis != Ellipsis::None && style.wrap != Wrap::None {
+            let led = |b: &Buffer| b.layout_runs().last().and_then(|run| {
+                let first = run.glyphs.first()?;
+                (first.start > 0 && run.text.get(first.start..first.end) == Some(" ")).then_some((run.line_i, first.start, first.w / first.font_size))
+            });
+            if let Some((line, at, wide)) = led(b) {
+                let before = b.lines[line].attrs_list().clone();
+                let last = b.lines[line].text()[..at].char_indices().next_back().map_or(0, |(from, _)| from);
+                for held in [false, true] {
+                    let mut list = before.clone();
+                    for (range, more) in [(at..at + 1, -wide), (last..at, if held { wide } else { 0.0 })] {
+                        if more == 0.0 { continue; }
+                        let spaced = cosmic_text::AttrsOwned::new(&before.get_span(range.start).letter_spacing(style.tracking / style.size + more));
+                        list.add_span(range, &spaced.as_attrs());
+                    }
+                    b.lines[line].set_attrs_list(list);
+                    b.shape_until_scroll(&mut self.g.fs, true);
+                    if led(b).is_some_and(|led| (led.0, led.1) == (line, at)) { break; }
+                }
             }
         }
         if let Some(system)=&mut self.system {
