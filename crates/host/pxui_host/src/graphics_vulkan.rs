@@ -156,7 +156,7 @@ fn offscreen(device: &be::Device, (w, h): (i64, i64), format: TextureFormat) -> 
         label: Some("pxui_host.canvas".into()), width: w, height: h, depth: 1, mip_levels: 1, sample_count: 1,
         format,
         usage: vec![TextureUsage::RenderAttachment, TextureUsage::TextureBinding, TextureUsage::TextureCopySrc],
-    }).map_err(refused(Error::Gpu))
+    }).map_err(|failure| refused(Error::Gpu, failure))
 }
 
 impl Graphics {
@@ -200,20 +200,20 @@ impl Graphics {
             create_driver: ogpu_vulkan::backend::create_for_ui,
             live_handles: ogpu_vulkan::impl_::live_handles,
         });
-        let driver = ogpu_core::impl_::create_driver().map_err(refused(Error::Host("could not create graphics driver")))?;
-        let device = be::create_device(driver).map_err(refused(Error::Host("could not create graphics device")))?;
+        let driver = ogpu_core::impl_::create_driver().map_err(|failure| refused(Error::Host("could not create graphics driver"), failure))?;
+        let device = be::create_device(driver).map_err(|failure| refused(Error::Host("could not create graphics device"), failure))?;
         let queue = match be::create_queue(&device) {
             Ok(queue) => queue,
-            Err(failure) => { let _ = be::destroy_device(&device); return Err(crate::refused(Error::Host("could not create graphics queue"))(failure)); }
+            Err(failure) => { let _ = be::destroy_device(&device); return Err(crate::refused(Error::Host("could not create graphics queue"), failure)); }
         };
         let hidden = configuration.is_none();
         let surface = match configuration {
             None => None,
-            Some(configuration) => Some(be::create_surface(&device, configuration).map_err(refused(Error::Host("could not create surface")))?),
+            Some(configuration) => Some(be::create_surface(&device, configuration).map_err(|failure| refused(Error::Host("could not create surface"), failure))?),
         };
         let format = if canvas { TextureFormat::Rgba8Unorm } else { TextureFormat::Bgra8Unorm };
         let canvas = if canvas { Some(offscreen(&device, extent.drawable, format)?) } else { None };
-        let native = be::native_leased(&device).map_err(refused(Error::Host("could not lease graphics device")))?;
+        let native = be::native_leased(&device).map_err(|failure| refused(Error::Host("could not lease graphics device"), failure))?;
         let renderer = Renderer::new_with_target_record(
             ui,
             gpu(native),
@@ -303,7 +303,7 @@ impl Graphics {
         let scale = window.scale() as f32;
         if window.extent() == self.extent { self.scale = scale; return Ok(()); }
         if let Some(surface) = &self.surface {
-            be::configure(surface, configuration(window)).map_err(refused(Error::Host("could not reconfigure surface")))?;
+            be::configure(surface, configuration(window)).map_err(|failure| refused(Error::Host("could not reconfigure surface"), failure))?;
         }
         self.set_extent(window.extent())?;
         self.scale = scale;
@@ -333,8 +333,8 @@ impl Graphics {
     }
 
     fn pass(commands: &be::Commands, encoder: &RenderEncoder, size: [u32; 2], scale: f32) -> Result<Pass, Error> {
-        let commands = be::native_commands(commands).map_err(refused(Error::Host("could not read command buffer")))?;
-        let native = be::native_pass(encoder).map_err(refused(Error::Host("could not read render pass")))?;
+        let commands = be::native_commands(commands).map_err(|failure| refused(Error::Host("could not read command buffer"), failure))?;
+        let native = be::native_pass(encoder).map_err(|failure| refused(Error::Host("could not read render pass"), failure))?;
         Ok(Pass {
             size: core::mem::size_of::<Pass>() as u32,
             vk_command_buffer: native.vk_command_buffer,
@@ -389,7 +389,7 @@ impl Graphics {
                 // The first present maps a window opened hidden, even if its canvas is unchanged.
                 self.surface = Some(
                     be::create_surface(&self.device, configuration(window))
-                        .map_err(refused(Error::Host("could not create surface")))?,
+                        .map_err(|failure| refused(Error::Host("could not create surface"), failure))?,
                 );
                 self.hidden = false;
                 self.present_debt = true;
@@ -423,7 +423,7 @@ impl Graphics {
         if force || self.held.is_none() || self.presented_revision.is_none() { self.held = Some(DamageList::full(viewport)); }
 
         let frame = match self.surface.as_ref() {
-            Some(surface) => match be::acquire_sync_reusing(surface, &mut self.frame).map_err(refused(Error::Host("could not acquire swapchain image")))? {
+            Some(surface) => match be::acquire_sync_reusing(surface, &mut self.frame).map_err(|failure| refused(Error::Host("could not acquire swapchain image"), failure))? {
                 AcquireResult::Acquired(frame) => Some(frame),
                 _ => return Ok(false),
             },
@@ -455,7 +455,7 @@ impl Graphics {
     /// Allocates: the import.
     pub fn add_target(&mut self, dmabuf: &Dmabuf) -> Result<TargetId, Error> {
         if (i64::from(dmabuf.width), i64::from(dmabuf.height)) != self.extent.drawable { return Err(Error::InvalidInput); }
-        let texture = be::import_dmabuf(&self.device, dmabuf, true).map_err(refused(Error::Gpu))?;
+        let texture = be::import_dmabuf(&self.device, dmabuf, true).map_err(|failure| refused(Error::Gpu, failure))?;
         if self.canvas.is_none() && be::texture_descriptor(&texture).format != self.format { let _ = be::destroy_texture(&texture); return Err(Error::InvalidInput); }
         let target = Some(Target { texture, stale: DamageList::full(self.canvas_px()), used: 0, passes: Passes::default() });
         let at = match self.targets.iter().position(Option::is_none) {
@@ -470,7 +470,7 @@ impl Graphics {
         let mut target = self.targets.get_mut(id.0 as usize).and_then(Option::take).ok_or(Error::InvalidInput)?;
         if self.last == Some(id.0 as usize) { self.last = None; }
         target.passes = Passes::default();
-        be::destroy_texture(&target.texture).map_err(refused(Error::Gpu))
+        be::destroy_texture(&target.texture).map_err(|failure| refused(Error::Gpu, failure))
     }
 
     /// Draws what changed and brings `target` up to date with it: only what changed since that buffer was last written is copied,
@@ -532,7 +532,7 @@ impl Graphics {
     pub fn read_canvas(&mut self) -> Result<(u32, u32, Vec<u8>), Error> {
         self.finish()?;
         let (width, height) = self.extent.drawable;
-        let mut pixels = be::read_texture(self.last_frame()?, width * 4).map_err(refused(Error::Host("could not read canvas")))?;
+        let mut pixels = be::read_texture(self.last_frame()?, width * 4).map_err(|failure| refused(Error::Host("could not read canvas"), failure))?;
         if self.format == TextureFormat::Bgra8Unorm { for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); pixel[3] = 255; } }
         Ok((width as u32, height as u32, pixels))
     }
@@ -549,7 +549,7 @@ impl Graphics {
     fn reap(&mut self) -> Result<(), Error> {
         for at in 0..IN_FLIGHT {
             let Some(flight) = &self.flights[at] else { continue; };
-            if !be::poll_through(&self.queue, flight.epoch).map_err(refused(Error::Host("could not poll GPU work")))? { continue; }
+            if !be::poll_through(&self.queue, flight.epoch).map_err(|failure| refused(Error::Host("could not poll GPU work"), failure))? { continue; }
             self.completed = self.completed.max(flight.serial);
             self.flights[at] = None;
         }
@@ -561,14 +561,14 @@ impl Graphics {
         self.reap()?;
         if let Some(at) = self.flights.iter().position(Option::is_none) { return Ok(at); }
         let oldest = self.flights.iter().flatten().map(|f| f.epoch).min().unwrap_or(0);
-        be::complete_through(&self.queue, oldest).map_err(refused(Error::Host("could not complete GPU work")))?;
+        be::complete_through(&self.queue, oldest).map_err(|failure| refused(Error::Host("could not complete GPU work"), failure))?;
         self.reap()?;
         self.flights.iter().position(Option::is_none).ok_or(Error::State)
     }
 
     /// Waits for every frame.
     fn finish(&mut self) -> Result<(), Error> {
-        self.wait().map_err(refused(Error::Host("could not wait for graphics")))?;
+        self.wait().map_err(|failure| refused(Error::Host("could not wait for graphics"), failure))?;
         self.flights = [const { None }; IN_FLIGHT];
         self.completed = self.submission;
         self.retire_images(self.completed)
@@ -594,8 +594,8 @@ impl Graphics {
         let commands = match self.commands.take() {
             Some(commands) => be::rebegin_commands(&commands).map(|()| commands),
             None => be::begin_commands(&self.queue),
-        }.map_err(refused(Error::Host("could not begin commands")))?;
-        if shared { be::fence_next_commit(&self.queue).map_err(refused(Error::Host("could not ask for a fence")))?; }
+        }.map_err(|failure| refused(Error::Host("could not begin commands"), failure))?;
+        if shared { be::fence_next_commit(&self.queue).map_err(|failure| refused(Error::Host("could not ask for a fence"), failure))?; }
         let serial = self.submission;
         let receipt = match self.record_frame(ui, &commands, target, present, has_layers, prepared) {
             Ok(receipt) => receipt,
@@ -623,7 +623,7 @@ impl Graphics {
     /// Another renderer for one that recorded a frame which never ran. The old one stays until there is room for it.
     fn renew(&mut self, ui: &Ui) -> Result<(), Error> {
         if !self.stale { return Ok(()); }
-        let native = be::native_leased(&self.device).map_err(refused(Error::Host("could not lease graphics device")))?;
+        let native = be::native_leased(&self.device).map_err(|failure| refused(Error::Host("could not lease graphics device"), failure))?;
         let format = if self.format == TextureFormat::Rgba8Unorm { TARGET_RGBA8 } else { TARGET_BGRA8 };
         let mut renderer = Renderer::new_with_target_record(ui, gpu(native), PxuiTargetDesc { format, ..PxuiTargetDesc::default() })?;
         self.lend_pictures(&mut renderer)?;
@@ -655,7 +655,7 @@ impl Graphics {
         let animation_only = !self.canvas_pending && has_layers && self.composed.is_some();
         let damage = animation_only.then(|| layer_damage(ui, scale, size));
         renderer.exclude_promoted(has_layers)?;
-        let native = be::native_commands(commands).map_err(refused(Error::Host("could not read command buffer")))?;
+        let native = be::native_commands(commands).map_err(|failure| refused(Error::Host("could not read command buffer"), failure))?;
         let ui_commands = Commands { size: core::mem::size_of::<Commands>() as u32, vk_command_buffer: native.vk_command_buffer, mtl_command_buffer: native.mtl_command_buffer };
         self.submission = self.submission.saturating_add(1);
         renderer.prepare(&ui_commands, self.submission, self.completed)?;
@@ -688,15 +688,15 @@ impl Graphics {
                 let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.canvas, color)?;
                 let pass = Self::pass(commands, &encoder, size, scale)?;
                 for &rect in &rects[..count] {
-                    be::clear_rect(&encoder, scissor(rect), [clear.0 as f32, clear.1 as f32, clear.2 as f32, 1.0]).map_err(refused(Error::Host("could not clear damage")))?;
+                    be::clear_rect(&encoder, scissor(rect), [clear.0 as f32, clear.1 as f32, clear.2 as f32, 1.0]).map_err(|failure| refused(Error::Host("could not clear damage"), failure))?;
                 }
                 let mut blurred = false;
                 let mut split = |_: pxui::Recorder| { blurred = true; Err(Error::Host("a backdrop blur needs the whole canvas")) };
                 let drawn = if count == 1 {
-                    be::set_scissor(&encoder, scissor(rects[0])).map_err(refused(Error::Host("could not limit drawing")))?;
+                    be::set_scissor(&encoder, scissor(rects[0])).map_err(|failure| refused(Error::Host("could not limit drawing"), failure))?;
                     renderer.draw_damage(&pass, rects[0], &mut split)
                 } else { renderer.draw_damage_rects(&pass, &rects[..count], &mut split) };
-                be::end_render(&encoder).map_err(refused(Error::Host("could not end render pass")))?;
+                be::end_render(&encoder).map_err(|failure| refused(Error::Host("could not end render pass"), failure))?;
                 // ponytail: any blur the damage meets redraws the whole canvas; a cached backdrop would redraw only its own area.
                 if blurred { (partial, changed) = (false, DamageList::full(whole)); } else { drawn?; }
             }
@@ -719,10 +719,10 @@ impl Graphics {
             let color = color_attachment(target, load, (0.0, 0.0, 0.0, 1.0));
             let encoder = open_pass(&self.device, commands, &mut passes.target, &mut passes.composite, color)?;
             let pass = Self::pass(commands, &encoder, size, scale)?;
-            let canvas = be::native_texture(canvas).map_err(refused(Error::Host("could not read canvas texture")))?;
+            let canvas = be::native_texture(canvas).map_err(|failure| refused(Error::Host("could not read canvas texture"), failure))?;
             let image = Image::rgba8(canvas.width, canvas.height, canvas.vk_image_view, canvas.mtl_texture);
             renderer.composite(&pass, Some(&image), damage)?;
-            be::end_render(&encoder).map_err(refused(Error::Host("could not end composite pass")))?;
+            be::end_render(&encoder).map_err(|failure| refused(Error::Host("could not end composite pass"), failure))?;
         }
 
         let copy_from = if has_layers { self.composed.as_ref() } else { self.canvas.as_ref() };
@@ -743,20 +743,20 @@ impl Graphics {
                         Some(&rects[..changed.rects().len()])
                     }
                 };
-                be::commit_present_damage(commands, copy_from.ok_or(Error::State)?, frame, rects).map_err(refused(Error::Host("could not present")))
+                be::commit_present_damage(commands, copy_from.ok_or(Error::State)?, frame, rects).map_err(|failure| refused(Error::Host("could not present"), failure))
             }
             (None, Some(target)) => {
                 for &r in changed.rects() { target.stale.add(r, whole); }
                 if let Some(canvas) = copy_from {
                     let mut rects = [scissor([0; 4]); 8];
                     for (to, r) in rects.iter_mut().zip(target.stale.rects()) { *to = scissor([r.x, r.y, r.w, r.h].map(|v| v as u32)); }
-                    be::blit_texture(commands, canvas, &target.texture, Some(&rects[..target.stale.rects().len()])).map_err(refused(Error::Host("could not copy to the target")))?;
+                    be::blit_texture(commands, canvas, &target.texture, Some(&rects[..target.stale.rects().len()])).map_err(|failure| refused(Error::Host("could not copy to the target"), failure))?;
                 }
-                let receipt = be::commit(commands).map_err(refused(Error::Host("could not submit")))?;
+                let receipt = be::commit(commands).map_err(|failure| refused(Error::Host("could not submit"), failure))?;
                 (target.stale, target.used) = (DamageList::default(), self.submission);
                 Ok(receipt)
             }
-            (None, None) => be::commit(commands).map_err(refused(Error::Host("could not submit"))),
+            (None, None) => be::commit(commands).map_err(|failure| refused(Error::Host("could not submit"), failure)),
         }
     }
 
@@ -782,7 +782,7 @@ impl Graphics {
         self.finish()?;
         let stride = size[0] as i64 * 4;
         let canvas_pixels = be::read_texture(self.drawn()?, stride)
-            .map_err(refused(Error::Host("could not read canvas")))?;
+            .map_err(|failure| refused(Error::Host("could not read canvas"), failure))?;
         self.renew(ui)?;
         let resize = self.check.as_ref().map_or(true, |t| {
             be::native_texture(t).map(|n| n.width != size[0] || n.height != size[1]).unwrap_or(true)
@@ -794,9 +794,9 @@ impl Graphics {
         let check = self.check.as_ref().ok_or(Error::Host("canvas check target missing"))?;
         let renderer = self.renderer.as_mut().expect("Live graphics renderer");
         let ground = ui.theme().tokens.panel;
-        let commands = be::begin_commands(&self.queue).map_err(refused(Error::Host("could not begin canvas check")))?;
+        let commands = be::begin_commands(&self.queue).map_err(|failure| refused(Error::Host("could not begin canvas check"), failure))?;
         renderer.exclude_promoted(!ui.promoted().is_empty())?;
-        let native = be::native_commands(&commands).map_err(refused(Error::Host("could not read command buffer")))?;
+        let native = be::native_commands(&commands).map_err(|failure| refused(Error::Host("could not read command buffer"), failure))?;
         let ui_commands = Commands {
             size: core::mem::size_of::<Commands>() as u32,
             vk_command_buffer: native.vk_command_buffer,
@@ -809,18 +809,18 @@ impl Graphics {
             be::render_encoder(&commands, &RenderTarget {
                 colors: vec![color_attachment(check, load, clear)],
                 depth: None,
-            }).map_err(refused(Error::Host("could not open canvas check pass")))
+            }).map_err(|failure| refused(Error::Host("could not open canvas check pass"), failure))
         };
         let clear = (ground.r as f64 / 255.0, ground.g as f64 / 255.0, ground.b as f64 / 255.0, 1.0);
         let encoder = open(Load::Clear, clear)?;
         let pass = Self::pass(&commands, &encoder, size, scale)?;
         draw_canvas(renderer, &commands, check, encoder, pass, &mut || open(Load::Load, (0.0, 0.0, 0.0, 1.0)))?;
-        let receipt = be::commit(&commands).map_err(refused(Error::Host("could not submit canvas check")))?;
+        let receipt = be::commit(&commands).map_err(|failure| refused(Error::Host("could not submit canvas check"), failure))?;
         self.stale = false;
         be::complete_through(&self.queue, receipt.epoch)
-            .map_err(refused(Error::Host("could not finish canvas check")))?;
+            .map_err(|failure| refused(Error::Host("could not finish canvas check"), failure))?;
         self.completed = self.submission;
-        let check_pixels = be::read_texture(check, stride).map_err(refused(Error::Host("could not read canvas check")))?;
+        let check_pixels = be::read_texture(check, stride).map_err(|failure| refused(Error::Host("could not read canvas check"), failure))?;
         // The padding byte of an XRGB target means nothing.
         let bytes = if self.format == TextureFormat::Bgra8Unorm { 3 } else { 4 };
         Ok(canvas_pixels.chunks_exact(4).zip(check_pixels.chunks_exact(4)).all(|(a, b)| a[..bytes] == b[..bytes]))
@@ -834,18 +834,18 @@ impl Graphics {
             label: Some("pxui_host.image".into()), width: w, height: h, depth: 1, mip_levels: 1, sample_count: 1,
             format: TextureFormat::Rgba8Unorm,
             usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
-        }).map_err(refused(Error::Gpu))?;
+        }).map_err(|failure| refused(Error::Gpu, failure))?;
         be::write_texture(
             &texture, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: w, height: h, depth: 1 }, w * 4, rgba,
-        ).map_err(refused(Error::Gpu))?;
-        let native = be::native_texture(&texture).map_err(refused(Error::Gpu))?;
+        ).map_err(|failure| refused(Error::Gpu, failure))?;
+        let native = be::native_texture(&texture).map_err(|failure| refused(Error::Gpu, failure))?;
         let image = Image::rgba8(native.width, native.height, native.vk_image_view, native.mtl_texture);
         self.extras.push(texture);
         Ok(image)
     }
 
     pub fn close(self) -> Result<(), Error> {
-        self.wait().map_err(refused(Error::Host("could not wait for graphics completion")))
+        self.wait().map_err(|failure| refused(Error::Host("could not wait for graphics completion"), failure))
     }
 
     /// Waits for submitted work a draw did not already wait for: the backend refuses an epoch that is complete.
@@ -923,12 +923,12 @@ pub(crate) fn open_pass(
     target.colors.clear();
     target.colors.push(color);
     if let Some(pass) = cached {
-        if pass.reload(target).map_err(refused(Error::Host("could not change render pass")))? {
-            return be::render_prepared(commands, pass).map_err(refused(Error::Host("could not reopen render pass")));
+        if pass.reload(target).map_err(|failure| refused(Error::Host("could not change render pass"), failure))? {
+            return be::render_prepared(commands, pass).map_err(|failure| refused(Error::Host("could not reopen render pass"), failure));
         }
     }
-    let pass = be::prepare_render_target(device, target.clone()).map_err(refused(Error::Host("could not prepare render target")))?;
-    be::render_prepared(commands, cached.insert(pass)).map_err(refused(Error::Host("could not open render pass")))
+    let pass = be::prepare_render_target(device, target.clone()).map_err(|failure| refused(Error::Host("could not prepare render target"), failure))?;
+    be::render_prepared(commands, cached.insert(pass)).map_err(|failure| refused(Error::Host("could not open render pass"), failure))
 }
 
 fn draw_canvas(
@@ -936,13 +936,13 @@ fn draw_canvas(
     pass: Pass, resume: &mut dyn FnMut() -> Result<RenderEncoder, Error>,
 ) -> Result<(), Error> {
     renderer.draw_with_split(&pass, &mut |record| {
-        be::end_render(&encoder).map_err(refused(Error::Host("could not end render pass for backdrop")))?;
-        let native = be::native_texture(canvas).map_err(refused(Error::Host("could not read canvas for backdrop")))?;
+        be::end_render(&encoder).map_err(|failure| refused(Error::Host("could not end render pass for backdrop"), failure))?;
+        let native = be::native_texture(canvas).map_err(|failure| refused(Error::Host("could not read canvas for backdrop"), failure))?;
         record(&Image::rgba8(native.width, native.height, native.vk_image_view, native.mtl_texture))?;
         encoder = resume()?;
         Graphics::pass(commands, &encoder, [pass.width_px, pass.height_px], pass.scale)
     })?;
-    be::end_render(&encoder).map_err(refused(Error::Host("could not end render pass")))
+    be::end_render(&encoder).map_err(|failure| refused(Error::Host("could not end render pass"), failure))
 }
 
 fn layer_damage(ui: &Ui, scale: f32, size: [u32; 2]) -> [u32; 4] {

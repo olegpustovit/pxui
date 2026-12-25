@@ -22,7 +22,7 @@ struct Texture {
 }
 /// A GPU refusal: the backend's own detail stays in its log; the caller gets the typed error.
 fn error(failure: ogpu_core::error::Error) -> Error {
-    crate::refused(Error::Gpu)(failure)
+    crate::refused(Error::Gpu, failure)
 }
 
 pub struct ImageCache {

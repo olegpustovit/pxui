@@ -43,8 +43,8 @@ mod images;
 
 /// What a refusal of the GPU's is to the app: running out of memory or other room is told apart, as the call may succeed later.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", windows))]
-pub(crate) fn refused(otherwise: pxui::Error) -> impl FnOnce(ogpu_core::error::Error) -> pxui::Error {
-    move |error| if error.kind == ogpu_core::error::ErrorKind::Capacity { pxui::Error::OutOfMemory } else { otherwise }
+pub(crate) fn refused(otherwise: pxui::Error, error: ogpu_core::error::Error) -> pxui::Error {
+    if error.kind == ogpu_core::error::ErrorKind::Capacity { pxui::Error::OutOfMemory } else { otherwise }
 }
 
 /// GPU texture bytes attributable to one window.
