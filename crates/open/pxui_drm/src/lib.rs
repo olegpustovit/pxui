@@ -18,6 +18,8 @@ mod theme;
 pub type Error = &'static str;
 /// Presentation interrupted by seat loss. Pump again to receive focus and output changes.
 pub const SESSION_CHANGED: Error = "DRM session changed";
+/// The card had no memory for this frame. The picture before is still on the screen; present again later, not at once.
+pub const OUT_OF_MEMORY: Error = "no memory to show this frame";
 /// Window size in logical points and drawable size in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
@@ -1273,6 +1275,9 @@ impl Window {
             self.frames.requested = true;
             return Err(SESSION_CHANGED);
         }
+        if rc == 2 {
+            return Err(OUT_OF_MEMORY);
+        }
         if rc != 0 {
             return Err("atomic commit");
         }
@@ -1521,6 +1526,115 @@ mod tests {
         assert!(screen.pump(&mut events));
         assert!(matches!(events[1], Event::FocusGained));
         assert_ne!(screen.generation(), generation);
+    }
+    #[cfg(feature = "test-device")]
+    unsafe extern "C" {
+        fn pxui_drm_test_plug(host: *mut c_void, refusals: i32);
+        fn pxui_drm_test_refuse_flips(host: *mut c_void, no_memory: i32, count: i32);
+        fn pxui_drm_test_retry_wait(host: *mut c_void) -> u32;
+    }
+    /// A simulated screen with one picture shown.
+    #[cfg(feature = "test-device")]
+    fn lit() -> (Window, Vec<Event>) {
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(64);
+        screen.present(None, None).unwrap();
+        assert!(screen.pump(&mut events) && screen.frame_ready());
+        events.clear();
+        (screen, events)
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_flip_without_memory_keeps_the_screen_and_can_be_tried_again() {
+        let (mut screen, mut events) = lit();
+        let generation = screen.generation();
+        mem_sys::local_reset();
+        for refusals in [1, 40] {
+            unsafe { pxui_drm_test_refuse_flips(screen.host, 1, refusals) };
+            for _ in 0..refusals {
+                assert_eq!(screen.present(None, None).unwrap_err(), OUT_OF_MEMORY);
+                assert!(screen.pump(&mut events) && screen.frame_ready());
+            }
+            screen.present(None, None).unwrap();
+            assert!(screen.pump(&mut events) && screen.frame_ready());
+        }
+        assert!(events.is_empty());
+        assert_eq!(screen.generation(), generation);
+        assert!(screen.visible().unwrap());
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    /// Pump and sleep until the screen is back. The number of sleeps that took, and how long.
+    #[cfg(feature = "test-device")]
+    fn until_back(screen: &mut Window, events: &mut Vec<Event>) -> (u32, f64) {
+        let (start, mut sleeps) = (screen.time(), 0);
+        while !screen.visible().unwrap() {
+            screen.wait(Some(screen.time() + 2.));
+            sleeps += 1;
+            assert!(sleeps < 20, "the wait for the next try does not sleep");
+            events.clear();
+            assert!(screen.pump(events));
+        }
+        (sleeps, screen.time() - start)
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_screen_that_refuses_its_setup_is_tried_again_ever_later() {
+        let (mut screen, mut events) = lit();
+        let generation = screen.generation();
+        unsafe { pxui_drm_test_plug(screen.host, 3) };
+        assert!(screen.pump(&mut events) && !screen.visible().unwrap() && !screen.frame_ready());
+        assert!(matches!(events[..], [Event::FocusLost]));
+        assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 250);
+        // 250 ms, 500 ms and 1 s: nothing else wakes the caller.
+        let (sleeps, took) = until_back(&mut screen, &mut events);
+        assert!((1.7..2.6).contains(&took) && sleeps <= 4, "{sleeps} sleeps, {took} s");
+        assert_eq!(screen.generation(), generation + 1);
+        assert!(events.iter().any(|e| matches!(e, Event::FocusGained)));
+        assert!(screen.frame_ready());
+        screen.present(None, None).unwrap();
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_pulled_screen_is_not_tried_until_it_is_back() {
+        let (mut screen, mut events) = lit();
+        unsafe { pxui_drm_test_plug(screen.host, -1) };
+        assert!(screen.pump(&mut events) && !screen.visible().unwrap());
+        assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 0);
+        let start = screen.time();
+        screen.wait(Some(start + 0.4));
+        assert!(screen.time() - start >= 0.39);
+        unsafe { pxui_drm_test_plug(screen.host, 0) };
+        assert!(screen.pump(&mut events) && screen.visible().unwrap() && screen.frame_ready());
+        // A sleep of the session's ends the tries, and its end begins them again.
+        unsafe { pxui_drm_test_plug(screen.host, 2) };
+        screen.set_suspended(true).unwrap();
+        assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 0);
+        screen.set_suspended(false).unwrap();
+        assert!(screen.pump(&mut events) && !screen.visible().unwrap());
+        assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 250);
+        until_back(&mut screen, &mut events);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_refused_mode_sets_a_shown_screen_up_again_and_fails_the_first_one() {
+        // At the start there is no screen to go back to.
+        let mut screen = Window::test_device().unwrap();
+        unsafe { pxui_drm_test_refuse_flips(screen.host, 0, 1) };
+        assert_eq!(screen.present(None, None).unwrap_err(), "atomic commit");
+        // A flip refused as not valid is a fault, as before: only a mode is set up again.
+        let (mut screen, mut events) = lit();
+        unsafe { pxui_drm_test_refuse_flips(screen.host, 0, 1) };
+        assert_eq!(screen.present(None, None).unwrap_err(), "atomic commit");
+        // The first flip after a return sets the mode.
+        screen.set_suspended(true).unwrap();
+        screen.set_suspended(false).unwrap();
+        assert!(screen.pump(&mut events) && screen.frame_ready());
+        unsafe { pxui_drm_test_refuse_flips(screen.host, 0, 1) };
+        assert_eq!(screen.present(None, None).unwrap_err(), SESSION_CHANGED);
+        events.clear();
+        assert!(screen.pump(&mut events) && !screen.visible().unwrap());
+        until_back(&mut screen, &mut events);
+        screen.present(None, None).unwrap();
     }
     #[cfg(feature = "test-device")]
     #[test]

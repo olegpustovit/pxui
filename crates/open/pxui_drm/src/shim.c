@@ -330,6 +330,10 @@ struct host {
     char composed[256]; // more than a character, until the caller takes it
     _Atomic bool enabled,disabling; // libseat may call back on the input thread too, while that opens a device
     bool failed,started,pending,suspended;
+    // A screen whose setup or first mode failed is tried again at retry_at, and then ever less often.
+    uint64_t retry_at; uint32_t retry_ms;
+    bool shown_once; // a frame has reached a screen of ours
+    bool lost_damage; // a frame was refused: the screen lacks more than the next one's damage says
     struct device card;
     struct output output;
     uint32_t home; // the screen we began on
@@ -410,6 +414,10 @@ struct host {
     uint64_t seen_at;
     bool log;
     int refuse;
+    // Stand-ins for the card's refusals: a screen not set up, setups still to refuse (less than 0: nothing is plugged in),
+    // and flips still to refuse with flip_error.
+    bool dark;
+    int setups_to_refuse,flips_to_refuse,flip_error;
     uint32_t dumped;
     enum libinput_led lit[4]; // the first keyboards' lights, and how often any were set
     unsigned lit_times;
@@ -972,7 +980,7 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     if (overlay && client->fence>=0 && !o->overlay.prop[IN] && !readable(client->fence,1000)) return -1;
     if (fence>=0 && (s->basic || !p->prop[IN]) && !readable(fence,1000)) return -1;
     uint32_t blob=0;
-    if (!s->basic && p->prop[DAMAGE] && count && s->started && !s->front)
+    if (!s->basic && p->prop[DAMAGE] && count && s->started && !s->front && !s->lost_damage)
         drmModeCreatePropertyBlob(fd,damage,count*sizeof(struct drm_mode_rect),&blob);
     struct batch b={0};
     unsigned flags=DRM_MODE_PAGE_FLIP_EVENT;
@@ -1057,7 +1065,11 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
     }
     if (!rc) { s->sent=pxui_drm_now(); s->flip_deadline=s->sent+2000000000ULL; }
     if (blob) drmModeDestroyPropertyBlob(fd,blob);
-    if (!rc) { s->front=imported; s->overlay=overlay; s->started=s->pending=true; flying(s,s->sent); }
+    if (!rc) {
+        s->front=imported; s->overlay=overlay; s->started=s->pending=true; flying(s,s->sent);
+        if (s->retry_ms) fprintf(stderr,"screen is back\n");
+        s->shown_once=true; s->lost_damage=false; s->retry_ms=0;
+    }
     if (with) {
         pthread_mutex_lock(&s->in);
         if (!rc) {
@@ -1093,6 +1105,21 @@ static void init_locks(struct host *s) {
     pthread_cond_init(&s->moved,&clock);
     pthread_condattr_destroy(&clock);
 }
+// The next try at a screen: soon, then ever less often. The first failure is told.
+enum { RETRY_FIRST_MS=250, RETRY_MOST_MS=4000 };
+static void retry_later(struct host *s) {
+    if (!s->retry_ms) fprintf(stderr,"screen setup failed; trying again\n");
+    s->retry_ms=!s->retry_ms?RETRY_FIRST_MS:s->retry_ms<RETRY_MOST_MS/2?s->retry_ms*2:RETRY_MOST_MS;
+    s->retry_at=pxui_drm_now()+s->retry_ms*1000000ull;
+}
+static bool retry_due(const struct host *s) { return s->retry_at && s->enabled && !s->suspended && pxui_drm_now()>=s->retry_at; }
+// A sleep of `ns`, or less when a screen is to be tried again.
+static int64_t until_retry(const struct host *s,int64_t ns) {
+    if (!s->retry_at || !s->enabled || s->suspended) return ns;
+    uint64_t now=pxui_drm_now();
+    int64_t left=s->retry_at>now?(int64_t)(s->retry_at-now):0;
+    return ns<0 || ns>left?left:ns;
+}
 #ifdef PXUI_DRM_TEST_DEVICE
 // No seat or card. Export real render-node buffers and acknowledge each commit on the next pump, or
 // at the next refresh when PXUI_DRM_TEST_HZ gives a rate.
@@ -1101,6 +1128,8 @@ static void init_locks(struct host *s) {
 // "d KIND 0" for the keyboard the next keys are from (0 a PC's, 1 Apple's, 2 a remapper's), and
 // "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0", and "v 1 0" to
 // leave for another virtual terminal until "v 0 0", and "u 0 0" to pull out a keyboard.
+// "h N 0" plugs the screen in again, its next N setups refused, or with N -1 pulls it out; "f E N" refuses the next N flips
+// of our own frames, for lack of memory with E 1 and as not valid with E 0.
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
     void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -1162,6 +1191,29 @@ static void simulated_wait(struct host *s) {
 static int simulated_flip(int fd,struct batch *b,unsigned flags,uint64_t tag) {
     return fd==-1 && tag && b->used>=10 && (flags&DRM_MODE_PAGE_FLIP_EVENT) ? 0 : -1;
 }
+// The screen goes, as drop_output takes it, and nothing of it stays.
+static void simulated_drop(struct host *s) {
+    pthread_mutex_lock(&s->in);
+    s->live=s->flying=false;
+    pthread_mutex_unlock(&s->in);
+    s->started=s->pending=s->blanked=false;
+    drop_early(s);
+    s->front=0; s->overlay=false; s->dark=true;
+}
+static void simulated_connect(struct host *s) {
+    s->retry_at=0;
+    s->dark=s->setups_to_refuse!=0;
+    if (s->setups_to_refuse>0) { s->setups_to_refuse--; retry_later(s); }
+    else if (s->setups_to_refuse<0) s->retry_ms=0; // nothing is plugged in: the news of it brings it back
+    else s->generation++;
+}
+// "h N 0" and "f E N" of the input script.
+void pxui_drm_test_plug(struct host *s,int refusals) {
+    s->setups_to_refuse=refusals; s->retry_ms=0;
+    simulated_drop(s); simulated_connect(s);
+}
+void pxui_drm_test_refuse_flips(struct host *s,int no_memory,int count) { s->flip_error=no_memory?ENOMEM:EINVAL; s->flips_to_refuse=count; }
+uint32_t pxui_drm_test_retry_wait(struct host *s) { return s->retry_at?s->retry_ms:0; }
 #endif
 // A pause can arrive while rendering or race the ioctl. Leave the transition visible to
 // the next pump, even if an enable followed the disable in the very same dispatch.
@@ -1206,8 +1258,9 @@ int pxui_drm_power(struct host *s,int on) {
     }
     claim(s); // no commit of the cursor's beside it
     if (s->seat && submit(s->card.fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) {
+        int error=errno;
         pthread_mutex_unlock(&s->kms);
-        return check_seat(s)>0 ? 1 : -1;
+        return check_seat(s)>0 || error==ENOMEM ? 1 : -1;
     }
     s->blanked=!on;
 #ifdef PXUI_DRM_TEST_DEVICE
@@ -1288,6 +1341,20 @@ int pxui_drm_present_early(struct host *s) {
     if (out>=0) close(out);
     return rc?-1:0;
 }
+static void disconnect(struct host *s);
+// What a refused frame of our own means to the caller. 2: no memory for it, and the picture before stays. 1: the screen did
+// not take its mode, and is set up again from the start. -1: a fault.
+static int refused(struct host *s,int error) {
+    if (error==ENOMEM) { s->lost_damage=true; return 2; }
+    // At the very start there is no screen to go back to: the caller has to know.
+    if (s->started || !s->shown_once) return -1;
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) simulated_drop(s); else
+#endif
+    disconnect(s);
+    retry_later(s);
+    return 1;
+}
 static int next_frame(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client,atomic_submit send) {
     bool early=s->early[s->painted].buffer.fb && !s->replaced;
     // What the picture on the screen lacks is not in the damage.
@@ -1302,14 +1369,19 @@ static int next_frame(struct host *s,unsigned index,int fence,const void *damage
     return rc;
 }
 int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,unsigned count,int *out,const struct client *client) {
-    if (!s->enabled || s->pending || index>=2 || !s->frames[index].fb || count>8) return -1;
+    if (!s->enabled || s->pending || index>=2 || count>8) return -1;
+    if (s->retry_at) return 1; // no screen until the next try
+    if (!s->frames[index].fb) return -1;
 #ifdef PXUI_DRM_TEST_DEVICE
-    if (!s->seat && s->suspended) return 1;
+    if (!s->seat && (s->suspended || s->dark)) return 1;
     if (!s->seat) {
         // A client buffer gets the size and format checks of a real card, but no import.
         if (client) {
             if (s->refuse==1 || client->overlay || !eligible(&s->output,client) || (client->fence>=0 && !readable(client->fence,1000))) return -1;
             s->front=3; s->started=s->pending=true; s->sent=pxui_drm_now(); flying(s,s->sent);
+        } else if (s->flips_to_refuse) {
+            s->flips_to_refuse--;
+            return refused(s,s->flip_error);
         } else if (next_frame(s,index,fence,damage,count,out,NULL,simulated_flip)) return -1;
         if (s->pace) simulated_wait(s);
         if (s->log) fprintf(stderr,"flip %s %llu\n",client?"client":"drawn",(unsigned long long)pxui_drm_now());
@@ -1321,8 +1393,11 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
     if (!next_frame(s,index,fence,damage,count,out,client,submit)) return 0;
     int error=errno;
     if (check_seat(s)>0) return 1;
-    if (!client) fprintf(stderr,"KMS %s failed: %s\n",s->started?"flip":"modeset",strerror(error));
-    return -1;
+    if (client) return -1; // the caller composes it instead
+    const char *what=s->started?"flip":"modeset";
+    int rc=refused(s,error);
+    if (rc<0) fprintf(stderr,"KMS %s failed: %s\n",what,strerror(error));
+    return rc;
 }
 int pxui_drm_export(struct host *s,unsigned index,uint32_t *pitch,uint32_t *offset,uint64_t *modifier) {
 #ifdef PXUI_DRM_TEST_DEVICE
@@ -1482,10 +1557,27 @@ static bool setup(struct host *s) {
     s->generation++;
     return true;
 }
+// Whether a screen is plugged into this card. `unsure` answers for one that cannot be asked.
+static bool plugged(int fd,bool unsure) {
+    drmModeResPtr r=drmModeGetResources(fd);
+    if (!r) return unsure || errno==ENOMEM;
+    bool any=false;
+    for (int i=0;!any && i<r->count_connectors;i++) {
+        drmModeConnectorPtr c=drmModeGetConnectorCurrent(fd,r->connectors[i]);
+        if (!c) { any=errno==ENOMEM; continue; }
+        any=c->connection==DRM_MODE_CONNECTED;
+        drmModeFreeConnector(c);
+    }
+    drmModeFreeResources(r);
+    return any;
+}
+// A screen that is there and could not be set up is tried again; with none there, the monitor tells when one comes.
 static bool connect_output(struct host *s) {
+    s->retry_at=0;
     DIR *dir=opendir("/dev/dri");
-    if (!dir) return false;
+    if (!dir) { if (errno!=ENOENT) retry_later(s); return false; }
     claim(s);
+    bool there=false;
     struct dirent *entry;
     // The card we know comes first.
     for (bool known=s->where[0];;) {
@@ -1500,13 +1592,14 @@ static bool connect_output(struct host *s) {
         pthread_mutex_lock(&s->seats);
         int fd=-1,id=libseat_open_device(s->seat,path,&fd);
         pthread_mutex_unlock(&s->seats);
-        if (id<0) continue;
+        if (id<0) { there|=known; continue; }
         s->card=(struct device){id,fd};
         s->abroad=s->where[0] && !known;
         if (setup(s)) {
             if (!s->where[0]) { snprintf(s->where,sizeof(s->where),"%s",entry->d_name); s->home=s->output.conn; }
             break;
         }
+        there|=plugged(fd,known);
         drop_output(s);
     }
     closedir(dir);
@@ -1516,6 +1609,7 @@ static bool connect_output(struct host *s) {
         pthread_mutex_unlock(&s->in);
     }
     pthread_mutex_unlock(&s->kms);
+    if (s->card.fd<0) { if (there) retry_later(s); else s->retry_ms=0; }
     return s->card.fd>=0;
 }
 static int input_open(const char *path,int flags,void *data) {
@@ -1604,6 +1698,7 @@ static void deactivate(struct host *s) {
     s->held=0;
     s->live=false;
     if (s->seat) drop_input(s); // what is not taken yet went to the screen we are leaving
+    s->retry_at=0; s->retry_ms=0;
     if (s->compose) xkb_compose_state_reset(s->compose);
     s->compose_shown=false;
     for (unsigned i=0;i<COUNT(s->pointers);i++) { forget_device(s,&s->pointers[i]); forget_device(s,&s->keyboards[i]); }
@@ -1622,7 +1717,7 @@ static void disable(struct libseat *seat,void *data) {
 // including a fresh mode and modifier query after GPU power loss.
 void pxui_drm_suspend(struct host *s,int suspend) {
 #ifdef PXUI_DRM_TEST_DEVICE
-    if (!s->seat && s->suspended && !suspend) { s->generation++; fresh_keys(s); }
+    if (!s->seat && s->suspended && !suspend) { simulated_connect(s); fresh_keys(s); }
     if (!s->seat && suspend) { s->pending=s->started=s->blanked=false; pthread_mutex_lock(&s->in); s->flying=false; pthread_mutex_unlock(&s->in); }
 #endif
     s->suspended=suspend;
@@ -1740,7 +1835,8 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
         uint64_t now=pxui_drm_now();
         if (s->pending && now>=s->vblank) landed(s,s->pace?s->vblank:now);
         if (s->replaced && !s->pending) drop_early(s);
-        *state=(struct snapshot){s->flips,s->stamp,s->pace?s->pace:16666667,s->generation,3840,2160,!s->suspended,s->unplugged};
+        if (retry_due(s)) simulated_connect(s);
+        *state=(struct snapshot){s->flips,s->stamp,s->pace?s->pace:16666667,s->generation,3840,2160,!s->suspended && !s->dark,s->unplugged};
         return 0;
     }
 #endif
@@ -1752,10 +1848,11 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
         changed=true;
     }
     if (changed && s->enabled && !s->suspended && !elsewhere(s)) {
+        s->retry_ms=0; // news: soon again, if this fails
         disconnect(s);
         // No connector is a resting state. The monitor wakes us when one reappears.
         connect_output(s);
-    }
+    } else if (retry_due(s)) connect_output(s);
     pthread_mutex_lock(&s->in);
     bool lost=s->lost_input;
     pthread_mutex_unlock(&s->in);
@@ -1796,6 +1893,7 @@ int pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
             if (ns<0 || ns>left) ns=left;
         }
         if (queued(s)) return 0;
+        ns=until_retry(s,ns);
         struct pollfd pollers[]={{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->ready,POLLIN,0}};
         return rest(s,pollers,COUNT(pollers),ns)>0 && (pollers[1].revents&(POLLERR|POLLHUP|POLLNVAL));
     }
@@ -1803,6 +1901,7 @@ int pxui_drm_wait(struct host *s,int wake,int extra,int watch,int64_t ns) {
     if (s->repump || s->disabling || (s->enabled && !s->suspended && !s->input)) return 0;
     if (s->pending) ns=flip_wait(s,pxui_drm_now(),ns);
     if (queued(s)) return 0;
+    ns=until_retry(s,ns);
     struct pollfd fds[]={{udev_monitor_get_fd(s->monitor),POLLIN,0},{wake,POLLIN,0},{extra,POLLIN,0},{watch,POLLIN,0},{s->card.fd,POLLIN,0},
         {libseat_get_fd(s->seat),POLLIN,0},{s->ready,POLLIN,0}};
     return rest(s,fds,COUNT(fds),ns)>0 && (fds[2].revents&(POLLERR|POLLHUP|POLLNVAL));
@@ -2112,6 +2211,8 @@ static void take_script(struct host *s) {
         if (kind=='u') { s->unplugged++; continue; }
         if (kind=='r') r.code=a; // kind 0: for the caller
         else if (kind=='v') r.code=a!=0?8:9;
+        else if (kind=='h') { r.code=10; r.x=a; }
+        else if (kind=='f') { r.code=11; r.x=a; r.y=b; }
         else if (kind=='m') { r.kind=3; r.x=a; r.y=b; }
         else if (kind=='w') { r.kind=5; r.steps[0]=(int)a; r.steps[1]=(int)b; r.x=a/8; r.y=b/8; }
         else if (kind=='s') { r.kind=6; r.x=a; r.y=b; }
@@ -2201,7 +2302,9 @@ int pxui_drm_next(struct host *s,struct raw *r) {
 #ifdef PXUI_DRM_TEST_DEVICE
         if (!r->kind) {
             if (r->code<8) { s->refuse=r->code; continue; }
-            pxui_drm_suspend(s,r->code==8);
+            if (r->code==11) { pxui_drm_test_refuse_flips(s,r->x!=0,(int)r->y); continue; }
+            if (r->code==10) pxui_drm_test_plug(s,(int)r->x);
+            else pxui_drm_suspend(s,r->code==8);
             tell(s->ready); // the next pump has the news, now
             return 0;
         }
