@@ -1,6 +1,6 @@
 //! The one error of the wrapper's fallible calls.
 
-use pxui_types::{PXUI_ERR_ARGUMENT, PXUI_ERR_GPU, PXUI_ERR_PANIC, PXUI_ERR_STALE, PXUI_ERR_STATE, PXUI_ERR_VERSION};
+use pxui_types::{PXUI_ERR_ARGUMENT, PXUI_ERR_GPU, PXUI_ERR_MEMORY, PXUI_ERR_PANIC, PXUI_ERR_STALE, PXUI_ERR_STATE, PXUI_ERR_VERSION};
 
 /// Why a fallible UI or host call was refused.
 ///
@@ -12,6 +12,9 @@ pub enum Error {
     InvalidInput,
     /// A GPU adoption or recording failure (`PXUI_ERR_GPU`).
     Gpu,
+    /// The GPU or the system had no memory or other room (`PXUI_ERR_MEMORY`). Nothing is broken: the call may succeed
+    /// later. A host skips the frame and draws again after a while, never at once.
+    OutOfMemory,
     /// The call is not allowed now: inside a frame callback, on a borrowed handle, or without its precondition (`PXUI_ERR_STATE`).
     State,
     /// A panic was caught inside the library (`PXUI_ERR_PANIC`).
@@ -41,6 +44,7 @@ impl Error {
         match code {
             PXUI_ERR_ARGUMENT => Error::InvalidInput,
             PXUI_ERR_GPU => Error::Gpu,
+            PXUI_ERR_MEMORY => Error::OutOfMemory,
             PXUI_ERR_STATE => Error::State,
             PXUI_ERR_PANIC => Error::Panic,
             PXUI_ERR_STALE => Error::Stale,
@@ -57,6 +61,7 @@ impl Error {
         match self {
             Error::InvalidInput => PXUI_ERR_ARGUMENT,
             Error::Gpu => PXUI_ERR_GPU,
+            Error::OutOfMemory => PXUI_ERR_MEMORY,
             Error::State => PXUI_ERR_STATE,
             Error::Panic => PXUI_ERR_PANIC,
             Error::Stale => PXUI_ERR_STALE,
@@ -70,6 +75,7 @@ impl core::fmt::Display for Error {
         f.write_str(match self {
             Error::InvalidInput => "invalid input",
             Error::Gpu => "GPU failure",
+            Error::OutOfMemory => "out of memory",
             Error::State => "not allowed in the current state",
             Error::Panic => "panic inside the library",
             Error::Stale => "stale handle",
@@ -91,11 +97,12 @@ mod tests {
     fn every_abi_status_code_maps_to_its_variant() {
         assert_eq!(Error::from_code(PXUI_ERR_ARGUMENT), Error::InvalidInput);
         assert_eq!(Error::from_code(PXUI_ERR_GPU), Error::Gpu);
+        assert_eq!(Error::from_code(PXUI_ERR_MEMORY), Error::OutOfMemory);
         assert_eq!(Error::from_code(PXUI_ERR_STATE), Error::State);
         assert_eq!(Error::from_code(PXUI_ERR_PANIC), Error::Panic);
         assert_eq!(Error::from_code(PXUI_ERR_STALE), Error::Stale);
         assert_eq!(Error::from_code(-99), Error::Engine);
-        for code in [PXUI_ERR_ARGUMENT, PXUI_ERR_GPU, PXUI_ERR_STATE, PXUI_ERR_PANIC, PXUI_ERR_STALE] {
+        for code in [PXUI_ERR_ARGUMENT, PXUI_ERR_GPU, PXUI_ERR_MEMORY, PXUI_ERR_STATE, PXUI_ERR_PANIC, PXUI_ERR_STALE] {
             assert_eq!(Error::from_code(code).code(), code);
         }
         assert!(Error::State.to_string().contains("state"));

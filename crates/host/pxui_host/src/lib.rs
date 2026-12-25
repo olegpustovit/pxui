@@ -41,6 +41,12 @@ pub enum TextKind {
 pub use secure_input_sys::hold as hold_secure_input;
 mod images;
 
+/// What a refusal of the GPU's is to the app: running out of memory or other room is told apart, as the call may succeed later.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", windows))]
+pub(crate) fn refused(otherwise: pxui::Error) -> impl FnOnce(ogpu_core::error::Error) -> pxui::Error {
+    move |error| if error.kind == ogpu_core::error::ErrorKind::Capacity { pxui::Error::OutOfMemory } else { otherwise }
+}
+
 /// GPU texture bytes attributable to one window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RendererMemory {

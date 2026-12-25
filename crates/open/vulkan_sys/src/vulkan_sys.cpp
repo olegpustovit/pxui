@@ -848,7 +848,7 @@ Command *cmd_take(Queue *q, bool reusable = false, bool only_listed = false) {
   VkCommandBufferInheritanceInfo inherit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = reusable ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   if (q->secondary) bi.pInheritanceInfo = &inherit;
-  if (vkBeginCommandBuffer(c->cb, &bi) != VK_SUCCESS) return nullptr;
+  if (vkBeginCommandBuffer(c->cb, &bi) != VK_SUCCESS) { c->next = q->free_list; q->free_list = c; return nullptr; }
   if (q != d->upload_queue) { std::lock_guard<QueueLock> lock(d->qlock); ++d->recording; c->open = true; }
   vkCmdResetQueryPool(c->cb, c->timestamps, 0, 2); vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, c->timestamps, 0);
   if (reusable) {
@@ -880,7 +880,11 @@ Queue *queue_new(Device *d, VkResult *error) {
   *error = vkCreateCommandPool(d->device, &pi, nullptr, &q->pool);
   if (*error != VK_SUCCESS) { vkDestroySemaphore(d->device, q->timeline, nullptr); delete q; return nullptr; } return q;
 }
+VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaphore wait, VkSemaphore signal, uint64_t *tick);
+// The upload buffer to record into. One that a refused submit left ended goes first, on its own; while that is refused
+// too there is none, and the caller says out of memory.
 Command *upload_cmd(Device *d) {
+  if (d->upload && d->upload->sealed) { uint64_t tick{}; submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); if (d->upload) return nullptr; }
   if (!d->upload) { if (!d->upload_queue) { VkResult e{}; d->upload_queue = queue_new(d, &e); if (!d->upload_queue) return nullptr; d->upload_queue->secondary = d->borrowed_device; }
     d->upload = cmd_take(d->upload_queue, false, true); if (d->upload) full_barrier(d->upload->cb); }
   return d->upload;
@@ -894,10 +898,21 @@ VkResult fence_fd(Device *d, VkSemaphore semaphore, int *fd) {
   (void)d; (void)semaphore; (void)fd; return VK_ERROR_EXTENSION_NOT_PRESENT;
 #endif
 }
+// A fence semaphore that would not export keeps its signal and can't be signalled again: once the work is done it goes,
+// and the next request makes another.
+void fence_lost(Device *d, uint64_t tick) {
+  VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO}; wi.semaphoreCount = 1; wi.pSemaphores = &d->ticks; wi.pValues = &tick;
+  vkWaitSemaphores(d->device, &wi, UINT64_MAX);
+  vkDestroySemaphore(d->device, d->fence, nullptr); d->fence = VK_NULL_HANDLE; d->fence_fd = -1;
+}
 VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaphore wait, VkSemaphore signal, uint64_t *tick) {
   if (d->borrowed_device) return static_cast<VkResult>(RV_BORROWED);
   VkCommandBufferSubmitInfo cbs[2]{}; uint32_t cbn = 0; Command *upload = d->upload;
-  if (upload) { full_barrier(upload->cb); external_barriers(upload, false); VkResult r = vkEndCommandBuffer(upload->cb); if (r != VK_SUCCESS) return r;
+  if (upload && !upload->sealed) { full_barrier(upload->cb); external_barriers(upload, false); VkResult r = vkEndCommandBuffer(upload->cb);
+    // A buffer that would not end cannot be submitted ever: what it holds is lost, and the next one starts anew.
+    if (r != VK_SUCCESS) { cmd_recycle(upload); d->upload = nullptr; d->upload_bytes = 0; return r; }
+    upload->sealed = true; }
+  if (upload) {
     cbs[cbn] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; cbs[cbn++].commandBuffer = upload->cb; }
   if (c) { cbs[cbn] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; cbs[cbn++].commandBuffer = c->cb; }
   VkSemaphoreSubmitInfo sigs[4]{};
@@ -905,7 +920,7 @@ VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaph
   uint32_t sn = 1;
   if (q) { sigs[sn] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; sigs[sn].semaphore = q->timeline; sigs[sn].value = epoch; sigs[sn++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
   if (signal) { sigs[sn] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; sigs[sn].semaphore = signal; sigs[sn++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
-  bool fenced = c && d->fence_wanted;
+  bool fenced = c && d->fence_wanted && d->fence;
   if (fenced) { sigs[sn] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; sigs[sn].semaphore = d->fence; sigs[sn++].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
   // Acquire fences imported since the last submit gate this one (wlroots render_pass_wait_sync_file).
   VkSemaphoreSubmitInfo wi[MAX_WAITS + 1]{}; uint32_t wn = 0;
@@ -914,7 +929,11 @@ VkResult submit_locked(Device *d, Queue *q, Command *c, uint64_t epoch, VkSemaph
   VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2}; si.waitSemaphoreInfoCount = wn; si.pWaitSemaphoreInfos = wi;
   si.commandBufferInfoCount = cbn; si.pCommandBufferInfos = cbs; si.signalSemaphoreInfoCount = sn; si.pSignalSemaphoreInfos = sigs;
   VkResult r = vkQueueSubmit2(d->main_queue, 1, &si, VK_NULL_HANDLE);
-  if (r == VK_SUCCESS) { *tick = d->next_tick++; d->wait_count = 0; if (fenced) { d->fence_wanted = false; if (d->fence_fd >= 0) close(d->fence_fd); r = fence_fd(d, d->fence, &d->fence_fd); } if (upload) { d->upload = nullptr; d->upload_bytes = 0; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } } }
+  if (r != VK_SUCCESS) return r;  // nothing of it was taken: the buffers stay ended and the semaphores as they were
+  *tick = d->next_tick++; d->wait_count = 0;
+  if (upload) { d->upload = nullptr; d->upload_bytes = 0; if (c) c->attached_upload = upload; else { upload->tick = *tick; upload->next = d->upload_queue->flight_head; d->upload_queue->flight_head = upload; } }
+  // The work is on its way whether or not its sync_file comes: without one the taker waits for the work itself.
+  if (fenced) { d->fence_wanted = false; if (d->fence_fd >= 0) close(d->fence_fd); d->fence_fd = -1; if (fence_fd(d, d->fence, &d->fence_fd) != VK_SUCCESS) fence_lost(d, *tick); }
   return r;
 }
 void queue_free(Queue *q) {
@@ -1152,7 +1171,7 @@ void rv_device_destroy(void *handle) {
   cache_write(d);
 #endif
   free(d->cache_file);
-  if (d->upload) { vkEndCommandBuffer(d->upload->cb); cmd_recycle(d->upload); d->upload = nullptr; }
+  if (d->upload) { if (!d->upload->sealed) vkEndCommandBuffer(d->upload->cb); cmd_recycle(d->upload); d->upload = nullptr; }
   reap_uploads(d);
   while (d->garbage) { Garbage *g = d->garbage; d->garbage = g->next; g->destroy(d, g->payload); delete g; }
   while (d->spare_garbage) { Garbage *g = d->spare_garbage; d->spare_garbage = g->next; delete g; }
@@ -1620,6 +1639,13 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
     if (u && use_external_image(u, t)) { VkBufferImageCopy region{}; region.bufferRowLength = static_cast<uint32_t>(row / texel); region.imageSubresource = {t->aspect,0,0,1}; region.imageExtent = {t->width,t->height,1};
       full_barrier(u->cb); vkCmdCopyImageToBuffer(u->cb,t->image,VK_IMAGE_LAYOUT_GENERAL,staging,1,&region); r = submit_locked(d,nullptr,nullptr,0,VK_NULL_HANDLE,VK_NULL_HANDLE,&tick); }
     else r = VK_ERROR_OUT_OF_HOST_MEMORY; }
+  // A refused submit keeps the copy for the next one, which writes the staging buffer then: it goes after that.
+  if (r != VK_SUCCESS && d->upload && d->upload->sealed) {
+    if (cache) { d->readback = VK_NULL_HANDLE; d->readback_size = 0; }
+    auto *kept = new (std::nothrow) Buffer{};
+    if (kept) { kept->buffer = staging; kept->allocation = allocation; defer(d, destroy_buffer_now, kept); }
+    return r;
+  }
   lock.unlock();
   if (r == VK_SUCCESS) { VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO}; wi.semaphoreCount = 1; wi.pSemaphores = &d->ticks; wi.pValues = &tick; r = vkWaitSemaphores(d->device,&wi,UINT64_MAX); }
   // Only each row's texels: the staging memory is not zeroed (lavapipe hands back a freed buffer's bytes), so a row's
@@ -1660,7 +1686,11 @@ int32_t rv_texture_write(void *texture, const void *bytes, const rv_blit_desc *a
   int32_t r = record_texture_write(upload, t, bytes, a);
   // Uploads ride along with the next frame; without one (a covered video window) their memory must not pile up.
   d->upload_bytes += static_cast<uint64_t>(a->width) * a->height * a->texel;
-  if (r == VK_SUCCESS && d->upload_bytes > (64u << 20) && !d->borrowed_device) { uint64_t tick{}; r = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); }
+  // Refused: the write stays recorded and goes with a later submit. Only a buffer that was lost is an error.
+  if (r == VK_SUCCESS && d->upload_bytes > (64u << 20) && !d->borrowed_device) {
+    uint64_t tick{}; const VkResult sent = submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick);
+    if (sent != VK_SUCCESS && !d->upload) r = sent;
+  }
   return r;
 }
 // The same staged write recorded into `commands` (an adopted app command buffer outside a pass).
@@ -1835,11 +1865,13 @@ static VkResult rv_swapchain_build(Surface *s) {
 #endif
   ci.preTransform = caps.currentTransform; ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; ci.presentMode = mode; ci.clipped = VK_TRUE; ci.oldSwapchain = old;
   r = vkCreateSwapchainKHR(d->device,&ci,nullptr,&s->swapchain); if (old) vkDestroySwapchainKHR(d->device,old,nullptr); if (r != VK_SUCCESS) return r;
-  s->image_count = 16; r = vkGetSwapchainImagesKHR(d->device,s->swapchain,&s->image_count,s->images); if (r != VK_SUCCESS) return r;
+  s->image_count = 16; r = vkGetSwapchainImagesKHR(d->device,s->swapchain,&s->image_count,s->images);
   VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-  for (uint32_t i=0;i<16;++i) if (!s->rendered[i]) vkCreateSemaphore(d->device,&si,nullptr,&s->rendered[i]);
-  for (uint32_t i=0;i<17;++i) { if (s->acquired[i]) vkDestroySemaphore(d->device,s->acquired[i],nullptr); vkCreateSemaphore(d->device,&si,nullptr,&s->acquired[i]); }
-  return VK_SUCCESS;
+  for (uint32_t i=0;i<16&&r==VK_SUCCESS;++i) if (!s->rendered[i]) r = vkCreateSemaphore(d->device,&si,nullptr,&s->rendered[i]);
+  for (uint32_t i=0;i<17&&r==VK_SUCCESS;++i) { if (s->acquired[i]) vkDestroySemaphore(d->device,s->acquired[i],nullptr); s->acquired[i]=VK_NULL_HANDLE; r = vkCreateSemaphore(d->device,&si,nullptr,&s->acquired[i]); }
+  // Half built is none: the next acquire builds it again.
+  if (r != VK_SUCCESS) { vkDestroySwapchainKHR(d->device,s->swapchain,nullptr); s->swapchain = VK_NULL_HANDLE; }
+  return r;
 }
 #ifndef _WIN32
 // Matches native_layer_token_sys::WaylandLayer: the token's pointer names this pair.

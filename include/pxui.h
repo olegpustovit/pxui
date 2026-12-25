@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 48u)
+#define PXUI_ABI_BUILT ((2u << 16) | 49u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -393,6 +393,9 @@ enum PxuiValueCode {
 #define PXUI_ERR_STATE (-3)    /* not allowed now: inside a frame callback, on a borrowed handle, with a renderer attached, a builder (a call that
                                   declares nodes: widgets, containers, pxui_ui_node...) outside a frame callback, or past the returned-string caps below */
 #define PXUI_ERR_VERSION (-6)  /* pxui_ui_create: the app was built for another major or a newer minor than this library */
+#define PXUI_ERR_MEMORY (-7)   /* pxui_renderer_*: no memory or other room on the GPU or the system; a later try may succeed. Apps built
+                                  before 2.49 get PXUI_ERR_GPU for it. A frame whose commands never run leaves the renderer behind:
+                                  destroy it and make another. */
 #define PXUI_ERR_STALE (-5)    /* the box handle names a node that has gone (queries and patches treat it as "nothing there") */
 #define PXUI_ERR_PANIC (-4)    /* a panic was caught in the library (a library bug: no argument causes one); the Ui fails every call until its next frame
                                   call. A shaper, theme or accessibility bridge whose call panicked fails every later call (its destroy still frees it). */

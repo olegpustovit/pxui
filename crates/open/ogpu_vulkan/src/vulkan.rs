@@ -42,6 +42,7 @@ fn error(operation: &'static str, error: sys::Error) -> Error {
         sys::Error::VulkanResult(-4) => ErrorKind::DeviceLost,
         sys::Error::VulkanResult(-1) => ErrorKind::OutOfHostMemory,
         sys::Error::VulkanResult(-2) => ErrorKind::OutOfDeviceMemory,
+        sys::Error::VulkanResult(-5) => ErrorKind::OutOfHostMemory, // a map that found no address space
         sys::Error::VulkanResult(-8) => ErrorKind::NoAdapter,
         sys::Error::VulkanResult(code) => ErrorKind::Vulkan(code),
         sys::Error::Unsupported(message) => ErrorKind::Unsupported(message),

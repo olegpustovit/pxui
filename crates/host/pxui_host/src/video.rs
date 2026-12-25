@@ -46,7 +46,7 @@ impl Converter {
             .and_then(|()| be::set_stage_texture(&encoder, ShaderStage::Fragment, 2, chroma))
             .and_then(|()| be::set_stage_sampler(&encoder, ShaderStage::Fragment, 3, &self.sampler))
             .and_then(|()| be::draw(&encoder, Primitive::TriangleList, if deep { 3 } else { 0 }, 3, None))
-            .and_then(|()| be::end_render(&encoder)).map_err(|_| pxui::Error::Host("could not convert video"))
+            .and_then(|()| be::end_render(&encoder)).map_err(crate::refused(pxui::Error::Host("could not convert video")))
     }
 
     pub(crate) fn destroy(&self) {

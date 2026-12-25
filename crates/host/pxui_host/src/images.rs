@@ -21,8 +21,8 @@ struct Texture {
     image: pxui::Image,
 }
 /// A GPU refusal: the backend's own detail stays in its log; the caller gets the typed error.
-fn error(_: ogpu_core::error::Error) -> Error {
-    Error::Gpu
+fn error(failure: ogpu_core::error::Error) -> Error {
+    crate::refused(Error::Gpu)(failure)
 }
 
 pub struct ImageCache {

@@ -14,6 +14,8 @@ pub(crate) fn sys_error(operation: &str, value: metal_sys::Error) -> Error {
         metal_sys::Error::Unsupported(message) => error(operation, ErrorKind::Unsupported, &message),
         metal_sys::Error::InvalidArgument(message) => error(operation, ErrorKind::InvalidArgument, &message),
         metal_sys::Error::InvalidHandle => error(operation, ErrorKind::InvalidState, "invalid native Metal handle"),
+        // Metal says no more than nil when it has no memory or other room for an object.
+        metal_sys::Error::Native(message) if message.contains("Metal returned nil") => error(operation, ErrorKind::Capacity, &message),
         metal_sys::Error::Native(message) => error(operation, ErrorKind::DeviceLost, &message),
     }
 }

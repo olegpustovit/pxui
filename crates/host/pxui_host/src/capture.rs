@@ -1,6 +1,7 @@
 //! Capture has its own destinations: adding one never changes scanout damage or prevents resize.
 use super::*;
 use crate::PictureId;
+use crate::refused;
 use be::ShaderStage;
 use ogpu_core::{
     binding::{self, Kind, LayoutEntry},
@@ -124,7 +125,7 @@ impl Graphics {
         if dmabuf.fourcc != ogpu_core::dmabuf::XRGB8888 {
             return Err(Error::InvalidInput);
         }
-        let texture = be::import_dmabuf(&self.device, dmabuf, true).map_err(|_| Error::Gpu)?;
+        let texture = be::import_dmabuf(&self.device, dmabuf, true).map_err(refused(Error::Gpu))?;
         let at = self.captures.iter().position(Option::is_none).unwrap_or(self.captures.len());
         if at == self.captures.len() {
             self.captures.push(None);
@@ -147,7 +148,7 @@ impl Graphics {
                 return Err(Error::InvalidInput);
             }
             if self.layered.is_none() {
-                self.layered = Some(Composite::new(&self.device).map_err(|_| Error::Gpu)?);
+                self.layered = Some(Composite::new(&self.device).map_err(refused(Error::Gpu))?);
             }
         } else if self.presented_revision.is_none() || self.extent.drawable != (dest.size.0.into(), dest.size.1.into()) {
             return Err(Error::State);
@@ -157,11 +158,11 @@ impl Graphics {
             Some(cmd) => be::rebegin_commands(&cmd).map(|()| cmd),
             None => be::begin_commands(&self.queue),
         }
-        .map_err(|_| Error::Gpu)?;
+        .map_err(refused(Error::Gpu))?;
         let shared = be::external(&self.device).sync_file_export;
         let mut record = || -> Result<be::Receipt, Error> {
             if shared {
-                be::fence_next_commit(&self.queue).map_err(|_| Error::Gpu)?;
+                be::fence_next_commit(&self.queue).map_err(refused(Error::Gpu))?;
             }
             let dest = self.captures[id.0].as_mut().ok_or(Error::State)?;
             if let Some(layers) = layers {
@@ -179,7 +180,7 @@ impl Graphics {
                     }
                 }
                 let uniform = &painter.geometry[at];
-                be::write_buffer(uniform, 0, &bytes[..layers.len() * STRIDE]).map_err(|_| Error::Gpu)?;
+                be::write_buffer(uniform, 0, &bytes[..layers.len() * STRIDE]).map_err(refused(Error::Gpu))?;
                 self.surfaces.convert(&self.device, &commands, &mut self.passes.target)?;
                 let pass = open_pass(
                     &self.device,
@@ -191,21 +192,21 @@ impl Graphics {
                 be::set_render_pipeline(&pass, &painter.pipeline)
                     .and_then(|()| be::set_stage_buffer(&pass, ShaderStage::Vertex, 0, None, uniform))
                     .and_then(|()| be::set_stage_sampler(&pass, ShaderStage::Fragment, 2, &painter.sampler))
-                    .map_err(|_| Error::Gpu)?;
+                    .map_err(refused(Error::Gpu))?;
                 for (i, layer) in layers.iter().enumerate() {
                     let (tex, _) = self.surfaces.sample(layer.picture).ok_or(Error::InvalidInput)?;
                     be::set_stage_texture(&pass, ShaderStage::Fragment, 1, tex)
                         .and_then(|()| be::draw(&pass, Primitive::TriangleList, i as i64 * 6, 6, None))
-                        .map_err(|_| Error::Gpu)?;
+                        .map_err(refused(Error::Gpu))?;
                 }
-                be::end_render(&pass).map_err(|_| Error::Gpu)?;
+                be::end_render(&pass).map_err(refused(Error::Gpu))?;
             } else {
                 // Scanout targets hold whole frames, animated layers included.
                 let src = self.last_frame()?;
                 let dest = self.captures[id.0].as_ref().ok_or(Error::State)?;
-                be::blit_texture(&commands, src, &dest.texture, None).map_err(|_| Error::Gpu)?;
+                be::blit_texture(&commands, src, &dest.texture, None).map_err(refused(Error::Gpu))?;
             }
-            be::commit(&commands).map_err(|_| Error::Gpu)
+            be::commit(&commands).map_err(refused(Error::Gpu))
         };
         let receipt = match record() {
             Ok(r) => r,
@@ -236,16 +237,16 @@ impl CaptureReader {
     /// Import once per stream size. The plane fds stay with the caller.
     pub fn new(buffer: &Dmabuf) -> Result<Self, Error> {
         if buffer.fourcc != ogpu_core::dmabuf::XRGB8888 { return Err(Error::InvalidInput); }
-        let device = be::create_device(ogpu_vulkan::backend::create_for_ui()).map_err(|_| Error::Gpu)?;
+        let device = be::create_device(ogpu_vulkan::backend::create_for_ui()).map_err(refused(Error::Gpu))?;
         let texture = match be::import_dmabuf(&device, buffer, false) {
             Ok(texture) => texture,
-            Err(_) => { let _ = be::destroy_device(&device); return Err(Error::Gpu); }
+            Err(failure) => { let _ = be::destroy_device(&device); return Err(refused(Error::Gpu)(failure)); }
         };
         Ok(Self { device, texture, pitch: i64::from(buffer.width) * 4 })
     }
     /// Copy into exactly width * height * 4 bytes. Waits for the transfer. Reuses staging up to 128 MiB.
     pub fn read(&mut self, pixels: &mut [u8]) -> Result<(), Error> {
-        be::read_texture_into(&self.texture, self.pitch, pixels).map_err(|_| Error::Gpu)
+        be::read_texture_into(&self.texture, self.pitch, pixels).map_err(refused(Error::Gpu))
     }
 }
 impl Drop for CaptureReader {
