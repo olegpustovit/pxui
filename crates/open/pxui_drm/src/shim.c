@@ -251,6 +251,7 @@ static void place(struct batch *b,const struct plane *p,uint32_t crtc,uint32_t f
     for (int i=0;i<=(fb?H:CRTC);i++) add(b,p->id,p->prop[i],v[i]);
 }
 struct buffer { struct gbm_bo *bo; uint32_t fb, dumb; };
+enum { BLACK=64 }; // the side of the black picture, 16 KB
 struct client {
     uint64_t modifier;
     int32_t fd, fence, x, y;
@@ -341,6 +342,7 @@ struct host {
     char where[256]; // its card
     bool abroad; // on another card, whose numbers say nothing of ours
     drmModeCrtcPtr saved;
+    struct picture black; // a small black one, made with the screen: what a sleep shows when the screen cannot be turned off
     bool left; // the screen still showed a picture of ours when we last let go of it
     unsigned told; // the takedown's steps whose failure has been told, a bit each
     struct gbm_device *gbm;
@@ -420,7 +422,7 @@ struct host {
     // flips still to refuse with flip_error, and turnings off with off_error.
     bool dark;
     int setups_to_refuse,flips_to_refuse,flip_error,offs_to_refuse,off_error;
-    // Tries still to refuse at the takedown: 2 the planes off, 3 the framebuffers removed, 4 what was there put back.
+    // Tries still to refuse at the takedown: 2 the black screen, 3 the framebuffers removed, 4 what was there put back.
     int takedowns_to_refuse[5];
     // What the simulated screen scans out: a framebuffer (0 none, CONSOLE what was there before us), whether it is on, and
     // how many flips it has had. A kernel that restores the screen after a sleep shows this again.
@@ -1170,7 +1172,7 @@ static bool scanned(const struct host *s,const uint32_t *fbs,unsigned n) {
 // leave for another virtual terminal until "v 0 0", and "u 0 0" to pull out a keyboard.
 // "h N 0" plugs the screen in again, its next N setups refused, or with N -1 pulls it out; "f E N" refuses the next N flips
 // of our own frames, for lack of memory with E 1 and as not valid with E 0. "p E N" refuses to turn the screen off, the same way.
-// "t STEP N" refuses N tries to take the planes off (STEP 2), to remove the framebuffers (3) or to put back what was there (4).
+// "t STEP N" refuses N tries to make the screen black (STEP 2), to remove the framebuffers (3) or to put back what was there (4).
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
     void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -1366,8 +1368,8 @@ static void simulated_log(const struct host *s,const char *what) {
     if (s->log) fprintf(stderr,"%s %llu\n",what,(unsigned long long)pxui_drm_now());
 }
 static void simulated_take_down(struct host *s,int step) {
-    static const char *const done[]={"","power off","planes off","framebuffers removed"};
-    static const char *const refused[]={"","power off refused","planes off refused","framebuffers not removed"};
+    static const char *const done[]={"","power off","screen black","framebuffers removed"};
+    static const char *const refused[]={"","power off refused","screen not black","framebuffers not removed"};
     int *left=step==1?&s->offs_to_refuse:&s->takedowns_to_refuse[step];
     if (*left) { (*left)--; simulated_log(s,refused[step]); return; }
     if (step==1) s->sim_on=false; else s->sim_fb=0;
@@ -1379,15 +1381,21 @@ static void take_down(struct host *s,int step,const uint32_t *fbs,unsigned n) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) { simulated_take_down(s,step); return; }
 #endif
-    static const char *const what[]={"","turn the screen off","take the planes off","remove the framebuffers"};
+    static const char *const what[]={"","turn the screen off","make the screen black","remove the framebuffers"};
     const struct output *o=&s->output;
     struct batch b={0};
     int error=0;
     if (step==1) add(&b,o->crtc,o->active,0);
     if (step==2) {
-        place(&b,&o->primary,0,0,0,0,0,0);
         place(&b,&o->cursor,0,0,0,0,0,0);
         place(&b,&o->overlay,0,0,0,0,0,0);
+        // The black picture by itself, which some drivers want instead of no plane at all.
+        if (s->black.buffer.fb) {
+            struct batch with=b;
+            place(&with,&o->primary,o->crtc,s->black.buffer.fb,0,0,BLACK,BLACK);
+            if (!submit(s->card.fd,&with,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) return;
+        }
+        place(&b,&o->primary,0,0,0,0,0,0);
     }
     if (step<3) { if (submit(s->card.fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) error=errno; }
     // The kernel takes them off their planes itself, and says nothing when it cannot.
@@ -1398,8 +1406,8 @@ static void take_down(struct host *s,int step,const uint32_t *fbs,unsigned n) {
     }
 }
 // For a sleep, when nothing drawn so far may be seen again: a driver that restores the screen on waking puts back what was
-// on it, before anyone of ours runs. Turns the screen off, or else takes the planes off it, which is black and needs no
-// picture, or else with `last` removes our framebuffers, asking the card after each. 1, 2, 3: the step after which no picture
+// on it, before anyone of ours runs. Turns the screen off, or else shows the small black picture or no plane, which needs no new
+// memory for pictures, or else with `last` removes our framebuffers, asking the card after each. 1, 2, 3: the step after which no picture
 // of ours is shown. 0: one still is, or the card cannot be asked.
 int pxui_drm_blank(struct host *s,int last) {
     if (s->suspended || !s->enabled || (s->seat && s->card.fd<0)) return !s->left;
@@ -1602,6 +1610,7 @@ static void drop_output(struct host *s) {
     for (unsigned i=0;i<SHAPES;i++) drop_picture(fd,&s->cursors[i]);
     for (unsigned i=0;i<COUNT(s->pictures);i++) drop_picture(fd,&s->pictures[i]);
     drop_early(s);
+    drop_picture(fd,&s->black);
     s->side=0;
     for (unsigned i=0;i<COUNT(s->imports);i++) release(fd,&s->imports[i].buffer);
     s->front=0; s->overlay=false;
@@ -1660,6 +1669,9 @@ static bool setup(struct host *s) {
     s->gbm=gbm_create_device(fd);
     if (!s->saved || !s->gbm || drmModeCreatePropertyBlob(fd,&o->timing,sizeof(o->timing),&s->mode)) return false;
     for (unsigned i=0;i<2;i++) if (!make_frame(s,&s->frames[i])) return false;
+    // Black around it, the rest of the screen is black too. Without it a sleep has the other ways left.
+    if (make_picture(fd,&s->black,BLACK,BLACK,DRM_FORMAT_XRGB8888)) memset(s->black.map,0,s->black.size);
+    else drop_picture(fd,&s->black);
     if (o->cursor.id) {
         uint64_t cw=64,ch=64;
         drmGetCap(fd,DRM_CAP_CURSOR_WIDTH,&cw); drmGetCap(fd,DRM_CAP_CURSOR_HEIGHT,&ch);

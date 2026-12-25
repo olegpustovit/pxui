@@ -349,8 +349,8 @@ impl Seat {
 pub enum Blank {
     /// The screen is off.
     Off,
-    /// The screen is on with no plane: black.
-    NoPlanes,
+    /// The screen is on and black: a small black picture by itself, or no plane.
+    Black,
     /// Our framebuffers are gone.
     Removed,
 }
@@ -799,7 +799,7 @@ impl Window {
         }
     }
     /// Before a sleep, when nothing drawn so far may be seen again: a driver that restores the screen on waking puts back what
-    /// was on it at the sleep, before this program runs. Turns the screen off, or else takes its planes off, or else with `last`
+    /// was on it at the sleep, before this program runs. Turns the screen off, or else makes it black, or else with `last`
     /// takes our framebuffers from it, and asks the card after each step. `None`: a picture of ours is still shown, or the card
     /// cannot be asked; it may come back on waking. Call it again while there is time. After `Some`, and after `last`, the
     /// screen is for `set_suspended(true)` next.
@@ -810,7 +810,7 @@ impl Window {
         let host = self.live()?;
         Ok(match unsafe { pxui_drm_blank(host, i32::from(last)) } {
             1 => Some(Blank::Off),
-            2 => Some(Blank::NoPlanes),
+            2 => Some(Blank::Black),
             3 => Some(Blank::Removed),
             _ => None,
         })
@@ -1653,7 +1653,7 @@ mod tests {
         const BLACK: u32 = 1;
         const CONSOLE: u32 = 2;
         const PICTURE: u32 = 3;
-        // Refusals: of the power-off, the planes, the removal, the restore.
+        // Refusals: of the power-off, the black screen, the removal, the restore.
         let case = |refused: [i32; 4], last: bool| {
             let (mut screen, _) = lit();
             let host = screen.host;
@@ -1669,7 +1669,7 @@ mod tests {
             (how, slept)
         };
         assert_eq!(case([0; 4], false), (Some(Blank::Off), OFF));
-        assert_eq!(case([1, 0, 0, 0], false), (Some(Blank::NoPlanes), BLACK));
+        assert_eq!(case([1, 0, 0, 0], false), (Some(Blank::Black), BLACK));
         // Not the last try: nothing is removed yet, and the sleep's own restore and removal are what is left.
         assert_eq!(case([1, 1, 0, 0], false), (None, CONSOLE));
         assert_eq!(case([1, 1, 0, 1], false), (None, BLACK));
