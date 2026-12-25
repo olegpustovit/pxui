@@ -124,7 +124,7 @@ pub struct Graphics {
     hidden: bool,
     /// A frame the renderer recorded never ran: it believes the GPU holds what that frame would have brought, so another
     /// renderer takes its place before the next one.
-    stale: bool,
+    pub(crate) stale: bool,
     check: Option<be::Texture>,
     extras: Vec<be::Texture>,
 }

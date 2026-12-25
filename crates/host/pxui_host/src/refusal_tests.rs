@@ -180,6 +180,49 @@ fn behind_a_running_frame(d: &mut Desk, card: &Card, name: &str) {
     d.check(name);
 }
 
+/// A frame fails and the new renderer is refused too. A buffer that arrives meanwhile, pixels and a closed window are all
+/// there when there is memory again.
+fn without_a_renderer(d: &mut Desk, card: &Card) {
+    let Some(sent) = buffer(&d.graphics, (SIDE, SIDE), dmabuf::ARGB8888) else { return };
+    fill(&[(&sent, [10, 220, 30, 255], [10, 220, 30, 255])]);
+    let round = |d: &mut Desk| {
+        let [buffered, painted, closed] = [(); 3].map(|()| d.graphics.add_picture(&d.ui).unwrap());
+        d.graphics.show_pixels(&mut d.ui, closed, &pixels(SIDE, dmabuf::ARGB8888, &solid(SIDE, [1, 2, 3, 255])), &[]).unwrap();
+        d.turn = d.turn.wrapping_add(1);
+        d.paint().unwrap();
+        frame(d).unwrap();
+        d.turn = d.turn.wrapping_add(1);
+        d.paint().unwrap();
+        card.refuse("vkQueueSubmit2", 0, 1);
+        assert_eq!(frame(d), Err(Error::OutOfMemory), "the frame");
+        card.calls();
+        card.refuse("vkCreateGraphicsPipelines", 0, 1000);
+        assert_eq!(frame(d), Err(Error::OutOfMemory), "the new renderer");
+        assert!(card.calls().contains_key("!vkCreateGraphicsPipelines"), "no new renderer was tried");
+        let arrived = import(&mut d.graphics, &sent);
+        d.graphics.show_buffer(&mut d.ui, buffered, arrived, &[]).unwrap();
+        d.graphics.show_pixels(&mut d.ui, painted, &pixels(SIDE, dmabuf::ARGB8888, &solid(SIDE, [200, 40, 90, 255])), &[]).unwrap();
+        d.graphics.remove_picture(&mut d.ui, closed).unwrap();
+        assert!(d.graphics.picture(closed).is_none());
+        card.give();
+        let windows = [(d.graphics.picture(buffered).unwrap(), Rect::new(0., 0., 32., 32.)), (d.graphics.picture(painted).unwrap(), Rect::new(32., 32., 32., 32.))];
+        desk(&mut d.ui, (64., 64.), &windows);
+        d.draw().unwrap();
+        assert_eq!(pixel(&mut d.graphics, 16, 16), [10, 220, 30, 255], "the buffer that arrived");
+        assert_eq!(pixel(&mut d.graphics, 48, 48), [90, 40, 200, 255], "the pixels shown");
+        for id in [buffered, painted] { d.graphics.remove_picture(&mut d.ui, id).unwrap(); }
+        d.graphics.forget_buffer(arrived);
+        frame(d).unwrap();
+        d.check("after a spell without a renderer");
+    };
+    let held = |d: &mut Desk| { d.graphics.trim().unwrap(); card.calls(); card.blocks.get() };
+    for _ in 0..3 { round(d); }
+    let before = held(d);
+    for _ in 0..6 { round(d); }
+    let after = held(d);
+    assert!(after <= before + 2, "memory was kept: {before} blocks, then {after}");
+}
+
 fn every_call_in_turn(card: &Card) {
     card.give();
     let canvas: [Case; 6] = [
@@ -216,6 +259,7 @@ fn every_call_in_turn(card: &Card) {
         let before = held(&mut d);
         d.check("before anything failed");
         for name in ["vkQueueSubmit2", "vkEndCommandBuffer"] { behind_a_running_frame(&mut d, card, name); }
+        if !straight { without_a_renderer(&mut d, card); }
         for &(what, steps) in cases {
             // Warm, then see which calls one round makes.
             for _ in 0..4 { d.turn = d.turn.wrapping_add(1); for step in steps { step(&mut d).unwrap(); } }

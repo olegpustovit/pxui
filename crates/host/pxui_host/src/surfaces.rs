@@ -320,7 +320,8 @@ impl Graphics {
         let (width, height, stride) = (pixels.width as usize, pixels.height as usize, pixels.stride as usize);
         if width == 0 || height == 0 || stride % 4 != 0 || stride < width * 4 || pixels.bytes.len() < stride * (height - 1) + width * 4 { return Err(Error::InvalidInput); }
         let (at, kept) = self.own(picture, texels, code, (pixels.width, pixels.height), true)?;
-        let known = std::mem::replace(&mut self.surfaces.pictures[picture.0 as usize].shown, (pixels.width, pixels.height)) == (pixels.width, pixels.height);
+        // Not known until all of it is there: a call that fails on the way leaves the next one to copy everything.
+        let known = std::mem::take(&mut self.surfaces.pictures[picture.0 as usize].shown) == (pixels.width, pixels.height);
         let damage = if kept && known { damage } else { &[] };
         let target = self.surfaces.buffers[at].as_ref().ok_or(Error::State)?;
         // A filtered sample at the edge reaches one texel further, which must not show what an earlier size left there.
@@ -340,7 +341,9 @@ impl Graphics {
             if below { write(x, height, w, 1, (x, height - 1))?; }
             if right && below { write(width, height, 1, 1, (width - 1, height - 1))?; }
         }
-        self.show(ui, picture, at, true, damage)
+        let shown = self.show(ui, picture, at, true, damage)?;
+        self.surfaces.pictures[picture.0 as usize].shown = (pixels.width, pixels.height);
+        Ok(shown)
     }
 
     /// Whether new content in `damage` (texels; none: all of it) of a picture could be seen, without showing any yet: a compositor
@@ -358,7 +361,8 @@ impl Graphics {
         let picture = self.surfaces.pictures.get_mut(id.0 as usize).filter(|p| p.removed.is_none()).ok_or(Error::InvalidInput)?;
         let current = self.surfaces.buffers[at].as_ref().ok_or(Error::InvalidInput)?.image;
         let image = Image { vk_image_view: std::ptr::without_provenance_mut(picture.name), mtl_texture: be::NO_DEVICE, ..current };
-        self.renderer.as_mut().ok_or(Error::State)?.redirect_image(&image, &current)?;
+        // After a frame that failed the renderer goes, or has gone: `renew` lends the next one every picture as it is then.
+        if !self.stale { self.renderer.as_mut().ok_or(Error::State)?.redirect_image(&image, &current)?; }
         let rebuild = [image.width, image.height, image.format] != [picture.image.width, picture.image.height, picture.image.format];
         if picture.buffer != Some(at) { picture.pass = None; }
         (picture.image, picture.buffer, picture.copied, picture.video) = (image, Some(at), copied, None);
@@ -372,23 +376,24 @@ impl Graphics {
     }
 
     /// The window is gone: the picture shows nothing (black where it was opaque) until the Ui is built without it, and its id is dead.
-    /// Its buffer is released like a replaced one.
+    /// Its buffer is released like a replaced one. After an error the id is dead too, and the buffer goes when the picture's place is
+    /// taken again.
     /// Allocates: the first time, an empty texel.
     pub fn remove_picture(&mut self, ui: &mut Ui, id: PictureId) -> Result<(), Error> {
-        let blank = match self.surfaces.blank {
-            Some(at) => at,
-            None => {
-                let texture = texture(&self.device, TextureFormat::Rgba8Unorm, (1, 1))?;
-                be::write_texture(&texture, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: 1, height: 1, depth: 1 }, 4, &[0; 4]).map_err(|failure| refused(Error::Gpu, failure))?;
-                let at = self.surfaces.add(Buffer::new(texture, Image::FORMAT_RGBA8 | Image::FORMAT_PREMULTIPLIED, false)?);
-                self.surfaces.blank = Some(at);
-                at
-            }
-        };
         let revision = ui.draw_revision();
         let shown = self.surfaces.pictures.get(id.0 as usize).filter(|p| p.removed.is_none()).ok_or(Error::InvalidInput)?.buffer.is_some();
-        if shown { self.show(ui, id, blank, true, &[])?; }
+        let emptied = if shown { self.blank().and_then(|blank| self.show(ui, id, blank, true, &[]).map(drop)) } else { Ok(()) };
         self.surfaces.pictures[id.0 as usize].removed = Some(revision);
-        Ok(())
+        emptied
+    }
+
+    /// The texel a removed picture shows.
+    fn blank(&mut self) -> Result<usize, Error> {
+        if let Some(at) = self.surfaces.blank { return Ok(at); }
+        let texture = texture(&self.device, TextureFormat::Rgba8Unorm, (1, 1))?;
+        be::write_texture(&texture, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: 1, height: 1, depth: 1 }, 4, &[0; 4]).map_err(|failure| refused(Error::Gpu, failure))?;
+        let at = self.surfaces.add(Buffer::new(texture, Image::FORMAT_RGBA8 | Image::FORMAT_PREMULTIPLIED, false)?);
+        self.surfaces.blank = Some(at);
+        Ok(at)
     }
 }
