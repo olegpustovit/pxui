@@ -344,6 +344,16 @@ impl Seat {
         }
     }
 }
+/// How `Window::blank_for_sleep` took our picture off the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blank {
+    /// The screen is off.
+    Off,
+    /// The screen is on with no plane: black.
+    NoPlanes,
+    /// Our framebuffers are gone.
+    Removed,
+}
 /// The press a held key made once more, in the last pump. The seat has no event for it: programs of a compositor repeat keys
 /// themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -787,6 +797,23 @@ impl Window {
             1 => Ok(false),
             _ => Err("atomic monitor power change failed"),
         }
+    }
+    /// Before a sleep, when nothing drawn so far may be seen again: a driver that restores the screen on waking puts back what
+    /// was on it at the sleep, before this program runs. Turns the screen off, or else takes its planes off, or else with `last`
+    /// takes our framebuffers from it, and asks the card after each step. `None`: a picture of ours is still shown, or the card
+    /// cannot be asked; it may come back on waking. Call it again while there is time. After `Some`, and after `last`, the
+    /// screen is for `set_suspended(true)` next.
+    pub fn blank_for_sleep(&mut self, last: bool) -> Result<Option<Blank>, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_blank(host: *mut c_void, last: i32) -> i32;
+        }
+        let host = self.live()?;
+        Ok(match unsafe { pxui_drm_blank(host, i32::from(last)) } {
+            1 => Some(Blank::Off),
+            2 => Some(Blank::NoPlanes),
+            3 => Some(Blank::Removed),
+            _ => None,
+        })
     }
     /// `set_monitor_power(true)`, but the display stays dark until the next frame: what it had when it went off is never shown.
     pub fn wake_with_next_frame(&mut self) -> Result<bool, Error> {
@@ -1532,6 +1559,8 @@ mod tests {
         fn pxui_drm_test_plug(host: *mut c_void, refusals: i32);
         fn pxui_drm_test_refuse_flips(host: *mut c_void, no_memory: i32, count: i32);
         fn pxui_drm_test_refuse_power(host: *mut c_void, no_memory: i32, count: i32);
+        fn pxui_drm_test_refuse_takedown(host: *mut c_void, step: i32, count: i32);
+        fn pxui_drm_test_screen(host: *const c_void) -> u32;
         fn pxui_drm_test_retry_wait(host: *mut c_void) -> u32;
     }
     /// A simulated screen with one picture shown.
@@ -1614,6 +1643,39 @@ mod tests {
         assert!(screen.pump(&mut events) && !screen.visible().unwrap());
         assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 250);
         until_back(&mut screen, &mut events);
+    }
+    /// Before a sleep each step is tried only when the one before it was refused, and the screen is asked after each: what the
+    /// sleep leaves, and so what a kernel would put back on waking, is a picture of ours only when every step was refused.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_takedown_for_a_sleep_says_whether_a_picture_of_ours_can_come_back() {
+        const OFF: u32 = 0;
+        const BLACK: u32 = 1;
+        const CONSOLE: u32 = 2;
+        const PICTURE: u32 = 3;
+        // Refusals: of the power-off, the planes, the removal, the restore.
+        let case = |refused: [i32; 4], last: bool| {
+            let (mut screen, _) = lit();
+            let host = screen.host;
+            unsafe {
+                assert_eq!(pxui_drm_test_screen(host), PICTURE);
+                pxui_drm_test_refuse_power(host, 1, refused[0]);
+                for step in 2..=4 { pxui_drm_test_refuse_takedown(host, step, refused[step as usize - 1]); }
+            }
+            let how = screen.blank_for_sleep(last).unwrap();
+            screen.set_suspended(true).unwrap();
+            let slept = unsafe { pxui_drm_test_screen(host) };
+            screen.set_suspended(false).unwrap();
+            (how, slept)
+        };
+        assert_eq!(case([0; 4], false), (Some(Blank::Off), OFF));
+        assert_eq!(case([1, 0, 0, 0], false), (Some(Blank::NoPlanes), BLACK));
+        // Not the last try: nothing is removed yet, and the sleep's own restore and removal are what is left.
+        assert_eq!(case([1, 1, 0, 0], false), (None, CONSOLE));
+        assert_eq!(case([1, 1, 0, 1], false), (None, BLACK));
+        assert_eq!(case([1, 1, 1, 1], false), (None, PICTURE));
+        assert_eq!(case([1, 1, 0, 1], true), (Some(Blank::Removed), BLACK));
+        assert_eq!(case([1, 1, 2, 1], true), (None, PICTURE));
     }
     #[cfg(feature = "test-device")]
     #[test]

@@ -341,6 +341,8 @@ struct host {
     char where[256]; // its card
     bool abroad; // on another card, whose numbers say nothing of ours
     drmModeCrtcPtr saved;
+    bool left; // the screen still showed a picture of ours when we last let go of it
+    unsigned told; // the takedown's steps whose failure has been told, a bit each
     struct gbm_device *gbm;
     uint32_t mode,generation;
     struct buffer frames[2];
@@ -418,12 +420,20 @@ struct host {
     // flips still to refuse with flip_error, and turnings off with off_error.
     bool dark;
     int setups_to_refuse,flips_to_refuse,flip_error,offs_to_refuse,off_error;
+    // Tries still to refuse at the takedown: 2 the planes off, 3 the framebuffers removed, 4 what was there put back.
+    int takedowns_to_refuse[5];
+    // What the simulated screen scans out: a framebuffer (0 none, CONSOLE what was there before us), whether it is on, and
+    // how many flips it has had. A kernel that restores the screen after a sleep shows this again.
+    uint32_t sim_fb; bool sim_on; unsigned sim_flips;
     uint32_t dumped;
     enum libinput_led lit[4]; // the first keyboards' lights, and how often any were set
     unsigned lit_times;
 #endif
 };
 
+#ifdef PXUI_DRM_TEST_DEVICE
+enum { CONSOLE=999 };
+#endif
 uint64_t pxui_drm_now(void);
 // A lost completion must not block client dispatch forever. Never invent a presentation time.
 static int64_t flip_wait(const struct host *s,uint64_t now,int64_t ns) {
@@ -553,7 +563,8 @@ static void cursor_shown(struct host *s,const struct placed *p) {
     s->scanned[1]=s->scanned[0]; s->scanned[0]=p->slot;
 }
 static void release(int fd,struct buffer *f) {
-    if (f->fb) drmModeRmFB(fd,f->fb);
+    int rc=f->fb?drmModeRmFB(fd,f->fb):0;
+    if (rc && rc!=-ENOENT) fprintf(stderr,"PxUI: could not remove a framebuffer: %s\n",strerror(-rc)); // gone: by the takedown
     if (f->bo) gbm_bo_destroy(f->bo);
     if (f->dumb) {
         struct drm_mode_destroy_dumb d={.handle=f->dumb};
@@ -1130,6 +1141,7 @@ static int64_t until_retry(const struct host *s,int64_t ns) {
 // leave for another virtual terminal until "v 0 0", and "u 0 0" to pull out a keyboard.
 // "h N 0" plugs the screen in again, its next N setups refused, or with N -1 pulls it out; "f E N" refuses the next N flips
 // of our own frames, for lack of memory with E 1 and as not valid with E 0. "p E N" refuses to turn the screen off, the same way.
+// "t STEP N" refuses N tries to take the planes off (STEP 2), to remove the framebuffers (3) or to put back what was there (4).
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
     void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -1169,6 +1181,7 @@ struct host *pxui_drm_test_device(void) {
         s->script=script?open(script,O_RDWR|O_NONBLOCK|O_CLOEXEC):-1; // a writer of our own: no end of file between two others
         s->log=getenv("PXUI_DRM_TEST_LOG")!=NULL;
         s->frames[0].fb=1; s->frames[1].fb=2;
+        s->sim_fb=CONSOLE; s->sim_on=true;
         s->output=(struct output){.conn=1,.route=2,.crtc=3,.mode=4,.active=5,.primary.id=7,
             .timing={.hdisplay=3840,.vdisplay=2160}};
         for (int i=0;i<=H;i++) s->output.primary.prop[i]=i+1;
@@ -1207,13 +1220,35 @@ static void simulated_connect(struct host *s) {
     else if (s->setups_to_refuse<0) s->retry_ms=0; // nothing is plugged in: the news of it brings it back
     else s->generation++;
 }
-// "h N 0", "f E N" and "p E N" of the input script.
+// "h N 0", "f E N", "p E N" and "t STEP N" of the input script.
 void pxui_drm_test_plug(struct host *s,int refusals) {
     s->setups_to_refuse=refusals; s->retry_ms=0;
     simulated_drop(s); simulated_connect(s);
 }
 void pxui_drm_test_refuse_flips(struct host *s,int no_memory,int count) { s->flip_error=no_memory?ENOMEM:EINVAL; s->flips_to_refuse=count; }
 void pxui_drm_test_refuse_power(struct host *s,int no_memory,int count) { s->off_error=no_memory?ENOMEM:EINVAL; s->offs_to_refuse=count; }
+void pxui_drm_test_refuse_takedown(struct host *s,int step,int count) { if (step>=2 && step<=4) s->takedowns_to_refuse[step]=count; }
+// 0 off, 1 on with no plane, 2 what was there before us, else 2 and the number of the flip on it.
+unsigned pxui_drm_test_screen(const struct host *s) { return !s->sim_on?0:!s->sim_fb?1:s->sim_fb==CONSOLE?2:2+s->sim_flips; }
+static void simulated_says(const struct host *s,const char *when) {
+    if (!s->log) return;
+    unsigned at=pxui_drm_test_screen(s);
+    if (at>2) fprintf(stderr,"%s: picture %u\n",when,at-2);
+    else fprintf(stderr,"%s: %s\n",when,at==0?"off":at==1?"black":"console");
+}
+// The sleep, as drop_output lets go of a screen: what was there is put back and our framebuffers go.
+static void simulated_sleep(struct host *s) {
+    if (s->started) {
+        if (s->takedowns_to_refuse[4]) s->takedowns_to_refuse[4]--;
+        else { s->sim_fb=CONSOLE; s->sim_on=true; }
+    }
+    if (s->sim_fb && s->sim_fb!=CONSOLE) {
+        if (s->takedowns_to_refuse[3]) s->takedowns_to_refuse[3]--;
+        else s->sim_fb=0;
+    }
+    s->left=scanned(s,NULL,0);
+    simulated_says(s,"sleep");
+}
 uint32_t pxui_drm_test_retry_wait(struct host *s) { return s->retry_at?s->retry_ms:0; }
 #endif
 // A pause can arrive while rendering or race the ioctl. Leave the transition visible to
@@ -1270,6 +1305,7 @@ int pxui_drm_power(struct host *s,int on) {
     }
     s->blanked=!on;
 #ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) s->sim_on=on;
     if (s->log) fprintf(stderr,"power %s %llu\n",on?"on with the picture before":"off",(unsigned long long)pxui_drm_now());
 #endif
     pthread_mutex_lock(&s->in);
@@ -1294,6 +1330,64 @@ int pxui_drm_wake_drawn(struct host *s) {
     if (s->log) fprintf(stderr,"power on with the next %llu\n",(unsigned long long)pxui_drm_now());
 #endif
     return 0;
+}
+#ifdef PXUI_DRM_TEST_DEVICE
+static void simulated_log(const struct host *s,const char *what) {
+    if (s->log) fprintf(stderr,"%s %llu\n",what,(unsigned long long)pxui_drm_now());
+}
+static void simulated_take_down(struct host *s,int step) {
+    static const char *const done[]={"","power off","planes off","framebuffers removed"};
+    static const char *const refused[]={"","power off refused","planes off refused","framebuffers not removed"};
+    int *left=step==1?&s->offs_to_refuse:&s->takedowns_to_refuse[step];
+    if (*left) { (*left)--; simulated_log(s,refused[step]); return; }
+    if (step==1) s->sim_on=false; else s->sim_fb=0;
+    simulated_log(s,done[step]);
+}
+#endif
+// One try at a step of the takedown. The card's answer is only told: what counts is what it shows afterwards.
+static void take_down(struct host *s,int step,const uint32_t *fbs,unsigned n) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) { simulated_take_down(s,step); return; }
+#endif
+    static const char *const what[]={"","turn the screen off","take the planes off","remove the framebuffers"};
+    const struct output *o=&s->output;
+    struct batch b={0};
+    int error=0;
+    if (step==1) add(&b,o->crtc,o->active,0);
+    if (step==2) {
+        place(&b,&o->primary,0,0,0,0,0,0);
+        place(&b,&o->cursor,0,0,0,0,0,0);
+        place(&b,&o->overlay,0,0,0,0,0,0);
+    }
+    if (step<3) { if (submit(s->card.fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) error=errno; }
+    // The kernel takes them off their planes itself, and says nothing when it cannot.
+    else for (unsigned i=0;i<n;i++) { int rc=drmModeRmFB(s->card.fd,fbs[i]); if (rc && rc!=-ENOENT) error=-rc; }
+    if (error && !(s->told&1u<<step)) {
+        s->told|=1u<<step;
+        fprintf(stderr,"PxUI: could not %s: %s\n",what[step],strerror(error));
+    }
+}
+// For a sleep, when nothing drawn so far may be seen again: a driver that restores the screen on waking puts back what was
+// on it, before anyone of ours runs. Turns the screen off, or else takes the planes off it, which is black and needs no
+// picture, or else with `last` removes our framebuffers, asking the card after each. 1, 2, 3: the step after which no picture
+// of ours is shown. 0: one still is, or the card cannot be asked.
+int pxui_drm_blank(struct host *s,int last) {
+    if (s->suspended || !s->enabled || (s->seat && s->card.fd<0)) return !s->left;
+    uint32_t fbs[PICTURE_FBS];
+    unsigned n=picture_fbs(s,fbs);
+    claim(s); // no commit of the cursor's beside these
+    if (s->seat && s->pending && readable(s->card.fd,100)) events(s);
+    int done=0;
+    for (int step=1;!done && step<=(last?3:2);step++) {
+        take_down(s,step,fbs,n);
+        if (!scanned(s,fbs,n)) done=step;
+    }
+    if (done) {
+        s->started=s->pending=s->blanked=false; // nothing to put back, and a next frame sets the mode again
+        pthread_mutex_lock(&s->in); s->live=s->flying=false; pthread_mutex_unlock(&s->in);
+    }
+    pthread_mutex_unlock(&s->kms);
+    return done;
 }
 // Memory for a picture of the whole screen that needs no graphics driver, until the first frame of the GPU.
 uint8_t *pxui_drm_early(struct host *s,uint32_t *pitch) {
@@ -1337,6 +1431,7 @@ int pxui_drm_present_early(struct host *s) {
         send=simulated_flip;
         if (s->pace) simulated_wait(s);
         if (s->log) fprintf(stderr,"flip early %llu\n",(unsigned long long)pxui_drm_now());
+        s->sim_fb=s->early[next].buffer.fb; s->sim_on=true; s->sim_flips++;
     } else
 #endif
     {
@@ -1391,6 +1486,7 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
         } else if (next_frame(s,index,fence,damage,count,out,NULL,simulated_flip)) return -1;
         if (s->pace) simulated_wait(s);
         if (s->log) fprintf(stderr,"flip %s %llu\n",client?"client":"drawn",(unsigned long long)pxui_drm_now());
+        s->sim_fb=client?3:s->frames[index].fb; s->sim_on=true; s->sim_flips++;
         return 0;
     }
 #endif
@@ -1453,9 +1549,39 @@ static void restore(struct host *s) {
         struct plane *p=planes[j];
         if (p->id) for (int i=0;i<=H;i++) add(&b,p->id,p->prop[i],p->old[i]);
     }
-    if (submit(fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0) && mode)
-        drmModeSetCrtc(fd,o->crtc,s->saved->buffer_id,s->saved->x,s->saved->y,&o->conn,1,&s->saved->mode);
+    if (submit(fd,&b,DRM_MODE_ATOMIC_ALLOW_MODESET,0) &&
+        (!mode || drmModeSetCrtc(fd,o->crtc,s->saved->buffer_id,s->saved->x,s->saved->y,&o->conn,1,&s->saved->mode)))
+        fprintf(stderr,"PxUI: could not put the screen back as it was: %s\n",strerror(errno));
     if (mode) drmModeDestroyPropertyBlob(fd,mode);
+}
+// The framebuffers that may hold a picture of the desktop's.
+enum { PICTURE_FBS=8 };
+static unsigned picture_fbs(const struct host *s,uint32_t *fbs) {
+    unsigned n=0;
+    for (unsigned i=0;i<2;i++) if (s->frames[i].fb) fbs[n++]=s->frames[i].fb;
+    for (unsigned i=0;i<2;i++) if (s->early[i].buffer.fb) fbs[n++]=s->early[i].buffer.fb;
+    for (unsigned i=0;i<COUNT(s->imports);i++) if (s->imports[i].buffer.fb) fbs[n++]=s->imports[i].buffer.fb;
+    return n;
+}
+// Whether a screen that is on shows one of these, asked of the card. One that cannot be asked counts as showing one.
+static bool scanned(const struct host *s,const uint32_t *fbs,unsigned n) {
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat) return s->sim_on && s->sim_fb && s->sim_fb!=CONSOLE;
+#endif
+    int fd=s->card.fd;
+    drmModePlaneResPtr planes=drmModeGetPlaneResources(fd);
+    if (!planes) return true;
+    bool found=false;
+    for (uint32_t i=0;!found && i<planes->count_planes;i++) {
+        uint64_t fb=0,crtc=0,on=0;
+        if (!property(fd,planes->planes[i],DRM_MODE_OBJECT_PLANE,"FB_ID",&fb) ||
+            !property(fd,planes->planes[i],DRM_MODE_OBJECT_PLANE,"CRTC_ID",&crtc)) { found=true; break; }
+        bool ours=false;
+        for (unsigned j=0;j<n;j++) ours|=fbs[j]==fb;
+        if (ours && crtc) found=!property(fd,crtc,DRM_MODE_OBJECT_CRTC,"ACTIVE",&on) || on;
+    }
+    drmModeFreePlaneResources(planes);
+    return found;
 }
 // With `kms` held.
 static void drop_output(struct host *s) {
@@ -1465,6 +1591,8 @@ static void drop_output(struct host *s) {
     s->live=s->late=s->refused=s->lapsed=s->flying=false; s->grid=s->age_due=0; s->waited=0; s->shown=(struct placed){0};
     s->width=s->height=0;
     pthread_mutex_unlock(&s->in);
+    uint32_t fbs[PICTURE_FBS];
+    unsigned shown=picture_fbs(s,fbs);
     if (s->enabled) restore(s);
     s->pending=s->started=s->blanked=false;
     if (s->saved) drmModeFreeCrtc(s->saved);
@@ -1476,6 +1604,8 @@ static void drop_output(struct host *s) {
     s->side=0;
     for (unsigned i=0;i<COUNT(s->imports);i++) release(fd,&s->imports[i].buffer);
     s->front=0; s->overlay=false;
+    s->left=scanned(s,fbs,shown);
+    if (s->left) fprintf(stderr,"PxUI: a picture of ours is still on the screen\n");
     if (s->gbm) gbm_device_destroy(s->gbm);
     if (s->mode) drmModeDestroyPropertyBlob(fd,s->mode);
     s->mode=0; s->basic=false; s->vrr=false; s->gbm=NULL; s->output=(struct output){0};
@@ -1723,8 +1853,8 @@ static void disable(struct libseat *seat,void *data) {
 // including a fresh mode and modifier query after GPU power loss.
 void pxui_drm_suspend(struct host *s,int suspend) {
 #ifdef PXUI_DRM_TEST_DEVICE
-    if (!s->seat && s->suspended && !suspend) { simulated_connect(s); fresh_keys(s); }
-    if (!s->seat && suspend) { s->pending=s->started=s->blanked=false; pthread_mutex_lock(&s->in); s->flying=false; pthread_mutex_unlock(&s->in); }
+    if (!s->seat && s->suspended && !suspend) { simulated_says(s,"wake"); simulated_connect(s); fresh_keys(s); }
+    if (!s->seat && suspend) { if (!s->suspended) simulated_sleep(s); s->pending=s->started=s->blanked=false; pthread_mutex_lock(&s->in); s->flying=false; pthread_mutex_unlock(&s->in); }
 #endif
     s->suspended=suspend;
     if (!suspend) return;
@@ -2220,6 +2350,7 @@ static void take_script(struct host *s) {
         else if (kind=='h') { r.code=10; r.x=a; }
         else if (kind=='f') { r.code=11; r.x=a; r.y=b; }
         else if (kind=='p') { r.code=12; r.x=a; r.y=b; }
+        else if (kind=='t') { r.code=13; r.x=a; r.y=b; }
         else if (kind=='m') { r.kind=3; r.x=a; r.y=b; }
         else if (kind=='w') { r.kind=5; r.steps[0]=(int)a; r.steps[1]=(int)b; r.x=a/8; r.y=b/8; }
         else if (kind=='s') { r.kind=6; r.x=a; r.y=b; }
@@ -2311,6 +2442,7 @@ int pxui_drm_next(struct host *s,struct raw *r) {
             if (r->code<8) { s->refuse=r->code; continue; }
             if (r->code==11) { pxui_drm_test_refuse_flips(s,r->x!=0,(int)r->y); continue; }
             if (r->code==12) { pxui_drm_test_refuse_power(s,r->x!=0,(int)r->y); continue; }
+            if (r->code==13) { pxui_drm_test_refuse_takedown(s,(int)r->x,(int)r->y); continue; }
             if (r->code==10) pxui_drm_test_plug(s,(int)r->x);
             else pxui_drm_suspend(s,r->code==8);
             tell(s->ready); // the next pump has the news, now
