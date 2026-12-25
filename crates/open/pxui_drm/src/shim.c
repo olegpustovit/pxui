@@ -422,8 +422,9 @@ struct host {
     // flips still to refuse with flip_error, and turnings off with off_error.
     bool dark;
     int setups_to_refuse,flips_to_refuse,flip_error,offs_to_refuse,off_error;
-    // Tries still to refuse at the takedown: 2 the black screen, 3 the framebuffers removed, 4 what was there put back.
-    int takedowns_to_refuse[5];
+    // Tries still to refuse at the takedown: 2 the black screen, 3 the framebuffers removed, 4 what was there put back,
+    // 5 asking what the screen shows.
+    int takedowns_to_refuse[6];
     // What the simulated screen scans out: a framebuffer (0 none, CONSOLE what was there before us), whether it is on, and
     // how many flips it has had. A kernel that restores the screen after a sleep shows this again.
     uint32_t sim_fb; bool sim_on; unsigned sim_flips;
@@ -1143,9 +1144,12 @@ static unsigned picture_fbs(const struct host *s,uint32_t *fbs) {
     return n;
 }
 // Whether a screen that is on shows one of these, asked of the card. One that cannot be asked counts as showing one.
-static bool scanned(const struct host *s,const uint32_t *fbs,unsigned n) {
+static bool scanned(struct host *s,const uint32_t *fbs,unsigned n) {
 #ifdef PXUI_DRM_TEST_DEVICE
-    if (!s->seat) return s->sim_on && s->sim_fb && s->sim_fb!=CONSOLE;
+    if (!s->seat) {
+        if (s->takedowns_to_refuse[5]) { s->takedowns_to_refuse[5]--; return true; }
+        return s->sim_on && s->sim_fb && s->sim_fb!=CONSOLE;
+    }
 #endif
     int fd=s->card.fd;
     drmModePlaneResPtr planes=drmModeGetPlaneResources(fd);
@@ -1172,7 +1176,7 @@ static bool scanned(const struct host *s,const uint32_t *fbs,unsigned n) {
 // leave for another virtual terminal until "v 0 0", and "u 0 0" to pull out a keyboard.
 // "h N 0" plugs the screen in again, its next N setups refused, or with N -1 pulls it out; "f E N" refuses the next N flips
 // of our own frames, for lack of memory with E 1 and as not valid with E 0. "p E N" refuses to turn the screen off, the same way.
-// "t STEP N" refuses N tries to make the screen black (STEP 2), to remove the framebuffers (3) or to put back what was there (4).
+// "t STEP N" refuses N tries to make the screen black (STEP 2), to remove the framebuffers (3), to put back what was there (4) or to say what it shows (5).
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
 static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
     void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -1258,7 +1262,7 @@ void pxui_drm_test_plug(struct host *s,int refusals) {
 }
 void pxui_drm_test_refuse_flips(struct host *s,int no_memory,int count) { s->flip_error=no_memory?ENOMEM:EINVAL; s->flips_to_refuse=count; }
 void pxui_drm_test_refuse_power(struct host *s,int no_memory,int count) { s->off_error=no_memory?ENOMEM:EINVAL; s->offs_to_refuse=count; }
-void pxui_drm_test_refuse_takedown(struct host *s,int step,int count) { if (step>=2 && step<=4) s->takedowns_to_refuse[step]=count; }
+void pxui_drm_test_refuse_takedown(struct host *s,int step,int count) { if (step>=2 && step<=5) s->takedowns_to_refuse[step]=count; }
 // 0 off, 1 on with no plane, 2 what was there before us, else 2 and the number of the flip on it.
 unsigned pxui_drm_test_screen(const struct host *s) { return !s->sim_on?0:!s->sim_fb?1:s->sim_fb==CONSOLE?2:2+s->sim_flips; }
 static void simulated_says(const struct host *s,const char *when) {
@@ -1367,19 +1371,21 @@ static void events(struct host *s);
 static void simulated_log(const struct host *s,const char *what) {
     if (s->log) fprintf(stderr,"%s %llu\n",what,(unsigned long long)pxui_drm_now());
 }
-static void simulated_take_down(struct host *s,int step) {
+static bool simulated_take_down(struct host *s,int step) {
     static const char *const done[]={"","power off","screen black","framebuffers removed"};
     static const char *const refused[]={"","power off refused","screen not black","framebuffers not removed"};
     int *left=step==1?&s->offs_to_refuse:&s->takedowns_to_refuse[step];
-    if (*left) { (*left)--; simulated_log(s,refused[step]); return; }
+    if (*left) { (*left)--; simulated_log(s,refused[step]); return false; }
     if (step==1) s->sim_on=false; else s->sim_fb=0;
     simulated_log(s,done[step]);
+    return true;
 }
 #endif
-// One try at a step of the takedown. The card's answer is only told: what counts is what it shows afterwards.
-static void take_down(struct host *s,int step,const uint32_t *fbs,unsigned n) {
+// One try at a step of the takedown. Whether it is off the screen counts is asked of the card afterwards; true: the card took
+// the call, and the screen may no longer be as it was.
+static bool take_down(struct host *s,int step,const uint32_t *fbs,unsigned n) {
 #ifdef PXUI_DRM_TEST_DEVICE
-    if (!s->seat) { simulated_take_down(s,step); return; }
+    if (!s->seat) return simulated_take_down(s,step);
 #endif
     static const char *const what[]={"","turn the screen off","make the screen black","remove the framebuffers"};
     const struct output *o=&s->output;
@@ -1393,7 +1399,7 @@ static void take_down(struct host *s,int step,const uint32_t *fbs,unsigned n) {
         if (s->black.buffer.fb) {
             struct batch with=b;
             place(&with,&o->primary,o->crtc,s->black.buffer.fb,0,0,BLACK,BLACK);
-            if (!submit(s->card.fd,&with,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) return;
+            if (!submit(s->card.fd,&with,DRM_MODE_ATOMIC_ALLOW_MODESET,0)) return true;
         }
         place(&b,&o->primary,0,0,0,0,0,0);
     }
@@ -1404,6 +1410,7 @@ static void take_down(struct host *s,int step,const uint32_t *fbs,unsigned n) {
         s->told|=1u<<step;
         fprintf(stderr,"PxUI: could not %s: %s\n",what[step],strerror(error));
     }
+    return !error;
 }
 // For a sleep, when nothing drawn so far may be seen again: a driver that restores the screen on waking puts back what was
 // on it, before anyone of ours runs. Turns the screen off, or else shows the small black picture or no plane, which needs no new
@@ -1416,13 +1423,17 @@ int pxui_drm_blank(struct host *s,int last) {
     claim(s); // no commit of the cursor's beside these
     if (s->seat && s->pending && readable(s->card.fd,100)) events(s);
     int done=0;
+    bool changed=false;
     for (int step=1;!done && step<=(last?3:2);step++) {
-        take_down(s,step,fbs,n);
+        changed|=take_down(s,step,fbs,n);
         if (!scanned(s,fbs,n)) done=step;
     }
-    if (done) {
-        s->started=s->pending=s->blanked=false; // nothing to put back, and a next frame sets the mode again
-        pthread_mutex_lock(&s->in); s->live=s->flying=false; pthread_mutex_unlock(&s->in);
+    // A screen that took a step may be off, also when it could not be asked: a next frame sets the mode again, as a flip on an
+    // output that is off is refused, and there is nothing to put back.
+    if (done || changed) {
+        s->started=s->blanked=false;
+        if (done) s->pending=false; // else its flip still lands
+        pthread_mutex_lock(&s->in); s->live=false; if (done) s->flying=false; pthread_mutex_unlock(&s->in);
     }
     pthread_mutex_unlock(&s->kms);
     return done;
@@ -1521,6 +1532,8 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
         } else if (s->flips_to_refuse) {
             s->flips_to_refuse--;
             return refused(s,s->flip_error);
+        } else if (s->started && !s->sim_on) {
+            return refused(s,EINVAL); // as the kernel refuses a flip on an output that is off
         } else if (next_frame(s,index,fence,damage,count,out,NULL,simulated_flip)) return -1;
         if (s->pace) simulated_wait(s);
         if (s->log) fprintf(stderr,"flip %s %llu\n",client?"client":"drawn",(unsigned long long)pxui_drm_now());

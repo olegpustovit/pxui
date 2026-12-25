@@ -1676,6 +1676,13 @@ mod tests {
         assert_eq!(case([1, 1, 1, 1], false), (None, PICTURE));
         assert_eq!(case([1, 1, 0, 1], true), (Some(Blank::Removed), BLACK));
         assert_eq!(case([1, 1, 2, 1], true), (None, PICTURE));
+        // The card takes each step and cannot be asked: the screen may be off, so the next frame sets the mode again.
+        let (mut screen, mut events) = lit();
+        unsafe { pxui_drm_test_refuse_takedown(screen.host, 5, 2) };
+        assert_eq!(screen.blank_for_sleep(false).unwrap(), None);
+        screen.present(None, None).unwrap();
+        assert!(screen.pump(&mut events) && screen.frame_ready());
+        assert_eq!(unsafe { pxui_drm_test_screen(screen.host) }, PICTURE + 1);
     }
     #[cfg(feature = "test-device")]
     #[test]
