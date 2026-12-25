@@ -206,7 +206,11 @@ Input is data in, output is data out: there are no callbacks into the platform.
 Move the submodule to the new commit, run `cargo check --workspace --all-targets` (it also puts `skrifa` in the app's `Cargo.lock`),
 then the app's own tests. An app that links the library needs the libpxui of the same commit or a later one.
 
-New since ABI 2.38 (`bc029067`), now 2.49; the rows are in [docs/abi.md](docs/abi.md):
+New since ABI 2.38 (`bc029067`), now 2.51; the rows are in [docs/abi.md](docs/abi.md):
+
+- **Running out of memory is its own error**, `Error::OutOfMemory` (C: `PXUI_ERR_MEMORY`). A draw, a resize or a new buffer that fails
+  with it leaves nothing behind: skip the frame and draw again later, not at once. `pxui_drm` says the same of a flip with
+  `OUT_OF_MEMORY`, and itself tries a screen again whose setup failed.
 
 - **Text has the weight of macOS on every platform** ([docs/text-weight.md](docs/text-weight.md)). No call, no setting. Advances, line
   breaks and carets stay as they were.

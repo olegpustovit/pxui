@@ -18,6 +18,8 @@ mod theme;
 pub type Error = &'static str;
 /// Presentation interrupted by seat loss. Pump again to receive focus and output changes.
 pub const SESSION_CHANGED: Error = "DRM session changed";
+/// The card had no memory for this frame. The picture before is still on the screen; present again later, not at once.
+pub const OUT_OF_MEMORY: Error = "no memory to show this frame";
 /// Window size in logical points and drawable size in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
@@ -341,6 +343,16 @@ impl Seat {
             }
         }
     }
+}
+/// How `Window::blank_for_sleep` took our picture off the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blank {
+    /// The screen is off.
+    Off,
+    /// The screen is on and black: a small black picture by itself, or no plane.
+    Black,
+    /// Our framebuffers are gone.
+    Removed,
 }
 /// The press a held key made once more, in the last pump. The seat has no event for it: programs of a compositor repeat keys
 /// themselves.
@@ -785,6 +797,23 @@ impl Window {
             1 => Ok(false),
             _ => Err("atomic monitor power change failed"),
         }
+    }
+    /// Before a sleep, when nothing drawn so far may be seen again: a driver that restores the screen on waking puts back what
+    /// was on it at the sleep, before this program runs. Turns the screen off, or else makes it black, or else with `last`
+    /// takes our framebuffers from it, and asks the card after each step. `None`: a picture of ours is still shown, or the card
+    /// cannot be asked; it may come back on waking. Call it again while there is time. After `Some`, and after `last`, the
+    /// screen is for `set_suspended(true)` next.
+    pub fn blank_for_sleep(&mut self, last: bool) -> Result<Option<Blank>, Error> {
+        unsafe extern "C" {
+            fn pxui_drm_blank(host: *mut c_void, last: i32) -> i32;
+        }
+        let host = self.live()?;
+        Ok(match unsafe { pxui_drm_blank(host, i32::from(last)) } {
+            1 => Some(Blank::Off),
+            2 => Some(Blank::Black),
+            3 => Some(Blank::Removed),
+            _ => None,
+        })
     }
     /// `set_monitor_power(true)`, but the display stays dark until the next frame: what it had when it went off is never shown.
     pub fn wake_with_next_frame(&mut self) -> Result<bool, Error> {
@@ -1273,6 +1302,9 @@ impl Window {
             self.frames.requested = true;
             return Err(SESSION_CHANGED);
         }
+        if rc == 2 {
+            return Err(OUT_OF_MEMORY);
+        }
         if rc != 0 {
             return Err("atomic commit");
         }
@@ -1521,6 +1553,170 @@ mod tests {
         assert!(screen.pump(&mut events));
         assert!(matches!(events[1], Event::FocusGained));
         assert_ne!(screen.generation(), generation);
+    }
+    #[cfg(feature = "test-device")]
+    unsafe extern "C" {
+        fn pxui_drm_test_plug(host: *mut c_void, refusals: i32);
+        fn pxui_drm_test_refuse_flips(host: *mut c_void, no_memory: i32, count: i32);
+        fn pxui_drm_test_refuse_power(host: *mut c_void, no_memory: i32, count: i32);
+        fn pxui_drm_test_refuse_takedown(host: *mut c_void, step: i32, count: i32);
+        fn pxui_drm_test_screen(host: *const c_void) -> u32;
+        fn pxui_drm_test_retry_wait(host: *mut c_void) -> u32;
+    }
+    /// A simulated screen with one picture shown.
+    #[cfg(feature = "test-device")]
+    fn lit() -> (Window, Vec<Event>) {
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(64);
+        screen.present(None, None).unwrap();
+        assert!(screen.pump(&mut events) && screen.frame_ready());
+        events.clear();
+        (screen, events)
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_flip_without_memory_keeps_the_screen_and_can_be_tried_again() {
+        let (mut screen, mut events) = lit();
+        let generation = screen.generation();
+        mem_sys::local_reset();
+        for refusals in [1, 40] {
+            unsafe { pxui_drm_test_refuse_flips(screen.host, 1, refusals) };
+            for _ in 0..refusals {
+                assert_eq!(screen.present(None, None).unwrap_err(), OUT_OF_MEMORY);
+                assert!(screen.pump(&mut events) && screen.frame_ready());
+            }
+            screen.present(None, None).unwrap();
+            assert!(screen.pump(&mut events) && screen.frame_ready());
+        }
+        assert!(events.is_empty());
+        assert_eq!(screen.generation(), generation);
+        assert!(screen.visible().unwrap());
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    /// Pump and sleep until the screen is back. The number of sleeps that took, and how long.
+    #[cfg(feature = "test-device")]
+    fn until_back(screen: &mut Window, events: &mut Vec<Event>) -> (u32, f64) {
+        let (start, mut sleeps) = (screen.time(), 0);
+        while !screen.visible().unwrap() {
+            screen.wait(Some(screen.time() + 2.));
+            sleeps += 1;
+            assert!(sleeps < 20, "the wait for the next try does not sleep");
+            events.clear();
+            assert!(screen.pump(events));
+        }
+        (sleeps, screen.time() - start)
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_screen_that_refuses_its_setup_is_tried_again_ever_later() {
+        let (mut screen, mut events) = lit();
+        let generation = screen.generation();
+        unsafe { pxui_drm_test_plug(screen.host, 3) };
+        assert!(screen.pump(&mut events) && !screen.visible().unwrap() && !screen.frame_ready());
+        assert!(matches!(events[..], [Event::FocusLost]));
+        assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 250);
+        // 250 ms, 500 ms and 1 s: nothing else wakes the caller.
+        let (sleeps, took) = until_back(&mut screen, &mut events);
+        assert!((1.7..2.6).contains(&took) && sleeps <= 4, "{sleeps} sleeps, {took} s");
+        assert_eq!(screen.generation(), generation + 1);
+        assert!(events.iter().any(|e| matches!(e, Event::FocusGained)));
+        assert!(screen.frame_ready());
+        screen.present(None, None).unwrap();
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_pulled_screen_is_not_tried_until_it_is_back() {
+        let (mut screen, mut events) = lit();
+        unsafe { pxui_drm_test_plug(screen.host, -1) };
+        assert!(screen.pump(&mut events) && !screen.visible().unwrap());
+        assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 0);
+        let start = screen.time();
+        screen.wait(Some(start + 0.4));
+        assert!(screen.time() - start >= 0.39);
+        unsafe { pxui_drm_test_plug(screen.host, 0) };
+        assert!(screen.pump(&mut events) && screen.visible().unwrap() && screen.frame_ready());
+        // A sleep of the session's ends the tries, and its end begins them again.
+        unsafe { pxui_drm_test_plug(screen.host, 2) };
+        screen.set_suspended(true).unwrap();
+        assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 0);
+        screen.set_suspended(false).unwrap();
+        assert!(screen.pump(&mut events) && !screen.visible().unwrap());
+        assert_eq!(unsafe { pxui_drm_test_retry_wait(screen.host) }, 250);
+        until_back(&mut screen, &mut events);
+    }
+    /// Before a sleep each step is tried only when the one before it was refused, and the screen is asked after each: what the
+    /// sleep leaves, and so what a kernel would put back on waking, is a picture of ours only when every step was refused.
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_takedown_for_a_sleep_says_whether_a_picture_of_ours_can_come_back() {
+        const OFF: u32 = 0;
+        const BLACK: u32 = 1;
+        const CONSOLE: u32 = 2;
+        const PICTURE: u32 = 3;
+        // Refusals: of the power-off, the black screen, the removal, the restore.
+        let case = |refused: [i32; 4], last: bool| {
+            let (mut screen, _) = lit();
+            let host = screen.host;
+            unsafe {
+                assert_eq!(pxui_drm_test_screen(host), PICTURE);
+                pxui_drm_test_refuse_power(host, 1, refused[0]);
+                for step in 2..=4 { pxui_drm_test_refuse_takedown(host, step, refused[step as usize - 1]); }
+            }
+            let how = screen.blank_for_sleep(last).unwrap();
+            screen.set_suspended(true).unwrap();
+            let slept = unsafe { pxui_drm_test_screen(host) };
+            screen.set_suspended(false).unwrap();
+            (how, slept)
+        };
+        assert_eq!(case([0; 4], false), (Some(Blank::Off), OFF));
+        assert_eq!(case([1, 0, 0, 0], false), (Some(Blank::Black), BLACK));
+        // Not the last try: nothing is removed yet, and the sleep's own restore and removal are what is left.
+        assert_eq!(case([1, 1, 0, 0], false), (None, CONSOLE));
+        assert_eq!(case([1, 1, 0, 1], false), (None, BLACK));
+        assert_eq!(case([1, 1, 1, 1], false), (None, PICTURE));
+        assert_eq!(case([1, 1, 0, 1], true), (Some(Blank::Removed), BLACK));
+        assert_eq!(case([1, 1, 2, 1], true), (None, PICTURE));
+        // The card takes each step and cannot be asked: the screen may be off, so the next frame sets the mode again.
+        let (mut screen, mut events) = lit();
+        unsafe { pxui_drm_test_refuse_takedown(screen.host, 5, 2) };
+        assert_eq!(screen.blank_for_sleep(false).unwrap(), None);
+        screen.present(None, None).unwrap();
+        assert!(screen.pump(&mut events) && screen.frame_ready());
+        assert_eq!(unsafe { pxui_drm_test_screen(screen.host) }, PICTURE + 1);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_refused_power_off_leaves_the_screen_lit_and_says_so() {
+        let (mut screen, _) = lit();
+        unsafe { pxui_drm_test_refuse_power(screen.host, 1, 2) };
+        for _ in 0..2 { assert!(!screen.set_monitor_power(false).unwrap() && screen.visible().unwrap() && screen.frame_ready()); }
+        unsafe { pxui_drm_test_refuse_power(screen.host, 0, 1) };
+        assert!(screen.set_monitor_power(false).is_err() && screen.visible().unwrap());
+        assert!(screen.set_monitor_power(false).unwrap() && !screen.visible().unwrap());
+        // Woken for the next picture it shows nothing yet, and says "not turned off" to who asks: it has nothing to turn off.
+        assert!(screen.wake_with_next_frame().unwrap() && !screen.set_monitor_power(false).unwrap());
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn a_refused_mode_sets_a_shown_screen_up_again_and_fails_the_first_one() {
+        // At the start there is no screen to go back to.
+        let mut screen = Window::test_device().unwrap();
+        unsafe { pxui_drm_test_refuse_flips(screen.host, 0, 1) };
+        assert_eq!(screen.present(None, None).unwrap_err(), "atomic commit");
+        // A flip refused as not valid is a fault, as before: only a mode is set up again.
+        let (mut screen, mut events) = lit();
+        unsafe { pxui_drm_test_refuse_flips(screen.host, 0, 1) };
+        assert_eq!(screen.present(None, None).unwrap_err(), "atomic commit");
+        // The first flip after a return sets the mode.
+        screen.set_suspended(true).unwrap();
+        screen.set_suspended(false).unwrap();
+        assert!(screen.pump(&mut events) && screen.frame_ready());
+        unsafe { pxui_drm_test_refuse_flips(screen.host, 0, 1) };
+        assert_eq!(screen.present(None, None).unwrap_err(), SESSION_CHANGED);
+        events.clear();
+        assert!(screen.pump(&mut events) && !screen.visible().unwrap());
+        until_back(&mut screen, &mut events);
+        screen.present(None, None).unwrap();
     }
     #[cfg(feature = "test-device")]
     #[test]

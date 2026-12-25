@@ -249,6 +249,8 @@ pub const PXUI_ERR_STALE: i32 = -5;
 /// The app was built for another major version of the interface or a newer minor than this library (`pxui_ui_create`'s status): the
 /// library cannot serve it, and nothing was created.
 pub const PXUI_ERR_VERSION: i32 = -6;
+/// The GPU or the system had no memory or other room for the call (ABI 2.51). Nothing is broken: a later try may succeed.
+pub const PXUI_ERR_MEMORY: i32 = -7;
 
 /// Key codes of `Event::KEY_PRESSED` and `KEY_RELEASED`: a Unicode scalar value below `KEY_SPECIAL`
 /// is that character; `KEY_SPECIAL + n` is the special key `n` (arrows, enter, F-keys...) in the
@@ -1174,7 +1176,7 @@ pub mod feature {
 }
 
 /// The ABI version this crate's records describe (`major << 16 | minor`); an app states it as `PxuiUiDesc::abi_built`.
-pub const ABI_BUILT: u32 = (2 << 16) | 50;
+pub const ABI_BUILT: u32 = (2 << 16) | 51;
 impl Default for PxuiUiDesc { fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, platform: 0, font_size: 0, abi_built: ABI_BUILT } } }
 
 #[cfg(test)]

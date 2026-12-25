@@ -180,3 +180,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.48 | Added `pxui_ui_key_pressed_in`: a key pressed while a box had the focus, also when the window lost the keyboard later in the same frame. |
 | 2.49 | Defined bytes 1 to 4 of `PxuiPlatformOut.reserved`: the system edit menu a touch opened over the focused single-line text (its entries, a count of openings and the far end of the selection), for a host with a native menu. No new exports or record changes. |
 | 2.50 | Added `pxui_theme_modal_motion`: modals, dialogs and menus that move in and out (modals over a fading backdrop) while the theme is installed. Off by default. |
+| 2.51 | Added the status `PXUI_ERR_MEMORY` (-7): a renderer call found no memory or other room. Callers built before 2.51 keep `PXUI_ERR_GPU` for it. No new exports or record changes. |

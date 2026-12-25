@@ -1554,6 +1554,7 @@ pub(crate) fn main() {
         ("gpu_private_capture", crate::headless_tests::gpu_private_capture),
         ("gpu_private_capture_of_scanout", crate::headless_tests::gpu_private_capture_of_scanout),
         ("gpu_scanout_buffers_take_turns", crate::headless_tests::gpu_scanout_buffers_take_turns),
+        ("gpu_a_refused_call_costs_a_frame_and_no_more", crate::headless_tests::refusal::gpu_a_refused_call_costs_a_frame_and_no_more),
         ("gpu_a_window_alone_is_known", crate::headless_tests::gpu_a_window_alone_is_known),
         ("gpu_scanout_draws_what_a_canvas_would", crate::headless_tests::gpu_scanout_draws_what_a_canvas_would),
         ("gpu_nv12_video_shows_in_rgb", crate::headless_tests::gpu_nv12_video_shows_in_rgb),

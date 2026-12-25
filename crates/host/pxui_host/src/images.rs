@@ -21,8 +21,8 @@ struct Texture {
     image: pxui::Image,
 }
 /// A GPU refusal: the backend's own detail stays in its log; the caller gets the typed error.
-fn error(_: ogpu_core::error::Error) -> Error {
-    Error::Gpu
+fn error(failure: ogpu_core::error::Error) -> Error {
+    crate::refused(Error::Gpu, failure)
 }
 
 pub struct ImageCache {
@@ -109,14 +109,15 @@ impl ImageCache {
     pub(crate) fn retire_completed(
         &mut self,
         completed: u64,
-        renderer: &mut pxui::Renderer,
+        mut renderer: Option<&mut pxui::Renderer>,
     ) -> Result<(), Error> {
         let mut index = 0;
         while index < self.retired.len() {
             let entry = &self.retired[index];
             if entry.serial <= completed {
-                renderer
-                    .forget_image(&entry.image, completed)?;
+                if let Some(renderer) = renderer.as_deref_mut() {
+                    renderer.forget_image(&entry.image, completed)?;
+                }
                 be::destroy_texture(&entry.value).map_err(error)?;
                 self.retired.swap_remove(index);
             } else {

@@ -11,7 +11,7 @@ use pxui_render::{AtlasKind, BLUR_CACHE_SLOTS, Blurred, Break, Instance, Painter
 use pxui_core::text::AtlasKind as TextKind;
 
 use crate::state::{fail, fail_code, get, Handle, PxuiUi};
-use crate::{PXUI_ERR_ARGUMENT, PXUI_ERR_GPU, PXUI_ERR_STATE, PxuiTargetDesc};
+use crate::{PXUI_ERR_ARGUMENT, PXUI_ERR_GPU, PXUI_ERR_MEMORY, PXUI_ERR_STATE, PxuiTargetDesc};
 use core::ffi::c_void;
 
 struct CachedTexture {
@@ -82,7 +82,24 @@ impl PxuiRenderer {
         unsafe { let e=&mut (*self.shared).error; e.clear(); e.push_str(message); }
         code
     }
-    fn fail_gpu(&mut self, error: ogpu_core::error::Error) -> i32 { self.fail(PXUI_ERR_GPU, &ogpu_core::error::to_string(&error)) }
+    fn fail_gpu(&mut self, error: ogpu_core::error::Error) -> i32 {
+        let code = gpu_status(unsafe { &*self.engine }.client_minor, &error);
+        self.fail(code, &ogpu_core::error::to_string(&error))
+    }
+}
+
+/// What a refusal of the GPU's is to an app built for 2.`minor`: from 2.51 on, running out of room has its own code.
+fn gpu_status(minor: u16, error: &ogpu_core::error::Error) -> i32 {
+    if minor >= 51 && error.kind == ogpu_core::error::ErrorKind::Capacity { PXUI_ERR_MEMORY } else { PXUI_ERR_GPU }
+}
+
+#[cfg(test)]
+#[test]
+fn an_app_from_before_the_memory_status_is_not_sent_it() {
+    use ogpu_core::error::{ErrorKind, make};
+    let [room, lost] = [ErrorKind::Capacity, ErrorKind::DeviceLost].map(|kind| make("draw", kind, "refused"));
+    for minor in [13, 48, 49, 50] { assert_eq!(gpu_status(minor, &room), PXUI_ERR_GPU, "built for 2.{minor}"); }
+    assert_eq!([gpu_status(51, &room), gpu_status(51, &lost)], [PXUI_ERR_MEMORY, PXUI_ERR_GPU]);
 }
 
 struct GpuLease { token:*mut c_void, release:Option<extern "C" fn(*mut c_void)>, active:bool }
@@ -119,10 +136,11 @@ unsafe fn make(ui: &mut PxuiUi, gpu: pxui_types::Gpu, target: PxuiTargetDesc, mu
     let driver=ogpu_metal::adopt(native);
     #[cfg(any(windows,target_os = "linux"))]
     let driver=ogpu_vulkan::adopt(native);
+    let client_minor=unsafe { &*ui.engine }.client_minor;
     let describe = |error: ogpu_core::error::Error| {
         let status = match error.kind {
             ogpu_core::error::ErrorKind::InvalidArgument => PXUI_ERR_ARGUMENT,
-            _ => PXUI_ERR_GPU,
+            _ => gpu_status(client_minor, &error),
         };
         (status, ogpu_core::error::to_string(&error))
     };

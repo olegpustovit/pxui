@@ -697,7 +697,7 @@ impl Graphics {
     fn retire_images(&mut self, completed: u64) -> Result<(), pxui::Error> {
         self.images.retire_completed(
             completed,
-            self.renderer.as_mut().expect("Live graphics renderer"),
+            Some(self.renderer.as_mut().expect("Live graphics renderer")),
         )
     }
     pub fn sync_images(&mut self, namespace: usize) -> Result<bool, pxui::Error> {
