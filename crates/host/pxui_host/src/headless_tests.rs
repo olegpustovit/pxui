@@ -782,6 +782,96 @@ pub(crate) fn gpu_scanout_buffers_take_turns() {
     assert!(graphics.render_to(&desk_ui, screens[0]).is_err());
 }
 
+/// A painted pointer is in the screen's buffers alone, blended over the frame where it was put: at the edges, over a picture
+/// that changes, and when only its own picture does. A move alone reads two small places, and captures never have it.
+pub(crate) fn gpu_painted_pointer_is_in_the_screen_alone() {
+    use crate::Pointer;
+    const SIZE: u32 = 96;
+    let mut desk_ui = ui();
+    let mut graphics = Graphics::scanout(&mut desk_ui, (SIZE, SIZE), 1.0).unwrap();
+    let Some(first) = buffer(&graphics, (SIZE, SIZE), dmabuf::XRGB8888) else { return };
+    let second = buffer(&graphics, (SIZE, SIZE), dmabuf::XRGB8888).unwrap();
+    let screens = [&first, &second].map(|b| target(&mut graphics, b));
+    let output = buffer(&graphics, (SIZE, SIZE), dmabuf::XRGB8888).unwrap();
+    let planes = [Plane { fd: output.fd.as_fd(), offset: output.offset, stride: output.stride }];
+    let capture = graphics.add_capture(&Dmabuf { width: SIZE, height: SIZE, fourcc: output.fourcc, modifier: output.modifier, planes: &planes }).unwrap();
+    let mut reader = crate::CaptureReader::new(&Dmabuf { width: SIZE, height: SIZE, fourcc: output.fourcc, modifier: output.modifier, planes: &planes }).unwrap();
+    let window = picture(&mut graphics, &mut desk_ui, 48, dmabuf::XRGB8888, [0, 0, 255, 0]);
+    desk(&mut desk_ui, (96., 96.), &[(graphics.picture(window).unwrap(), Rect::new(24., 24., 48., 48.))]);
+    // Memory order B G R A, premultiplied: an arrow with a solid edge and a half covered middle, and a small green square.
+    let arrow: Vec<u8> = (0..16 * 16).flat_map(|i| { let (x, y) = (i % 16, i / 16); if x > y { [0; 4] } else if x == 0 || x == y { [0, 0, 0, 255] } else { [100, 90, 80, 128] } }).collect();
+    let square = solid(8, [0, 200, 0, 255]);
+    let images = [(&arrow, 16u32), (&square, 8)];
+    assert!(graphics.render_to(&desk_ui, screens[0]).unwrap().is_some());
+    graphics.set_pointer(None).unwrap();
+    assert!(graphics.render_to(&desk_ui, screens[1]).unwrap().is_none(), "no pointer changes nothing");
+    let (mut back, mut shown): (usize, Option<((i32, i32), u32)>) = (1, None);
+    // where, which picture, whether the window's picture changes too
+    let steps: [(Option<(i32, i32)>, usize, bool); 17] = [
+        (Some((10, 10)), 0, false), (Some((12, 11)), 0, false), (Some((60, 50)), 0, false), (Some((60, 50)), 0, false),
+        (Some((-5, -3)), 0, false), (Some((90, -2)), 0, false), (Some((95, 95)), 0, false), (Some((-7, 88)), 0, false),
+        (Some((40, 40)), 0, true), (Some((40, 40)), 0, true), (Some((44, 40)), 0, true), (Some((44, 40)), 1, false),
+        (None, 1, false), (None, 1, false), (None, 1, true), (Some((30, 30)), 1, true), (Some((30, 30)), 0, false),
+    ];
+    let mut before: (Option<(i32, i32)>, usize) = (None, 0);
+    for (step, (at, which, changes)) in steps.into_iter().enumerate() {
+        if changes {
+            let color = [step as u8 * 12, 40, 200 - step as u8 * 9, 0];
+            graphics.show_pixels(&mut desk_ui, window, &pixels(48, dmabuf::XRGB8888, &solid(48, color)), &[[0, 0, 48, 48]]).unwrap();
+        }
+        let (image, side) = images[which];
+        graphics.set_pointer(at.map(|at| Pointer { pixels: image, side, at, image: which as u64 })).unwrap();
+        let drawn = graphics.render_to(&desk_ui, screens[back]).unwrap();
+        let same = at == before.0 && (at.is_none() || which == before.1);
+        assert_eq!(drawn.is_none(), same && !changes, "step {step}");
+        before = (at, which);
+        let now = at.map(|at| (at, side));
+        if let Some(drawn) = drawn {
+            // The first pointer makes the canvas, so that frame is whole.
+            if !changes && step > 0 {
+                let inside = |r: &pxui::Rect, place: Option<((i32, i32), u32)>| place.is_some_and(|((x, y), side)| r.x >= x.max(0) as f32 && r.y >= y.max(0) as f32 && r.x + r.w <= (x + side as i32) as f32 && r.y + r.h <= (y + side as i32) as f32);
+                let union = |r: &pxui::Rect| [shown, now].into_iter().flatten().fold(None::<[i32; 4]>, |all, ((x, y), side)| {
+                    let one = [x.max(0), y.max(0), x + side as i32, y + side as i32];
+                    Some(all.map_or(one, |a| [a[0].min(one[0]), a[1].min(one[1]), a[2].max(one[2]), a[3].max(one[3])]))
+                }).is_some_and(|a| r.x >= a[0] as f32 && r.y >= a[1] as f32 && r.x + r.w <= a[2] as f32 && r.y + r.h <= a[3] as f32);
+                let rects = drawn.damage.rects();
+                assert!(!rects.is_empty() && rects.len() <= 2 && rects.iter().all(|r| inside(r, shown) || inside(r, now) || union(r)), "step {step}: {rects:?} from {shown:?} to {now:?}");
+            }
+            back = 1 - back;
+            shown = now;
+        }
+        let canvas = graphics.read_canvas().unwrap().2;
+        let screen = graphics.read_screen().unwrap().2;
+        assert!(graphics.verify_canvas(&desk_ui, 1.0).unwrap(), "step {step}: the canvas is not the frame without a pointer");
+        for (i, (is, under)) in screen.chunks_exact(4).zip(canvas.chunks_exact(4)).enumerate() {
+            let (x, y) = ((i as u32 % SIZE) as i32, (i as u32 / SIZE) as i32);
+            let over = shown.filter(|&((px, py), side)| x >= px && y >= py && x < px + side as i32 && y < py + side as i32);
+            let Some(((px, py), side)) = over else { assert_eq!(is, under, "step {step} at {x},{y}"); continue };
+            let from = &image[(((y - py) * side as i32 + x - px) * 4) as usize..][..4];
+            for (channel, source) in [(0, from[2]), (1, from[1]), (2, from[0])] {
+                let want = u32::from(source) + (u32::from(under[channel]) * (255 - u32::from(from[3])) + 127) / 255;
+                assert!(u32::from(is[channel]).abs_diff(want.min(255)) <= 1, "step {step} at {x},{y}: {is:?} over {under:?} from {from:?}");
+            }
+        }
+        if at.is_some() {
+            graphics.capture_to(capture, None).unwrap();
+            graphics.read_canvas().unwrap(); // waits for the copy
+            let mut copy = vec![0; (SIZE * SIZE * 4) as usize];
+            reader.read(&mut copy).unwrap();
+            assert!(copy.chunks_exact(4).zip(canvas.chunks_exact(4)).all(|(a, b)| [a[2], a[1], a[0]] == [b[0], b[1], b[2]]), "step {step}: a capture has the pointer, or another picture");
+        }
+    }
+    // Once warm, a move of the pointer alone allocates nothing.
+    let mut before = 0;
+    for step in 0..12 {
+        if step == 6 { mem_sys::local_reset(); before = mem_sys::local_alloc_count(); }
+        graphics.set_pointer(Some(Pointer { pixels: &arrow, side: 16, at: (20 + step, 30), image: 9 })).unwrap();
+        assert!(graphics.render_to(&desk_ui, screens[back]).unwrap().is_some());
+        back = 1 - back;
+    }
+    assert_eq!(mem_sys::local_alloc_count(), before, "a frame for the pointer allocates");
+}
+
 /// Drawn straight into the scanout buffers, with no canvas, every buffer is the picture a canvas would hold.
 pub(crate) fn gpu_scanout_draws_what_a_canvas_would() {
     let (mut uis, mut hosts) = ([ui(), ui()], Vec::new());

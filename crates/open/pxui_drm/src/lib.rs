@@ -26,6 +26,16 @@ pub struct Extent {
     pub logical: (i64, i64),
     pub drawable: (i64, i64),
 }
+/// The pointer to paint over a frame where the screen has no cursor plane, see [`Screen::paint_pointer`]: `side` by
+/// `side` premultiplied ARGB8888 pixels, `side` to a row, with their top left at `at` in the screen's pixels, some of
+/// them off it at its edges. `image` changes with the pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct PaintedPointer<'a> {
+    pub pixels: &'a [u8],
+    pub side: u32,
+    pub at: (i32, i32),
+    pub image: u64,
+}
 /// What the screen did with the pointer: commits of its own thread, those of them that took 4 ms or more, the longest,
 /// and frames that carried it. `slow_ahead` of the slow moves were sent while a frame was on its way. The ages are of the
 /// position on the screen at a refresh, from its newest motion, at `ages` refreshes where the pointer changed or motion
@@ -1106,6 +1116,63 @@ impl Window {
         if std::mem::replace(&mut self.carry, on) != on {
             self.track();
         }
+    }
+    /// Says that this program paints the pointer into its frames where the screen has no cursor plane, as
+    /// [`Screen::painted_pointer`] gives it; `set_cursor`, the theme and pictures then work there as on a plane. True
+    /// where it is to: no cursor plane, and there was memory for the pictures. With a plane it changes nothing.
+    pub fn paint_pointer(&mut self) -> bool {
+        unsafe extern "C" {
+            fn pxui_drm_paint_pointer(host: *mut c_void) -> i32;
+        }
+        // SAFETY: a live host.
+        let painting = self.live().is_ok_and(|host| unsafe { pxui_drm_paint_pointer(host) } != 0);
+        if painting { let _ = self.set_cursor(self.cursor); }
+        painting
+    }
+    /// None where a cursor plane shows the pointer, or nothing does; else this program paints it, and whether it shows.
+    pub fn painted_shows(&mut self) -> Option<bool> {
+        unsafe extern "C" {
+            fn pxui_drm_painting(host: *mut c_void) -> i32;
+        }
+        // SAFETY: a live host.
+        let painting = self.live().map_or(0, |host| unsafe { pxui_drm_painting(host) });
+        (painting != 0).then_some(painting > 1)
+    }
+    /// The pointer for the frame about to be drawn, as it is now. None where a cursor plane shows it, or it is hidden.
+    /// Call it for every frame this program draws; if nothing was then drawn, say [`Screen::keep_pointer`].
+    pub fn painted_pointer(&mut self) -> Option<PaintedPointer<'_>> {
+        #[repr(C)]
+        struct Painted { pixels: *const u8, x: i32, y: i32, side: u32, image: u64 }
+        unsafe extern "C" {
+            fn pxui_drm_painted(host: *mut c_void, out: *mut Painted) -> i32;
+        }
+        let host = self.live().ok()?;
+        let mut out = Painted { pixels: std::ptr::null(), x: 0, y: 0, side: 0, image: 0 };
+        // SAFETY: a live host, and a struct of the layout the host fills.
+        if unsafe { pxui_drm_painted(host, &mut out) } == 0 { return None; }
+        // SAFETY: side rows of side pixels, which only a call on this screen changes, and it is borrowed for as long.
+        let pixels = unsafe { std::slice::from_raw_parts(out.pixels, (out.side * out.side * 4) as usize) };
+        Some(PaintedPointer { pixels, side: out.side, at: (out.x, out.y), image: out.image })
+    }
+    /// Nothing was drawn for the last [`Screen::painted_pointer`]: the frame on screen has the pointer so.
+    pub fn keep_pointer(&mut self) {
+        unsafe extern "C" {
+            fn pxui_drm_painted_kept(host: *mut c_void);
+        }
+        // SAFETY: a live host.
+        if let Ok(host) = self.live() { unsafe { pxui_drm_painted_kept(host) } }
+    }
+    /// When to begin a frame for the painted pointer alone, as a [`Screen::time`], while the screen shows it elsewhere or
+    /// as another picture; None while it shows it as it is. That is a quarter of a refresh before the one it is for,
+    /// and a move that comes later than that is for the next. A frame drawn for anything else takes the pointer along.
+    pub fn pointer_due(&mut self) -> Option<f64> {
+        unsafe extern "C" {
+            fn pxui_drm_pointer_due(host: *mut c_void) -> u64;
+        }
+        let host = self.live().ok()?;
+        // SAFETY: a live host.
+        let (due, now) = unsafe { (pxui_drm_pointer_due(host), pxui_drm_now()) };
+        (due != 0).then(|| self.time() + (due as i64 - now as i64) as f64 / 1e9)
     }
     /// What the screen did with the pointer since it was opened: for a log that finds a driver holding commits up.
     pub fn pointer_stats(&self) -> PointerStats {

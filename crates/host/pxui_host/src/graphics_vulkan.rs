@@ -63,7 +63,36 @@ pub struct TargetId(u32);
 mod capture;
 pub use capture::{CaptureLayer, CaptureReader, CaptureId};
 
+/// A pointer to paint over the targets, see [`Graphics::set_pointer`].
+#[derive(Clone, Copy, Debug)]
+pub struct Pointer<'a> {
+    /// `side` by `side` premultiplied ARGB8888 pixels, `side` to a row, at most 256 each way.
+    pub pixels: &'a [u8],
+    pub side: u32,
+    /// Its top left in the targets' pixels. It may lie partly off them.
+    pub at: (i32, i32),
+    /// Changes with the pixels.
+    pub image: u64,
+}
+
+const POINTER_SIDE: u32 = 256;
+
+struct PointerState {
+    texture: be::Texture,
+    /// what is in the texture
+    image: Option<u64>,
+    /// the part of it, from its top left, that shows anything
+    size: (u32, u32),
+    at: Option<(i32, i32)>,
+    /// the frame drawn last does not have it so
+    changed: bool,
+    /// where that frame has it: empty for nowhere
+    shown: Rect,
+}
+
 struct Target {
+    /// Where its pointer is painted, in its pixels: empty for none.
+    pointer: Rect,
     texture: be::Texture,
     /// what the canvas changed since this buffer was last written, in pixels
     stale: DamageList,
@@ -113,6 +142,9 @@ pub struct Graphics {
     completed: u64,
     acquire_wall: std::time::Duration,
     held: Option<DamageList>,
+    pointer: Option<Box<PointerState>>,
+    /// The place among the frames in flight of the one being recorded.
+    recording: usize,
     full_damage: bool,
     no_cull: bool,
     no_layers: bool,
@@ -227,6 +259,8 @@ impl Graphics {
             frame: None, commands: None, passes: Passes::default(),
             canvas, format, last: None, composed: None, extent, submission: 0, completed: 0, acquire_wall: std::time::Duration::ZERO,
             held: None,
+            pointer: None,
+            recording: 0,
             full_damage: std::env::var_os("PXUI_FULL_DAMAGE").as_deref() == Some(std::ffi::OsStr::new("1")),
             no_cull: std::env::var_os("PXUI_NO_CULL").as_deref() == Some(std::ffi::OsStr::new("1")),
             no_layers: std::env::var_os("PXUI_NO_LAYERS").as_deref() == Some(std::ffi::OsStr::new("1")),
@@ -458,7 +492,7 @@ impl Graphics {
         if (i64::from(dmabuf.width), i64::from(dmabuf.height)) != self.extent.drawable { return Err(Error::InvalidInput); }
         let texture = be::import_dmabuf(&self.device, dmabuf, true).map_err(|failure| refused(Error::Gpu, failure))?;
         if self.canvas.is_none() && be::texture_descriptor(&texture).format != self.format { let _ = be::destroy_texture(&texture); return Err(Error::InvalidInput); }
-        let target = Some(Target { texture, stale: DamageList::full(self.canvas_px()), used: 0, passes: Passes::default() });
+        let target = Some(Target { texture, stale: DamageList::full(self.canvas_px()), used: 0, passes: Passes::default(), pointer: Rect::default() });
         let at = match self.targets.iter().position(Option::is_none) {
             Some(at) => { self.targets[at] = target; at }
             None => { self.targets.push(target); self.targets.len() - 1 }
@@ -483,6 +517,50 @@ impl Graphics {
         if self.targets.get(at).is_none_or(Option::is_none) { return Err(Error::InvalidInput); }
         if !self.windowless(ui, Some(at))? { return Ok(None); }
         Ok(Some(Drawn { fence: self.fence_for(self.submission)?, damage: self.drawn_px }))
+    }
+
+    /// The pointer to paint over the targets from the next [`Graphics::render_to`] on, or none, for a screen with no cursor
+    /// plane. A frame is drawn for a change of it alone too, and copies nothing but the two places. From the first call
+    /// with one, frames are made in a canvas and copied to the targets: [`Graphics::read_canvas`] and
+    /// [`Graphics::capture_to`] never have the pointer in them. Give it anew before every frame that is to move it.
+    /// Allocates: the canvas and the pointer's texture, the first time.
+    pub fn set_pointer(&mut self, pointer: Option<Pointer<'_>>) -> Result<(), Error> {
+        if self.surface.is_some() { return Err(Error::State); }
+        if let Some(p) = pointer && (p.side == 0 || p.side > POINTER_SIDE || p.pixels.len() < (p.side * p.side * 4) as usize) { return Err(Error::InvalidInput); }
+        if self.pointer.is_none() {
+            if pointer.is_none() { return Ok(()); }
+            if self.layered.is_none() { self.layered = Some(capture::Composite::new(&self.device).map_err(|failure| refused(Error::Gpu, failure))?); }
+            let texture = be::create_texture(&self.device, TextureDescriptor {
+                label: Some("pxui_host.pointer".into()), width: POINTER_SIDE.into(), height: POINTER_SIDE.into(), depth: 1,
+                mip_levels: 1, sample_count: 1, format: TextureFormat::Bgra8Unorm,
+                usage: vec![TextureUsage::TextureBinding, TextureUsage::TextureCopyDst],
+            }).map_err(|failure| refused(Error::Gpu, failure))?;
+            if self.canvas.is_none() {
+                match offscreen(&self.device, self.extent.drawable, self.format) {
+                    Ok(canvas) => self.canvas = Some(canvas),
+                    Err(error) => { let _ = be::destroy_texture(&texture); return Err(error); }
+                }
+                self.passes = Passes::default();
+                self.damage_all();
+            }
+            self.pointer = Some(Box::new(PointerState { texture, image: None, size: (0, 0), at: None, changed: false, shown: Rect::default() }));
+        }
+        let state = self.pointer.as_mut().expect("just made");
+        let at = pointer.map(|p| p.at);
+        if let Some(p) = pointer && state.image != Some(p.image) {
+            use ogpu_core::types::{Extent, Origin};
+            let side = i64::from(p.side);
+            be::write_texture(&state.texture, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: side, height: side, depth: 1 }, side * 4,
+                &p.pixels[..(p.side * p.side * 4) as usize]).map_err(|failure| refused(Error::Gpu, failure))?;
+            // Only what shows anything is drawn, copied back and reported: a picture is mostly clear.
+            let mut size = (0, 0);
+            for (y, row) in p.pixels.chunks_exact(p.side as usize * 4).take(p.side as usize).enumerate() {
+                if let Some(x) = row.chunks_exact(4).rposition(|pixel| pixel != [0; 4]) { size = (size.0.max(x as u32 + 1), y as u32 + 1); }
+            }
+            (state.image, state.size, state.changed) = (Some(p.image), size, true);
+        }
+        if state.at != at { (state.at, state.changed) = (at, true); }
+        Ok(())
     }
 
     /// Draws the whole canvas again with the next frame, whatever changed.
@@ -521,7 +599,7 @@ impl Graphics {
     /// Whether a frame would draw anything.
     pub fn wants_render(&mut self, ui: &Ui) -> bool {
         self.hold(ui);
-        self.held.is_some()
+        self.held.is_some() || self.pointer.as_ref().is_some_and(|pointer| pointer.changed)
     }
 
     /// Submits a frame; `false` when the canvas is up to date.
@@ -552,11 +630,23 @@ impl Graphics {
 
     /// Every `every`th pixel of every `every`th row of what `read_canvas` gives, for a small part of its time: for a test that
     /// looks at each frame and must not hold up what makes the next.
-    pub fn read_canvas_every(&mut self, every: u32) -> Result<(u32, u32, Vec<u8>), Error> {
+    pub fn read_canvas_every(&mut self, every: u32) -> Result<(u32, u32, Vec<u8>), Error> { self.read(false, every) }
+
+    /// The target drawn last as RGBA8 rows: what the screen is to show, a painted pointer and all.
+    pub fn read_screen(&mut self) -> Result<(u32, u32, Vec<u8>), Error> { self.read_screen_every(1) }
+
+    /// `read_screen` as `read_canvas_every` reads the canvas.
+    pub fn read_screen_every(&mut self, every: u32) -> Result<(u32, u32, Vec<u8>), Error> { self.read(true, every) }
+
+    fn read(&mut self, screen: bool, every: u32) -> Result<(u32, u32, Vec<u8>), Error> {
         self.finish()?;
         let (width, height) = self.extent.drawable;
         let step = every as usize;
-        let mut pixels = be::read_texture_rows(self.last_frame()?, width * 4, step).map_err(|failure| refused(Error::Host("could not read canvas"), failure))?;
+        let from = match self.last.filter(|_| screen) {
+            Some(last) => &self.targets[last].as_ref().ok_or(Error::State)?.texture,
+            None => self.last_frame()?,
+        };
+        let mut pixels = be::read_texture_rows(from, width * 4, step).map_err(|failure| refused(Error::Host("could not read canvas"), failure))?;
         if step > 1 { pixels = pixels.chunks_exact(width as usize * 4).flat_map(|row| row.chunks_exact(4).step_by(step)).flatten().copied().collect(); }
         if self.format == TextureFormat::Bgra8Unorm { for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); pixel[3] = 255; } }
         Ok(((width as u32).div_ceil(every), (height as u32).div_ceil(every), pixels))
@@ -614,6 +704,7 @@ impl Graphics {
     /// Records and submits the held damage to the canvas, and from there to a target or a window's frame.
     fn submit(&mut self, ui: &Ui, target: Option<usize>, present: Option<(&mut Window, &be::Frame)>, has_layers: bool, prepared: &mut dyn FnMut()) -> Result<(), Error> {
         let at = self.flight()?;
+        self.recording = at;
         self.renew(ui)?;
         let shared = (target.is_some() || self.surfaces.shares()) && be::external(&self.device).sync_file_export;
         let commands = match self.commands.take() {
@@ -640,6 +731,7 @@ impl Graphics {
         self.images.submitted(self.submission);
         self.surfaces.submitted(self.submission);
         self.held = None;
+        if let Some(pointer) = &mut self.pointer { pointer.changed = false; }
         self.composed_last = has_layers;
         self.canvas_pending = has_layers || ui.damage_list().count != 0;
         Ok(())
@@ -692,9 +784,11 @@ impl Graphics {
         self.surfaces.convert(&self.device, commands, &mut self.passes.target)?;
 
         let mut changed = DamageList::default();
-        if let Some(held) = self.held.as_ref().filter(|held| !held.is_full()) {
-            for &r in held.rects() { changed.add(pixels(r, scale, size), whole); }
-        } else { changed = DamageList::full(whole); }
+        match self.held.as_ref() {
+            Some(held) if !held.is_full() => for &r in held.rects() { changed.add(pixels(r, scale, size), whole); },
+            None if self.pointer.is_some() => {} // the pointer alone moved
+            _ => changed = DamageList::full(whole),
+        }
         // Without a canvas the target is drawn itself, and with this frame's changes what it missed while others were shown.
         let direct = self.canvas.is_none();
         let (canvas, passes, paint) = match (&self.canvas, target.as_deref_mut()) {
@@ -707,7 +801,7 @@ impl Graphics {
             (None, None) => return Err(Error::State),
         };
         let clear = (ground.r as f64 / 255.0, ground.g as f64 / 255.0, ground.b as f64 / 255.0, 1.0);
-        if !animation_only {
+        if !animation_only && (paint.is_full() || !paint.rects().is_empty()) {
             let mut partial = !paint.is_full();
             if partial {
                 let mut rects = [[0u32; 4]; 8];
@@ -776,10 +870,29 @@ impl Graphics {
             }
             (None, Some(target)) => {
                 for &r in changed.rects() { target.stale.add(r, whole); }
+                // The canvas goes back over where this buffer had the pointer.
+                if target.pointer.w > 0.0 { target.stale.add(target.pointer, whole); }
                 if let Some(canvas) = copy_from {
                     let mut rects = [scissor([0; 4]); 8];
                     for (to, r) in rects.iter_mut().zip(target.stale.rects()) { *to = scissor([r.x, r.y, r.w, r.h].map(|v| v as u32)); }
                     be::blit_texture(commands, canvas, &target.texture, Some(&rects[..target.stale.rects().len()])).map_err(|failure| refused(Error::Host("could not copy to the target"), failure))?;
+                }
+                if let Some(pointer) = &mut self.pointer {
+                    let (w, h) = pointer.size;
+                    let place = pointer.at.map_or(Rect::default(), |(x, y)| Rect::new(x as f32, y as f32, w as f32, h as f32).intersect(whole));
+                    target.pointer = Rect::default();
+                    if let (Some((x, y)), Some(painter), true) = (pointer.at, self.layered.as_ref(), place.w > 0.0 && place.h > 0.0) {
+                        let color = color_attachment(&target.texture, Load::Load, clear);
+                        let encoder = open_pass(&self.device, commands, &mut target.passes.target, &mut target.passes.canvas, color)?;
+                        painter.over(&encoder, self.recording, &pointer.texture, (x, y), pointer.size, size).map_err(|failure| refused(Error::Gpu, failure))?;
+                        be::end_render(&encoder).map_err(|failure| refused(Error::Host("could not end the pointer's pass"), failure))?;
+                        target.pointer = place;
+                    }
+                    // What the screen has to read anew: the old place on it as well, which another buffer may have held.
+                    for r in [pointer.shown, target.pointer] {
+                        if r.w > 0.0 { self.drawn_px.add(r, whole); }
+                    }
+                    pointer.shown = target.pointer;
                 }
                 let receipt = be::commit(commands).map_err(|failure| refused(Error::Host("could not submit"), failure))?;
                 (target.stale, target.used) = (DamageList::default(), self.submission);
@@ -908,6 +1021,7 @@ impl Drop for Graphics {
         self.passes = Passes::default();
         self.commands = None;
         self.frame = None;
+        if let Some(pointer) = self.pointer.take() { let _ = be::destroy_texture(&pointer.texture); }
         let _ = self.images.destroy();
         self.surfaces.destroy();
         self.captures.clear();

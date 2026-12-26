@@ -107,7 +107,7 @@ pub use graphics::{MetalSurface, MetalWarmup};
 #[cfg(target_os = "linux")]
 mod graphics_vulkan;
 #[cfg(target_os = "linux")]
-pub use graphics_vulkan::{CaptureId, CaptureLayer, CaptureReader, Drawn, Graphics, TargetId, VulkanWarmup};
+pub use graphics_vulkan::{CaptureId, CaptureLayer, CaptureReader, Drawn, Graphics, Pointer, TargetId, VulkanWarmup};
 /// Where [`VulkanWarmup`] keeps the compiled shaders for the next start; [`kept_shaders`] makes one.
 #[cfg(target_os = "linux")]
 pub use ogpu_vulkan::backend::Cache as KeptShaders;
