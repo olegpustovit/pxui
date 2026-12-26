@@ -1,4 +1,4 @@
-use cosmic_text::{AttrsOwned, BufferLine, Family, FontSystem, Weight, fontdb::Source};
+use cosmic_text::{AttrsOwned, BufferLine, Family, FontSystem, Weight, fontdb::{ID, Source}};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -14,8 +14,8 @@ pub(crate) struct SystemFonts {
     pub paths:HashSet<PathBuf>,
     mapped:u64,
     failed:HashSet<String>,
-    /// The emoji face's family and weight.
-    emoji:Option<(String,Weight)>,
+    /// The emoji face's family, weight and id.
+    emoji:Option<(String,Weight,ID)>,
 }
 
 impl SystemFonts {
@@ -44,12 +44,28 @@ impl SystemFonts {
         let known=self.paths.clone();
         if !self.resolve("😀",fonts) { return; }
         self.emoji=fonts.db().faces().find(|face|matches!(&face.source,Source::File(path)|Source::SharedFile(path,_) if !known.contains(path)))
-            .and_then(|face|Some((face.families.first()?.0.clone(),face.weight)));
+            .and_then(|face|Some((face.families.first()?.0.clone(),face.weight,face.id)));
+        if font_sys::PRIVATE_EMOJI { self.load_emoji(fonts); }
     }
+
+    /// The system takes tens of milliseconds to load its emoji face for a process's first drawing: have that done beside the UI thread.
+    fn load_emoji(&self,fonts:&mut FontSystem) {
+        static LOADED:std::sync::Once=std::sync::Once::new();
+        let Some(font)=self.emoji.as_ref().and_then(|emoji|fonts.get_font(emoji.2,Weight::NORMAL)) else { return };
+        LOADED.call_once(|| {
+            let (glyph,glyphs)=(font.as_swash().charmap().map('😀'),u32::from(font.as_swash().metrics(&[]).glyph_count));
+            // without the thread the first emoji drawn pays
+            let _=std::thread::Builder::new().name("pxui-emoji".into()).spawn(move || {
+                if let Some(face)=font_sys::ColorFont::open(glyphs) { face.draw(glyph,32.0,&mut Vec::new()); }
+            });
+        });
+    }
+
+    pub fn emoji_face(&self)->Option<ID> { self.emoji.as_ref().map(|emoji|emoji.2) }
 
     /// Emoji take the system's emoji face, also where a loaded font has a one-colour glyph of its own.
     pub fn mark_emoji(&self,line:&mut BufferLine) {
-        let Some((family,weight))=&self.emoji else { return };
+        let Some((family,weight,_))=&self.emoji else { return };
         if line.text().is_ascii() { return; }
         let mut list=None;
         let (mut inside,mut before)=(false,'\0');
@@ -97,7 +113,7 @@ pub(crate) fn shape(buffer:&mut cosmic_text::Buffer,fonts:&mut FontSystem,system
     changed
 }
 
-#[cfg(all(test,any(target_os="macos",target_os="linux")))]
+#[cfg(all(test,any(target_vendor="apple",target_os="linux")))]
 mod tests {
     use crate::{Text,Style,AtlasKind,PRAGMASEVKA};
 
@@ -176,18 +192,58 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&generation,text.font_generation()),"no emoji adds a font after the start");
     }
 
+    #[cfg(target_vendor="apple")]
+    #[test]
+    fn the_systems_drawing_of_an_emoji_is_the_one_swash_reads() {
+        use crate::raster::{render,Raster};
+        use cosmic_text::{CacheKey,CacheKeyFlags,Weight};
+        let mut text=Text::new(&[PRAGMASEVKA]);
+        assert!(text.enable_system_fonts());
+        let id=text.system.as_ref().unwrap().emoji_face().unwrap();
+        let font=text.g.fs.get_font(id,Weight::NORMAL).unwrap();
+        let face=font_sys::ColorFont::open(u32::from(font.as_swash().metrics(&[]).glyph_count)).expect("the database has the system's face");
+        assert!(font_sys::ColorFont::open(1).is_none(),"another font's glyph numbers are refused");
+        let (mut raster,mut drawn)=(Raster::default(),Vec::new());
+        for (emoji,size) in [('✅',28.0),('😀',42.0),('🚀',17.0)] {
+            let glyph=font.as_swash().charmap().map(emoji);
+            let (key,..)=CacheKey::new(id,glyph,size,(0.0,0.0),Weight::NORMAL,CacheKeyFlags::DISABLE_HINTING);
+            assert!(render(&mut text.g.fs,&mut raster,key,1.0));
+            let (image,at)=(&raster.image,face.draw(glyph,size,&mut drawn).unwrap());
+            assert!(image.content==swash::scale::image::Content::Color && image.data.len()==(image.placement.width*image.placement.height*4) as usize);
+            assert!(drawn.chunks_exact(4).filter(|p|p[3]>200).count()*6>drawn.len()/4,"{emoji} has ink");
+            let near=|a:i32,b:i32|(a-b).abs()<=2;
+            assert!(near(at.left,image.placement.left) && near(at.top,image.placement.top) && near(at.width as i32,image.placement.width as i32)
+                && near(at.height as i32,image.placement.height as i32),"{emoji} at {size}: {at:?} {:?}",image.placement);
+            let mean=|data:&[u8]|(0..3).map(|c|data.chunks_exact(4).filter(|p|p[3]>200).map(|p|i64::from(p[c])).sum::<i64>()/data.chunks_exact(4).filter(|p|p[3]>200).count() as i64).collect::<Vec<_>>();
+            let (ours,theirs)=(mean(&image.data),mean(&drawn));
+            assert!(ours.iter().zip(&theirs).all(|(a,b)|(a-b).abs()<=12),"{emoji} colours: {ours:?} {theirs:?}");
+            let storage=drawn.as_ptr();
+            mem_sys::local_reset();
+            face.draw(glyph,size,&mut drawn).unwrap();
+            assert_eq!((mem_sys::local_alloc_count(),drawn.as_ptr()),(0,storage),"another drawing reuses the storage");
+        }
+        // every image of the face has a picture, whatever its encoding
+        let blank=["🏃‍➡️","🚶🏽‍➡️","🇯🇵","👩‍💻","1️⃣"].iter().enumerate().filter(|(i,source)| {
+            text.layout(*i as u64+1,source,&Style { size:20.0,..Default::default() },300.0);
+            let mut colour=0;
+            text.glyphs(*i as u64+1,(0.0,0.0),1.0,&mut |g|colour+=u32::from(g.atlas==AtlasKind::Color));
+            colour!=1
+        }).map(|(_,source)|*source).collect::<Vec<_>>();
+        assert!(blank.is_empty(),"{blank:?}");
+    }
+
     #[test]
     fn unsupported_clusters_are_cached_and_negative_storage_is_bounded() {
         let mut text=Text::new(&[PRAGMASEVKA]);
         text.enable_system_fonts();
         let system=text.system.as_mut().unwrap();
-        assert!(!system.resolve("\u{10ffff}",&mut text.g.fs));
-        assert!(system.failed.contains("\u{10ffff}"));
+        assert!(!system.resolve("\u{378}",&mut text.g.fs));
+        assert!(system.failed.contains("\u{378}"));
         mem_sys::local_reset();
-        for _ in 0..4 { assert!(!system.resolve("\u{10ffff}",&mut text.g.fs)); }
+        for _ in 0..4 { assert!(!system.resolve("\u{378}",&mut text.g.fs)); }
         assert_eq!(mem_sys::local_alloc_count(),0,"known unsupported clusters do not query the provider again");
         for i in 0..512 { system.failed.insert(format!("{i}")); }
-        system.resolve("\u{10fffe}",&mut text.g.fs);
+        system.resolve("\u{379}",&mut text.g.fs);
         assert!(system.failed.len()<=512);
     }
 

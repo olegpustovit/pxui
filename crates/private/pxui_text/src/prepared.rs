@@ -86,6 +86,13 @@ impl Text {
         entry.unpainted_prepared = true;
         entry.glyphs.clear();
         entry.shelves = [0; 8];
+        if font_sys::PRIVATE_EMOJI {
+            if let Some(face) = self.system.as_ref().and_then(|system| system.emoji_face()) {
+                for glyph in entry.buf.layout_runs().flat_map(|run| run.glyphs).filter(|glyph| glyph.font_id == face) {
+                    self.g.raster.decode(&mut self.g.fs, face, glyph.glyph_id);
+                }
+            }
+        }
         let glyphs = entry.buf.layout_runs().map(|run| run.glyphs.len()).sum::<usize>();
         let parts = 2 * spans.iter().filter(|span| span.flags & TextSpan::COLOR != 0).count() + 1;
         let capacity = glyphs.checked_mul(parts)?;

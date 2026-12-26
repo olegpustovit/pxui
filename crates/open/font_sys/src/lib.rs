@@ -25,6 +25,39 @@ pub fn emoji(c:char)->bool {
         |'\u{2b1b}'..='\u{2b1c}'|'\u{2b50}'|'\u{2b55}')
 }
 
+/// Whether the system keeps its emoji images in an encoding only it reads (iOS: `emjc`), so that `ColorFont` draws them all.
+pub const PRIVATE_EMOJI: bool=cfg!(target_os="ios");
+
+/// Where a drawn glyph's image lies from the pen, in pixels: `top` is up from the baseline.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Placement { pub left:i32,pub top:i32,pub width:u32,pub height:u32 }
+
+/// The system's emoji face, for the images whose encoding only the system reads.
+pub struct ColorFont {
+    #[cfg(target_vendor="apple")]
+    face:apple::ColorFace,
+}
+
+impl ColorFont {
+    /// `glyphs`: how many the face in the caller's font database has. A system face of another count is another font, whose glyph
+    /// numbers mean other emoji, and is refused.
+    pub fn open(glyphs:u32)->Option<Self> {
+        #[cfg(target_vendor="apple")]
+        { apple::ColorFace::open(glyphs).map(|face|Self { face }) }
+        #[cfg(not(target_vendor="apple"))]
+        { let _=glyphs; None }
+    }
+
+    /// Draws the glyph at `size` pixels an em into `image` as straight-alpha sRGB, reusing its storage. The system keeps the decoded
+    /// picture for the whole process: only a glyph's first draw, on any thread and at any size, is slow.
+    pub fn draw(&self,glyph:u16,size:f32,image:&mut Vec<u8>)->Option<Placement> {
+        #[cfg(target_vendor="apple")]
+        { self.face.draw(glyph,size,image) }
+        #[cfg(not(target_vendor="apple"))]
+        { let _=(glyph,size,image); None }
+    }
+}
+
 /// CoreText's ascent and descent in points of the face in `data` (font file bytes) at `size` points, for checks that compare a layout
 /// with the system's; `None` when CoreText does not read the face.
 pub fn ascent_descent(data:&[u8],size:f64)->Option<(f64,f64)> {
@@ -44,6 +77,12 @@ mod apple {
     type Ref=*const c_void;
     #[repr(C)]
     struct Range { location:isize,length:isize }
+    #[repr(C)]
+    #[derive(Clone,Copy,Default)]
+    struct Point { x:f64,y:f64 }
+    #[repr(C)]
+    #[derive(Clone,Copy,Default)]
+    struct Rect { origin:Point,size:Point }
 
     #[link(name="CoreFoundation",kind="framework")]
     unsafe extern "C" {
@@ -65,6 +104,10 @@ mod apple {
     unsafe extern "C" {
         fn CGDataProviderCreateWithData(info:*mut c_void,data:*const c_void,size:usize,release:Ref)->Ref;
         fn CGFontCreateWithDataProvider(provider:Ref)->Ref;
+        fn CGColorSpaceCreateWithName(name:Ref)->Ref;
+        fn CGBitmapContextCreate(data:*mut c_void,width:usize,height:usize,bits:usize,stride:usize,space:Ref,info:u32)->Ref;
+        fn CGContextScaleCTM(context:Ref,x:f64,y:f64);
+        static kCGColorSpaceSRGB:Ref;
     }
     #[link(name="CoreText",kind="framework")]
     unsafe extern "C" {
@@ -79,6 +122,9 @@ mod apple {
         fn CTFontCopyAttribute(font:Ref,attribute:Ref)->Ref;
         fn CTFontCreateWithName(name:Ref,size:f64,matrix:Ref)->Ref;
         fn CTFontCreateWithGraphicsFont(font:Ref,size:f64,matrix:Ref,attributes:Ref)->Ref;
+        fn CTFontGetGlyphCount(font:Ref)->isize;
+        fn CTFontGetBoundingRectsForGlyphs(font:Ref,orientation:u32,glyphs:*const u16,rects:*mut Rect,count:isize)->Rect;
+        fn CTFontDrawGlyphs(font:Ref,glyphs:*const u16,positions:*const Point,count:usize,context:Ref);
         fn CTFontGetAscent(font:Ref)->f64;
         fn CTFontGetDescent(font:Ref)->f64;
         static kCTFontURLAttribute:Ref;
@@ -96,6 +142,54 @@ mod apple {
         }
     }
     impl Drop for Owned { fn drop(&mut self) { unsafe { CFRelease(self.raw()); } } }
+
+    /// Larger glyphs than this fit no atlas.
+    const MAX_SIDE:f64=2048.0;
+
+    /// CoreText enlarges emoji in fonts under about 24 points, past their advances: every size is this one, scaled.
+    const EM:f64=64.0;
+
+    pub struct ColorFace { font:Owned,space:Owned }
+    // SAFETY: CTFont and CGColorSpace are immutable, and CoreText and CoreGraphics allow their use from any thread.
+    unsafe impl Send for ColorFace {}
+
+    impl ColorFace {
+        pub fn open(glyphs:u32)->Option<Self> {
+            let name=Owned::string("AppleColorEmoji")?;
+            let font=Owned::new(unsafe { CTFontCreateWithName(name.raw(),EM,ptr::null()) })?;
+            if unsafe { CTFontGetGlyphCount(font.raw()) }!=glyphs as isize { return None; }
+            Some(Self { font,space:Owned::new(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })? })
+        }
+
+        pub fn draw(&self,glyph:u16,size:f32,image:&mut Vec<u8>)->Option<super::Placement> {
+            if !(size>0.0 && size.is_finite()) { return None; }
+            let scale=f64::from(size)/EM;
+            let mut rect=Rect::default();
+            unsafe { CTFontGetBoundingRectsForGlyphs(self.font.raw(),0,&glyph,&mut rect,1); }
+            let (left,bottom)=((rect.origin.x*scale).floor(),(rect.origin.y*scale).floor());
+            let (w,h)=(((rect.origin.x+rect.size.x)*scale).ceil()-left,((rect.origin.y+rect.size.y)*scale).ceil()-bottom);
+            if !(w>0.0 && h>0.0 && w<=MAX_SIDE && h<=MAX_SIDE) { return None; }
+            let (width,height)=(w as usize,h as usize);
+            image.clear();
+            image.resize(width*height*4,0);
+            // premultiplied RGBA bytes, the layout CoreGraphics draws; the context borrows `image` and ends here
+            let context=Owned::new(unsafe { CGBitmapContextCreate(image.as_mut_ptr().cast(),width,height,8,width*4,self.space.raw(),1) })?;
+            unsafe {
+                CGContextScaleCTM(context.raw(),scale,scale);
+                CTFontDrawGlyphs(self.font.raw(),&glyph,&Point { x:-left/scale,y:-bottom/scale },1,context.raw());
+            }
+            drop(context);
+            let mut ink=false;
+            for pixel in image.chunks_exact_mut(4) {
+                let alpha=u32::from(pixel[3]);
+                ink|=alpha!=0;
+                if alpha==0 || alpha==255 { continue; }
+                for value in &mut pixel[..3] { *value=((u32::from(*value)*255+alpha/2)/alpha).min(255) as u8; }
+            }
+            // the face has a clear picture for a variation selector
+            ink.then_some(super::Placement { left:left as i32,top:(bottom+h) as i32,width:width as u32,height:height as u32 })
+        }
+    }
 
     pub fn ascent_descent(data:&[u8],size:f64)->Option<(f64,f64)> {
         // the provider borrows `data` without a release callback; it and everything made from it are released before returning
@@ -252,7 +346,7 @@ mod linux {
     }
 }
 
-#[cfg(all(test,any(target_os="macos",target_os="linux")))]
+#[cfg(all(test,any(target_vendor="apple",target_os="linux")))]
 mod tests {
     #[test]
     fn native_cascade_returns_local_fonts_for_scripts_and_emoji() {
