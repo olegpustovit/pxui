@@ -390,7 +390,7 @@ fn gpu_pictures_go_from_one_thread_to_the_other() {
     for round in 0..100u32 {
         first.import_sync_file(pictures.recv().unwrap()).unwrap();
         let mut bytes = vec![0; (SIZE * SIZE * 4) as usize];
-        picture.read(&mut bytes, u64::from(SIZE) * 4, 4).unwrap();
+        picture.read(&mut bytes, u64::from(SIZE) * 4, 4, 1).unwrap();
         assert!(bytes.chunks_exact(4).all(|pixel| pixel == [round as u8, 255, 0, 255]), "picture {round}");
         seen.send(()).unwrap();
     }
@@ -2574,7 +2574,7 @@ fn gpu_dmabuf_copy_only_transfers_named_images() {
         queue.wait(epoch).unwrap();
     }
     let mut actual = vec![0; source_pixels.len()];
-    target.read(&mut actual, 256, 4).unwrap();
+    target.read(&mut actual, 256, 4, 1).unwrap();
     assert_eq!(actual, source_pixels);
     drop(untouched);
     assert_eq!(vk::Device::validation_messages(), 0);

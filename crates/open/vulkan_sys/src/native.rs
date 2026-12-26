@@ -268,7 +268,7 @@ unsafe extern "C" {
     fn rv_encoder_end(commands:*mut c_void);
     fn rv_texture_create(device:*mut c_void,desc:*const NativeTextureDescriptor,out:*mut *mut c_void)->i32;
     fn rv_texture_destroy(texture:*mut c_void);
-    fn rv_texture_read(texture:*mut c_void,bytes:*mut c_void,bytes_per_row:u64,texel_bytes:u32)->i32;
+    fn rv_texture_read(texture:*mut c_void,bytes:*mut c_void,bytes_per_row:u64,texel_bytes:u32,every:u32)->i32;
     fn rv_blit_buffer_to_texture(commands:*mut c_void,buffer:*mut c_void,texture:*mut c_void,args:*const NativeBlit);
     fn rv_sampler_create(device:*mut c_void,args:*const NativeSampler,out:*mut *mut c_void)->i32;
     fn rv_sampler_destroy(device:*mut c_void,sampler:*mut c_void);
@@ -918,10 +918,11 @@ impl Texture{
             (args.bytes_per_row as u64*(args.height as u64-1)+args.width as u64*args.texel_bytes as u64)>bytes.len() as u64{return Err(Error::InvalidInput("invalid texture write layout"));}
         Ok(NativeBlit{offset:0,bytes_per_row:args.bytes_per_row,texel:args.texel_bytes,mip:mip,x:args.x,y:args.y,z:0,width:args.width,height:args.height,depth:1})
     }
-    pub fn read(&self,bytes:&mut[u8],bytes_per_row:u64,texel_bytes:u32)->Result<(),Error>{
-        if texel_bytes==0||bytes_per_row%texel_bytes as u64!=0||bytes_per_row<self.descriptor.width as u64*texel_bytes as u64||
-            bytes_per_row.checked_mul(self.descriptor.height as u64).is_none_or(|n|n>bytes.len() as u64){return Err(Error::InvalidInput("invalid texture read layout"));}
-        Error::status(unsafe{rv_texture_read(self.raw.as_ptr(),bytes.as_mut_ptr().cast(),bytes_per_row,texel_bytes)})
+    /// Reads every `every`th row, the first among them, into rows of `bytes` that follow each other.
+    pub fn read(&self,bytes:&mut[u8],bytes_per_row:u64,texel_bytes:u32,every:u32)->Result<(),Error>{
+        if texel_bytes==0||every==0||bytes_per_row%texel_bytes as u64!=0||bytes_per_row<self.descriptor.width as u64*texel_bytes as u64||
+            bytes_per_row.checked_mul((self.descriptor.height as u64).div_ceil(every as u64)).is_none_or(|n|n>bytes.len() as u64){return Err(Error::InvalidInput("invalid texture read layout"));}
+        Error::status(unsafe{rv_texture_read(self.raw.as_ptr(),bytes.as_mut_ptr().cast(),bytes_per_row,texel_bytes,every)})
     }
 }
 impl Drop for TextureOwner{fn drop(&mut self){unsafe{rv_texture_destroy(self.raw.as_ptr())}}}

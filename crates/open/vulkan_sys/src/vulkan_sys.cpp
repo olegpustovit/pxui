@@ -1663,10 +1663,11 @@ void rv_texture_destroy(void *texture) {
   if (t->memory_count) { std::lock_guard<QueueLock> lock(d->qlock); for (Texture **at = &d->externals; *at; at = &(*at)->next_external) if (*at == t) { *at = t->next_external; break; } }
   defer(d,destroy_texture_now,t);
 }
-int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel) {
+int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel, uint32_t every) {
   auto *t = static_cast<Texture *>(texture); Device *d = t->device; if (!t->image || d->borrowed_device) return RV_BORROWED;
   VkResult r = flush_uploads_wait(d); if (r != VK_SUCCESS) return r;
-  VkDeviceSize total = row * t->height; VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = total; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  const uint32_t rows = (t->height + every - 1) / every;
+  VkDeviceSize total = row * rows; VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = total; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VmaAllocationCreateInfo ai{}; ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; ai.usage = VMA_MEMORY_USAGE_AUTO; ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
   std::lock_guard<std::mutex> reading(d->readback_lock);
   std::unique_lock<QueueLock> lock(d->qlock);
@@ -1686,8 +1687,11 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
   }
   uint64_t tick = 0;
   { Command *u = upload_cmd(d);
-    if (u && use_external_image(u, t)) { VkBufferImageCopy region{}; region.bufferRowLength = static_cast<uint32_t>(row / texel); region.imageSubresource = {t->aspect,0,0,1}; region.imageExtent = {t->width,t->height,1};
-      full_barrier(u->cb); vkCmdCopyImageToBuffer(u->cb,t->image,VK_IMAGE_LAYOUT_GENERAL,staging,1,&region); r = submit_locked(d,nullptr,nullptr,0,VK_NULL_HANDLE,VK_NULL_HANDLE,&tick); }
+    if (u && use_external_image(u, t)) { VkBufferImageCopy region{}; region.bufferRowLength = static_cast<uint32_t>(row / texel); region.imageSubresource = {t->aspect,0,0,1}; region.imageExtent = {t->width,every > 1 ? 1 : t->height,1};
+      full_barrier(u->cb);
+      // One region for all rows, or one for each row asked for.
+      for (uint32_t i = 0; i < (every > 1 ? rows : 1); ++i) { region.bufferOffset = i * row; region.imageOffset.y = static_cast<int32_t>(i * every); vkCmdCopyImageToBuffer(u->cb,t->image,VK_IMAGE_LAYOUT_GENERAL,staging,1,&region); }
+      r = submit_locked(d,nullptr,nullptr,0,VK_NULL_HANDLE,VK_NULL_HANDLE,&tick); }
     else r = VK_ERROR_OUT_OF_HOST_MEMORY; }
   // A refused submit keeps the copy for the next one, which writes the staging buffer then: it goes after that.
   if (r != VK_SUCCESS && d->upload && d->upload->sealed) {
@@ -1701,7 +1705,7 @@ int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel
   // Only each row's texels: the staging memory is not zeroed (lavapipe hands back a freed buffer's bytes), so a row's
   // padding past them keeps the caller's bytes, as Metal's getBytes does.
   if (r == VK_SUCCESS) { vmaInvalidateAllocation(d->allocator,allocation,0,total); const uint64_t used = static_cast<uint64_t>(t->width) * texel;
-    for (uint32_t y = 0; y < t->height; ++y) memcpy(static_cast<uint8_t *>(bytes) + y * row, static_cast<const uint8_t *>(source) + y * row, used); }
+    for (uint32_t y = 0; y < rows; ++y) memcpy(static_cast<uint8_t *>(bytes) + y * row, static_cast<const uint8_t *>(source) + y * row, used); }
   if (!cache) vmaDestroyBuffer(d->allocator,staging,allocation);
   return r;
 }
