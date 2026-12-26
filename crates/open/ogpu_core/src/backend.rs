@@ -514,6 +514,8 @@ pub trait DriverDevice {
     fn trim(&self) {}
     /// See [`hold_reclaim`].
     fn hold_reclaim(&self, _duration: std::time::Duration) {}
+    /// See [`free_between_frames`].
+    fn free_between_frames(&self) {}
     #[cfg(unix)]
     fn external(&self) -> crate::dmabuf::External { crate::dmabuf::External::default() }
     #[cfg(unix)]
@@ -1151,6 +1153,9 @@ pub fn trim(device: &Device) { if !device.0.dead.get() { device.0.raw().trim(); 
 /// Keeps spare upload memory for `duration` from now, so that no frame waits in the driver to free it. Asking again and again keeps
 /// neither much of it nor any for long, and [`trim`] frees it all the same.
 pub fn hold_reclaim(device: &Device, duration: std::time::Duration) { if !device.0.dead.get() { device.0.raw().hold_reclaim(duration); } }
+/// Leaves what is destroyed from now on to [`retire`], which the caller calls between its frames; a frame frees it only once
+/// too much waits. A backend whose frames never wait for a free does nothing.
+pub fn free_between_frames(device: &Device) { if !device.0.dead.get() { device.0.raw().free_between_frames(); } }
 /// The DRM formats and modifiers a compositor can advertise; only formats with a `TextureFormat`.
 #[cfg(unix)]
 pub fn dmabuf_formats(device: &Device) -> Vec<crate::dmabuf::Format> {

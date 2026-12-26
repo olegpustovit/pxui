@@ -500,6 +500,19 @@ impl Graphics {
     /// much of it nor any for long, and `trim` frees it all the same.
     pub fn hold_reclaim(&mut self, duration: std::time::Duration) { be::hold_reclaim(&self.device, duration); }
 
+    /// Frames no longer free what was destroyed before them, such as a client's buffers, which can keep the driver for
+    /// milliseconds. Call [`Graphics::collect`] once each picture is on its way; with more than a dozen things waiting a frame
+    /// frees them after all.
+    /// Allocates: never.
+    pub fn free_between_frames(&mut self) { be::free_between_frames(&self.device); }
+
+    /// Frees what was destroyed and the GPU has finished with. Never waits for the GPU.
+    /// Allocates: never.
+    pub fn collect(&mut self) -> Result<(), Error> {
+        self.reap()?;
+        be::retire(&self.queue, be::completed_epoch(&self.queue) as u64).map_err(|failure| refused(Error::Host("could not free graphics memory"), failure))
+    }
+
     /// Whether a frame would draw anything.
     pub fn wants_render(&mut self, ui: &Ui) -> bool {
         self.hold(ui);

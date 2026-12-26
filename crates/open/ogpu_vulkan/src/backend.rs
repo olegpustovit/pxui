@@ -2008,6 +2008,7 @@ impl DriverDevice for VulkanDevice {
     fn hold_reclaim(&self, duration: std::time::Duration) {
         if let Ok(device) = self.dev.device("Ogpu_vulkan.hold_reclaim") { device.hold_reclaim(duration); }
     }
+    fn free_between_frames(&self) { if let Ok(device) = self.dev.device("Ogpu_vulkan.free_between_frames") { device.free_between_frames(); } }
     #[cfg(target_os = "linux")]
     fn dmabuf_formats(&self) -> Vec<ogpu_core::dmabuf::Format> {
         self.dev.device("Ogpu_vulkan.dmabuf_formats").ok().and_then(|device| device.dmabuf_formats().ok()).unwrap_or_default()
