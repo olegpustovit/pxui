@@ -982,13 +982,22 @@ impl Painter {
             self.draw_calls += 1;
             return Ok(());
         }
+        self.occluders.collect(parts, breaks, splits, excluded, &self.views, scale);
+        let mut cut = [[0; 4]; 8];
+        let count = cull.filter(|(areas, _)| splits.is_empty() && areas.len() < cut.len()).map_or(0, |(areas, _)| self.occluders.cut(areas, &mut cut));
+        // A single area has no clip of its own: the caller has set its scissor, and finds it again.
+        let scissor = cull.filter(|_| count > 0 && damage.is_none()).map(|(areas, _)| areas[0]);
+        let clip;
+        let (cull, damage) = if count > 0 {
+            clip = DamageClip::new(&cut[..count]);
+            (cull.map(|(_, layers)| (&cut[..count], layers)), Some(&clip))
+        } else { (cull, damage) };
         let culled = if let Some((scissor, layers)) = cull.filter(|_| splits.is_empty()) {
             cull::ranges(scissor, layers, &self.views, scale, &mut self.cull_ranges);
             true
         } else {
             false
         };
-        self.occluders.collect(parts, breaks, splits, excluded, &self.views, scale);
         let whole = [[0, 0, size_px[0], size_px[1]]];
         // What each clip's area hides below its topmost cover; unknown when a clip comes without its rectangle.
         let areas: &[[u32; 4]] = match (cull, damage) { (Some((scissors, _)), _) => scissors, (None, None) => &whole, _ => &[] };
@@ -1070,6 +1079,7 @@ impl Painter {
                 }
             }
         }
+        if let Some(scissor) = scissor { damage::set_scissor(&pass, scissor)?; }
         Ok(())
     }
 }

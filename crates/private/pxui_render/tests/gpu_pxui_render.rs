@@ -194,6 +194,7 @@ fn main() {
         ("cull_runs_select_in_paint_order", runs_select_in_paint_order_with_transforms_merging_and_layer_fallback),
         ("gpu_instance_bounds_contain_coverage", gpu_instance_bounds_contain_coverage),
         ("gpu_cull_preserves_texture_breaks", gpu_cull_preserves_texture_breaks),
+        ("gpu_a_change_cut_along_its_covers_paints_the_same_picture", gpu_a_change_cut_along_its_covers_paints_the_same_picture),
         ("gpu_backdrop_reuse_requires_damage_contract", partial_equals_full::backdrop_reuse),
         ("gpu_scene_golden_and_spot_checks", gpu_scene_golden_and_spot_checks),
         ("gpu_processor_paints_the_same_picture", gpu_processor_paints_the_same_picture),
@@ -611,6 +612,87 @@ fn gpu_cull_preserves_texture_breaks() {
     assert_eq!(pixels[green..green + 4], without_exclusions[green..green + 4]);
     ok(be::destroy_texture(&target));
     ok(be::destroy_texture(&texture));
+    drop(painter);
+    finish(device, queue);
+}
+
+/// Two windows with shadows over a wallpaper, each a picture with see-through corners and once more, clipped, where it is opaque;
+/// one fades, one is scaled, and a half-transparent menu lies over both.
+fn gpu_a_change_cut_along_its_covers_paints_the_same_picture() {
+    let Some(device) = open() else { return };
+    let queue = ok(be::create_queue(&device));
+    let mut painter = painter(&device);
+    let (glyph, checker) = atlas_bytes();
+    upload_atlases(&mut painter, &glyph, &checker);
+    let picture = |seed: u32, corner: u8| {
+        let picture = texture(&device, 16, 16, &[TextureUsage::TextureBinding, TextureUsage::TextureCopyDst]);
+        let texels: Vec<u8> = (0..256u32).flat_map(|at| {
+            let (x, y) = (at % 16, at / 16);
+            let alpha = if y == 0 && (x == 0 || x == 15) { corner } else { 255 };
+            [(at * seed % 251) as u8, (at * 7 % 239) as u8, (at * 13 % 229) as u8].map(|c| (u32::from(c) * u32::from(alpha) / 255) as u8).into_iter().chain([alpha])
+        }).collect();
+        ok(be::write_texture(&picture, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: 16, height: 16, depth: 1 }, 64, &texels));
+        picture
+    };
+    let (paper, lower, upper) = (picture(3, 255), picture(5, 0), picture(11, 90));
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    let image = |rect, view, opaque: Option<[i16; 4]>| {
+        let mut i = Instance::image(rect, whole, [255; 4]);
+        i.view = view;
+        if let Some(clip) = opaque { i.flags |= pxui_core::draw::flags::image::OPAQUE; i.clip = clip; }
+        i
+    };
+    let window = |rect: [f32; 4], view, inner| {
+        let mut shadow = Instance::shadow(rect, [3.0; 4], [0, 0, 0, 90], [0.0, 2.0], 4.0, 1.0, false);
+        let mut ground = Instance::rect(rect, INK).radii([3.0; 4]);
+        (shadow.view, ground.view) = (view, view);
+        [shadow, ground, image(rect, view, None), image(rect, view, Some(inner))]
+    };
+    let mut instances = vec![image([0.0, 0.0, W as f32, H as f32], 0, Some([0, 0, W as i16, H as i16]))];
+    instances.extend(window([8.0, 8.0, 88.0, 72.0], 1, [8, 12, 88, 72]));
+    instances.extend(window([48.0, 32.0, 120.0, 88.0], 2, [48, 36, 120, 88]));
+    instances.push(Instance::rect([30.0, 20.0, 70.0, 50.0], [200, 40, 40, 128]));
+    let mut layer = Layer::default();
+    layer.bounds = instances.iter().map(cull_bounds).collect();
+    layer.runs = instances.iter().enumerate().map(|(at, i)| CullRun { from: at as u32, to: at as u32 + 1, view: i.view, bounds: layer.bounds[at] }).collect();
+    let breaks = [(0, Some(&paper)), (1, None), (3, Some(&lower)), (5, None), (7, Some(&upper)), (9, None)]
+        .map(|(at_instance, texture)| Break { at_instance, texture: texture.cloned() });
+    let still = [View::IDENTITY; 2];
+    let faded = [View { opacity: 0.6, ..View::IDENTITY }, View::IDENTITY];
+    let scaled = [View::IDENTITY, View { scale: 0.9, pivot: [84.0, 60.0], ..View::IDENTITY }];
+    let moved = [View { offset: [2.5, 1.25], ..View::IDENTITY }, View::IDENTITY];
+    for scale in [1.0, 1.65, 2.0] {
+        let size = [(W as f32 * scale) as u32, (H as f32 * scale) as u32];
+        let target = texture(&device, size[0], size[1], &[TextureUsage::RenderAttachment, TextureUsage::TextureCopySrc]);
+        for (views, name) in [(still, "still"), (faded, "faded"), (scaled, "scaled"), (moved, "moved")] {
+            for (at, view) in views.into_iter().enumerate() { ok(painter.set_view(at as u16 + 1, view)); }
+            let mut draw = |areas: &[[u32; 4]]| {
+                let clip = (areas.len() > 1).then(|| pxui_render::DamageClip::new(areas));
+                let cull = (!areas.is_empty()).then(|| (areas, std::slice::from_ref(&layer)));
+                painter.begin_frame();
+                pass(&queue, &target, &mut |encoder| {
+                    if let &[[x, y, width, height]] = areas {
+                        ok(be::set_scissor(encoder, ogpu_core::render_pass::Rect { x: x.into(), y: y.into(), width: width.into(), height: height.into() }));
+                    }
+                    ok(painter.draw_retained_split(encoder, size, scale, &[(0, &instances, &[])], 0, &breaks, &[], &[], cull, clip.as_ref(), &mut |_, _| Ok(None)));
+                });
+                ok(be::read_texture(&target, i64::from(size[0]) * 4))
+            };
+            let full = draw(&[]);
+            let px = |[x, y, w, h]: [f32; 4]| [x * scale, y * scale, w * scale, h * scale].map(|v| v as u32);
+            for areas in [&[[7.0, 7.0, 82.0, 66.0]][..], &[[47.0, 31.0, 74.0, 58.0]], &[[7.0, 7.0, 82.0, 66.0], [47.0, 31.0, 74.0, 58.0]], &[[20.0, 20.0, 12.0, 9.0]], &[[1.0, 1.0, 126.0, 94.0]]] {
+                let areas: Vec<_> = areas.iter().map(|&a| px(a)).collect();
+                let part = draw(&areas);
+                for (at, (new, old)) in part.chunks_exact(4).zip(full.chunks_exact(4)).enumerate() {
+                    let (x, y) = (at as u32 % size[0], at as u32 / size[0]);
+                    let inside = areas.iter().any(|&[l, t, w, h]| (l..l + w).contains(&x) && (t..t + h).contains(&y));
+                    assert_eq!(new, if inside { old } else { &BG }, "({x}, {y}) of {areas:?}, {name} at {scale}x");
+                }
+            }
+        }
+        ok(be::destroy_texture(&target));
+    }
+    for picture in [&paper, &lower, &upper] { ok(be::destroy_texture(picture)); }
     drop(painter);
     finish(device, queue);
 }
