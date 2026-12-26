@@ -1674,7 +1674,7 @@ void rv_texture_destroy(void *texture) {
 int32_t rv_texture_read(void *texture, void *bytes, uint64_t row, uint32_t texel, uint32_t every) {
   auto *t = static_cast<Texture *>(texture); Device *d = t->device; if (!t->image || d->borrowed_device) return RV_BORROWED;
   VkResult r = flush_uploads_wait(d); if (r != VK_SUCCESS) return r;
-  const uint32_t rows = (t->height + every - 1) / every;
+  const uint32_t rows = (t->height - 1) / every + 1;
   VkDeviceSize total = row * rows; VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = total; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VmaAllocationCreateInfo ai{}; ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT; ai.usage = VMA_MEMORY_USAGE_AUTO; ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
   std::lock_guard<std::mutex> reading(d->readback_lock);
