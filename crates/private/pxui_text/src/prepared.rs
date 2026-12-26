@@ -425,14 +425,14 @@ mod tests {
         assert!(!ui.install(&mut record));
         assert!(record.is_ready());
         let mut worker=ui.preparer();
-        let mut record=worker.prepare("😀",&Style::default(),200.0,&[]).unwrap();
+        let mut record=worker.prepare("العربية",&Style::default(),200.0,&[]).unwrap();
         assert!(worker.system.as_ref().unwrap().paths.len()>ui.system.as_ref().unwrap().paths.len());
         assert!(!ui.install(&mut record));
         assert!(record.is_ready());
         // Discover on the UI, then fork again: matching fallback face IDs are now transferable.
-        ui.layout(2,"😀",&Style::default(),200.0);
+        ui.layout(2,"العربية",&Style::default(),200.0);
         let mut worker=ui.preparer();
-        let mut record=worker.prepare("😀漢字",&Style::default(),200.0,&[]).unwrap();
+        let mut record=worker.prepare("العربية漢字",&Style::default(),200.0,&[]).unwrap();
         assert!(ui.install(&mut record));
     }
 

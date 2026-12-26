@@ -15,6 +15,16 @@ pub fn fallback_path(cluster:&str,locale:&str)->Option<PathBuf> {
     { let _=locale; None }
 }
 
+/// Whether the character is drawn as emoji without a variation selector (Unicode's Emoji_Presentation).
+pub fn emoji(c:char)->bool {
+    matches!(c,'\u{1f000}'..='\u{1faff}'
+        |'\u{231a}'..='\u{231b}'|'\u{23e9}'..='\u{23ec}'|'\u{23f0}'|'\u{23f3}'|'\u{25fd}'..='\u{25fe}'|'\u{2614}'..='\u{2615}'
+        |'\u{2648}'..='\u{2653}'|'\u{267f}'|'\u{2693}'|'\u{26a1}'|'\u{26aa}'..='\u{26ab}'|'\u{26bd}'..='\u{26be}'|'\u{26c4}'..='\u{26c5}'
+        |'\u{26ce}'|'\u{26d4}'|'\u{26ea}'|'\u{26f2}'..='\u{26f3}'|'\u{26f5}'|'\u{26fa}'|'\u{26fd}'|'\u{2705}'|'\u{270a}'..='\u{270b}'
+        |'\u{2728}'|'\u{274c}'|'\u{274e}'|'\u{2753}'..='\u{2755}'|'\u{2757}'|'\u{2795}'..='\u{2797}'|'\u{27b0}'|'\u{27bf}'
+        |'\u{2b1b}'..='\u{2b1c}'|'\u{2b50}'|'\u{2b55}')
+}
+
 /// CoreText's ascent and descent in points of the face in `data` (font file bytes) at `size` points, for checks that compare a layout
 /// with the system's; `None` when CoreText does not read the face.
 pub fn ascent_descent(data:&[u8],size:f64)->Option<(f64,f64)> {
@@ -215,15 +225,8 @@ mod linux {
         path.is_absolute().then_some(path)
     }
 
-    /// Whether the cluster is drawn as emoji by default (Unicode's Emoji_Presentation) or asks for it with U+FE0F.
-    fn emoji(cluster:&str)->bool {
-        !cluster.contains('\u{fe0e}') && cluster.chars().any(|c|matches!(c,'\u{fe0f}'|'\u{1f000}'..='\u{1faff}'
-            |'\u{231a}'..='\u{231b}'|'\u{23e9}'..='\u{23ec}'|'\u{23f0}'|'\u{23f3}'|'\u{25fd}'..='\u{25fe}'|'\u{2614}'..='\u{2615}'
-            |'\u{2648}'..='\u{2653}'|'\u{267f}'|'\u{2693}'|'\u{26a1}'|'\u{26aa}'..='\u{26ab}'|'\u{26bd}'..='\u{26be}'|'\u{26c4}'..='\u{26c5}'
-            |'\u{26ce}'|'\u{26d4}'|'\u{26ea}'|'\u{26f2}'..='\u{26f3}'|'\u{26f5}'|'\u{26fa}'|'\u{26fd}'|'\u{2705}'|'\u{270a}'..='\u{270b}'
-            |'\u{2728}'|'\u{274c}'|'\u{274e}'|'\u{2753}'..='\u{2755}'|'\u{2757}'|'\u{2795}'..='\u{2797}'|'\u{27b0}'|'\u{27bf}'
-            |'\u{2b1b}'..='\u{2b1c}'|'\u{2b50}'|'\u{2b55}'))
-    }
+    /// Whether the cluster is drawn as emoji by default or asks for it with U+FE0F.
+    fn emoji(cluster:&str)->bool { !cluster.contains('\u{fe0e}') && cluster.chars().any(|c|c=='\u{fe0f}' || super::emoji(c)) }
 
     pub fn fallback_path(cluster:&str,locale:&str)->Option<PathBuf> {
         if !cluster.chars().any(|c|needed(&c)) || unsafe { FcInit() }==0 { return None; }

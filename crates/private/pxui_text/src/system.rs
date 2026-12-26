@@ -1,4 +1,4 @@
-use cosmic_text::FontSystem;
+use cosmic_text::{AttrsOwned, BufferLine, Family, FontSystem, Weight, fontdb::Source};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -14,6 +14,8 @@ pub(crate) struct SystemFonts {
     pub paths:HashSet<PathBuf>,
     mapped:u64,
     failed:HashSet<String>,
+    /// The emoji face's family and weight.
+    emoji:Option<(String,Weight)>,
 }
 
 impl SystemFonts {
@@ -35,6 +37,41 @@ impl SystemFonts {
             if cluster.len()<=256 { self.failed.insert(cluster.into()); }
         }
         loaded
+    }
+
+    /// Finds the emoji face up front, so that no emoji met later adds a font and invalidates prepared text.
+    pub fn find_emoji(&mut self,fonts:&mut FontSystem) {
+        let known=self.paths.clone();
+        if !self.resolve("😀",fonts) { return; }
+        self.emoji=fonts.db().faces().find(|face|matches!(&face.source,Source::File(path)|Source::SharedFile(path,_) if !known.contains(path)))
+            .and_then(|face|Some((face.families.first()?.0.clone(),face.weight)));
+    }
+
+    /// Emoji take the system's emoji face, also where a loaded font has a one-colour glyph of its own.
+    pub fn mark_emoji(&self,line:&mut BufferLine) {
+        let Some((family,weight))=&self.emoji else { return };
+        if line.text().is_ascii() { return; }
+        let mut list=None;
+        let (mut inside,mut before)=(false,'\0');
+        let mut chars=line.text().char_indices().peekable();
+        while let Some((at,c))=chars.next() {
+            let next=chars.peek().map_or('\0',|next|next.1);
+            // joiners, selectors, the keycap and tags belong to the character before them
+            if !matches!(c,'\u{200d}'|'\u{fe0f}'|'\u{20e3}'|'\u{e0020}'..='\u{e007f}') {
+                inside=font_sys::emoji(c) && next!='\u{fe0e}' || matches!(next,'\u{fe0f}'|'\u{1f3fb}'..='\u{1f3ff}') || inside && before=='\u{200d}';
+            }
+            before=c;
+            if !inside { continue; }
+            let list=list.get_or_insert_with(|| {
+                let mut list=line.attrs_list().clone();
+                // Shaping compares a word only with spans: plain text beside an emoji needs one too.
+                if list.spans_iter().next().is_none() { let plain=AttrsOwned::new(&list.defaults()); list.add_span(0..line.text().len(),&plain.as_attrs()); }
+                list
+            });
+            let attrs=AttrsOwned::new(&list.get_span(at).family(Family::Name(family)).weight(*weight));
+            list.add_span(at..at+c.len_utf8(),&attrs.as_attrs());
+        }
+        if let Some(list)=list { line.set_attrs_list(list); }
     }
 }
 
@@ -112,6 +149,31 @@ mod tests {
         }
         assert_eq!(text.glyph_walks(),walks);
         assert_eq!(text.system.as_ref().unwrap().paths.len(),files);
+    }
+
+    #[test]
+    fn emoji_take_the_colour_face_over_a_loaded_fonts_own_glyphs() {
+        let mut text=Text::new(&[PRAGMASEVKA]);
+        assert!(text.enable_system_fonts());
+        let generation=text.font_generation().clone();
+        let plain=Style { size:20.0,..Default::default() };
+        let bold=Style { weight:700,..plain };
+        let mut colours=|key,source:&str,style:&Style| {
+            text.layout(key,source,style,300.0);
+            let mut found=(0,0);
+            text.glyphs(key,(0.0,0.0),1.0,&mut |g|if g.atlas==AtlasKind::Color { found.0+=1 } else { found.1+=1 });
+            found
+        };
+        // Pragmasevka draws the flag as two boxed letters and has a cross, a star and a heart of one colour
+        for (i,(source,want)) in [("🇬🇧 English",(1,7)),("✅",(1,0)),("❌⭐⚡",(3,0)),("❤️",(1,0)),("❤",(0,1)),("⭐︎",(0,1)),("1️⃣ 1",(1,1)),("👩‍⚕️",(1,0)),("a☝🏽b",(1,2))].into_iter().enumerate() {
+            for (j,style) in [&plain,&bold].into_iter().enumerate() {
+                assert_eq!(colours((2*i+j) as u64+1,source,style),want,"{source} at weight {}",style.weight);
+            }
+        }
+        // text that grows keeps the emoji of its earlier lines and marks the new ones
+        assert_eq!(colours(99,"✅ a\n🇯🇵",&plain),(2,1));
+        assert_eq!(colours(99,"✅ a\n🇯🇵 b\n❌",&plain),(3,2));
+        assert!(std::sync::Arc::ptr_eq(&generation,text.font_generation()),"no emoji adds a font after the start");
     }
 
     #[test]
