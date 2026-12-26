@@ -360,8 +360,9 @@ VkResult create_allocator(Device *d) {
   VmaVulkanFunctions functions{}; functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr; functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
   VmaAllocatorCreateInfo ai{}; ai.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT | (d->budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
   ai.physicalDevice = d->physical; ai.device = d->device; ai.pVulkanFunctions = &functions; ai.instance = d->instance; ai.vulkanApiVersion = VK_API_VERSION_1_3;
-  // VMA opens with an eighth of this and doubles. Its default, 256 MB, keeps 32 MB resident for the 1 MB a UI stages.
-  ai.preferredLargeHeapBlockSize = VkDeviceSize{16} << 20;
+  // VMA opens with an eighth of this and doubles. Its default, 256 MB, keeps 32 MB resident for the 1 MB a UI stages;
+  // with 4 MB a memory type's first small resource keeps 512 KB, not 2 MB.
+  ai.preferredLargeHeapBlockSize = VkDeviceSize{4} << 20;
   VkPhysicalDeviceMemoryProperties m{}; vkGetPhysicalDeviceMemoryProperties(d->physical, &m);
   for (uint32_t i = 0; i < m.memoryHeapCount; ++i) if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) d->local_bytes += m.memoryHeaps[i].size;
   return vmaCreateAllocator(&ai, &d->allocator);
