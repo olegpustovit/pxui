@@ -83,10 +83,12 @@ impl<'a> Prim<'a> {
             else { [i.rect[0] + off[0], i.rect[1] + off[1], i.rect[2] + off[0], i.rect[3] + off[1]] };
         let mut clip = [0, 1, 2, 3].map(|n| f32::from(i.clip[n]) + off[n & 1]);
         let mut view_clip = view.clip;
+        let mut stretch = [1.0f32; 2];
         if k == kind::IMAGE && flags & flags::image::PIXELS != 0 {
             if still {
                 for n in 0..2 {
                     let size = ((i.rect[n + 2] - i.rect[n]) * scale + 0.5).floor();
+                    if flags & (flags::image::SHORT_W << n) != 0 { stretch[n] = size / (size - 1.0).max(1.0); }
                     r[n] = (r[n] * scale + 0.5).floor().min((r[n + 2] * scale - SLIVER).ceil() - size) / scale;
                     r[n + 2] = r[n] + size / scale;
                     for c in [&mut clip, &mut view_clip] {
@@ -145,6 +147,7 @@ impl<'a> Prim<'a> {
         let (dx, dy) = ([inverse[0] / scale, inverse[2] / scale], [inverse[1] / scale, inverse[3] / scale]);
         let px = (0.5 * (dx[0] * dx[0] + dx[1] * dx[1] + dy[0] * dy[0] + dy[1] * dy[1])).sqrt().max(1e-4);
         let (uv0, uv1) = (unorm16(i.aux[0]), unorm16(i.aux[1]));
+        let uv1 = [0, 1].map(|n| uv0[n] + (uv1[n] - uv0[n]) * stretch[n]);
         let color = unorm(i.color);
         let radii = i.radii.map(half);
         Some(Self {

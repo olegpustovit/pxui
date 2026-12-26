@@ -4,6 +4,7 @@
 use crate::support::*;
 use input::{Event, Key};
 use pxui_core::a11y::{state, A11yAction, A11yNode, A11yTree, Action, Role, Value};
+use pxui_core::geom::Rgba;
 use pxui_core::ui::*;
 use std::rc::Rc;
 
@@ -835,6 +836,33 @@ fn image_identity_change_damages_unchanged_geometry() {
     ui.destroy();
 }
 
+fn picture_one_short_covers_its_place() {
+    use pxui_core::draw::{flags::image::{SHORT_H, SHORT_W}, kind};
+    // 127x41 points at 150 % take 191x62 pixels, and programs round 190.5 and 61.5 down.
+    let shown = |width: i64, height: i64, source: (f32, f32)| {
+        let mut ui = new_ui(None);
+        let image = Image { handle: Rc::new(()), width, height, alpha: 0 };
+        ui.frame(&frame_at(vec![], 1.5, 0.0, vec![]), &mut |ui| {
+            let panel = ui.node_ref("panel", &Node::DEFAULT.w(Size::Px(127.0)).h(Size::Px(41.0)));
+            let image = image.clone();
+            ui.canvas(&panel, move |paint, rect| paint.image_region(rect, &image, Rect::new(0.0, 0.0, source.0, source.1), [0.0; 4], Rgba::WHITE));
+        });
+        let picture = *ui.output().draw.iter().flat_map(|l| l.instances.iter()).find(|i| i.kind == kind::IMAGE).expect("the picture");
+        let [x0, y0, x1, y1] = picture.rect;
+        let pixels = (((x1 - x0) * 1.5).round() as i32, ((y1 - y0) * 1.5).round() as i32);
+        ui.destroy();
+        (pixels, picture.flags & (SHORT_W | SHORT_H))
+    };
+    for (found, expected) in [
+        (shown(190, 61, (190.0, 61.0)), ((191, 62), SHORT_W | SHORT_H)),
+        (shown(191, 62, (191.0, 62.0)), ((191, 62), 0)),
+        // Short of its place too, but the image goes on below and beside: nothing there to draw again.
+        (shown(200, 70, (190.0, 61.0)), ((190, 61), 0)),
+    ] {
+        check(found == expected, &format!("{found:?}, expected {expected:?}"));
+    }
+}
+
 fn widgets_image() {
     let mut s = S::new();
     s.image = Some(Image { handle: Rc::new(()), width: 64, height: 32, alpha: 0 });
@@ -958,6 +986,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("widgets_toast_expires", widgets_toast_expires),
     ("widgets_focus_idle_and_click", widgets_focus_idle_and_click),
     ("widgets_image", widgets_image),
+    ("picture_one_short_covers_its_place", picture_one_short_covers_its_place),
     ("image_identity_change_damages_unchanged_geometry", image_identity_change_damages_unchanged_geometry),
     ("widgets_tab_order", widgets_tab_order),
     ("widgets_zero_alloc", widgets_zero_alloc),

@@ -1044,6 +1044,27 @@ fn gpu_pixels_image() {
         let wrong = pixels.chunks(4).zip(expected.chunks(4)).position(|(p, e)| p != e);
         assert!(wrong.is_none(), "at device pixel {place}: pixel {wrong:?} differs");
     }
+    // A column and a row short of its place: the last ones are drawn again, by the GPU and the processor alike.
+    use pxui_render::cpu;
+    let (a, b) = (20.0 / s, 25.0 / s);
+    let flags = flags::image::PIXELS | flags::image::SHORT_W | flags::image::SHORT_H;
+    let image = Instance { flags, ..Instance::image([a, a, b, b], [0.0, 0.0, 1.0, 1.0], [255; 4]) };
+    let mut expected = empty.clone();
+    for (x, y) in (0..5).flat_map(|y| (0..5).map(move |x: usize| (x, y))) {
+        let to = ((20 + y) * size[0] as usize + 20 + x) * 4;
+        let from = (usize::min(y, 3) * 4 + x.min(3)) * 4;
+        expected[to..to + 4].copy_from_slice(&texels[from..from + 4]);
+    }
+    assert!(draw(&[image]) == expected, "a short picture on the GPU");
+    let atlas = |bytes, width, height| cpu::Texels { bytes, width, height, blue: false };
+    let mut pixels = vec![0u8; (size[0] * size[1] * 4) as usize];
+    let breaks = [pxui_core::draw::Break { at_instance: 0, image: 0 }];
+    let layer = cpu::Layer { instances: &[image], breaks: &breaks, images: &[atlas(&texels, 4, 4)] };
+    let scene = cpu::Scene { layers: &[layer], views: &[View::IDENTITY], blurs: &[], ground: [BG[0], BG[1], BG[2]], scale: s,
+        atlases: [atlas(&[], 0, 0), atlas(&[], 0, 0), atlas(&[], 0, 0), atlas(&[], 0, 0)] };
+    cpu::paint(&scene, size, size[0] as usize * 4, &mut pixels, &cpu::threads);
+    // The processor paints BGRA.
+    assert_eq!(picture_difference(&pixels, &expected), (0, 0), "a short picture on the processor");
     for texture in [&checker, &shown] { ok(be::destroy_texture(texture)); }
     drop(painter);
     finish(device, queue);

@@ -72,6 +72,11 @@ pub mod flags {
         /// The texels are device pixels (`Paint::image_region` at the size the picture was drawn for): the quad moves to the
         /// nearest whole pixel and samples nearest; under a scaled or turned view it samples as `SMOOTH` (bit 4).
         pub const PIXELS: u8 = 16;
+        /// With `PIXELS`: the texels are one column short of the rect's pixels, and the last one is drawn again in it. The uv
+        /// must end at the image's right edge (bit 5).
+        pub const SHORT_W: u8 = 32;
+        /// `SHORT_W` for rows, at the image's bottom edge (bit 6).
+        pub const SHORT_H: u8 = 64;
     }
     /// Flags of a `kind::SHADOW` instance.
     pub mod shadow {

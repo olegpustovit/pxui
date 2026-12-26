@@ -28,7 +28,7 @@ float light_extra(vec3 srgb, vec2 extra) {
 }
 const uint INSTANCE_CLIP = 256u, VIEW_CLIP = 512u, OPAQUE_INTERIOR = 1024u;
 const uint RECT = 0u, MASK = 1u, IMAGE = 2u, SHADOW = 3u, LINE = 4u, ARC = 5u, CURVE = 6u, GRID = 7u, BORDER = 8u, TRIANGLE = 9u;
-const uint INNER = 4u, PIXELS = 16u;
+const uint INNER = 4u, PIXELS = 16u, SHORT_W = 32u, SHORT_H = 64u;
 const float SLIVER = 1.0 / 256.0;  // of a pixel: too little to see, more than points * scale is off by
 const vec2 CORNERS[6] = vec2[6](vec2(0, 0), vec2(1, 0), vec2(0, 1), vec2(0, 1), vec2(1, 0), vec2(1, 1));
 
@@ -50,6 +50,7 @@ void main() {
   float width = unpackHalf2x16(I.c.x).x;
   vec4 r = I.rect + (kind == ARC ? vec4(off, 0.0, 0.0) : off.xyxy);
   float whole = 0.0;
+  vec2 stretch = vec2(1.0); // of the uv: past the image's edge, where the sampler repeats the last texel
   if (kind == IMAGE && (flags & PIXELS) != 0u) {
     // one texel per device pixel, within the pixels its box touches; filtered when the view scales or turns it
     float s = abs(g[0].w);
@@ -58,6 +59,7 @@ void main() {
       r.xy = min(floor(r.xy * s + 0.5), ceil(r.zw * s - SLIVER) - size) / s;
       r.zw = r.xy + size / s;
       whole = s;
+      stretch = size / max(size - vec2((flags & SHORT_W) != 0u, (flags & SHORT_H) != 0u), vec2(1.0));
     } else {
       flags |= 1u;
     }
@@ -87,7 +89,7 @@ void main() {
     if (kind == GRID) r = box;
   }
   vec2 uv0 = unpackUnorm2x16(I.b.x), uv1 = unpackUnorm2x16(I.b.y);
-  vec2 uv = mix(uv0, uv1, c);
+  vec2 uv = mix(uv0, uv0 + (uv1 - uv0) * stretch, c);
   vec2 t = p - piv;
   t = piv + va.w * vec2(vm.x * t.x + vm.y * t.y, vm.z * t.x + vm.w * t.y);
   gl_Position = vec4(t.x / g[0].x * 2.0 - 1.0, 1.0 - t.y / g[0].y * 2.0, 0.0, 1.0);
