@@ -50,7 +50,7 @@ impl Drop for Composite {
     }
 }
 impl Composite {
-    fn new(device: &be::Device) -> Result<Self, ogpu_core::error::Error> {
+    pub(super) fn new(device: &be::Device) -> Result<Self, ogpu_core::error::Error> {
         use crate::video::stage;
         let vertex = stage(Stage::Vertex, "share_vertex", include_bytes!("../shaders/share.vert.spv"), &[(0, BindingKind::UniformBuffer)])?;
         let fragment = stage(
@@ -116,6 +116,23 @@ impl Composite {
             )?);
         }
         Ok(this)
+    }
+}
+impl Composite {
+    /// Draws the top left `part` texels of `picture`, premultiplied, over a `size` target with their top left at `at`.
+    /// `slot` is the frame's place among those in flight.
+    pub(super) fn over(&self, pass: &RenderEncoder, slot: usize, picture: &be::Texture, at: (i32, i32), part: (u32, u32), size: [u32; 2]) -> Result<(), ogpu_core::error::Error> {
+        let (w, h, width, height) = (size[0] as f32, size[1] as f32, part.0 as f32, part.1 as f32);
+        let data = [2. * at.0 as f32 / w - 1., 1. - 2. * at.1 as f32 / h, 2. * width / w, -2. * height / h, 0., 0., width, height, 0., 0., 0., 0.];
+        let mut bytes = [0u8; STRIDE];
+        for (to, n) in bytes.chunks_exact_mut(4).zip(data) { to.copy_from_slice(&n.to_ne_bytes()); }
+        let uniform = &self.geometry[slot];
+        be::write_buffer(uniform, 0, &bytes)?;
+        be::set_render_pipeline(pass, &self.pipeline)?;
+        be::set_stage_buffer(pass, ShaderStage::Vertex, 0, None, uniform)?;
+        be::set_stage_sampler(pass, ShaderStage::Fragment, 2, &self.sampler)?;
+        be::set_stage_texture(pass, ShaderStage::Fragment, 1, picture)?;
+        be::draw(pass, Primitive::TriangleList, 0, 6, None)
     }
 }
 impl Graphics {

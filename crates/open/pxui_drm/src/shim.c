@@ -304,7 +304,11 @@ struct track { double x,y,max_x,max_y,scale; bool relative; };
 // What a cursor plane shows: fb 0 nothing.
 // `heard` is the last motion it has followed.
 // `moved` is when that motion happened.
-struct placed { uint32_t fb; int x,y,hot_x,hot_y; unsigned shape,side; int slot; const uint8_t *map; uint64_t heard,moved; };
+// `version` counts the changes of pictures, for a painted pointer, which has no framebuffers to tell them apart.
+struct placed { uint32_t fb; int x,y,hot_x,hot_y; unsigned shape,side; int slot; const uint8_t *map; uint64_t heard,moved; uint32_t version; };
+// The pointer to paint where there is no cursor plane: side x side premultiplied ARGB pixels, side to a row, with their
+// top left at x,y of the screen. `image` changes with the pixels.
+struct pxui_drm_painted { const uint8_t *pixels; int x,y; uint32_t side; uint64_t image; };
 struct host;
 // Keys spell what was typed, a password at the lock screen too: nothing of them stays behind.
 static void forget(struct raw *r,size_t n) { explicit_bzero(r,n*sizeof(*r)); }
@@ -406,6 +410,15 @@ struct host {
     // when the last LATES missed theirs.
     bool late_pointer;
     uint64_t held_for,hold_off,misses[LATES];
+    // Where the caller paints the pointer (see pxui_drm_paint_pointer): asked for, and on for this screen, which has no
+    // cursor plane. The pictures are then a plane's, in plain memory.
+    bool paint_wanted,painting;
+    bool carrying; // the frame being drawn has `drawing` in it
+    uint32_t version;
+    struct placed pointed,drawing; // what the screen shows of the pointer, and what the frame being drawn was given
+    uint64_t drawing_since; // see taken_up
+    uint64_t begin; // when a frame for the pointer alone is to begin, 0 none
+    unsigned lead; // that long before its refresh, in hundredths of the time between two
     // Times of motion: the newest, the newest the caller took, the first the plane does not have, and the newest of the
     // position that `age_due` shows.
     uint64_t moved_at,taken_at,unshown,aged,age_due,age_worst;
@@ -424,7 +437,7 @@ struct host {
     uint64_t flip_due; // the refresh a flip on its way waits for, for the cursor's thread
     int seen_x,seen_y; // where the simulated plane was last put, and when
     uint64_t seen_at;
-    bool log;
+    bool log,log_damage;
     int refuse;
     // Stand-ins for the card's refusals: a screen not set up, setups still to refuse (less than 0: nothing is plugged in),
     // flips still to refuse with flip_error, and turnings off with off_error.
@@ -508,6 +521,8 @@ static bool glyph(unsigned shape,int x,int y) {
     if (shape==2) { int t=a; a=b; b=t; }
     return (a<=11 && b<=1) || (a>=6 && a+b<=11);
 }
+// A cursor plane shows the pointer, or the caller paints it.
+static bool has_pointer(const struct host *s) { return s->output.cursor.id || s->painting; }
 // A monitor's identity is queried on acquisition and settings changes. The desktop owns scale preferences.
 unsigned pxui_drm_monitor(struct host *s,uint32_t *mm,uint8_t *edid,unsigned capacity) {
     mm[0]=s->output.mm_w; mm[1]=s->output.mm_h;
@@ -523,7 +538,8 @@ unsigned pxui_drm_monitor(struct host *s,uint32_t *mm,uint8_t *edid,unsigned cap
 }
 // Keep the hotspot inside the plane. Live changes first remove the plane from scanout.
 void pxui_drm_scale(struct host *s,unsigned scale120) {
-    if (!s->output.cursor.id) return;
+    if (!has_pointer(s)) return;
+    s->version++;
     unsigned side=s->cursor_side;
     s->scale120=scale120>side*5?side*5:scale120;
     for (unsigned i=0;i<SHAPES;i++) {
@@ -572,6 +588,7 @@ static void tell(int fd) { uint64_t one=1; if (write(fd,&one,8)<0) { /* full: it
 static void hush(int fd) { uint64_t n; if (read(fd,&n,8)<0) { /* nothing there */ } }
 // The plane may not show what was asked for: the cursor's thread looks. Under `in`.
 static void ask(struct host *s) {
+    if (s->painting) return; // there is no plane to put it on: the caller's frames take it
     s->want=true;
     if (s->threads) pthread_cond_signal(&s->moved);
 }
@@ -591,12 +608,46 @@ static void upload_picture(struct host *s) {
     for (int y=0;y<s->side;y++) memcpy(p->map+(size_t)y*p->pitch,from+y*row,(size_t)s->side*4);
     s->slot=slot;
     s->slot_themed=themed;
+    s->version++;
 }
 // A commit with the cursor as `p` succeeded.
 static void cursor_shown(struct host *s,const struct placed *p) {
     s->shown=*p; s->shown_crtc=s->output.crtc;
     if (p->slot<0 || p->slot==s->scanned[0]) return;
     s->scanned[1]=s->scanned[0]; s->scanned[0]=p->slot;
+}
+// A picture in plain memory, known by `fb`: a number no card gave out.
+static bool memory_picture(struct picture *p,unsigned side,uint32_t fb) {
+    void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (map==MAP_FAILED) return false;
+    *p=(struct picture){.buffer.fb=fb,.map=map,.size=(size_t)side*side*4,.pitch=side*4};
+    return true;
+}
+static void unpaint(struct host *s) {
+    pthread_mutex_lock(&s->in);
+    s->painting=s->carrying=false; s->begin=0; s->side=0;
+    for (unsigned i=0;i<SHAPES+COUNT(s->pictures);i++) {
+        struct picture *p=i<SHAPES?&s->cursors[i]:&s->pictures[i-SHAPES];
+        if (p->map) munmap(p->map,p->size);
+        *p=(struct picture){0};
+    }
+    pthread_mutex_unlock(&s->in);
+}
+// The pointer's pictures for a caller that paints it, as a plane of the largest size would have them.
+static void paint_pictures(struct host *s) {
+    s->cursor_side=128;
+    bool ok=(s->image || (s->image=calloc(SIDE*SIDE,4))) && (s->themed || (s->themed=calloc(SIDE*SIDE,4)));
+    for (unsigned i=0;ok && i<SHAPES;i++) ok=memory_picture(&s->cursors[i],s->cursor_side,1+i);
+    for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=memory_picture(&s->pictures[i],SIDE,1+SHAPES+i);
+    if (!ok) { unpaint(s); return; }
+    pthread_mutex_lock(&s->in);
+    if (s->last_side!=SIDE) memset(s->image,0,SIDE*SIDE*4);
+    s->painting=true; s->carrying=false; s->pointed=s->drawing=(struct placed){0};
+    s->side=s->last_side=SIDE;
+    s->scanned[0]=s->scanned[1]=s->committing=-1;
+    pxui_drm_scale(s,s->scale120?s->scale120:120);
+    upload_picture(s);
+    pthread_mutex_unlock(&s->in);
 }
 static void release(int fd,struct buffer *f) {
     int rc=f->fb?drmModeRmFB(fd,f->fb):0;
@@ -622,7 +673,7 @@ static void drop_early(struct host *s) {
 }
 // What the plane is to show now.
 static struct placed placement(const struct host *s) {
-    struct placed p={.shape=s->shape,.slot=-1,.heard=s->heard,.moved=s->moved_at};
+    struct placed p={.shape=s->shape,.slot=-1,.heard=s->heard,.moved=s->moved_at,.version=s->version};
     if (s->shape>=PICTURE && s->side) {
         bool themed=s->shape==THEMED;
         const struct picture *from=&s->pictures[s->slot];
@@ -886,7 +937,7 @@ static void aim(struct host *s) {
     ask(s);
 }
 int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
-    if (shape>THEMED || !s->output.cursor.id) return -1;
+    if (shape>THEMED || !has_pointer(s)) return -1;
     pthread_mutex_lock(&s->in);
     if (!moving(s)) { s->x=x; s->y=y; }
     s->shape=shape;
@@ -899,7 +950,7 @@ int pxui_drm_cursor(struct host *s,unsigned shape,int x,int y) {
 void pxui_drm_track(struct host *s,double x,double y,double max_x,double max_y,double scale,int relative,int carry) {
     pthread_mutex_lock(&s->in);
     s->at.max_x=max_x; s->at.max_y=max_y; s->at.scale=scale; s->at.relative=relative!=0;
-    if (carry && !relative && s->output.cursor.id) {
+    if (carry && !relative && has_pointer(s)) {
         uint64_t ns=period(s)*3/2;
         s->carry_ns=ns>CARRY_NS?ns:CARRY_NS;
         s->carry=true; s->carry_x=(int)(x*scale+.5); s->carry_y=(int)(y*scale+.5);
@@ -929,6 +980,12 @@ void pxui_drm_pointer_stats(struct host *s,struct pxui_drm_pointer_stats *out) {
     pthread_mutex_unlock(&s->in);
 }
 int pxui_drm_rescale(struct host *s,unsigned scale120) {
+    if (s->painting) {
+        pthread_mutex_lock(&s->in);
+        pxui_drm_scale(s,scale120);
+        pthread_mutex_unlock(&s->in);
+        return 0;
+    }
     if (!s->output.cursor.id) return 0;
     if (s->pending || s->blanked) return -1;
     pthread_mutex_lock(&s->in);
@@ -946,7 +1003,73 @@ int pxui_drm_rescale(struct host *s,unsigned scale120) {
     pthread_mutex_unlock(&s->in);
     return gone?0:-1;
 }
-int pxui_drm_cursor_side(const struct host *s) { return s->output.cursor.id?s->side:0; }
+int pxui_drm_cursor_side(const struct host *s) { return has_pointer(s)?s->side:0; }
+// What a frame drawn now shows of a painted pointer. In a drag it is where the caller had it, as what it drags is. Under `in`.
+static struct placed to_paint(const struct host *s) {
+    struct placed p=placement(s);
+    if (s->carry && p.fb) { p.x=s->carry_x-p.hot_x; p.y=s->carry_y-p.hot_y; p.heard=s->taken; p.moved=s->taken_at; }
+    return p;
+}
+// The caller paints the pointer into its frames where the screen has no cursor plane, as pxui_drm_painted gives it.
+// 1 where it is to.
+int pxui_drm_paint_pointer(struct host *s) {
+    s->paint_wanted=true;
+    if (s->enabled && !s->output.cursor.id && !s->painting) paint_pictures(s);
+    return s->painting;
+}
+// 0 where a cursor plane shows the pointer or nothing does, 1 where the caller paints it and it is hidden, 2 shown.
+int pxui_drm_painting(struct host *s) {
+    if (!s->painting) return 0;
+    pthread_mutex_lock(&s->in);
+    int shown=placement(s).fb!=0;
+    pthread_mutex_unlock(&s->in);
+    return 1+shown;
+}
+// The pointer for the frame about to be drawn, as it is now: 0 where there is none in it.
+int pxui_drm_painted(struct host *s,struct pxui_drm_painted *out) {
+    if (!s->painting) return 0;
+    pthread_mutex_lock(&s->in);
+    struct placed p=to_paint(s);
+    s->drawing=p; s->carrying=true; s->begin=0;
+    s->drawing_since=taken_up(s,p.moved);
+    pthread_mutex_unlock(&s->in);
+    if (!p.fb) return 0;
+    *out=(struct pxui_drm_painted){.pixels=p.map,.x=p.x,.y=p.y,.side=p.side,.image=(uint64_t)p.version<<32|p.fb};
+    return 1;
+}
+// Nothing was to be drawn: the frame on screen has the pointer as the last pxui_drm_painted gave it.
+void pxui_drm_painted_kept(struct host *s) {
+    pthread_mutex_lock(&s->in);
+    if (s->carrying) { s->pointed=s->drawing; s->carrying=false; }
+    pthread_mutex_unlock(&s->in);
+}
+// When to begin a frame for the pointer alone, in pxui_drm_now's time, while the screen shows it elsewhere or as another
+// picture; 0 while it shows it as it is. That frame is for the first refresh it can still begin `lead` before, and never
+// begins later than that: what comes after is in the frame for the next. At once where refreshes are not known or not even.
+uint64_t pxui_drm_pointer_due(struct host *s) {
+    if (!s->painting) return 0;
+    uint64_t now=pxui_drm_now();
+    pthread_mutex_lock(&s->in);
+    struct placed p=to_paint(s);
+    const struct placed *q=&s->pointed;
+    if (p.fb==q->fb && (!p.fb || (p.x==q->x && p.y==q->y && p.version==q->version))) s->begin=0;
+    else {
+        uint64_t lead=s->interval*s->lead/100;
+        // The caller's sleep ends a little late, so it is to end this much sooner. A lead of a whole refresh, as a test
+        // may ask for, leaves no room to begin sooner: that frame may begin as much later.
+        uint64_t margin=lead/4,early=s->interval-lead<margin?s->interval-lead:margin;
+        if (!s->begin || now>s->begin+margin) {
+            uint64_t after=now+lead-1;
+            if (s->flying && s->due>after) after=s->due;
+            // A grid from long ago has drifted.
+            uint64_t refresh=s->grid+1000000000>now?refresh_after(s,after,GRID_NS):0;
+            s->begin=refresh?refresh-lead-early:now;
+        }
+    }
+    uint64_t at=s->begin;
+    pthread_mutex_unlock(&s->in);
+    return at;
+}
 // The picture shape THEMED shows, w x h rows of the plane's own pixels. On screen at once if the theme's shape is.
 int pxui_drm_themed(struct host *s,const uint32_t *from,int w,int h,int hot_x,int hot_y) {
     if (!s->side || w>s->side || h>s->side) return -1;
@@ -1016,6 +1139,19 @@ static uint32_t import_frame(struct host *s,const struct client *c) {
     return fb;
 }
 typedef int (*atomic_submit)(int,struct batch *,unsigned,uint64_t);
+// The frame just sent shows the painted pointer as the caller was given it, or none.
+static void painted_flying(struct host *s) {
+    struct placed p={0};
+    pthread_mutex_lock(&s->in);
+    if (s->carrying) p=s->drawing;
+    uint64_t since=s->carrying?s->drawing_since:0;
+    s->carrying=false; s->pointed=p; s->begin=0;
+    if (p.fb) aged(s,s->sent,p.moved,since);
+    pthread_mutex_unlock(&s->in);
+#ifdef PXUI_DRM_TEST_DEVICE
+    if (!s->seat && s->card.fd<0) simulated_show(s,&p);
+#endif
+}
 static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsigned count,int *out,const struct client *client,atomic_submit send_batch) {
     int fd=s->card.fd;
     struct output *o=&s->output;
@@ -1117,6 +1253,7 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
         if (s->retry_ms) fprintf(stderr,"screen is back\n");
         s->shown_once=true; s->lost_damage=false; s->retry_ms=0;
     }
+    if (!rc && s->painting) painted_flying(s);
     if (with) {
         pthread_mutex_lock(&s->in);
         if (!rc) {
@@ -1145,6 +1282,7 @@ static int commit(struct host *s,uint32_t fb,int fence,const void *damage,unsign
 }
 static bool start_threads(struct host *s);
 static void init_locks(struct host *s) {
+    s->lead=25; // a quarter: what a frame with the pointer alone takes, and much to spare
     pthread_mutex_init(&s->in,NULL); pthread_mutex_init(&s->kms,NULL); pthread_mutex_init(&s->seats,NULL);
     pthread_condattr_t clock;
     pthread_condattr_init(&clock);
@@ -1214,12 +1352,6 @@ static bool scanned(struct host *s,const uint32_t *fbs,unsigned n) {
 // PXUI_DRM_TEST_LATCH_US: a picture has to be done that long before the refresh that shows it.
 // PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for; then "landed", the refresh that showed it and
 // when the GPU had it done (0 for a client's own).
-static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
-    void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if (map==MAP_FAILED) return false;
-    *p=(struct picture){.buffer.fb=fb,.map=map,.size=(size_t)side*side*4,.pitch=side*4};
-    return true;
-}
 // A cursor plane `side` pixels each way on plain memory.
 static bool simulated_cursor(struct host *s,int side) {
     side=side>SIDE?SIDE:side<64?64:side;
@@ -1228,8 +1360,8 @@ static bool simulated_cursor(struct host *s,int side) {
     s->image=calloc(SIDE*SIDE,4); s->themed=calloc(SIDE*SIDE,4);
     s->cursor_side=side>=128?128:64;
     bool ok=s->image && s->themed;
-    for (unsigned i=0;ok && i<SHAPES;i++) ok=simulated_picture(&s->cursors[i],s->cursor_side,10+i);
-    for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=simulated_picture(&s->pictures[i],side,20+i);
+    for (unsigned i=0;ok && i<SHAPES;i++) ok=memory_picture(&s->cursors[i],s->cursor_side,10+i);
+    for (unsigned i=0;ok && i<COUNT(s->pictures);i++) ok=memory_picture(&s->pictures[i],side,20+i);
     if (!ok) return false;
     s->side=s->last_side=side;
     s->scanned[0]=s->scanned[1]=-1;
@@ -1246,6 +1378,8 @@ struct host *pxui_drm_test_device(void) {
         s->generation=1;
         const char *hz=getenv("PXUI_DRM_TEST_HZ");
         if (hz && atoi(hz)>0) s->pace=1000000000/atoi(hz);
+        const char *lead=getenv("PXUI_DRM_TEST_POINTER_LEAD");
+        if (lead && atoi(lead)>=0 && atoi(lead)<=100) s->lead=atoi(lead);
         s->ctx=xkb_context_new(0);
         if (s->ctx) s->map=xkb_keymap_new_from_names(s->ctx,NULL,0);
         const char *latch=getenv("PXUI_DRM_TEST_LATCH_US");
@@ -1253,6 +1387,7 @@ struct host *pxui_drm_test_device(void) {
         const char *script=getenv("PXUI_DRM_TEST_INPUT");
         s->script=script?open(script,O_RDWR|O_NONBLOCK|O_CLOEXEC):-1; // a writer of our own: no end of file between two others
         s->log=getenv("PXUI_DRM_TEST_LOG")!=NULL;
+        s->log_damage=getenv("PXUI_DRM_TEST_DAMAGE")!=NULL;
         s->frames[0].fb=1; s->frames[1].fb=2;
         s->sim_fb=CONSOLE; s->sim_on=true;
         s->output=(struct output){.conn=1,.route=2,.crtc=3,.mode=4,.active=5,.primary.id=7,
@@ -1583,6 +1718,7 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
         if (client) {
             if (s->refuse==1 || client->overlay || !eligible(&s->output,client) || (client->fence>=0 && !s->pace && !readable(client->fence,1000))) return -1;
             s->front=3; s->started=s->pending=true; s->sent=pxui_drm_now(); flying(s,s->sent);
+            if (s->painting) painted_flying(s);
             remember_fence(s,client->fence,false);
             s->done=0;
         } else if (s->flips_to_refuse) {
@@ -1596,6 +1732,12 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
         s->slower=client?0:s->slow;
         pthread_mutex_unlock(&s->in);
         if (s->pace) simulated_wait(s);
+        if (s->log_damage) { // the rectangles of the frame the screen has to read anew, as x1,y1,x2,y2
+            const struct drm_mode_rect *r=damage;
+            fprintf(stderr,"damage");
+            for (unsigned i=0;i<count;i++) fprintf(stderr," %d,%d,%d,%d",r[i].x1,r[i].y1,r[i].x2,r[i].y2);
+            fprintf(stderr,"\n");
+        }
         if (s->log) fprintf(stderr,"flip %s %llu\n",client?"client":"drawn",(unsigned long long)pxui_drm_now());
         s->sim_fb=client?3:s->frames[index].fb; s->sim_on=true; s->sim_flips++;
         return 0;
@@ -1680,6 +1822,7 @@ static void drop_output(struct host *s) {
     if (s->saved) drmModeFreeCrtc(s->saved);
     s->saved=NULL;
     for (unsigned i=0;i<2;i++) release(fd,&s->frames[i]);
+    if (s->painting) unpaint(s);
     for (unsigned i=0;i<SHAPES;i++) drop_picture(fd,&s->cursors[i]);
     for (unsigned i=0;i<COUNT(s->pictures);i++) drop_picture(fd,&s->pictures[i]);
     drop_early(s);
@@ -1776,6 +1919,11 @@ static bool setup(struct host *s) {
     cursor(s,&b);
     pthread_mutex_unlock(&s->in);
     if (o->cursor.id && submit(fd,&b,flags,0)) o->cursor.id=0;
+    if (!o->cursor.id && s->paint_wanted && !s->painting) {
+        for (unsigned i=0;i<SHAPES;i++) drop_picture(fd,&s->cursors[i]); // made for a plane that the card then refused
+        for (unsigned i=0;i<COUNT(s->pictures);i++) drop_picture(fd,&s->pictures[i]);
+        paint_pictures(s);
+    }
     s->generation++;
     return true;
 }
@@ -1973,6 +2121,7 @@ void pxui_drm_close(struct host *s) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
         if (s->script>=0) close(s->script);
+        if (s->painting) unpaint(s);
         for (unsigned i=0;i<SHAPES;i++) drop_picture(-1,&s->cursors[i]);
         for (unsigned i=0;i<COUNT(s->pictures);i++) drop_picture(-1,&s->pictures[i]);
     }
