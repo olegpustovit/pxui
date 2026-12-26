@@ -27,7 +27,7 @@ float light_extra(float3 srgb, float2 extra) {
 }
 constant uint INSTANCE_CLIP = 256u, VIEW_CLIP = 512u, OPAQUE_INTERIOR = 1024u;
 constant uint RECT = 0u, MASK = 1u, IMAGE = 2u, SHADOW = 3u, LINE = 4u, ARC = 5u, CURVE = 6u, GRID = 7u, BORDER = 8u, TRIANGLE = 9u;
-constant uint INNER = 4u, ROUND = 8u, PIXELS = 16u;
+constant uint INNER = 4u, ROUND = 8u, PIXELS = 16u, SHORT_W = 32u, SHORT_H = 64u;
 constant float SLIVER = 1.0 / 256.0;  // of a pixel: too little to see, more than points * scale is off by
 constant float TAU = 6.2831853;
 constant float2 CORNERS[6] = {float2(0, 0), float2(1, 0), float2(0, 1), float2(0, 1), float2(1, 0), float2(1, 1)};
@@ -53,6 +53,7 @@ vertex VOut ui_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
   float width = half2x16(I.c.x).x;
   float4 r = I.rect + (kind == ARC ? float4(off, 0.0, 0.0) : off.xyxy);
   float whole = 0.0;
+  float2 stretch = float2(1.0); // of the uv: past the image's edge, where the sampler repeats the last texel
   if (kind == IMAGE && (flags & PIXELS) != 0u) {
     // one texel per device pixel, within the pixels its box touches; filtered when the view scales or turns it
     float s = abs(g[0].w);
@@ -61,6 +62,7 @@ vertex VOut ui_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
       r.xy = min(floor(r.xy * s + 0.5), ceil(r.zw * s - SLIVER) - size) / s;
       r.zw = r.xy + size / s;
       whole = s;
+      stretch = size / max(size - float2((flags & SHORT_W) != 0u ? 1.0 : 0.0, (flags & SHORT_H) != 0u ? 1.0 : 0.0), float2(1.0));
     } else {
       flags |= 1u;
     }
@@ -90,7 +92,7 @@ vertex VOut ui_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     if (kind == GRID) r = box;
   }
   float2 uv0 = unpack_unorm2x16_to_float(I.b.x), uv1 = unpack_unorm2x16_to_float(I.b.y);
-  float2 uv = mix(uv0, uv1, c);
+  float2 uv = mix(uv0, uv0 + (uv1 - uv0) * stretch, c);
   float2 t = p - piv;
   t = piv + va.w * float2(vm.x * t.x + vm.y * t.y, vm.z * t.x + vm.w * t.y);
   o.position = float4(t.x / g[0].x * 2.0 - 1.0, 1.0 - t.y / g[0].y * 2.0, 0.0, 1.0);

@@ -7480,17 +7480,30 @@ impl Paint {
 
     /// The `source` texels of an image stretched over `rect`, with its own corner radii. When `rect` is as many device pixels
     /// as `source` has texels, rounded either way at a fractional scale, they are copied exactly, within the pixels `rect`
-    /// touches; any other size filters linearly.
+    /// touches, and a row or column that leaves empty at the image's far edge repeats the last one; any other size filters
+    /// linearly.
     pub fn image_region(&mut self, rect: Rect, image: &Image, source: Rect, radii: [f32; 4], tint: Rgba) {
         if rect.w <= 0.0 || rect.h <= 0.0 || source.w <= 0.0 || source.h <= 0.0 { return; }
         self.bind(image);
         // Programs round a fractional size up, down or to the nearest: any of them is this many pixels.
         let near = |points: f32, texels: f32| (points * self.pixel_scale - texels).abs() < 1.0;
         let exact = near(rect.w, source.w) && near(rect.h, source.h) && [source.x, source.y, source.w, source.h].iter().all(|v| v.fract() == 0.0);
-        let rect = if exact { Rect::new(rect.x, rect.y, source.w / self.pixel_scale, source.h / self.pixel_scale) } else { rect };
         let (w, h) = (image.width as f32, image.height as f32);
+        let mut flags = image.alpha | if exact { crate::draw::flags::image::PIXELS } else { crate::draw::flags::image::SMOOTH };
+        // Rounded down, a picture is one short of the pixels its place takes (1561 for 1561.5). Where it ends at the image's
+        // edge the last row or column is drawn again there, instead of nothing.
+        let scale = self.pixel_scale;
+        let mut side = |place: f32, texels: f32, to_edge: bool, bit: u8| {
+            let short = to_edge && (place * scale + 0.5).floor() > texels;
+            if short { flags |= bit; }
+            (texels + f32::from(u8::from(short))) / scale
+        };
+        let rect = if exact {
+            let across = side(rect.w, source.w, source.x + source.w == w, crate::draw::flags::image::SHORT_W);
+            let down = side(rect.h, source.h, source.y + source.h == h, crate::draw::flags::image::SHORT_H);
+            Rect::new(rect.x, rect.y, across, down)
+        } else { rect };
         let uv = [source.x / w, source.y / h, (source.x + source.w) / w, (source.y + source.h) / h];
-        let flags = image.alpha | if exact { crate::draw::flags::image::PIXELS } else { crate::draw::flags::image::SMOOTH };
         self.push(Instance { flags, ..Instance::image([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h], uv, rgba(tint)).radii(radii) });
     }
 
