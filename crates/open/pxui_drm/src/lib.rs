@@ -59,6 +59,8 @@ pub struct FrameStats {
     pub clock: u32,
     /// Flips to a client's own buffer: frames that nobody composited.
     pub direct: u64,
+    /// When the GPU had the last frame shown done. 0: nobody knows. 1: it was a client's own buffer.
+    pub done_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +134,7 @@ struct Snapshot {
     flips: u64,
     stamp: u64,
     period: u64,
+    done: u64,
     generation: u32,
     width: u32,
     height: u32,
@@ -466,6 +469,7 @@ impl Frames {
             self.stats.presented += 1;
             self.stats.callbacks += 1;
             self.stats.presented_ns = next.stamp;
+            self.stats.done_ns = if self.direct { 1 } else { next.done };
             self.stats.flags = if self.direct { 15 } else { 7 };
         }
         self.stats.clock = 1;
@@ -1754,6 +1758,31 @@ mod tests {
         assert!(p.delay(1, 10_000_000, 1) > 7_000_000);
         assert_eq!(p.delay(1, 0, 1), 0);
         assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    #[cfg(feature = "test-device")]
+    #[test]
+    fn the_simulated_screen_waits_for_the_picture() {
+        let script = std::env::temp_dir().join(format!("pxui-slow-{}", std::process::id()));
+        let _ = std::fs::remove_file(&script);
+        assert!(std::process::Command::new("mkfifo").arg(&script).status().unwrap().success());
+        // SAFETY: every test runs in a process of its own, with no other thread.
+        unsafe { std::env::set_var("PXUI_DRM_TEST_HZ", "60"); std::env::set_var("PXUI_DRM_TEST_INPUT", &script); }
+        let mut screen = Window::test_device().unwrap();
+        let mut events = Vec::with_capacity(16);
+        for (slow, refreshes) in [(0u64, 1), (20_000, 2), (40_000, 3), (0, 1)] {
+            std::fs::write(&script, format!("g {slow} 0\n")).unwrap();
+            // The input thread takes it; a busy machine may be slow to run that.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let period = screen.frame_stats().refresh_ns;
+            while unsafe { pxui_drm_now() } % period > period / 8 { std::thread::sleep(std::time::Duration::from_micros(100)); }
+            let (from, shown) = (unsafe { pxui_drm_now() }, screen.frame_stats().presented);
+            screen.present(None, None).unwrap();
+            while screen.frame_stats().presented == shown { screen.wait(None); assert!(screen.pump(&mut events)); }
+            assert_eq!(screen.frame_stats().presented_ns / period - from / period, refreshes, "{slow}");
+            let done = screen.frame_stats().done_ns;
+            assert!(done >= from + slow * 1000 && done <= screen.frame_stats().presented_ns, "{slow}");
+        }
+        std::fs::remove_file(&script).unwrap();
     }
     #[test]
     fn drawn_damage_rounds_out_and_never_truncates() {

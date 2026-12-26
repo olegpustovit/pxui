@@ -31,6 +31,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/eventfd.h>
+#include <linux/sync_file.h>
 
 // Count only this shim's heap requests. System libraries own their internal allocations.
 static _Thread_local uint64_t allocations;
@@ -409,7 +410,14 @@ struct host {
     // position that `age_due` shows.
     uint64_t moved_at,taken_at,unshown,aged,age_due,age_worst;
     uint32_t ages[AGES];
+    // The fence of the frame of the caller's on its way, plus one, or 0; and when the GPU had finished the last one shown, or 0
+    // where that is not known.
+    int drawn;
+    uint64_t done;
 #ifdef PXUI_DRM_TEST_DEVICE
+    // How long before a refresh the picture for it has to be there; and how much longer than it took the GPU is taken to need, for
+    // the next frame and for the one on its way.
+    uint64_t latch, slow, slower;
     uint64_t pace, vblank; // ns between simulated refreshes, 0 for a flip that completes at the next pump, and the one a flip waits for
     int script; // a FIFO of input lines, or -1
     unsigned board; // the kind of keyboard its keys come from
@@ -438,6 +446,31 @@ struct host {
 enum { CONSOLE=999 };
 #endif
 uint64_t pxui_drm_now(void);
+// When all that a sync_file waits for was done, or 0: not yet, or its driver does not say.
+static uint64_t fence_time(int fd) {
+    struct sync_fence_info each[4]={0};
+    struct sync_file_info all={.num_fences=COUNT(each),.sync_fence_info=(uintptr_t)each};
+    if (ioctl(fd,SYNC_IOC_FILE_INFO,&all) || all.status!=1) return 0;
+    uint64_t at=0;
+    for (unsigned i=0;i<all.num_fences && i<COUNT(each);i++) if (each[i].timestamp_ns>at) at=each[i].timestamp_ns;
+    return at;
+}
+static void forget_fence(struct host *s) {
+    if (s->drawn) close(s->drawn-1);
+    s->drawn=0;
+}
+// A frame was handed over; `fence` is what it still waits for, or -1. Direct: how long a client's picture took says nothing about ours.
+static void remember_fence(struct host *s,int fence,bool direct) {
+    forget_fence(s);
+    s->done=direct || fence>=0?0:pxui_drm_now();
+    if (fence>=0 && !direct) s->drawn=fcntl(fence,F_DUPFD_CLOEXEC,3)+1;
+}
+// Its flip is over, so its fence is too.
+static void read_fence(struct host *s) {
+    if (!s->drawn) return;
+    s->done=fence_time(s->drawn-1);
+    forget_fence(s);
+}
 // A lost completion must not block client dispatch forever. Never invent a presentation time.
 static int64_t flip_wait(const struct host *s,uint64_t now,int64_t ns) {
     if (!s->pending) return ns;
@@ -1173,11 +1206,14 @@ static bool scanned(struct host *s,const uint32_t *fbs,unsigned n) {
 // "w X Y" for a wheel in 120ths of a notch, "s X Y" for two fingers in pixels ("s 0 0" lifts them),
 // "d KIND 0" for the keyboard the next keys are from (0 a PC's, 1 Apple's, 2 a remapper's), and
 // "r 1 0" to refuse client buffers and "r 2 0" to refuse painted pictures until "r 0 0", and "v 1 0" to
-// leave for another virtual terminal until "v 0 0", and "u 0 0" to pull out a keyboard.
+// leave for another virtual terminal until "v 0 0", and "u 0 0" to pull out a keyboard, and "g N 0" for a GPU
+// that needs N microseconds more for each picture from now on.
 // "h N 0" plugs the screen in again, its next N setups refused, or with N -1 pulls it out; "f E N" refuses the next N flips
 // of our own frames, for lack of memory with E 1 and as not valid with E 0. "p E N" refuses to turn the screen off, the same way.
 // "t STEP N" refuses N tries to make the screen black (STEP 2), to remove the framebuffers (3), to put back what was there (4) or to say what it shows (5).
-// PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for.
+// PXUI_DRM_TEST_LATCH_US: a picture has to be done that long before the refresh that shows it.
+// PXUI_DRM_TEST_LOG prints every accepted flip: what it shows and when it was asked for; then "landed", the refresh that showed it and
+// when the GPU had it done (0 for a client's own).
 static bool simulated_picture(struct picture *p,unsigned side,uint32_t fb) {
     void *map=mmap(NULL,(size_t)side*side*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if (map==MAP_FAILED) return false;
@@ -1212,6 +1248,8 @@ struct host *pxui_drm_test_device(void) {
         if (hz && atoi(hz)>0) s->pace=1000000000/atoi(hz);
         s->ctx=xkb_context_new(0);
         if (s->ctx) s->map=xkb_keymap_new_from_names(s->ctx,NULL,0);
+        const char *latch=getenv("PXUI_DRM_TEST_LATCH_US");
+        if (latch) s->latch=(uint64_t)atoi(latch)*1000;
         const char *script=getenv("PXUI_DRM_TEST_INPUT");
         s->script=script?open(script,O_RDWR|O_NONBLOCK|O_CLOEXEC):-1; // a writer of our own: no end of file between two others
         s->log=getenv("PXUI_DRM_TEST_LOG")!=NULL;
@@ -1229,12 +1267,28 @@ struct host *pxui_drm_test_device(void) {
     }
     return s;
 }
-// The flip just accepted completes at the next refresh.
-static void simulated_wait(struct host *s) {
-    s->vblank=(pxui_drm_now()/s->pace+1)*s->pace;
+// The flip on its way completes at the first refresh that a picture ready at `at` can still make.
+static void simulated_due(struct host *s,uint64_t at) {
+    s->vblank=((at+s->latch)/s->pace+1)*s->pace;
     pthread_mutex_lock(&s->in);
     s->flip_due=s->vblank;
+    s->due=s->flying?s->vblank:s->due;
     pthread_mutex_unlock(&s->in);
+}
+static void simulated_wait(struct host *s) { simulated_due(s,pxui_drm_now()); }
+// Whether the picture on its way is on the screen. As a real one, the screen waits for the GPU, and shows it a refresh or more later
+// where that was not done in time.
+static bool simulated_shown(struct host *s,uint64_t now) {
+    if (!s->pending || now<s->vblank) return false;
+    if (!s->pace || (!s->drawn && !s->slower)) return true;
+    uint64_t done=s->drawn?fence_time(s->drawn-1):s->sent;
+    if (!done) { simulated_due(s,now); return false; }
+    done+=s->slower;
+    if (done+s->latch>s->vblank) simulated_due(s,done);
+    if (now<s->vblank) return false;
+    forget_fence(s);
+    if (!s->front) s->done=done;
+    return true;
 }
 static int simulated_flip(int fd,struct batch *b,unsigned flags,uint64_t tag) {
     return fd==-1 && tag && b->used>=10 && (flags&DRM_MODE_PAGE_FLIP_EVENT) ? 0 : -1;
@@ -1527,14 +1581,20 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
     if (!s->seat) {
         // A client buffer gets the size and format checks of a real card, but no import.
         if (client) {
-            if (s->refuse==1 || client->overlay || !eligible(&s->output,client) || (client->fence>=0 && !readable(client->fence,1000))) return -1;
+            if (s->refuse==1 || client->overlay || !eligible(&s->output,client) || (client->fence>=0 && !s->pace && !readable(client->fence,1000))) return -1;
             s->front=3; s->started=s->pending=true; s->sent=pxui_drm_now(); flying(s,s->sent);
+            remember_fence(s,client->fence,false);
+            s->done=0;
         } else if (s->flips_to_refuse) {
             s->flips_to_refuse--;
             return refused(s,s->flip_error);
         } else if (s->started && !s->sim_on) {
             return refused(s,EINVAL); // as the kernel refuses a flip on an output that is off
         } else if (next_frame(s,index,fence,damage,count,out,NULL,simulated_flip)) return -1;
+        else remember_fence(s,fence,false);
+        pthread_mutex_lock(&s->in);
+        s->slower=client?0:s->slow;
+        pthread_mutex_unlock(&s->in);
         if (s->pace) simulated_wait(s);
         if (s->log) fprintf(stderr,"flip %s %llu\n",client?"client":"drawn",(unsigned long long)pxui_drm_now());
         s->sim_fb=client?3:s->frames[index].fb; s->sim_on=true; s->sim_flips++;
@@ -1543,7 +1603,7 @@ int pxui_drm_present(struct host *s,unsigned index,int fence,const void *damage,
 #endif
     int status=check_seat(s);
     if (status) return status;
-    if (!next_frame(s,index,fence,damage,count,out,client,submit)) return 0;
+    if (!next_frame(s,index,fence,damage,count,out,client,submit)) { remember_fence(s,fence,client && !client->overlay); return 0; }
     int error=errno;
     if (check_seat(s)>0) return 1;
     if (client) return -1; // the caller composes it instead
@@ -1904,6 +1964,7 @@ static void stop_threads(struct host *s);
 void pxui_drm_close(struct host *s) {
     stop_threads(s);
     deactivate(s);
+    forget_fence(s);
     if (s->seat) libseat_close_seat(s->seat);
     if (s->keys) xkb_state_unref(s->keys);
     free(s->keymap_text);
@@ -1990,15 +2051,19 @@ static bool hotplug(struct host *s) {
     }
     return changed;
 }
-struct snapshot { uint64_t flips,stamp,period; uint32_t generation,width,height,active,unplugged; };
+struct snapshot { uint64_t flips,stamp,period,done; uint32_t generation,width,height,active,unplugged; };
 int pxui_drm_pump(struct host *s,struct snapshot *state) {
 #ifdef PXUI_DRM_TEST_DEVICE
     if (!s->seat) {
         uint64_t now=pxui_drm_now();
-        if (s->pending && now>=s->vblank) landed(s,s->pace?s->vblank:now);
+        if (simulated_shown(s,now)) {
+            landed(s,s->pace?s->vblank:now);
+            read_fence(s);
+            if (s->log) fprintf(stderr,"landed %llu %llu\n",(unsigned long long)s->stamp,(unsigned long long)s->done);
+        }
         if (s->replaced && !s->pending) drop_early(s);
         if (retry_due(s)) simulated_connect(s);
-        *state=(struct snapshot){s->flips,s->stamp,s->pace?s->pace:16666667,s->generation,3840,2160,!s->suspended && !s->dark,s->unplugged};
+        *state=(struct snapshot){s->flips,s->stamp,s->pace?s->pace:16666667,s->done,s->generation,3840,2160,!s->suspended && !s->dark,s->unplugged};
         return 0;
     }
 #endif
@@ -2020,13 +2085,14 @@ int pxui_drm_pump(struct host *s,struct snapshot *state) {
     pthread_mutex_unlock(&s->in);
     if (lost) return -1;
     if (s->card.fd>=0 && readable(s->card.fd,0)) events(s);
+    if (!s->pending) read_fence(s);
     if (s->replaced && !s->pending) drop_early(s); // their memory goes back with the first frame of the GPU on the screen
     if (s->pending && !flip_wait(s,pxui_drm_now(),-1)) {
         fprintf(stderr,"KMS flip did not complete in two seconds\n");
         return -1;
     }
     const drmModeModeInfo *m=&s->output.timing;
-    *state=(struct snapshot){s->flips,s->stamp,period(s),s->generation,m->hdisplay,m->vdisplay,s->card.fd>=0,s->unplugged};
+    *state=(struct snapshot){s->flips,s->stamp,period(s),s->done,s->generation,m->hdisplay,m->vdisplay,s->card.fd>=0,s->unplugged};
     return 0;
 }
 static bool queued(struct host *s) {
@@ -2371,6 +2437,7 @@ static void take_script(struct host *s) {
         struct raw r={.us=pxui_drm_now()/1000};
         if (kind=='d') { s->board=(unsigned)a; continue; }
         if (kind=='u') { s->unplugged++; continue; }
+        if (kind=='g') { s->slow=(uint64_t)a*1000; continue; }
         if (kind=='r') r.code=a; // kind 0: for the caller
         else if (kind=='v') r.code=a!=0?8:9;
         else if (kind=='h') { r.code=10; r.x=a; }
