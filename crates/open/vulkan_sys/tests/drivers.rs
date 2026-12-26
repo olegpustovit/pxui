@@ -21,7 +21,7 @@ impl Machine {
             std::fs::create_dir_all(&device).unwrap();
             std::os::unix::fs::symlink(format!("../../../../bus/pci/drivers/{gpu}"), device.join("driver")).unwrap();
         }
-        for driver in ["nvidia", "radeon", "intel", "intel_hasvk", "nouveau", "lvp", "virtio"] {
+        for driver in ["nvidia", "radeon", "intel", "intel_hasvk", "nouveau", "asahi", "lvp", "virtio"] {
             this.file("/usr/share", &format!("{driver}_icd.x86_64.json"), &format!("/usr/lib64/{driver}.so"));
         }
         this
@@ -48,6 +48,8 @@ fn each_gpu_gets_its_own_drivers() {
     for (name, gpus, drivers) in [
         ("nvidia", &["nvidia"][..], &["nvidia"][..]), ("amd", &["amdgpu"], &["radeon"]), ("two-amd", &["amdgpu", "amdgpu"], &["radeon"]),
         ("intel", &["i915"], &["intel", "intel_hasvk"]), ("xe", &["xe"], &["intel"]), ("nouveau", &["nouveau"], &["nouveau"]),
+        // Apple's GPU. The screen is another device there, without a render node.
+        ("asahi", &["asahi"], &["asahi"]),
         ("intel-nvidia", &["i915", "nvidia"], &["nvidia", "intel", "intel_hasvk"]), ("amd-nvidia", &["amdgpu", "nvidia"], &["nvidia", "radeon"]),
         // one driver for both, listed once
         ("i915-xe", &["i915", "xe"], &["intel", "intel_hasvk"]),

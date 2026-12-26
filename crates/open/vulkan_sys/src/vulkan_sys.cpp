@@ -445,7 +445,7 @@ Drivers needed_drivers(const Machine &m) {
     if (m.env(name)) return {}; // someone chose
   if (drivers_elsewhere(m)) return {};
   // The kernel's driver of a GPU, and how the files that describe its Vulkan drivers begin.
-  constexpr const char *known[][2] = {{"nvidia", "nvidia_icd."}, {"amdgpu", "radeon_icd."}, {"i915", "intel_icd."}, {"i915", "intel_hasvk_icd."}, {"xe", "intel_icd."}, {"nouveau", "nouveau_icd."}};
+  constexpr const char *known[][2] = {{"nvidia", "nvidia_icd."}, {"amdgpu", "radeon_icd."}, {"i915", "intel_icd."}, {"i915", "intel_hasvk_icd."}, {"xe", "intel_icd."}, {"nouveau", "nouveau_icd."}, {"asahi", "asahi_icd."}};
   bool wanted[std::size(known)]{};
   Drivers drivers;
   const std::string drm = m.root + "/sys/class/drm/";
