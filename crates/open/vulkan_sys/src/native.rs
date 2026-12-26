@@ -220,6 +220,7 @@ unsafe extern "C" {
     fn rv_device_waiting(device: *mut c_void) -> u32;
     fn rv_device_spare(device: *mut c_void) -> u64;
     fn rv_hold_reclaim(device: *mut c_void, ms: u32);
+    fn rv_free_between_frames(device: *mut c_void);
     fn rv_device_retire(device: *mut c_void, completed: u64) -> i32;
     fn rv_device_release_check(device: *mut c_void) -> i32;
     fn rv_queue_create(device: *mut c_void, out: *mut *mut c_void) -> i32;
@@ -371,6 +372,9 @@ impl Device {
     pub fn hold_reclaim(&self, duration: std::time::Duration) {
         unsafe { rv_hold_reclaim(self.raw(), u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)) }
     }
+    /// From now on beginning commands leaves what was destroyed to [`Device::retire`], which the host calls between its frames:
+    /// the driver can keep a free for milliseconds. With more than a dozen waiting, commands free them after all.
+    pub fn free_between_frames(&self) { unsafe { rv_free_between_frames(self.raw()) } }
     pub fn create(validation: bool, fatal: bool, rays: bool) -> Result<Self, Error> { Self::create_with_cache(validation, fatal, rays, None) }
     /// With compiled pipelines kept in a file. One that is missing, damaged, another GPU's or another driver's counts as empty.
     pub fn create_with_cache(validation: bool, fatal: bool, rays: bool, cache: Option<&Cache>) -> Result<Self, Error> {

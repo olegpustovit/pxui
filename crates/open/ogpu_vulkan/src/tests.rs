@@ -211,6 +211,39 @@ fn gpu_trim_frees_what_was_destroyed_without_a_frame() {
     assert_eq!(crate::vulkan::Device::validation_messages(), 0);
 }
 
+/// A host that frees between its frames: they leave what was destroyed, until too much waits, and retiring frees it.
+#[test]
+fn gpu_frames_leave_frees_to_a_host_that_asks() {
+    use ogpu_core::validation::{admit_texture, TextureProfile};
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    device.free_between_frames();
+    let queue = device.queue().unwrap();
+    let caps = device.facts().unwrap().capabilities();
+    let texture = || {
+        let usage = vec![TextureUsage::TextureCopySrc, TextureUsage::TextureCopyDst];
+        let profile = TextureProfile::descriptor_2d(TextureFormat::Rgba8Unorm, 64, 64, types::StorageMode::Private, usage, None);
+        device.texture(&admit_texture(&caps, profile).unwrap()).unwrap()
+    };
+    let submit = || { let epoch = queue.begin().unwrap().commit().unwrap(); queue.wait(epoch).unwrap(); };
+    let old = texture();
+    submit();
+    drop(old);
+    submit();
+    submit();
+    assert_eq!(device.waiting(), 1, "a frame freed it");
+    device.retire(0).unwrap();
+    assert_eq!(device.waiting(), 0);
+    // A host that stops asking: they do not pile up.
+    for _ in 0..40 {
+        drop(texture());
+        submit();
+        assert!(device.waiting() <= 13, "{} pile up", device.waiting());
+    }
+    device.trim();
+    drop((queue, device));
+    assert_eq!(crate::vulkan::Device::validation_messages(), 0);
+}
+
 /// Large upload memory that no frame needs again goes after some frames. A hold keeps it, but not for good, not without a limit and not
 /// from a program that has stopped drawing.
 #[test]

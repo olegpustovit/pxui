@@ -57,6 +57,7 @@ constexpr uint64_t HELD_TICKS = 1024;
 constexpr VkDeviceSize HELD_BYTES = 128u << 20;
 constexpr int KEPT_CHUNKS = 2;  // spare upload chunks that rv_trim leaves, for the next frame
 constexpr uint32_t MAX_WAITS = 32;
+constexpr uint32_t LEFT_WAITING = 12;  // destroyed objects a frame leaves to a host that frees between its frames
 
 struct Device;
 struct Queue;
@@ -202,6 +203,7 @@ struct Device {
   bool fence_wanted{};
   int fence_fd{-1};
   Garbage *garbage{}, *spare_garbage{};
+  bool frees_between{};  // see rv_free_between_frames
   uint32_t recording{};  // commands begun and not submitted or dropped yet, which may use what is garbage already
   Command *spare_adopted{};
   Chunk *free_chunks{};
@@ -758,6 +760,13 @@ void drain_garbage(Device *d) {
   if (spare <= HELD_BYTES && (*oldest)->tick + HELD_TICKS >= d->next_tick && std::chrono::steady_clock::now() < d->reclaim_after) return;
   Chunk *c = *oldest; *oldest = c->next; vmaDestroyBuffer(d->allocator, c->buffer, c->allocation); delete c;
 }
+// On the way to a frame: the driver can keep a free for milliseconds, so a host that frees between its frames is not held
+// up here, unless it has stopped doing so.
+static void drain_on_the_way(Device *d) {
+  uint32_t waiting = 0;
+  { std::lock_guard<QueueLock> lock(d->qlock); if (d->frees_between) for (Garbage *g = d->garbage; g && waiting <= LEFT_WAITING; g = g->next) ++waiting; else waiting = LEFT_WAITING + 1; }
+  if (waiting > LEFT_WAITING) drain_garbage(d);
+}
 // Structures are built from any buffer, but the flag is only valid with ray tracing enabled.
 VkBufferUsageFlags ray_input(Device *d) { return d->ray_tracing ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0; }
 Chunk *chunk_new(Device *d, VkDeviceSize size) {
@@ -1185,6 +1194,10 @@ void settle_garbage(Device *d) {
   if (d->upload) { submit_locked(d, nullptr, nullptr, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &tick); return; }  // failed: it stays for the next submit
   for (Garbage *g = d->garbage; g && g->tick == d->next_tick; g = g->next) --g->tick;  // newest first
 }
+// The host calls rv_device_retire between its frames: from now on beginning one leaves what was destroyed to it.
+void rv_free_between_frames(void *device) {
+  auto *d = static_cast<Device *>(device); std::lock_guard<QueueLock> lock(d->qlock); d->frees_between = true;
+}
 // Gives memory back, for a program that has stopped drawing: otherwise that happens only as frames go by.
 void rv_trim(void *device) {
   auto *d = static_cast<Device *>(device); settle_garbage(d); drain_garbage(d); reap_uploads(d);
@@ -1250,7 +1263,7 @@ bool rv_queue_pop_dispatch_timing(void *queue, uint64_t *tag, uint64_t *epoch, d
 double rv_queue_total_seconds(void *queue) { return static_cast<Queue *>(queue)->total_seconds; }
 void rv_queue_destroy(void *queue) { auto *q = static_cast<Queue *>(queue); if (q->device->users) wait_idle(q->device); else if (!q->device->borrowed_device) { std::lock_guard<QueueLock> lock(q->device->qlock); vkQueueWaitIdle(q->device->main_queue); } reap(q); queue_free(q); }
 int32_t rv_commands_begin(void *queue, bool reusable, void **out) {
-  auto *q = static_cast<Queue *>(queue); drain_garbage(q->device); reap_uploads(q->device);
+  auto *q = static_cast<Queue *>(queue); drain_on_the_way(q->device); reap_uploads(q->device);
   if (reusable && q->device->borrowed_device) return RV_BORROWED;
   Command *c = cmd_take(q, reusable);
   if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1262,7 +1275,7 @@ int32_t rv_queue_copy_texture(void *queue, void *source, void *target, uint64_t 
   auto *q = static_cast<Queue *>(queue);
   auto *s = static_cast<Texture *>(source), *t = static_cast<Texture *>(target);
   if (q->device->borrowed_device || !s->image || !t->image) return RV_BORROWED;
-  drain_garbage(q->device); reap_uploads(q->device);
+  drain_on_the_way(q->device); reap_uploads(q->device);
   Command *c = cmd_take(q, false, true);
   if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
   use_external_image(c, s);
