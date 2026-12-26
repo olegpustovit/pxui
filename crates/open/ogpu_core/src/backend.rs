@@ -512,6 +512,8 @@ pub trait DriverDevice {
     fn destroy_device(&self) -> Result<(), Error>;
     /// See [`trim`]. A backend that keeps no spare memory has nothing to do.
     fn trim(&self) {}
+    /// See [`wants_trim`].
+    fn wants_trim(&self) -> bool { false }
     /// See [`hold_reclaim`].
     fn hold_reclaim(&self, _duration: std::time::Duration) {}
     /// See [`free_between_frames`].
@@ -1150,6 +1152,8 @@ pub fn external(device: &Device) -> crate::dmabuf::External {
 /// Gives back the memory kept for the uploads of the next frames. Call it once drawing has stopped for a while: spare memory
 /// otherwise goes only as frames go by.
 pub fn trim(device: &Device) { if !device.0.dead.get() { device.0.raw().trim(); } }
+/// Whether a [`trim`] a moment later can give back more: the last one could not free what the GPU had not finished with.
+pub fn wants_trim(device: &Device) -> bool { !device.0.dead.get() && device.0.raw().wants_trim() }
 /// Keeps spare upload memory for `duration` from now, so that no frame waits in the driver to free it. Asking again and again keeps
 /// neither much of it nor any for long, and [`trim`] frees it all the same.
 pub fn hold_reclaim(device: &Device, duration: std::time::Duration) { if !device.0.dead.get() { device.0.raw().hold_reclaim(duration); } }

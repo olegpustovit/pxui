@@ -2005,6 +2005,7 @@ impl DriverDevice for VulkanDevice {
         self.dev.device("Ogpu_vulkan.external").map_or_else(|_| Default::default(), |device| device.external())
     }
     fn trim(&self) { if let Ok(device) = self.dev.device("Ogpu_vulkan.trim") { device.trim(); } }
+    fn wants_trim(&self) -> bool { self.dev.device("Ogpu_vulkan.wants_trim").is_ok_and(|device| device.wants_trim()) }
     fn hold_reclaim(&self, duration: std::time::Duration) {
         if let Ok(device) = self.dev.device("Ogpu_vulkan.hold_reclaim") { device.hold_reclaim(duration); }
     }

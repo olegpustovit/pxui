@@ -219,6 +219,7 @@ unsafe extern "C" {
     fn rv_trim(device: *mut c_void);
     fn rv_device_waiting(device: *mut c_void) -> u32;
     fn rv_device_spare(device: *mut c_void) -> u64;
+    fn rv_device_wants_trim(device: *mut c_void) -> bool;
     fn rv_hold_reclaim(device: *mut c_void, ms: u32);
     fn rv_free_between_frames(device: *mut c_void);
     fn rv_device_retire(device: *mut c_void, completed: u64) -> i32;
@@ -365,6 +366,8 @@ impl Device {
     pub fn trim(&self) { unsafe { rv_trim(self.raw()) } }
     /// How many destroyed objects still wait for the GPU, or for a submit or [`Device::trim`] to look.
     pub fn waiting(&self) -> u32 { unsafe { rv_device_waiting(self.raw()) } }
+    /// Whether a later [`Device::trim`] can give back more: something destroyed still waits, or an upload is not done.
+    pub fn wants_trim(&self) -> bool { unsafe { rv_device_wants_trim(self.raw()) } }
     /// The bytes of large upload memory that nothing uses now.
     pub fn spare(&self) -> u64 { unsafe { rv_device_spare(self.raw()) } }
     /// Keeps large spare upload memory for `duration` from now: frees wait in the driver while another program is torn down. Only so

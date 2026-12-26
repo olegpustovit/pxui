@@ -59,6 +59,8 @@ impl Device {
     pub fn trim(&self) { self.0.trim(); }
     /// How many destroyed objects still wait for the GPU, or for a submit or [`Device::trim`] to look.
     pub fn waiting(&self) -> u32 { self.0.waiting() }
+    /// See [`sys::Device::wants_trim`].
+    pub fn wants_trim(&self) -> bool { self.0.wants_trim() }
     /// See [`sys::Device::free_between_frames`].
     pub fn free_between_frames(&self) { self.0.free_between_frames(); }
     /// The bytes of large upload memory that nothing uses now.

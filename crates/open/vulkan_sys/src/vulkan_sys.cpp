@@ -1170,6 +1170,11 @@ uint32_t rv_device_waiting(void *handle) {
   auto *d = static_cast<Device *>(handle); std::lock_guard<QueueLock> lock(d->qlock);
   uint32_t n = 0; for (Garbage *g = d->garbage; g; g = g->next) ++n; return n;
 }
+// Whether a later rv_trim can give back more: something destroyed waits for the GPU, or uploads are not sent or not done.
+bool rv_device_wants_trim(void *handle) {
+  auto *d = static_cast<Device *>(handle); std::lock_guard<QueueLock> lock(d->qlock);
+  return d->garbage || d->upload || (d->upload_queue && !d->borrowed_device && d->upload_queue->flight_head);
+}
 // The bytes of large upload chunks that nothing uses now.
 uint64_t rv_device_spare(void *handle) {
   auto *d = static_cast<Device *>(handle); std::lock_guard<QueueLock> lock(d->qlock);

@@ -495,6 +495,11 @@ impl Graphics {
         Ok(())
     }
 
+    /// Whether another [`Graphics::trim`] a moment later can give back more. One call cannot free what the GPU has not finished
+    /// with, nor what waits behind an upload it has only just sent: a program that stays idle asks again until this is false.
+    /// Allocates: never.
+    pub fn wants_trim(&self) -> bool { be::wants_trim(&self.device) }
+
     /// Frees no large upload memory for `duration` from now. For a compositor whose client has just ended: the driver keeps a
     /// free waiting while it tears that program down, and a frame must not wait with it. Clients that end all the time hold neither
     /// much of it nor any for long, and `trim` frees it all the same.

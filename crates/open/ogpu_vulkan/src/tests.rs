@@ -211,6 +211,20 @@ fn gpu_trim_frees_what_was_destroyed_without_a_frame() {
     assert_eq!(crate::vulkan::Device::validation_messages(), 0);
 }
 
+/// A program that has gone quiet trims until the device says that nothing more is to come.
+#[test]
+fn gpu_trim_says_what_it_had_to_leave() {
+    let device = crate::vulkan::Device::create(true, true, false).unwrap();
+    assert!(!device.wants_trim(), "a new device has nothing to give back");
+    leave_working(&device);
+    assert!(device.wants_trim(), "what it destroyed still waits");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while { device.trim(); device.wants_trim() } { assert!(std::time::Instant::now() < end, "{} still wait", device.waiting()); }
+    assert_eq!(device.waiting(), 0);
+    drop(device);
+    assert_eq!(crate::vulkan::Device::validation_messages(), 0);
+}
+
 /// A host that frees between its frames: they leave what was destroyed, until too much waits, and retiring frees it.
 #[test]
 fn gpu_frames_leave_frees_to_a_host_that_asks() {
