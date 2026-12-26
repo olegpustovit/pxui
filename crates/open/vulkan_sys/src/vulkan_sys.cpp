@@ -694,12 +694,15 @@ int create_device(bool validation, bool fatal, bool rays, const char *cache, con
   VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES}; v11.pNext = &v12;
   v11.storageBuffer16BitAccess = VK_TRUE; v11.uniformAndStorageBuffer16BitAccess = VK_TRUE; v11.shaderDrawParameters = VK_TRUE;
   VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.pNext = &v11;
-  f2.features.shaderFloat64 = VK_TRUE;
+  // No shader of ours uses doubles or stores from a vertex shader. A program that draws with its own may, so these two are on
+  // where the GPU has them: Mesa's driver for Apple's GPUs has no doubles, and the stores only for some programs.
+  VkPhysicalDeviceFeatures has{}; vkGetPhysicalDeviceFeatures(d->physical, &has);
+  f2.features.shaderFloat64 = has.shaderFloat64;
+  f2.features.vertexPipelineStoresAndAtomics = has.vertexPipelineStoresAndAtomics;
   f2.features.shaderInt64 = VK_TRUE;
   f2.features.shaderInt16 = VK_TRUE;
   f2.features.samplerAnisotropy = VK_TRUE;
   f2.features.fragmentStoresAndAtomics = VK_TRUE;
-  f2.features.vertexPipelineStoresAndAtomics = VK_TRUE;
   f2.features.multiDrawIndirect = VK_TRUE;
   f2.features.drawIndirectFirstInstance = VK_TRUE;
   f2.features.imageCubeArray = VK_TRUE;
