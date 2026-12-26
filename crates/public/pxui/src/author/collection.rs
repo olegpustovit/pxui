@@ -2077,6 +2077,30 @@ mod tests {
     }
 
     #[test]
+    fn a_new_row_in_a_centered_measure_shapes_its_text_once() {
+        let count = Cell::new(2);
+        let mut build = |ui: &mut Ui| {
+            ui.column(Node::column().w_px(600.0).h_px(400.0), |ui| {
+                ui.section_list("log", &SectionList::new(count.get()).row_h(40.0).measured(), &|i| i as i64, &mut |ui, part, _| {
+                    if let SectionPart::Row(i) = part {
+                        ui.row(Node::row().w(Size::Grow).justify(crate::ui::Justify::Center).pad_x(10.0), |ui| {
+                            ui.column(Node::column().w(Size::Grow).max_w(200.0), |ui| {
+                                ui.label(&format!("Message {i} wraps in the reading column of a much wider pane"), crate::Label::BODY.wrap().grow());
+                            });
+                        });
+                    }
+                });
+            });
+        };
+        let mut ui = crate::doc::frames(3, &mut build);
+        let before = ui.text_layout_count();
+        count.set(3);
+        testing::frame(&mut ui, &[], &mut build);
+        testing::frame(&mut ui, &[], &mut build);
+        assert_eq!(ui.text_layout_count() - before, 1);
+    }
+
+    #[test]
     fn empty_measured_section_yields_to_an_explicit_scroll() {
         let body = Cell::new(None);
         let mut build = |ui: &mut Ui| {

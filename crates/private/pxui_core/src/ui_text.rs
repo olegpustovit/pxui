@@ -449,9 +449,10 @@ impl Ui {
 
     pub(crate)     fn load_text_edit_into(&mut self, key: i64, text: &str, mut buffer: String) -> TextEdit {
         self.edit_menu.was_focused = self.edit_focus == key;
-        // Headroom so a typed character does not realloc the recycled edit_work buffer.
-        if buffer.capacity() < text.len() + 64 {
-            buffer.reserve(text.len() + 64 - buffer.len());
+        // Headroom so a typed character does not realloc the recycled edit_work buffer; 1 KiB holds most messages.
+        let room = (text.len() + 64).max(1024);
+        if buffer.capacity() < room {
+            buffer.reserve(room - buffer.len());
         }
         if self.edit_owner == key && self.edit_secure { self.reset_edit(key, text, text.len()); }
         if self.edit_owner != key || self.edit_value != text {
@@ -753,6 +754,7 @@ impl Ui {
     }
 
     fn point_styled_caret(&mut self, style: &pxui_text::Style, edit: &mut TextEdit, signal: &Signal, shift: bool, x: f32, right: f32) {
+        if self.earlier_press.is_none() && signal.button != Some(MouseButton::LeftButton) { return; }
         let scroll = self.edit_scroll_x;
         let at = |ui: &mut Ui, px: f32, text: &str| ui.styled_caret_at(style, text, 0.0f32.max(right.min(px) - x + scroll));
         let line_of = |e: &TextEdit, _: usize| (0, e.text.len());
@@ -1980,8 +1982,8 @@ fn text_area_submit_body(this: &mut Ui, place: Node, o: &TextAreaOpts, label: &s
     let (mut moved, mut changed) = (false, false);
     let mut st = AreaState::default();
     if let Some(f) = &o.on_context {
-        if context_clicked(&signal) {
-            f(signal.release_point);
+        if let Some(point) = this.context_at(&body) {
+            f(point);
         }
     }
     let scrub_state = this.state(&scrub, 0);

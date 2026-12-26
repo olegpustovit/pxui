@@ -352,9 +352,10 @@ impl Text {
         core::mem::forget(retired.take());
         NonNull::new(raw).map(|raw| PreparedText { raw, metrics }).ok_or(Error::State)
     }
-    /// Enables the platform's font fallback for this shaper (Apple); the first missing character can discover and map a font file.
+    /// Enables the platform's font fallback for this shaper (Apple, Linux); the first missing character can discover and map a font file.
+    /// Emoji take the platform's emoji font, also where a font of this shaper has a one-colour glyph for them.
     /// Call it before the first use. A shaper with explicit fonts only stays deterministic without it.
-    /// Allocates: nothing until a fallback font is first needed.
+    /// Allocates: to find and map the emoji font, then nothing until another fallback font is first needed.
     /// Panics: never.
     /// Errors: `Error::State` once the shaper has been used or when the platform has no system fonts.
     ///
@@ -712,9 +713,9 @@ impl<'ui> UiText<'ui> {
 }
 
 impl UiText<'_> {
-    /// Enables the platform's font fallback for this `Ui` (Apple) before its first frame; a `Ui` with explicit fonts stays deterministic without it.
-    /// A first missing character can then discover and map a font file.
-    /// Allocates: nothing until a fallback font is first needed.
+    /// Enables the platform's font fallback for this `Ui` (Apple, Linux) before its first frame; a `Ui` with explicit fonts stays deterministic without it.
+    /// Emoji then take the platform's emoji font, also where an added font has a one-colour glyph for them, and a first missing character can discover and map a font file.
+    /// Allocates: to find and map the emoji font, then nothing until another fallback font is first needed.
     /// Panics: never.
     /// Errors: `Error::State` once a frame has run or when the platform has no system fonts.
     ///

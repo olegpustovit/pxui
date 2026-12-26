@@ -1011,6 +1011,7 @@ impl Text {
         if self.system.is_none() {
             let mut system=system::SystemFonts::default();
             if self.g.fs.db().faces().next().is_none() && !system.resolve("A",&mut self.g.fs) { return false; }
+            system.find_emoji(&mut self.g.fs);
             self.system=Some(Box::new(system));
             self.entries.clear();
             self.spare.clear();
@@ -1388,6 +1389,9 @@ impl Text {
                 offset=end+line.ending().as_str().len();
                 line.set_attrs_list(list);
             }
+        }
+        if let Some(system) = &self.system {
+            for line in b.lines.iter_mut().filter(|line| line.shape_opt().is_none()) { system.mark_emoji(line); }
         }
         b.shape_until_scroll(&mut self.g.fs, true);
         // cosmic-text leaves no room for the ellipsis when the text after the cut is narrower than it: cut again, by as much earlier.

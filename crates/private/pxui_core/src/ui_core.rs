@@ -22,6 +22,7 @@ use crate::theme;
 mod text_identity;
 mod reveal;
 mod read_rows;
+mod context_menu;
 use reveal::Geometry as ListGeometry;
 use text_identity::lay_out_node;
 pub use crate::geom::Rect;
@@ -1630,6 +1631,7 @@ pub struct Ui {
     cancelled: Vec<MouseButton>,
     modal_key: Option<i64>,
     modal_extra: Vec<i64>,
+    context_menu: context_menu::ContextMenu,
     dismissed_popups: Vec<i64>,
     modal_in_frame: bool,
     /// The modal this frame's input was routed to (the last frame's top one): a popup under it keeps its signals.
@@ -1984,6 +1986,7 @@ impl Ui {
             cancelled: Vec::new(),
             modal_key: None,
             modal_extra: Vec::new(),
+            context_menu: context_menu::ContextMenu::default(),
             dismissed_popups: Vec::new(),
             modal_in_frame: false,
             routed_modal: None,
@@ -3534,6 +3537,8 @@ impl Ui {
         self.taken.clear();
         self.taken.resize(self.frame_events.len(), std::cell::Cell::new(false));
         if routing != FrameRouting::Settle {
+            self.route_context_menu_action();
+            self.context_menu.claimed = false;
             self.routed_events.clear();
             self.cancelled.clear();
             self.passed_undo = None;
@@ -3715,8 +3720,10 @@ impl Ui {
                             let pointer = self.pointer;
                             let value = self.accumulator(target);
                             value.pressed = true;
-                            value.press_count = (value.press_count + 1).min(value.presses.len());
-                            value.presses[value.press_count - 1] = EditPress { keys: value.keys.len(), point: pointer, clicks: 1, shift: modifiers.contains(&Key::Shift) };
+                            if *button == MouseButton::LeftButton {
+                                value.press_count = (value.press_count + 1).min(value.presses.len());
+                                value.presses[value.press_count - 1] = EditPress { keys: value.keys.len(), point: pointer, clicks: 1, shift: modifiers.contains(&Key::Shift) };
+                            }
                             value.press_point = pointer;
                             value.press_keys.clone_from(&modifiers);
                             value.button = Some(*button);
@@ -5331,6 +5338,7 @@ impl Ui {
             .collect();
         for (target, point) in targets {
             if self.hit_within(target, b.box_key) {
+                self.context_menu.claimed = true;
                 return Some(point);
             }
         }
@@ -5951,20 +5959,23 @@ impl Ui {
         }
     }
 
-    /// A new wrapping label can use a retained or fixed ancestor width through full-width columns.
+    /// A new wrapping label can use a retained or fixed ancestor width through full-width columns, a measure (`max_w`) on the way and
+    /// rows that hold nothing else.
     fn prior_column_width(&self, mut index: usize) -> Option<f32> {
-        let mut inset = 0.0;
+        let (mut inset, mut most) = (0.0, f32::INFINITY);
         while index != 0 {
             let node = self.nd(index);
             let slot = &self.slots[self.boxes[index].slot];
-            if !node.w.is_grow() || node.min_w != 0.0 || node.max_w != f32::INFINITY
+            most = most.min(node.max_w - inset);
+            if !node.w.is_grow() || node.min_w != 0.0
                 || (!self.flow(index) && slot.row_of.0 == 0)
             {
                 return None;
             }
             let parent = self.boxes[index].parent;
             let pane = self.nd(parent);
-            if pane.axis != Axis::Column || pane.grid.is_some() || pane.wrap || pane.flags.any(Flags::SCROLL | Flags::SCROLL_X) {
+            let alone = || self.next_flow(self.boxes[parent].first) == index && self.next_flow(self.boxes[index].next) == NONE;
+            if !(pane.axis == Axis::Column || pane.axis == Axis::Row && alone()) || pane.grid.is_some() || pane.wrap || pane.flags.any(Flags::SCROLL | Flags::SCROLL_X) {
                 return None;
             }
             inset += node.margin.l + node.margin.r + pane.padding.l + pane.padding.r;
@@ -5973,7 +5984,7 @@ impl Ui {
                 _ => self.slots[self.boxes[parent].slot].rw,
             };
             if width > 0.0 {
-                return Some((width - inset).max(0.0));
+                return Some((width - inset).min(most).max(0.0));
             }
             index = parent;
         }
@@ -8985,6 +8996,7 @@ impl Ui {
     }
 
     fn finish_frame(&mut self, frame: &rframe::Frame, can_settle: bool) {
+        self.draw_context_menu();
         self.leave_modals();
         self.carry_ghost();
         self.building = false;
@@ -11083,9 +11095,9 @@ impl Ui {
         if s.stream_spare != 0 {
             let target = fresh_capacity.next_multiple_of(256);
             s.instances.reserve_exact(target - s.instances.len());
-            // Scroll-driven reflow can dirty many short ranges in an otherwise warm layer.
-            d.dirty.reserve_exact((DIRTY_RANGES + 1).saturating_sub(d.dirty.len()));
         }
+        // Scroll-driven reflow, a fade or a clock can dirty many short ranges in an otherwise warm layer.
+        d.dirty.reserve_exact((DIRTY_RANGES + 1).saturating_sub(d.dirty.len()));
         if kept != 0 || self.views.len() > 1 {
             // Existing fresh views may all be kept next frame (a fresh UI's second frame too); reserve their run padding now.
             let reserve = pack_capacity.saturating_add(SLACK.saturating_mul(self.views.len().saturating_sub(kept)))

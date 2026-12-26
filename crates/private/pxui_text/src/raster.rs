@@ -21,6 +21,33 @@ pub(super) struct Raster {
     outline: Outline,
     scratch: Scratch,
     pub image: Image,
+    system: System,
+    /// Glyphs `decode` has had drawn.
+    decoded: std::collections::HashSet<u16>,
+}
+
+/// The system's own drawing of emoji images that Swash cannot read; opened for the first, `Some(None)` where there is none.
+#[derive(Default)]
+struct System(Option<Option<font_sys::ColorFont>>);
+
+impl System {
+    fn draw(&mut self, font: swash::FontRef, glyph: u16, size: f32, image: &mut Image) -> bool {
+        let Some(face) = self.0.get_or_insert_with(|| font_sys::ColorFont::open(u32::from(font.metrics(&[]).glyph_count))) else { return false };
+        let Some(at) = face.draw(glyph, size, &mut image.data) else { return false };
+        image.content = Content::Color;
+        (image.placement.left, image.placement.top) = (at.left, at.top);
+        (image.placement.width, image.placement.height) = (at.width, at.height);
+        true
+    }
+}
+
+impl Raster {
+    /// On a worker: has the system decode an emoji once, at any size, so that the UI thread finds it decoded.
+    pub(super) fn decode(&mut self, fonts: &mut FontSystem, id: cosmic_text::fontdb::ID, glyph: u16) {
+        if self.decoded.insert(glyph) {
+            if let Some(font) = fonts.get_font(id, cosmic_text::Weight::NORMAL) { self.system.draw(font.as_swash(), glyph, 32.0, &mut self.image); }
+        }
+    }
 }
 
 /// Grows every stem by `by` pixels a side: upright edges to both sides, level ones upwards, so the baseline keeps its pixel edge.
@@ -56,7 +83,7 @@ fn settle(at: f32) -> f32 {
 }
 
 pub(super) fn render(fonts: &mut FontSystem, raster: &mut Raster, key: CacheKey, weight: f32) -> bool {
-    let Raster { context, outline, scratch, image } = raster;
+    let Raster { context, outline, scratch, image, system, .. } = raster;
     let Some(font) = fonts.get_font(key.font_id, key.font_weight) else {
         return false;
     };
@@ -95,6 +122,8 @@ pub(super) fn render(fonts: &mut FontSystem, raster: &mut Raster, key: CacheKey,
     {
         return true;
     }
+    // An image in an encoding of Apple's own, which Swash cannot read.
+    if font.table(Tag::from_be_bytes(*b"sbix")).is_some() && system.draw(font, key.glyph_id, size, image) { return true; }
     if !scaler.scale_outline_into(key.glyph_id, outline) { return false; }
     if by > 0.0 { grow(outline, by); }
     if let Some(italic) = &italic { outline.transform(italic); }

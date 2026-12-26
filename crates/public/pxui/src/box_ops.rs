@@ -819,6 +819,7 @@ impl Ui {
     /// Where the right button was released in `b` or a descendant this frame, in window points, or `None`.
     /// Reads through the shared capture, so a press that began in `b` and was released over it counts. It reports the release, not the press; `context_clicked` also checks that the pointer did not travel between them.
     /// Allocates: never.
+    /// A returned point claims the gesture, so PXUI does not also open its default editor menu.
     /// Panics: when the library refuses the call (a null `Ui`).
     ///
     /// ```

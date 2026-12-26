@@ -821,6 +821,7 @@ impl Ui {
         // a popup under the one input was routed to (a sheet stacked over it) leaves that sheet its signals
         // the caller's list, or the popups attached to this one: a press on them is not outside it
         let attached = if opts.attached { Vec::new() } else { self.take_attached(key) };
+        let under_editor_menu = self.under_editor_menu(key);
         if !opts.attached && !self.under_routed_modal(key) {
             self.retain_popup_state(key, if related.is_empty() { &attached } else { related });
         }
@@ -830,7 +831,7 @@ impl Ui {
             None => Rect::new(x, y, width, height),
         };
         let mut dismissed = false;
-        for event in self.frame_events() {
+        for event in self.frame_events().iter().filter(|e| !under_editor_menu || matches!(e, Event::FocusLost)) {
             match event {
                 Event::KeyPressed(Key::Escape) => dismissed = true,
                 // a dialog waits through a visit to another window, such as the browser it opened
