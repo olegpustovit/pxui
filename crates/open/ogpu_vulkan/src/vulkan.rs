@@ -278,7 +278,7 @@ impl Texture {
     pub fn descriptor(&self) -> TextureDescriptor { self.0.descriptor() }
     pub fn native_view(&self) -> *mut std::ffi::c_void { self.0.native_view() }
     pub fn write(&self, bytes: &[u8], args: BlitDescriptor) -> Result<(), Error> { self.0.write(bytes, args).map_err(|failure| error("texture_write", failure)) }
-    pub fn read(&self, bytes: &mut [u8], bytes_per_row: u64, texel_bytes: u32) -> Result<(), Error> { self.0.read(bytes, bytes_per_row, texel_bytes).map_err(|failure| error("texture_read", failure)) }
+    pub fn read(&self, bytes: &mut [u8], bytes_per_row: u64, texel_bytes: u32, every: u32) -> Result<(), Error> { self.0.read(bytes, bytes_per_row, texel_bytes, every).map_err(|failure| error("texture_read", failure)) }
 }
 pub struct ZeroedView(sys::ZeroedView);
 impl ZeroedView {

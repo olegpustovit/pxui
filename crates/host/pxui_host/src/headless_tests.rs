@@ -60,6 +60,11 @@ pub(crate) fn gpu_shared_memory_shows_opaque_and_premultiplied_pixels() {
     assert_eq!(pixel(&mut graphics, 60, 60), [0x20, 0x40, 0x60, 255]);
     assert!(!graphics.render(&ui).unwrap(), "nothing changed, nothing drawn");
 
+    // Every seventh pixel of every seventh row, read alone, is what the whole canvas has there.
+    let (width, height, all) = graphics.read_canvas().unwrap();
+    let thinned: Vec<u8> = all.chunks_exact(width as usize * 4).step_by(7).flat_map(|row| row.chunks_exact(4).step_by(7)).flatten().copied().collect();
+    assert_eq!(graphics.read_canvas_every(7).unwrap(), (width.div_ceil(7), height.div_ceil(7), thinned));
+
     // Preserve the small image update across an otherwise unchanged UI rebuild.
     let red = solid(16, [0, 0, 255, 0]);
     let shown = graphics.show_pixels(&mut ui, opaque, &pixels(16, dmabuf::XRGB8888, &red), &[[4, 4, 4, 4]]).unwrap();

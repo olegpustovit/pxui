@@ -548,12 +548,18 @@ impl Graphics {
     }
 
     /// The last frame including promoted layers as RGBA8 rows, once the GPU has drawn it.
-    pub fn read_canvas(&mut self) -> Result<(u32, u32, Vec<u8>), Error> {
+    pub fn read_canvas(&mut self) -> Result<(u32, u32, Vec<u8>), Error> { self.read_canvas_every(1) }
+
+    /// Every `every`th pixel of every `every`th row of what `read_canvas` gives, for a small part of its time: for a test that
+    /// looks at each frame and must not hold up what makes the next.
+    pub fn read_canvas_every(&mut self, every: u32) -> Result<(u32, u32, Vec<u8>), Error> {
         self.finish()?;
         let (width, height) = self.extent.drawable;
-        let mut pixels = be::read_texture(self.last_frame()?, width * 4).map_err(|failure| refused(Error::Host("could not read canvas"), failure))?;
+        let step = every as usize;
+        let mut pixels = be::read_texture_rows(self.last_frame()?, width * 4, step).map_err(|failure| refused(Error::Host("could not read canvas"), failure))?;
+        if step > 1 { pixels = pixels.chunks_exact(width as usize * 4).flat_map(|row| row.chunks_exact(4).step_by(step)).flatten().copied().collect(); }
         if self.format == TextureFormat::Bgra8Unorm { for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); pixel[3] = 255; } }
-        Ok((width as u32, height as u32, pixels))
+        Ok(((width as u32).div_ceil(every), (height as u32).div_ceil(every), pixels))
     }
 
     /// GPU seconds of all frames completed so far, and their number.

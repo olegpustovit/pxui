@@ -109,6 +109,10 @@ pub trait DriverResource {
     fn read(&self, offset: i64, length: usize) -> Result<Vec<u8>, Error>;
     fn read_into(&self, offset: i64, destination: &mut [u8], destination_offset: usize, length: usize) -> Result<(), Error>;
     fn read_texture(&self, read: &TextureRead) -> Result<Vec<u8>, Error> { self.read(0, read.length()) }
+    /// Rows 0, `every`, 2 * `every`, ... of what `read_texture` gives, one after the other.
+    fn read_texture_rows(&self, read: &TextureRead, every: usize) -> Result<Vec<u8>, Error> {
+        Ok(self.read_texture(read)?.chunks(read.bytes_per_row()).step_by(every).flatten().copied().collect())
+    }
     fn read_texture_into(&self, read: &TextureReadInto, destination: &mut [u8]) -> Result<(), Error> {
         read.bind_destination(destination.len())?;
         self.read_into(0, destination, 0, read.layout().length())
@@ -1274,6 +1278,15 @@ pub fn read_texture(texture: &Texture, bytes_per_row: i64) -> Result<Vec<u8>, Er
     not_wrapped("Backend.read_texture", texture)?;
     let read = crate::validation::admit_base_texture_read(&texture.texture_descriptor, bytes_per_row)?;
     texture.resource.0.raw().read_texture(&read)
+}
+/// Every `every`th row of a texture, the first among them, one after the other. Where only those are looked at, the rest
+/// need not come from the GPU.
+pub fn read_texture_rows(texture: &Texture, bytes_per_row: i64, every: usize) -> Result<Vec<u8>, Error> {
+    const OP: &str = "Backend.read_texture_rows";
+    not_wrapped(OP, texture)?;
+    if every == 0 || u32::try_from(every).is_err() { return Err(make_error(OP, ErrorKind::InvalidArgument, "no rows are that far apart")); }
+    let read = crate::validation::admit_base_texture_read(&texture.texture_descriptor, bytes_per_row)?;
+    texture.resource.0.raw().read_texture_rows(&read, every)
 }
 pub fn read_texture_into(texture: &Texture, bytes_per_row: i64, destination: &mut [u8]) -> Result<(), Error> {
     not_wrapped("Backend.read_texture_into", texture)?;

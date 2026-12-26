@@ -392,10 +392,11 @@ impl DriverResource for TextureResource {
         };
         self.entry.texture.write(bytes, args).map_err(|failure| of_vk(TEXTURE_OP, failure))
     }
-    fn read_texture(&self, read: &TextureRead) -> Result<Vec<u8>, Error> {
-        let mut bytes = vec![0; read.length()];
+    fn read_texture(&self, read: &TextureRead) -> Result<Vec<u8>, Error> { self.read_texture_rows(read, 1) }
+    fn read_texture_rows(&self, read: &TextureRead, every: usize) -> Result<Vec<u8>, Error> {
+        let mut bytes = vec![0; read.length().div_ceil(read.bytes_per_row()).div_ceil(every) * read.bytes_per_row()];
         if !read.belongs_to(&self.profile) { return Err(fail(TEXTURE_OP, ErrorKind::InvalidArgument, "transfer belongs to another admitted texture")); }
-        self.entry.texture.read(&mut bytes, read.bytes_per_row() as u64, types::texel_bytes(self.profile.format) as u32)
+        self.entry.texture.read(&mut bytes, read.bytes_per_row() as u64, types::texel_bytes(self.profile.format) as u32, every as u32)
             .map_err(|failure| of_vk(TEXTURE_OP, failure))?;
         Ok(bytes)
     }
@@ -405,7 +406,7 @@ impl DriverResource for TextureResource {
         if !read.belongs_to(&self.profile) {
             return Err(fail(TEXTURE_OP, ErrorKind::InvalidArgument, "transfer belongs to another admitted texture"));
         }
-        self.entry.texture.read(destination, read.bytes_per_row() as u64, types::texel_bytes(self.profile.format) as u32)
+        self.entry.texture.read(destination, read.bytes_per_row() as u64, types::texel_bytes(self.profile.format) as u32, 1)
             .map_err(|failure| of_vk(TEXTURE_OP, failure))
     }
     fn destroy(&self) -> Result<(), Error> {
