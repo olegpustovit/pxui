@@ -183,6 +183,33 @@ fn ellipsis_modes_preserve_endpoints_and_independent_warm_caches() {
     }
 }
 
+/// The space a line wraps at is not on the next line, on the last one that may be cut either.
+#[test]
+fn the_last_line_before_a_cut_begins_with_its_word() {
+    let mut t = Text::new(&[include_bytes!("../../../../assets/fonts/Inter-Regular.ttf")]);
+    let source = "notes for the landlord was not moved to Desktop, nor to Documents";
+    let natural = t.layout(1, source, &Style::default(), 0.0).w;
+    // Where the ink of each of the two lines begins.
+    let rows = |t: &mut Text, key, line: f32| {
+        let mut rows = [f32::INFINITY; 2];
+        for glyph in emitted(t, key) {
+            if let Some(row) = rows.get_mut(((glyph.rect.y + glyph.rect.h / 2.0) / line) as usize) { *row = row.min(glyph.rect.x); }
+        }
+        rows
+    };
+    for wrap in [Wrap::Word, Wrap::WordSpaces] {
+        for width in 120..natural as u32 + 20 {
+            let plain = Style { wrap, max_lines: 2, ..Default::default() };
+            t.layout(1, source, &plain, width as f32);
+            let m = t.layout(2, source, &Style { ellipsis: Ellipsis::End, ..plain }, width as f32);
+            let line = m.h / m.lines as f32;
+            let (whole, cutting) = (rows(&mut t, 1, line), rows(&mut t, 2, line));
+            assert!(m.w <= width as f32 + 0.02 && whole[0] == cutting[0], "{width}: {m:?}");
+            assert!(m.lines == 1 || (whole[1] - cutting[1]).abs() < 0.1, "{width}: {whole:?} {cutting:?}");
+        }
+    }
+}
+
 /// What follows the cut can be narrower than the ellipsis, as the "s" here.
 #[test]
 fn a_cut_line_ends_inside_its_width() {
