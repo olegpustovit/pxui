@@ -1,5 +1,5 @@
 //! Compose retained movement with sampled tracks. Times are in seconds.
-use crate::theme::Curve;
+use crate::{Rect, theme::Curve};
 
 /// A scalar animation sample.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,9 +131,48 @@ impl Glide {
     }
 }
 
+/// Maps a destination-sized copy to the given progress between two rectangles.
+/// Both rectangles use the same point coordinate space. The destination width
+/// must be positive. Apply the returned ((dx, dy), scale) about the copy's top-left.
+/// The scale preserves aspect ratio, uses the width ratio and follows y progress.
+/// Progress of 0 is the source and 1 is the destination. Values outside this
+/// range extrapolate, so a reversal can carry its original velocity.
+/// Allocates: never.
+/// Panics: never.
+/// ```
+/// use pxui::{Rect, motion::rect_travel};
+/// let from = Rect::new(0.0, 10.0, 20.0, 20.0);
+/// let to = Rect::new(40.0, 30.0, 40.0, 40.0);
+/// assert_eq!(rect_travel(from, to, (0.0, 0.5)), ((-40.0, -10.0), 0.75));
+/// ```
+#[inline]
+pub fn rect_travel(from: Rect, to: Rect, (x, y): (f32, f32)) -> ((f32, f32), f32) {
+    let ratio = from.w / to.w;
+    let scale = ratio + (1.0 - ratio) * y;
+    (
+        ((from.x - to.x) * (1.0 - x), (from.y - to.y) * (1.0 - y)),
+        scale,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rect_travel_matches_both_ends_without_warm_allocations() {
+        let from = Rect::new(10.0, 20.0, 20.0, 10.0);
+        let to = Rect::new(50.0, 100.0, 80.0, 40.0);
+        assert_eq!(rect_travel(from, to, (0.0, 0.0)), ((-40.0, -80.0), 0.25));
+        assert_eq!(rect_travel(from, to, (1.0, 1.0)), ((0.0, 0.0), 1.0));
+        assert_eq!(rect_travel(from, to, (1.0, 0.5)), ((0.0, -40.0), 0.625));
+        mem_sys::local_reset();
+        for step in (0..100).chain((0..100).rev()) {
+            let p = step as f32 / 100.0;
+            std::hint::black_box(rect_travel(from, to, (p, p)));
+        }
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
 
     #[test]
     fn retargeting_keeps_place_and_speed_without_warm_allocations() {

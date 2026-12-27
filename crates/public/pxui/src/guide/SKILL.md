@@ -53,6 +53,7 @@ column); its style value (`Split`, `Tabs`, `Overlay`, ...) has a `DEFAULT` and c
 | Independent horizontal, vertical and opacity timing | animate_keys with Keyframe::offset_x and offset_y | kit.rs |
 | A finite animation with a specified initial speed | Curve::Glide with animate or animate_keys | kit_ext.rs, kit.rs |
 | Read or reverse a running scalar animation | motion::Glide | motion.rs |
+| Move and scale a kept copy between two rectangles | motion::rect_travel | motion.rs |
 | Leading-edge navigation with a catchable glide | gesture with GestureOpts::gliding_back | box_ops.rs |
 | Swipe actions, pull to refresh, long press | `gesture(&handle, &GestureOpts)` | `box_ops.rs` |
 | Shapes, curves and text you place yourself | `canvas(&handle, paint)`: see "Custom drawing" | `paint.rs` |

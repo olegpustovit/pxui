@@ -2,9 +2,10 @@
 use super::inputs;
 use pxui::{Dialog, DialogButton, Handle, Image, Menu, MenuItem, Overlay, Pick, TreeNode, Ui};
 use pxui::theme::Look;
-use pxui::motion::Glide;
+use pxui::motion::{Glide, rect_travel};
 use pxui_types::{a11y::Role, geom::Edges, layout::{Align, Along, Cell, Grid, Justify, Placement, Side, Track}, Axis, Flags, Node, Size};
 use pxui_types::theme::Font;
+use pxui_types::ui::{Keyframe, Keyframes};
 use pxui_types::theme::Part;
 use pxui_types::ui::{Key, Presentation, SectionList, SectionPart};
 use std::fmt::Write;
@@ -673,7 +674,14 @@ pub fn app(ui: &mut Ui, s: &mut Gallery) {
                 let elapsed = (ui.now() - start) as f32;
                 let reduced = ui.tokens().reduced_motion;
                 let p = run.at(if reduced { run.duration() } else { elapsed }).place;
-                ui.set_view(&chip, &pxui::ViewTransform::DEFAULT.offset(108.0 * p, 0.0));
+                let from = pxui::Rect::new(0.0, 0.0, 10.0, 10.0);
+                let to = pxui::Rect::new(108.0, 0.0, 16.0, 16.0);
+                let ((dx, dy), scale) = rect_travel(from, to, (p, p));
+                // The copy is sized for the destination and starts at x = 0 in layout.
+                ui.animate_keys(&chip, &[
+                    Keyframe::offset(0.0, 108.0 + dx, dy),
+                    Keyframe::scale(0.0, scale, scale).anchor(0.0, 0.0),
+                ], &Keyframes::DEFAULT);
                 if !reduced && elapsed < run.duration() {
                     ui.request_frame();
                 }
