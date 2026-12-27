@@ -6,30 +6,7 @@ use super::Key;
 use crate::{Chosen, OverlayResponse, Picker, Ui};
 use pxui_types::{geom::Rect, ui::{Overlay, PickRows, PickerResponse, Toast}, Node};
 
-library!(surfaces {
-    fn pxui_ui_modal_surfaces(ui: *mut PxuiUi, set: u32, scrim: pxui_types::geom::Rgba, ground: pxui_types::geom::Rgba) -> i32;
-});
-
 impl Ui {
-    /// Replace the scrim and safe-area ground of the next modal or dialog in this build.
-    /// A transparent colour omits that surface. None uses the theme scrim or the sheet's own fill.
-    /// The ground only applies to bottom and full-screen presentations. Input and focus are unchanged.
-    /// Allocates: never.
-    /// Panics: outside a build.
-    ///
-    /// ```
-    /// use pxui::{Overlay, Rgba};
-    /// pxui::doc::frames(1, &mut |ui| {
-    ///     ui.modal_surfaces(Some(Rgba::default()), Some(Rgba::default()));
-    ///     ui.modal("player", &Overlay::DEFAULT, |_| {});
-    /// });
-    /// ```
-    #[track_caller]
-    pub fn modal_surfaces(&mut self, scrim: Option<pxui_types::geom::Rgba>, ground: Option<pxui_types::geom::Rgba>) {
-        let set = u32::from(scrim.is_some()) | (u32::from(ground.is_some()) << 1);
-        crate::check(self, unsafe { surfaces::pxui_ui_modal_surfaces(self.0.as_ptr(), set, scrim.unwrap_or_default(), ground.unwrap_or_default()) });
-    }
-
     /// Declares a floating panel placed and dressed by `overlay` (280 wide at (12, 12) by default) and builds `f` inside it.
     ///
     /// Content sets its height unless `Overlay::h` fixes it; rows past the height or `Overlay::max_h` scroll. `Overlay::window` lays
