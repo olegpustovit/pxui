@@ -3125,6 +3125,8 @@ impl Ui {
                 self.gestures.push(gesture::GSlot::REST);
                 // the free list can take every slot: freeing never grows it (amortised with `slots`)
                 self.free.reserve(self.slots.capacity().saturating_sub(self.free.len()));
+                // Each live slot can contribute one hit, even when it came from a kept view.
+                self.hits.reserve(self.slots.capacity().saturating_sub(self.hits.len()));
                 self.slots.len() - 1
             }
         };
@@ -9878,7 +9880,7 @@ impl Ui {
                 let v = reused.unwrap_or_else(|| {
                     // Recycled records change labels as adaptive subtrees enter and leave.
                     // room for a list row's nodes: a recycled record seldom grows when a view of another size takes it
-                    self.views.push(ViewRec { name: String::with_capacity(label.len().max(32)), nodes: Vec::with_capacity(VIEW_NODES), prev: Vec::with_capacity(VIEW_NODES), hits: Vec::with_capacity(VIEW_NODES / 4), ..ViewRec::new() });
+                    self.views.push(ViewRec { name: String::with_capacity(label.len().max(32)), nodes: Vec::with_capacity(VIEW_NODES), prev: Vec::with_capacity(VIEW_NODES), hits: Vec::with_capacity(VIEW_NODES / 4), hover_reads: std::cell::RefCell::new(Vec::with_capacity(4)), ..ViewRec::new() });
                     self.palette_shapes.push([PaletteShape::default(); PALETTE_SHAPES]);
                     self.free_views.reserve(self.views.capacity().saturating_sub(self.free_views.len()));
                     self.views.len() as u32 - 1
@@ -9966,6 +9968,10 @@ impl Ui {
         r.reflow = false;
         // the next build fills `prev`: room now, so a view's second build does not grow it
         r.prev.reserve(r.nodes.len().saturating_sub(r.prev.len()));
+        // A warmed node can become interactive without growing the tree (e.g. on reveal).
+        r.hits.reserve(r.nodes.len().saturating_sub(r.hits.len()));
+        let reads = r.hover_reads.get_mut();
+        reads.reserve(r.nodes.len().saturating_sub(reads.len()));
         if r.escapes && parent != 0 {
             self.views[parent as usize].escapes = true;
         }
@@ -12023,3 +12029,7 @@ fn resolve_theme(theme: &mut Theme, table: &Palette) {
     if let Some(token) = theme.ring.color.as_token() { theme.ring.color = token_ink(theme.ring.color, token_entry(table, accent, token.0)); }
     theme.each_states_mut(&mut |s| for look in [&mut s.idle, &mut s.hover, &mut s.pressed, &mut s.focus, &mut s.disabled, &mut s.checked] { resolve_with(look, table, accent); });
 }
+
+#[cfg(test)]
+#[path = "ui_core/hit_capacity_tests.rs"]
+mod hit_capacity_tests;
