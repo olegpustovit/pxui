@@ -17,6 +17,39 @@ impl PlateParts {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct MenuStep {
+    pub(crate) id: u64,
+    pub(crate) pressed_y: f32,
+}
+
+#[derive(Clone, Copy)]
+struct StepMotion {
+    edges: [GlideSettle; 4],
+    ink: GlideSettle,
+    rise: f32,
+}
+
+fn edges(b: Rect) -> [f64; 4] {
+    [f64::from(b.x), f64::from(b.y), f64::from(b.x) + f64::from(b.w), f64::from(b.y) + f64::from(b.h)]
+}
+
+impl StepMotion {
+    fn bounds(&self, now: f64) -> [(f64, f64); 4] { self.edges.map(|edge| edge.sample(now)) }
+
+    fn travel(from: [(f64, f64); 4], to: Rect, now: f64, seconds: f32, launch: f32) -> [GlideSettle; 4] {
+        let to = edges(to);
+        std::array::from_fn(|i| {
+            let (place, speed) = from[i];
+            GlideSettle::timed(place, to[i], (speed != 0.0).then_some(speed), now, seconds, launch)
+        })
+    }
+
+    fn done(&self, now: f64) -> bool {
+        self.ink.at(now).1 && self.edges.iter().all(|edge| edge.at(now).1)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct PlateRun {
     pub(super) opts: PxuiPopupPlate,
     pub(super) parts: PlateParts,
@@ -26,17 +59,21 @@ pub(super) struct PlateRun {
     ink_exit: GlideSettle,
     closing: bool,
     measured: bool,
+    pub(super) step_id: Option<u64>,
+    step_motion: Option<StepMotion>,
 }
 
 impl PlateRun {
-    pub(super) fn initial(opts: PxuiPopupPlate, parts: PlateParts, now: f64, still: bool) -> Self {
+    pub(super) fn initial(opts: PxuiPopupPlate, parts: PlateParts, step: Option<MenuStep>, now: f64, still: bool) -> Self {
         let b = parts.bounds();
         let measured = b.w > 0.0 && b.h > 0.0;
         let enter = if still { 0.12 } else { opts.enter };
         let launch = if still { 0.0 } else { opts.launch };
         let paper = GlideSettle::timed(0.0, 1.0, None, now, enter, launch);
-        let scrim = matches!(parts, PlateParts::Print { menu: false, .. })
-            .then(|| GlideSettle::timed(0.0, 1.0, None, now, if still { 0.12 } else { 0.56 }, 0.0));
+        let scrim = matches!(parts, PlateParts::Print { menu: false, .. }).then(|| {
+            let from = f64::from(u8::from(opts.flags & PxuiPopupPlate::INSTANT_SCRIM != 0));
+            GlideSettle::timed(from, 1.0, None, now, if still { 0.12 } else { 0.56 }, 0.0)
+        });
         let words = if matches!(parts, PlateParts::Sheet { .. }) { [paper; ROWS] } else { std::array::from_fn(|i| {
             let lag = if still {
                 0.0
@@ -54,6 +91,8 @@ impl PlateRun {
             ink_exit: GlideSettle::timed(0.0, 0.0, None, now, 0.0, 0.0),
             closing: false,
             measured,
+            step_id: step.map(|step| step.id),
+            step_motion: None,
         }
     }
 
@@ -90,6 +129,12 @@ impl PlateRun {
             self.closing = closing;
             return;
         }
+        if let Some(step) = &mut self.step_motion {
+            let end = if closing { Self::origin(&self.opts, self.parts.bounds(), true) } else { self.parts.bounds() };
+            step.edges = StepMotion::travel(step.bounds(now), end, now, if still { 0.0 } else { seconds }, self.opts.launch);
+            let (ink, speed) = step.ink.sample(now);
+            step.ink = GlideSettle::timed(ink, to, Some(speed), now, seconds, 0.0);
+        }
         // A direction change can interpolate two different print poses. Keep their visible mix on a reversal.
         let ink_target = f64::from(u8::from(closing));
         let (ink, speed) = if self.done(now) {
@@ -103,6 +148,9 @@ impl PlateRun {
             .words
             .map(|glide| steer(glide, seconds, self.opts.launch));
         self.scrim = self.scrim.map(|glide| {
+            if !closing && self.opts.flags & PxuiPopupPlate::INSTANT_SCRIM != 0 {
+                return GlideSettle::timed(1.0, 1.0, None, now, 0.0, 0.0);
+            }
             steer(
                 glide,
                 if still {
@@ -118,20 +166,41 @@ impl PlateRun {
         self.closing = closing;
     }
 
-    pub(super) fn update(&mut self, parts: PlateParts, now: f64, still: bool) {
+    pub(super) fn update(&mut self, parts: PlateParts, step: Option<MenuStep>, now: f64, still: bool) {
         let b = parts.bounds();
         if !self.measured && b.w > 0.0 && b.h > 0.0 {
-            *self = Self::initial(self.opts, parts, now, still);
+            *self = Self::initial(self.opts, parts, step, now, still);
+        } else if let Some(step) = step.filter(|step| self.step_id.is_some_and(|id| id != step.id)) {
+            let from = self.step_motion.map_or_else(|| {
+                let a = Self::origin(&self.opts, self.parts.bounds(), true);
+                let (p, speed) = self.paper.sample(now);
+                let a = edges(a);
+                let b = edges(self.parts.bounds());
+                std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * p, (b[i] - a[i]) * speed))
+            }, |motion| motion.bounds(now));
+            let seconds = if still { 0.12 } else { 0.32 };
+            self.step_id = Some(step.id);
+            self.step_motion = Some(StepMotion {
+                edges: StepMotion::travel(from, b, now, if still { 0.0 } else { seconds }, 6.0),
+                ink: GlideSettle::timed(0.0, 1.0, None, now, seconds, if still { 0.0 } else { 6.0 }),
+                rise: (step.pressed_y - b.y).clamp(-80.0, 80.0) * 0.35,
+            });
+            self.paper = GlideSettle::timed(1.0, 1.0, None, now, 0.0, 0.0);
+            self.words = [self.paper; ROWS];
+            self.closing = false;
         } else {
-            self.parts = parts;
+            self.step_id = step.map(|step| step.id);
+            // Once at rest, all future layout and the normal close use the new menu as usual.
+            if !self.closing && self.step_motion.is_some_and(|motion| motion.done(now)) { self.step_motion = None; }
         }
+        self.parts = parts;
         if self.closing {
             self.redirect(now, still, false, None);
         }
     }
 
     pub(super) fn done(&self, now: f64) -> bool {
-        if !self.paper.at(now).1 || self.scrim.is_some_and(|glide| !glide.at(now).1) { return false; }
+        if self.step_motion.is_some_and(|motion| !motion.done(now)) || !self.paper.at(now).1 || self.scrim.is_some_and(|glide| !glide.at(now).1) { return false; }
         match self.parts {
             PlateParts::Sheet { .. } => true,
             PlateParts::Print { rows, menu, .. } => self.opts.flags & PxuiPopupPlate::PAPER_ONLY != 0
@@ -152,9 +221,25 @@ impl PlateRun {
         Some((offset / distance, speed / distance))
     }
 
+    fn origin(opts: &PxuiPopupPlate, b: Rect, menu: bool) -> Rect {
+        let mut a = if opts.flags & PxuiPopupPlate::FROM_REST != 0 {
+            Rect::new(b.x + b.w * 0.02, b.y + 24.0, b.w * 0.96, b.h * 0.96)
+        } else {
+            opts.origin
+        };
+        if menu && a.w > 12.0 {
+            if b.y > a.y + a.h - 6.0 {
+                (a.y, a.h) = (b.y, 2.0);
+            } else if b.y + b.h < a.y + 6.0 {
+                (a.y, a.h) = (b.y + b.h - 2.0, 2.0);
+            }
+        }
+        a
+    }
+
     pub(super) fn apply(&self, ui: &mut Ui, backdrop: &Handle, stage: &Handle, still: bool) {
         if !self.measured {
-            ui.node_mut(backdrop).look.opacity = 0.0;
+            ui.node_mut(backdrop).look.opacity = f32::from(self.scrim.is_some_and(|scrim| scrim.at(ui.now).0 == 1.0));
             ui.view_opacity(stage, 0.0);
             ui.request_frame();
             return;
@@ -175,18 +260,7 @@ impl PlateRun {
         };
         ui.view_opacity(stage, 1.0);
         let p = p as f32;
-        let mut a = if self.opts.flags & PxuiPopupPlate::FROM_REST != 0 {
-            Rect::new(b.x + b.w * 0.02, b.y + 24.0, b.w * 0.96, b.h * 0.96)
-        } else {
-            self.opts.origin
-        };
-        if menu && a.w > 12.0 {
-            if b.y > a.y + a.h - 6.0 {
-                (a.y, a.h) = (b.y, 2.0);
-            } else if b.y + b.h < a.y + 6.0 {
-                (a.y, a.h) = (b.y + b.h - 2.0, 2.0);
-            }
-        }
+        let a = Self::origin(&self.opts, b, menu);
         let lerp = |a: f32, b: f32| a + (b - a) * p;
         let window = |p: f32, a: f32, b: f32| ((p - a) / (b - a)).clamp(0.0, 1.0);
         let dim = self.scrim.map_or(p, |glide| glide.at(ui.now).0 as f32);
@@ -217,7 +291,22 @@ impl PlateRun {
             ui.view_offset(view, 0.0, 0.0);
             ui.view_transform(view, 1.0, IDENTITY_2X2, (0.0, 0.0));
         };
-        if still {
+        if let Some(step) = &self.step_motion {
+            let [x, y, right, bottom] = step.edges.map(|edge| edge.at(ui.now).0 as f32);
+            let ink_p = step.ink.at(ui.now).0.clamp(0.0, 1.0) as f32;
+            let w = ((right - x) / b.w).max(0.001);
+            let h = ((bottom - y) / b.h).max(0.001);
+            ui.view_offset(paper, x - b.x, y - b.y);
+            ui.view_transform(paper, 1.0, [w, 0.0, 0.0, h], (0.0, 0.0));
+            ui.view_opacity(paper, if still && self.closing { p } else { 1.0 });
+            for row in rows.iter().flatten() {
+                reset(ui, row);
+                ui.view_opacity(row, 1.0);
+            }
+            reset(ui, ink);
+            ui.view_offset(ink, 0.0, if still { 0.0 } else { step.rise * (1.0 - ink_p) });
+            ui.view_opacity(ink, if still { ink_p } else { window(ink_p, 0.1, 0.6) });
+        } else if still {
             reset(ui, paper);
             reset(ui, ink);
             for row in rows.iter().flatten() {
@@ -233,6 +322,7 @@ impl PlateRun {
             if own_ink {
                 ui.view_opacity(ink, f32::from(!self.closing));
             } else if menu {
+                if self.step_id.is_some() { reset(ui, ink); }
                 ui.view_opacity(ink, 1.0);
                 for (i, row) in rows.iter().enumerate() {
                     if let Some(row) = row {
@@ -262,10 +352,15 @@ impl PlateRun {
 impl Ui {
     /// Applies to the next popup declaration in this build.
     pub fn popup_plate(&mut self, opts: PxuiPopupPlate) {
-        self.popup_plate = Some(opts);
+        self.popup_plate = Some((opts, None));
     }
 
-    pub(crate) fn take_popup_plate(&mut self) -> Option<PxuiPopupPlate> {
+    /// Applies a plate with an explicit row step to the next standard menu declaration.
+    pub fn popup_plate_step(&mut self, opts: PxuiPopupPlate, id: u64, pressed_y: f32) {
+        self.popup_plate = Some((opts, Some(MenuStep { id, pressed_y })));
+    }
+
+    pub(crate) fn take_popup_plate(&mut self) -> Option<(PxuiPopupPlate, Option<MenuStep>)> {
         self.popup_plate.take()
     }
 

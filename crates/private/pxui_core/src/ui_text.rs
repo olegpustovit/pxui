@@ -3124,7 +3124,7 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
         this.take_popup_plate();
         return contextual_menu(this, key, at, items, menu, context);
     }
-    let plate = this.take_popup_plate();
+    let (plate, step) = this.take_popup_plate().map_or((None, None), |(plate, step)| (Some(plate), step));
     let mut label_buf = [0u8; 17];
     let label = key.label(&mut label_buf);
     let (x, y) = at;
@@ -3181,30 +3181,44 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
     let popts = PopupOpts { look: Some(sheet), role: Role::Menu, max_height: Some(if scrolls { height } else { bounds.h }), ..PopupOpts::default() };
     let mut opened: Option<i64> = None;
     let mut picked: Option<i64> = None;
-    if let Some(plate) = plate { this.popup_plate(plate); }
+    let modal_key = key_of(this.current_seed(), label);
+    let changed = step.is_some_and(|step| this.menu_step_changed(modal_key, step.id));
+    if let Some(plate) = plate {
+        if let Some(step) = step { this.popup_plate_step(plate, step.id, step.pressed_y); }
+        else { this.popup_plate(plate); }
+    }
     let shown = this.popup_with_related(popts, (x, y), width, height, label, name, &keep[..keep_len], &related[..usize::from(has_submenus)], &mut |ui: &mut Ui| {
-        let top = ui.box_("menu-top", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
-        let open_row = ui.state(&top, -1);
-        opened = if open_row >= 0 { Some(open_row) } else { None };
-        let m = MenuLook { opened, top: true, swatch_pad, gap, row_h: row_height, focus_on_click: menu.focus_on_click, contextual: false, highlighted: None, focus_highlight: false };
-        let (p, hovered) = ui.menu_rows(items, &m);
-        picked = p;
-        // the pointer opens the submenu of a row, or closes it on any other
-        if let Some(index) = hovered {
-            let now = if items.get(index as usize).is_some_and(|i| !i.submenu.is_empty()) { index } else { -1 };
-            if now != open_row {
-                ui.set_state(&top, now);
+        let mut build_rows = |ui: &mut Ui| {
+            let top = ui.box_("menu-top", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
+            let open_row = ui.state(&top, -1);
+            opened = if open_row >= 0 { Some(open_row) } else { None };
+            let highlighted = changed.then(|| items.iter().position(|row| row.enabled && !row.text.is_empty())).flatten();
+            let m = MenuLook { opened, top: true, swatch_pad, gap, row_h: row_height, focus_on_click: menu.focus_on_click, contextual: false, highlighted, focus_highlight: changed };
+            let (p, hovered) = ui.menu_rows(items, &m);
+            picked = p;
+            // the pointer opens the submenu of a row, or closes it on any other
+            if let Some(index) = hovered {
+                let now = if items.get(index as usize).is_some_and(|i| !i.submenu.is_empty()) { index } else { -1 };
+                if now != open_row {
+                    ui.set_state(&top, now);
+                }
+                opened = if now >= 0 { Some(now) } else { None };
             }
-            opened = if now >= 0 { Some(now) } else { None };
+            ui.box_("menu-bottom", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
+        };
+        if let Some(step) = step {
+            // Old pointer and keyboard signals cannot match a row in the new step.
+            ui.scope(NodeKey::Id(step.id as i64).label(&mut [0u8; 17]), &mut build_rows);
+        } else {
+            build_rows(ui);
         }
-        ui.box_("menu-bottom", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
     }).is_some();
     if !shown {
         this.dismiss_popup();
         return Chosen { dismissed: true, ..Chosen::default() };
     }
     if let Some(index) = picked {
-        this.dismiss_popup();
+        if step.is_none() { this.dismiss_popup(); }
         return Chosen { chosen: Some(index as usize), ..Chosen::default() };
     }
     let open = Chosen::default();
@@ -3231,7 +3245,7 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
     });
     match sub_picked {
         Some(index) => {
-            this.dismiss_popup();
+            if step.is_none() { this.dismiss_popup(); }
             Chosen { chosen: Some(base_of(row) + index as usize), ..Chosen::default() }
         }
         None => open,

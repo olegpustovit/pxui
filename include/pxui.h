@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 58u)
+#define PXUI_ABI_BUILT ((2u << 16) | 59u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -458,7 +458,7 @@ typedef struct { uint32_t size, flags; float swipe, back, pull; } PxuiGestureOut
 typedef struct { uint32_t size, flags; float offset, displacement, velocity; } PxuiVerticalTravelOut;
 /* Arrival and departure in seconds, origin in window points. */
 typedef struct {
-    uint32_t size, flags; /* bit 0 derives the card origin; bit 1 leaves open ink to the caller; bit 2 slides a bottom sheet whole (2.58). */
+    uint32_t size, flags; /* bit 0 derives the card origin; bit 1 leaves open ink to the caller; bit 2 slides a bottom sheet whole (2.58); bit 3 shows the full scrim on arrival (2.59). */
     PxuiRect origin;
     float enter, leave, launch, beat, rise, ink_start, ink_end;
 } PxuiPopupPlate;
@@ -1258,6 +1258,9 @@ int32_t pxui_ui_reveal_descendant(PxuiUi *ui, const PxuiBox *scroll, const PxuiB
 int32_t pxui_ui_keep_scroll_on_prepend(PxuiUi *ui, const PxuiBox *list, size_t count);
 /* Sets the next popup's retained paper and ink motion for this build only. */
 int32_t pxui_ui_popup_plate(PxuiUi *ui, const PxuiPopupPlate *request);
+/* ABI 2.59: apply a paper plate with an explicit row step to the next standard menu. pressed_y
+   is the top of the pressed row in window points. A choice leaves the menu mounted for the next step. */
+int32_t pxui_ui_popup_plate_step(PxuiUi *ui, const PxuiPopupPlate *request, uint64_t step, float pressed_y);
 /* Signed distance and displacement in points, positive down. Threshold is projected progress from 0 to 1.
    exclude may be NULL. Read while the region stays mounted. */
 int32_t pxui_ui_vertical_travel(PxuiUi *ui, const PxuiBox *box, float distance, float threshold, const PxuiBox *exclude, PxuiVerticalTravelOut *out);

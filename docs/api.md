@@ -35,6 +35,7 @@ canvas to each drawable. Use `Graphics::set_full_damage` to force a full canvas 
 | Edge-back travel | `edge_back_travel(&Handle) -> GlideTravel` reports point travel, release verdict and completion after gliding back is enabled. | — | ABI 2.55 |
 | Popup plate | `popup_plate(&PopupPlate)` configures the next retained popup. | — | ABI 2.57 |
 | Bottom-sheet plate | `popup_plate(&PopupPlate::bottom_sheet())` slides a bottom modal whole and couples its scrim to its progress. | — | ABI 2.58 |
+| Menu steps and instant scrim | Use `ui.popup_plate_step(&plate, step, pressed_row_y)` for changes within one menu. A printed dialog or card can opt in to `plate.instant_scrim()`. | — | ABI 2.59 |
 | Vertical travel | `vertical_travel(&Handle, distance, threshold, exclude) -> VerticalTravel`. | — | ABI 2.54 |
 | Paint-only view | `paint_only_view(&Handle) -> Option<Handle>` for an outgoing page or decorative view. | — | ABI 2.53 |
 | Retained view | `view_of<K, T: Hash, F>(key, inputs: &T, f) -> Handle`; `set_view(&Handle, &ViewTransform)` (const clip, blur and saturation builders leave omitted fields alone. clip(None) lifts the clip) | — | U1b.4 |

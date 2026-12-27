@@ -324,6 +324,8 @@ rows). `view_of(key, &inputs, |ui| ..)` rebuilds its subtree only when `inputs` 
 | Gliding edge-back release | `ui.edge_back_travel(&region)` after `gesture` with `gliding_back()` gives inward points and release speed. `released` and `release_commits` describe lift for both axes. `committed` and `returned` describe completion. |
 | Open a menu or modal from its key | `ui.popup_plate(&PopupPlate::menu(key_rect))` before the surface. The paper and the staggered ink use separate poses. |
 | Open a bottom sheet | Declare `ui.popup_plate(&PopupPlate::bottom_sheet())` before a modal with `Presentation::Bottom`. Its paper and content slide together at full opacity, and its scrim follows the sheet. |
+| Step within an open menu | `ui.popup_plate_step(&plate, step, pressed_row_y)` before the same `ui.menu` key. The paper resizes and the new rows take focus immediately. |
+| Show a dialog or card scrim immediately | Pass `plate.instant_scrim()` to `ui.popup_plate`. The scrim uses its usual fade on close. |
 | Direct vertical presentation or dismissal | `ui.vertical_travel(&region, signed_distance, threshold, exclude)` gives point travel, release speed and a catchable settle. |
 `inputs` everything the closure reads, or it goes stale. `row`, `column` and `stack` take a `Node` and the children
 closure and no key: each is the n-th container of its scope. Put a container under `if`, `match` or a loop, or one that

@@ -294,21 +294,36 @@ export!(pub unsafe fn pxui_ui_popup_plate(ui: *mut PxuiUi, request: *const pxui_
     enter!(ui);
     let Some(request) = sized!(request) else { return unsafe { fail(ui, "invalid popup plate descriptor") }; };
     let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    if !valid_popup_plate(request, e.client_minor) {
+        return unsafe { fail(ui, "invalid popup plate geometry or motion") };
+    }
+    e.popup_plate(*request);
+    0
+});
+
+fn valid_popup_plate(request: &pxui_types::ffi::PxuiPopupPlate, minor: u16) -> bool {
     let r = request.origin;
     use pxui_types::ffi::PxuiPopupPlate as Plate;
-    let sheet = request.flags == Plate::BOTTOM_SHEET && e.client_minor >= 58;
-    if !sheet && request.flags & !(Plate::FROM_REST | Plate::PAPER_ONLY) != 0
+    let sheet = request.flags == Plate::BOTTOM_SHEET && minor >= 58;
+    let allowed = Plate::FROM_REST | Plate::PAPER_ONLY | if minor >= 59 { Plate::INSTANT_SCRIM } else { 0 };
+    !(!sheet && request.flags & !allowed != 0
         || !sheet && request.flags & Plate::FROM_REST == 0
             && (!(0.001..=65536.0).contains(&r.w) || !(0.001..=65536.0).contains(&r.h))
         || !finite(&[r.x, r.y, r.x + r.w, r.y + r.h])
         || ![request.enter, request.leave].into_iter().all(|v| (0.0..=10.0).contains(&v))
         || !(0.0..=15.0).contains(&request.launch) || !(0.0..=0.5).contains(&request.beat)
         || !(-65536.0..=65536.0).contains(&request.rise) || !(0.0..=1.0).contains(&request.ink_start)
-        || !(request.ink_start..=1.0).contains(&request.ink_end) || request.ink_start == request.ink_end
-    {
-        return unsafe { fail(ui, "invalid popup plate geometry or motion") };
+        || !(request.ink_start..=1.0).contains(&request.ink_end) || request.ink_start == request.ink_end)
+}
+
+export!(pub unsafe fn pxui_ui_popup_plate_step(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate, step: u64, pressed_y: f32) -> i32 {
+    enter!(ui);
+    let Some(request) = sized!(request) else { return unsafe { fail(ui, "invalid popup plate descriptor") }; };
+    let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    if e.client_minor < 59 || request.flags != 0 || !pressed_y.is_finite() || !valid_popup_plate(request, e.client_minor) {
+        return unsafe { fail(ui, "invalid menu step geometry or motion") };
     }
-    e.popup_plate(*request);
+    e.popup_plate_step(*request, step, pressed_y);
     0
 });
 

@@ -14,6 +14,7 @@ library!(lib {
     fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiSwipeIn) -> i32;
     fn pxui_ui_modal_surfaces(ui: *mut PxuiUi, set: u32, scrim: pxui_types::geom::Rgba, ground: pxui_types::geom::Rgba) -> i32;
     fn pxui_ui_popup_plate(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate) -> i32;
+    fn pxui_ui_popup_plate_step(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate, step: u64, pressed_y: f32) -> i32;
     fn pxui_ui_edge_back_travel(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32;
     fn pxui_ui_vertical_travel(ui: *mut PxuiUi, box_: *const PxuiBox, distance: f32, threshold: f32, exclude: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32;
     fn pxui_ui_gesture(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiGestureIn, commands: u32, out: *mut pxui_types::ffi::PxuiGestureOut) -> i32;
@@ -409,6 +410,7 @@ impl Ui {
     /// Call immediately before declaring that surface, every build while it is open. The old paper
     /// and ink depart after the declaration stops. If it returns during that time, it resumes from
     /// its current place and speed. The origin rectangle is in window points.
+    /// A printed dialog or card can opt in to `plate.instant_scrim()` to show its entire scrim on opening.
     /// A bottom sheet uses `PopupPlate::bottom_sheet()` with `Presentation::Bottom`. The whole sheet slides together.
     /// Allocates: never on a warm frame.
     /// Panics: outside a build or if the library refuses invalid geometry or motion.
@@ -434,6 +436,33 @@ impl Ui {
     #[track_caller]
     pub fn popup_plate(&mut self, plate: &crate::PopupPlate) {
         check(self, unsafe { lib::pxui_ui_popup_plate(self.0.as_ptr(), plate) });
+    }
+
+    /// Gives an ordinary menu a retained paper plate that resizes when its explicit step changes.
+    /// Call immediately before the menu on every build. Keep the same menu key and original
+    /// trigger rectangle. On a step change, give the pressed row's top in window points. The menu
+    /// position and width determine which corner stays fixed. A choice returns its index as usual
+    /// and keeps the menu mounted so the app can change step. Stop declaring the menu to close it.
+    /// Uses an ordinary printed menu plate. Menus with MenuContext keep their own presentation.
+    /// Allocates: never on a warm frame.
+    /// Identity: step identifies the row set within this menu key, including when stepping back.
+    /// Panics: outside a build or if the library refuses invalid geometry or motion.
+    ///
+    /// ```
+    /// use pxui::{Menu, MenuItem, Point, PopupPlate, Rect};
+    /// let mut step = 0;
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     let trigger = Rect::new(104.0, 16.0, 26.0, 26.0);
+    ///     ui.popup_plate_step(&PopupPlate::menu(trigger), step, 55.0);
+    ///     let text = if step == 0 { "Add to list" } else { "New list…" };
+    ///     ui.menu("actions", Point::new(40.0, 44.0), &[MenuItem::new(text)], &Menu::DEFAULT);
+    ///     step = 1;
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn popup_plate_step(&mut self, plate: &crate::PopupPlate, step: u64, pressed_y: f32) {
+        check(self, unsafe { lib::pxui_ui_popup_plate_step(self.0.as_ptr(), plate, step, pressed_y) });
     }
 
     /// Read travel after declaring a region with GestureOpts::gliding_back.

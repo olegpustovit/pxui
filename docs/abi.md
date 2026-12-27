@@ -188,3 +188,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.56 | Adds pxui_ui_modal_surfaces to replace or omit a single modal’s scrim and edge ground. |
 | 2.57 | Adds pxui_ui_popup_plate and the PxuiPopupPlate options for retained menu paper and ink. |
 | 2.58 | Adds the bottom-sheet flag to the existing PxuiPopupPlate record. |
+| 2.59 | Adds pxui_ui_popup_plate_step for an explicit step within a retained menu. Adds the instant-scrim flag to the existing PxuiPopupPlate record for printed dialogs and cards. |

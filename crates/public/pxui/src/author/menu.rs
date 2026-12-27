@@ -27,7 +27,8 @@ impl Ui {
     ///
     /// Call it every frame the menu is open and stop when `dismissed` or `chosen` comes back: a `chosen` index is the row clicked (or
     /// Enter on the focused row) and the menu has closed itself, `chosen_id` that row's `MenuItem::id`; Escape, focus loss or a press
-    /// outside set `dismissed`. A disabled row is never chosen and empty text is a separator. Build it before the content it shields; it
+    /// outside set `dismissed`. With `popup_plate_step`, a choice leaves the menu mounted and the app can
+    /// declare a new step or stop declaring it to close. A disabled row is never chosen and empty text is a separator. Build it before the content it shields; it
     /// floats at the root inside `Ui::content_rect`, and a menu taller than those bounds scrolls. Its width follows its longest row and
     /// `Menu::w_px`, up to the content width. Rows with a submenu open it beside the menu; its rows are numbered after the menu's own.
     /// Rows are drawn by the registered
@@ -314,6 +315,46 @@ mod tests {
             Event::pointer(Event::POINTER_RELEASED, 0, f64::from(at.x + 8.0), f64::from(at.y + 8.0))];
         ui.frame(&FrameIn::new(320.0, 240.0).time(8.0).events(&events), &mut build).unwrap();
         assert_eq!(chosen.get(), Some(0));
+    }
+
+    #[test]
+    fn menu_plate_steps_with_a_registered_body_stay_warm() {
+        use crate::{Point, PopupPlate, Rect};
+        mem_sys::set_peer(crate::library_counter);
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        ui.register_menu_row_body("step-row", |ui, row| {
+            ui.label(row.text_of(&row.text), crate::Label::DEFAULT);
+            ui.label("Detail", crate::Label::DEFAULT);
+        }).unwrap();
+        ui.set_theme(&crate::ThemeHandle::parse("menu_row.body = step-row").unwrap()).unwrap();
+        const ROOT: [MenuItem; 2] = [MenuItem::new("Play"), MenuItem::new("Add to list")];
+        const NEXT: [MenuItem; 3] = [MenuItem::new("New list"), MenuItem::new("Queue"), MenuItem::new("Morning")];
+        let step = Cell::new(0);
+        let mut build = |ui: &mut Ui| {
+            let rows: &[MenuItem<'_>] = if step.get() == 0 { &ROOT } else { &NEXT };
+            let plate = PopupPlate::menu(Rect::new(260.0, 16.0, 26.0, 26.0));
+            ui.popup_plate_step(&plate, step.get(), 78.0);
+            let width = if step.get() == 0 { 180.0 } else { 220.0 };
+            ui.menu("step", Point::new(286.0 - width, 44.0), rows, &Menu::DEFAULT.w_px(width));
+        };
+        let mut cycle = |ui: &mut Ui, start: f64| {
+            for (offset, id) in [(0.0, 0), (0.03, 1), (0.06, 1), (0.12, 0), (0.18, 0), (0.52, 0)] {
+                step.set(id);
+                ui.frame(&FrameIn::new(320.0, 240.0).time(start + offset), &mut build).unwrap();
+                assert!(testing::find(ui, Role::MenuItem, if id == 0 { "Play" } else { "New list" }).is_some());
+            }
+        };
+        cycle(&mut ui, 0.0);
+        cycle(&mut ui, 1.0);
+        let scope = mem_sys::warm_scope();
+        for start in 2..6 {
+            mem_sys::local_reset();
+            cycle(&mut ui, f64::from(start));
+            assert_eq!(mem_sys::local_alloc_count(), 0);
+        }
+        drop(scope);
+        assert!(mem_sys::take_reports().is_empty());
     }
 
     #[test]

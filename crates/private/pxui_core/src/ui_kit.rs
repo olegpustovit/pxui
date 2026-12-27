@@ -815,8 +815,10 @@ impl Ui {
     pub fn popup_with_related(&mut self, opts: PopupOpts, at: (f32, f32), width: f32, height: f32, label: &str, name: Option<&str>, keep: &[Rect], related: &[i64], f: &mut dyn FnMut(&mut Ui)) -> Option<UiBox> {
         use crate::ui_core::plate_motion::PlateParts;
         use pxui_types::ffi::PxuiPopupPlate;
-        let plate = self.take_popup_plate().filter(|plate| plate.flags & PxuiPopupPlate::BOTTOM_SHEET == 0 || opts.present == Presentation::Bottom);
-        let bottom_plate = plate.is_some_and(|plate| plate.flags & PxuiPopupPlate::BOTTOM_SHEET != 0);
+        let plate = self.take_popup_plate().filter(|(plate, step)| (plate.flags & PxuiPopupPlate::BOTTOM_SHEET == 0 || opts.present == Presentation::Bottom)
+            && (step.is_none() || opts.role == Role::Menu && !opts.attached));
+        let menu_step = plate.is_some_and(|(_, step)| step.is_some());
+        let bottom_plate = plate.is_some_and(|(plate, _)| plate.flags & PxuiPopupPlate::BOTTOM_SHEET != 0);
         let (x, y) = at;
         let [scrim, ground_fill] = if opts.role == Role::Dialog { std::mem::take(&mut self.modal_surfaces) } else { [None; 2] };
         let key = key_of(self.current_seed(), label);
@@ -874,6 +876,7 @@ impl Ui {
         // the sheet's role (a menu, a dialog) is set before its body runs: a registered body's own role stays
         let modal = if opts.role == Role::Dialog { st::MODAL } else { 0 };
         if opts.present == Presentation::Full { popts.height = Some(self.content_rect().h); }
+        if menu_step { popts.height = Some(height); }
         // a menu is already sized to the visible content, which can be narrower than a panel's minimum
         let min_width = if opts.role == Role::Menu { 0.0 } else { 180.0 };
         let kind = if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup };
@@ -889,7 +892,7 @@ impl Ui {
                 let mut root = nodes.1;
                 let ((across, window), content) = (self.view_size(), self.content_rect());
                 // a sheet of an edge reaches the window's edge: past the content area (the status bar, the home indicator) it is ground
-                let bounds = slot.map_or(Rect::default(), |slot| self.slot_rect(slot));
+                let bounds = if menu_step { Rect::new(x, y, width, height) } else { slot.map_or(Rect::default(), |slot| self.slot_rect(slot)) };
                 let mut parts = None;
                 self.view_in(nodes.1, "modal-stage", self.frame_index(), true, true, &mut |ui| {
                     let ground = (edge && ground_fill != Some(Rgba::default())).then(|| ui.node_keyed(key_of(key, "modal-ground"), Node { w: Size::Px(across), h: Size::Px(window), ..Node::DEFAULT }));

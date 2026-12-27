@@ -1,7 +1,7 @@
 //! Modals and menus that arrive and leave (`ThemeHandle::modal_motion`). A moving modal's sheet is built in a view that fills the window, its
 //! stage, over a backdrop that fades (a menu has none). The application only stops declaring the modal: the engine then keeps the stage as last built,
 //! out of reach of input, focus and accessibility, until its way out has run. Built again before that, it turns back.
-use super::{plate_motion::{PlateParts, PlateRun}, *};
+use super::{plate_motion::{MenuStep, PlateParts, PlateRun}, *};
 use pxui_types::ffi::PxuiPopupPlate;
 use pxui_types::ui::{Keyframe, Keyframes};
 
@@ -44,17 +44,17 @@ impl Ui {
     }
 
     /// `travel` is `None` for a sheet that has not been laid out yet and moves by its own height: it waits, unseen, for the next build.
-    pub(crate) fn arrive_modal(&mut self, key: i64, role: LayerRole, y: f32, travel: Option<ModalWay>, (behind, stage): (Handle, Handle), plate: Option<(PxuiPopupPlate, PlateParts)>) {
+    pub(crate) fn arrive_modal(&mut self, key: i64, role: LayerRole, y: f32, travel: Option<ModalWay>, (behind, stage): (Handle, Handle), plate: Option<((PxuiPopupPlate, Option<MenuStep>), PlateParts)>) {
         self.popup_passive(stage.index, false);
         let (seen, at) = (self.frame_number, self.overlays.iter().position(|o| o.0 == behind.index).unwrap_or(0));
         let backdrop = self.node_mut(&behind).look.fill;
         let still = self.theme().tokens.reduced_motion;
         let known = self.staged.iter_mut().find(|s| s.key == key);
-        let plate = plate.map(|(opts, parts)| {
+        let plate = plate.map(|((opts, step), parts)| {
             let mut run = known.as_ref().and_then(|s| s.plate)
                 .filter(|run| std::mem::discriminant(&run.parts) == std::mem::discriminant(&parts))
-                .unwrap_or_else(|| PlateRun::initial(opts, parts, self.now, still));
-            run.update(parts, self.now, still);
+                .unwrap_or_else(|| PlateRun::initial(opts, parts, step, self.now, still));
+            run.update(parts, step, self.now, still);
             run
         });
         let (was, rested) = (known.as_ref().map(|s| s.phase), known.as_ref().map_or(y, |s| s.y));
@@ -94,6 +94,10 @@ impl Ui {
                 ], &Keyframes::DEFAULT);
             }
         }
+    }
+
+    pub(crate) fn menu_step_changed(&self, key: i64, id: u64) -> bool {
+        !self.staged.iter().any(|s| s.key == key && s.phase != Phase::Leaving && s.plate.is_some_and(|plate| plate.step_id == Some(id)))
     }
 
     /// Keeps the modals this build no longer declared on screen while they leave.

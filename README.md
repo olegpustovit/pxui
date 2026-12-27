@@ -231,6 +231,9 @@ Nothing public is gone, and no C export changed. What can stop a Rust build: rec
 What moves in an app's tests: every picture with text in it, and sums of glyph coverage. Text has 14 to 18 % more ink when dark and up to
 42 % when light and small, so record them again and look at them once. Remove what made up for thin text, such as a heavier face for body text.
 
+**ABI 2.59** lets a single retained popup menu animate through explicit row steps with `ui.popup_plate_step`.
+Printed cards and dialogs can use `PopupPlate::instant_scrim()` for an immediate scrim and the usual fade on close. Existing declarations keep their behavior.
+
 ## Working here
 
 ```sh

@@ -1735,7 +1735,7 @@ pub struct PxuiGestureOut {
 pub struct PxuiPopupPlate {
     /// Number of bytes available in this record.
     pub size: u32,
-    /// Flags: bit 0 derives the card origin, bit 1 leaves open content to the caller, bit 2 slides a bottom sheet whole.
+    /// Flags: bit 0 derives the card origin, bit 1 leaves open content to the caller, bit 2 slides a bottom sheet whole, bit 3 shows a dialog scrim immediately.
     pub flags: u32,
     /// Window-point rectangle of the key which opened the surface.
     pub origin: crate::geom::Rect,
@@ -1762,6 +1762,8 @@ impl PxuiPopupPlate {
     pub const PAPER_ONLY: u32 = 2;
     /// A bottom sheet slides as one surface with a scrim at the same progress.
     pub const BOTTOM_SHEET: u32 = 4;
+    /// A dialog or card shows its full scrim alpha as soon as it opens.
+    pub const INSTANT_SCRIM: u32 = 8;
 
     /// Slide a modal using [Presentation::Bottom](crate::ui::Presentation::Bottom) in as one surface.
     /// The opening takes 560 ms and an exit without a flick takes 80 percent of that time.
@@ -1825,6 +1827,18 @@ impl PxuiPopupPlate {
     pub const fn card_from_rest() -> Self {
         Self { flags: Self::FROM_REST, ..Self::card(crate::geom::Rect::new(0.0, 0.0, 0.0, 0.0)) }
     }
+
+    /// Show a dialog or card's scrim at its full alpha on the first opening frame or when reopened.
+    /// The scrim still fades out along the usual closing track. This flag is for printed plates.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::ffi::PxuiPopupPlate;
+    /// let plate = PxuiPopupPlate::card_from_rest().instant_scrim();
+    /// assert_ne!(plate.flags & PxuiPopupPlate::INSTANT_SCRIM, 0);
+    /// ```
+    pub const fn instant_scrim(self) -> Self { Self { flags: self.flags | Self::INSTANT_SCRIM, ..self } }
 
     /// Move a printed plate's paper and scrim. The caller choreographs its own content, including exit paint.
     /// Allocates: never.

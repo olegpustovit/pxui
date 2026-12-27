@@ -1,7 +1,7 @@
 //! Modals that arrive and leave (`ui_core/modal_motion.rs`).
 use crate::support::{frame_at, move_to, new_ui, press, release};
 use input::{Event, Key, Touch, TouchPhase};
-use pxui_core::{geom::Rgba, theme::Theme, ui::*};
+use pxui_core::{geom::{Point, Rect, Rgba}, theme::Theme, ui::*};
 use pxui_types::{ffi::PxuiPopupPlate, ui::Presentation};
 
 const RED: Rgba = Rgba::rgb(200, 0, 0);
@@ -282,7 +282,213 @@ fn bottom_plate_touch_dismiss_stays_warm() {
     p.ui.destroy();
 }
 
+const TRIGGER: Rect = Rect::new(254.0, 20.0, 26.0, 20.0);
+const FIRST: [MenuItem; 2] = [MenuItem::new("Play").id(1), MenuItem::new("Add to list").id(2)];
+const SECOND: [MenuItem; 3] = [MenuItem::new("New list").id(1), MenuItem::new("Queue").id(2), MenuItem::new("Morning").id(3)];
+
+struct MenuPage { ui: Ui, frame: input::frame::Frame }
+
+impl MenuPage {
+    fn new(reduced: bool) -> Self {
+        let mut ui = new_ui(None);
+        let mut theme = Theme::default();
+        theme.tokens.reduced_motion = reduced;
+        theme.popup.idle.fill = PAPER;
+        ui.set_theme(theme);
+        ui.set_a11y(true);
+        ui.modal_motion = Some(Rgba::rgba(0, 0, 0, 100));
+        let mut menu = Self { ui, frame: frame_at(vec![], 2.0, 0.0, Vec::with_capacity(8)) };
+        menu.step(0.0, Some(0), &[]);
+        menu.step(0.1, Some(0), &[]);
+        menu.step(0.5, Some(0), &[]);
+        menu
+    }
+
+    fn step(&mut self, time: f64, step: Option<u64>, events: &[Event]) -> Chosen {
+        self.frame.input.t = time;
+        self.frame.input.events.clear();
+        self.frame.input.events.extend_from_slice(events);
+        let mut chosen = Chosen::default();
+        self.ui.frame(&self.frame, &mut |ui| {
+            if let Some(step) = step {
+                let (width, rows): (_, &[MenuItem]) = if step == 0 { (190.0, &FIRST) } else { (240.0, &SECOND) };
+                ui.popup_plate_step(PxuiPopupPlate::menu(TRIGGER), step, 72.0);
+                chosen = ui.menu("step-menu".into(), Point::new(280.0 - width, 42.0), rows, &Menu::DEFAULT.w_px(width));
+            }
+        });
+        chosen
+    }
+
+    fn paper(&self) -> Option<[f32; 4]> {
+        let out = self.ui.output();
+        let mut shapes = out.draw.iter().flat_map(|l| l.instances.iter());
+        let paper = shapes.find(|i| i.color[..3] == [25, 100, 170])?;
+        assert!(!shapes.any(|i| i.color[..3] == [25, 100, 170] || i.color == [0, 0, 0, 100]), "one paper and no scrim");
+        let v = out.views.iter().find(|(id, _)| *id == paper.view).unwrap().1;
+        let [a, b, c, d] = v.transform;
+        assert_eq!((b, c), (0.0, 0.0));
+        Some(std::array::from_fn(|i| {
+            let coord = paper.rect[i];
+            let axis = i % 2;
+            v.pivot[axis] + v.scale * [a, d][axis] * (coord + v.offset[axis] - v.pivot[axis])
+        }))
+    }
+
+    fn row(&self, name: &str) -> Option<pxui_core::a11y::A11yNode> {
+        let tree = self.ui.output().a11y;
+        tree.nodes.iter().find(|n| n.role == Role::MenuItem && tree.str(n.name) == name).cloned()
+    }
+
+    fn ink(&self) -> f32 {
+        self.ui.output().views.iter().map(|(_, v)| v.opacity).fold(1.0, f32::min)
+    }
+}
+
+fn near(value: f32, expected: f32) {
+    assert!((value - expected).abs() < 0.03, "{value} != {expected}");
+}
+
+fn bounds_near(pos: [f32; 4], expected: [f32; 4]) {
+    for (a, b) in pos.into_iter().zip(expected) { near(a, b); }
+}
+
+fn menu_progress(seconds: f32) -> f32 {
+    let s = seconds / 0.32;
+    1.0 - (1.0 - s).powi(3) * (1.0 + 9.0 * s) / (1.0 + 6.0 * s).powi(2)
+}
+
+fn menu_step_paper_and_rows_share_the_prototype_timing() {
+    let mut m = MenuPage::new(false);
+    let a = m.paper().unwrap();
+    let first_y = m.row("Play").unwrap().rect.y;
+    assert_eq!([a[0], a[1], a[2]], [90.0, 42.0, 280.0]);
+    for ms in [0.0, 20.0, 60.0, 120.0, 250.0, 320.0] {
+        m.step(1.0 + ms / 1000.0, Some(1), &[]);
+        let p = menu_progress(ms as f32 / 1000.0);
+        bounds_near(m.paper().unwrap(), [a[0] - 50.0 * p, a[1], a[2], a[3] + 24.0 * p]);
+        near(m.ink(), ((p - 0.1) / 0.5).clamp(0.0, 1.0));
+        let row = m.row("New list").unwrap();
+        near(row.rect.y, first_y + (72.0 - a[1]) * 0.35 * (1.0 - p));
+        assert!(m.row("Play").is_none());
+    }
+    let b = m.paper().unwrap();
+    assert!(m.step(1.4, Some(1), &[Event::KeyPressed(Key::Escape)]).dismissed);
+    bounds_near(m.paper().unwrap(), b);
+    m.step(1.46, None, &[]);
+    let close = 1.0 - menu_progress(0.06 / 0.72);
+    let trigger = [TRIGGER.x, b[1], TRIGGER.x + TRIGGER.w, b[1] + 2.0];
+    bounds_near(m.paper().unwrap(), std::array::from_fn(|i| trigger[i] + (b[i] - trigger[i]) * close));
+    assert!(m.row("New list").is_none());
+    m.step(1.65, None, &[]);
+    assert!(m.paper().is_none());
+    m.ui.destroy();
+}
+
+fn menu_step_reversal_keeps_paper_position_and_speed() {
+    let mut m = MenuPage::new(false);
+    let a = m.paper().unwrap();
+    m.step(1.0, Some(1), &[]);
+    m.step(1.0599, Some(1), &[]);
+    let before = m.paper().unwrap();
+    m.step(1.060, Some(1), &[]);
+    let turn = m.paper().unwrap();
+    m.step(1.060, Some(0), &[]);
+    bounds_near(m.paper().unwrap(), turn);
+    m.step(1.0601, Some(0), &[]);
+    let after = m.paper().unwrap();
+    assert!(after[0] < turn[0] && after[3] > turn[3], "the paper carries its momentum");
+    for i in [0, 3] {
+        let incoming = turn[i] - before[i];
+        let outgoing = after[i] - turn[i];
+        assert!((incoming - outgoing).abs() < 0.001, "{incoming} vs {outgoing} over 0.1 ms");
+    }
+    for t in [1.181, 1.38, 1.381] { m.step(t, Some(0), &[]); }
+    bounds_near(m.paper().unwrap(), a);
+    m.ui.destroy();
+}
+
+fn menu_step_replaces_input_focus_and_accessibility_on_the_change() {
+    let mut m = MenuPage::new(false);
+    let row = m.row("Play").unwrap();
+    let point = ((row.rect.x + 30.0) as i64, (row.rect.y + 10.0) as i64);
+    m.step(0.6, Some(0), &[move_to(point), press(point)]);
+    assert_eq!(m.step(0.7, Some(1), &[release(point)]).chosen, None);
+    assert!(m.row("Play").is_none());
+    let row = m.row("New list").unwrap();
+    assert_ne!(row.states & pxui_core::a11y::state::FOCUSED, 0);
+    let new = ((row.rect.x + 45.0) as i64, (row.rect.y + 8.0) as i64);
+    m.step(0.72, Some(1), &[move_to(new), press(new)]);
+    assert_eq!(m.step(0.73, Some(1), &[release(new)]).chosen, Some(0));
+    let outside = (10, 10);
+    assert!(m.step(0.8, Some(1), &[move_to(outside), press(outside)]).dismissed);
+    assert!(m.row("New list").is_none() && m.paper().is_some());
+    m.ui.destroy();
+}
+
+fn menu_step_reduced_motion_and_warm_frames() {
+    let mut m = MenuPage::new(true);
+    let a = m.paper().unwrap();
+    let first_y = m.row("Play").unwrap().rect.y;
+    m.step(1.0, Some(1), &[]);
+    let b = m.paper().unwrap();
+    bounds_near(b, [a[0] - 50.0, a[1], a[2], a[3] + 24.0]);
+    near(m.ink(), 0.0);
+    near(m.row("New list").unwrap().rect.y, first_y);
+    m.step(1.06, Some(1), &[]);
+    assert!(m.ink() > 0.0 && m.ink() < 1.0);
+    m.step(1.12, Some(1), &[]);
+    near(m.ink(), 1.0);
+    m.ui.destroy();
+
+    let mut m = MenuPage::new(false);
+    let cycle = |m: &mut MenuPage, now: f64| {
+        for (dt, step) in [(0.0, 1), (0.02, 1), (0.06, 0), (0.12, 0), (0.16, 1), (0.26, 1), (0.5, 1), (0.54, 7), (0.56, 7), (0.60, 0), (0.8, 0), (0.95, 0)] {
+            m.step(now + dt, Some(step), &[]);
+        }
+    };
+    cycle(&mut m, 1.0);
+    cycle(&mut m, 2.0);
+    mem_sys::local_reset();
+    for i in 3..10 { cycle(&mut m, f64::from(i)); }
+    assert_eq!(mem_sys::local_alloc_count(), 0);
+    m.ui.destroy();
+}
+
+fn printed_plate_instant_scrim_arrives_full_and_keeps_its_exit() {
+    for instant in [false, true] {
+        let mut ui = new_ui(None);
+        ui.modal_motion = Some(Rgba::rgba(0, 0, 0, 100));
+        let mut step = |time: f64, open: bool| {
+            ui.frame(&frame_at(vec![], 2.0, time, vec![]), &mut |ui| {
+                if open {
+                    let plate = PxuiPopupPlate::dialog(TRIGGER);
+                    ui.popup_plate(if instant { plate.instant_scrim() } else { plate });
+                    ui.modal_root("card", &Overlay::DEFAULT.w_px(200.0), &mut |ui| {
+                        ui.node_ref("content", &Node::column().w_px(100.0).h_px(60.0));
+                    });
+                }
+            });
+            ui.output().draw.iter().flat_map(|l| l.instances.iter()).find(|i| i.color[..3] == [0, 0, 0] && i.view == 0).map_or(0, |i| i.color[3])
+        };
+        assert_eq!(step(1.0, true), if instant { 100 } else { 0 });
+        step(1.0, true); // supply the first measured layout without advancing the clock
+        let alpha = step(1.06, true);
+        if instant { assert_eq!(alpha, 100); } else { assert!((1..100).contains(&alpha), "opening alpha {alpha}"); }
+        assert_eq!(step(2.0, true), 100);
+        assert_eq!(step(2.1, false), 100);
+        let closing = step(2.23, false);
+        assert!(closing > 0 && closing < 100, "closing alpha {closing}");
+        assert_eq!(step(2.23, true), if instant { 100 } else { closing });
+        ui.destroy();
+    }
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("menu_step_paper_and_rows_share_the_prototype_timing", menu_step_paper_and_rows_share_the_prototype_timing),
+    ("menu_step_reversal_keeps_paper_position_and_speed", menu_step_reversal_keeps_paper_position_and_speed),
+    ("menu_step_replaces_input_focus_and_accessibility_on_the_change", menu_step_replaces_input_focus_and_accessibility_on_the_change),
+    ("menu_step_reduced_motion_and_warm_frames", menu_step_reduced_motion_and_warm_frames),
+    ("printed_plate_instant_scrim_arrives_full_and_keeps_its_exit", printed_plate_instant_scrim_arrives_full_and_keeps_its_exit),
     ("bottom_plate_moves_full_ink_and_scrim_together", bottom_plate_moves_full_ink_and_scrim_together),
     ("bottom_plate_touch_dismiss_stays_warm", bottom_plate_touch_dismiss_stays_warm),
     ("modal_motion_slides_a_centred_sheet_that_the_keyboard_pushes", modal_motion_slides_a_centred_sheet_that_the_keyboard_pushes),
