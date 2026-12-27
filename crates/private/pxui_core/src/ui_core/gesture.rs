@@ -388,6 +388,19 @@ impl Ui {
         s.pulse_frame == self.frame_number && s.pulses & DISMISS_COMMIT != 0
     }
 
+    pub(super) fn sheet_dismiss_offset(&self, slot: usize) -> f64 {
+        f64::from(self.gestures[slot].dismiss)
+    }
+
+    /// Transfer the native dismiss gesture's pose to a retained sheet when it commits.
+    pub(super) fn take_sheet_dismiss(&mut self, slot: usize) -> Option<(f64, f64)> {
+        if !self.dismiss_committed(slot) { return None; }
+        let s = &mut self.gestures[slot];
+        let position = std::mem::take(&mut s.dismiss);
+        let speed = s.dismiss_spring.take().map_or(0.0, |spring| spring.v0);
+        Some((f64::from(position), speed))
+    }
+
     /// The dismiss offset a drag continues from (a settling spring is caught where it is).
     pub(super) fn dismiss_begin(&mut self, key: i64) -> f64 {
         let Some(slot) = self.table.find(key) else { return 0.0 };

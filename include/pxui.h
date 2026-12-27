@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 57u)
+#define PXUI_ABI_BUILT ((2u << 16) | 58u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -458,10 +458,11 @@ typedef struct { uint32_t size, flags; float swipe, back, pull; } PxuiGestureOut
 typedef struct { uint32_t size, flags; float offset, displacement, velocity; } PxuiVerticalTravelOut;
 /* Arrival and departure in seconds, origin in window points. */
 typedef struct {
-    uint32_t size, flags; /* bit 0 derives origin from the resting card; bit 1 leaves open ink to the caller. */
+    uint32_t size, flags; /* bit 0 derives the card origin; bit 1 leaves open ink to the caller; bit 2 slides a bottom sheet whole (2.58). */
     PxuiRect origin;
     float enter, leave, launch, beat, rise, ink_start, ink_end;
 } PxuiPopupPlate;
+enum { PXUI_POPUP_PLATE_BOTTOM_SHEET = 4 };
 /* row-swipe action widths in points, 0 disables a side (leading follows the layout direction), and the finger
    travel that commits the edge action on release (0: no full swipe). Initialize size before calling. */
 typedef struct { uint32_t size; float leading, trailing, full; } PxuiSwipeIn;

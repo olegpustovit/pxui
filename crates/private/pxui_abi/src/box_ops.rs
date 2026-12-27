@@ -293,9 +293,12 @@ export!(pub unsafe fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBo
 export!(pub unsafe fn pxui_ui_popup_plate(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate) -> i32 {
     enter!(ui);
     let Some(request) = sized!(request) else { return unsafe { fail(ui, "invalid popup plate descriptor") }; };
+    let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
     let r = request.origin;
-    if request.flags & !3 != 0
-        || request.flags & pxui_types::ffi::PxuiPopupPlate::FROM_REST == 0
+    use pxui_types::ffi::PxuiPopupPlate as Plate;
+    let sheet = request.flags == Plate::BOTTOM_SHEET && e.client_minor >= 58;
+    if !sheet && request.flags & !(Plate::FROM_REST | Plate::PAPER_ONLY) != 0
+        || !sheet && request.flags & Plate::FROM_REST == 0
             && (!(0.001..=65536.0).contains(&r.w) || !(0.001..=65536.0).contains(&r.h))
         || !finite(&[r.x, r.y, r.x + r.w, r.y + r.h])
         || ![request.enter, request.leave].into_iter().all(|v| (0.0..=10.0).contains(&v))
@@ -305,7 +308,6 @@ export!(pub unsafe fn pxui_ui_popup_plate(ui: *mut PxuiUi, request: *const pxui_
     {
         return unsafe { fail(ui, "invalid popup plate geometry or motion") };
     }
-    let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
     e.popup_plate(*request);
     0
 });

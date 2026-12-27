@@ -409,6 +409,7 @@ impl Ui {
     /// Call immediately before declaring that surface, every build while it is open. The old paper
     /// and ink depart after the declaration stops. If it returns during that time, it resumes from
     /// its current place and speed. The origin rectangle is in window points.
+    /// A bottom sheet uses `PopupPlate::bottom_sheet()` with `Presentation::Bottom`. The whole sheet slides together.
     /// Allocates: never on a warm frame.
     /// Panics: outside a build or if the library refuses invalid geometry or motion.
     ///
@@ -417,6 +418,16 @@ impl Ui {
     /// pxui::doc::frames(2, &mut |ui| {
     ///     ui.popup_plate(&PopupPlate::menu(Rect::new(104.0, 16.0, 26.0, 26.0)));
     ///     ui.menu("actions", Point::new(40.0, 42.0), &[MenuItem::new("Play")], &Menu::DEFAULT);
+    /// });
+    /// ```
+    ///
+    /// ```
+    /// use pxui::{Overlay, PopupPlate, Presentation};
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     ui.popup_plate(&PopupPlate::bottom_sheet());
+    ///     assert!(ui.modal("up-next", &Overlay::DEFAULT.present(Presentation::Bottom), |ui| {
+    ///         ui.label("Up next", pxui::Label::BODY);
+    ///     }).open);
     /// });
     /// ```
     #[inline]

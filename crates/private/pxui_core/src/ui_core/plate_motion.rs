@@ -5,12 +5,15 @@ use pxui_types::ffi::PxuiPopupPlate;
 const ROWS: usize = 16;
 
 #[derive(Clone, Copy)]
-pub(crate) struct PlateParts {
-    pub(crate) paper: Handle,
-    pub(crate) ink: Handle,
-    pub(crate) rows: [Option<Handle>; ROWS],
-    pub(crate) bounds: Rect,
-    pub(crate) menu: bool,
+pub(crate) enum PlateParts {
+    Print { paper: Handle, ink: Handle, rows: [Option<Handle>; ROWS], bounds: Rect, menu: bool },
+    Sheet { root: Handle, bounds: Rect },
+}
+
+impl PlateParts {
+    fn bounds(self) -> Rect {
+        match self { Self::Print { bounds, .. } | Self::Sheet { bounds, .. } => bounds }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -27,20 +30,21 @@ pub(super) struct PlateRun {
 
 impl PlateRun {
     pub(super) fn initial(opts: PxuiPopupPlate, parts: PlateParts, now: f64, still: bool) -> Self {
-        let measured = parts.bounds.w > 0.0 && parts.bounds.h > 0.0;
+        let b = parts.bounds();
+        let measured = b.w > 0.0 && b.h > 0.0;
         let enter = if still { 0.12 } else { opts.enter };
         let launch = if still { 0.0 } else { opts.launch };
         let paper = GlideSettle::timed(0.0, 1.0, None, now, enter, launch);
-        let scrim = (!parts.menu)
+        let scrim = matches!(parts, PlateParts::Print { menu: false, .. })
             .then(|| GlideSettle::timed(0.0, 1.0, None, now, if still { 0.12 } else { 0.56 }, 0.0));
-        let words = std::array::from_fn(|i| {
+        let words = if matches!(parts, PlateParts::Sheet { .. }) { [paper; ROWS] } else { std::array::from_fn(|i| {
             let lag = if still {
                 0.0
             } else {
                 opts.beat * (1 + i.min(9)) as f32
             };
             GlideSettle::timed(0.0, 1.0, None, now + f64::from(lag), enter, launch)
-        });
+        }) };
         Self {
             opts,
             parts,
@@ -53,11 +57,11 @@ impl PlateRun {
         }
     }
 
-    pub(super) fn redirect(&mut self, now: f64, still: bool, closing: bool) {
+    pub(super) fn redirect(&mut self, now: f64, still: bool, closing: bool, release: Option<(f64, f64)>) {
         let to = if closing { 0.0 } else { 1.0 };
         let seconds = if still {
             0.12
-        } else if closing {
+        } else if closing && release.is_none() {
             self.opts.leave
         } else {
             self.opts.enter
@@ -76,6 +80,16 @@ impl PlateRun {
             };
             GlideSettle::timed(place, to, speed, now, seconds, launch)
         };
+        if let PlateParts::Sheet { .. } = self.parts {
+            self.paper = if let Some((drag, velocity)) = release.filter(|_| !still) {
+                let (place, speed) = self.paper.sample(now);
+                GlideSettle::timed((place - drag).clamp(0.0, 1.0), to, Some(speed - velocity), now, seconds, self.opts.launch)
+            } else {
+                steer(self.paper, seconds, self.opts.launch)
+            };
+            self.closing = closing;
+            return;
+        }
         // A direction change can interpolate two different print poses. Keep their visible mix on a reversal.
         let ink_target = f64::from(u8::from(closing));
         let (ink, speed) = if self.done(now) {
@@ -105,26 +119,37 @@ impl PlateRun {
     }
 
     pub(super) fn update(&mut self, parts: PlateParts, now: f64, still: bool) {
-        if !self.measured && parts.bounds.w > 0.0 && parts.bounds.h > 0.0 {
+        let b = parts.bounds();
+        if !self.measured && b.w > 0.0 && b.h > 0.0 {
             *self = Self::initial(self.opts, parts, now, still);
         } else {
             self.parts = parts;
         }
         if self.closing {
-            self.redirect(now, still, false);
+            self.redirect(now, still, false, None);
         }
     }
 
     pub(super) fn done(&self, now: f64) -> bool {
-        self.paper.at(now).1
-            && self.scrim.is_none_or(|glide| glide.at(now).1)
-            && (self.opts.flags & PxuiPopupPlate::PAPER_ONLY != 0
-                || self
-                    .words
-                    .iter()
-                    .zip(self.parts.rows)
-                    .all(|(run, row)| row.is_none() || run.at(now).1)
-                    && (self.parts.menu || self.words[0].at(now).1))
+        if !self.paper.at(now).1 || self.scrim.is_some_and(|glide| !glide.at(now).1) { return false; }
+        match self.parts {
+            PlateParts::Sheet { .. } => true,
+            PlateParts::Print { rows, menu, .. } => self.opts.flags & PxuiPopupPlate::PAPER_ONLY != 0
+                || self.words.iter().zip(rows).all(|(run, row)| row.is_none() || run.at(now).1)
+                    && (menu || self.words[0].at(now).1),
+        }
+    }
+
+    fn sheet_distance(ui: &Ui, bounds: Rect) -> f64 {
+        // Count the bottom safe-area ground as part of the sheet.
+        f64::from((ui.view_h - bounds.y).max(bounds.h) + 8.0)
+    }
+
+    pub(super) fn take_sheet_release(&self, ui: &mut Ui) -> Option<(f64, f64)> {
+        let PlateParts::Sheet { root, bounds } = self.parts else { return None };
+        let distance = Self::sheet_distance(ui, bounds);
+        let (offset, speed) = ui.take_sheet_dismiss(root.box_slot)?;
+        Some((offset / distance, speed / distance))
     }
 
     pub(super) fn apply(&self, ui: &mut Ui, backdrop: &Handle, stage: &Handle, still: bool) {
@@ -134,16 +159,28 @@ impl PlateRun {
             ui.request_frame();
             return;
         }
+        let p = self.paper.at(ui.now).0.clamp(0.0, 1.0);
+        let (paper, ink, rows, b, menu) = match self.parts {
+            PlateParts::Print { paper, ink, rows, bounds, menu } => (paper, ink, rows, bounds, menu),
+            PlateParts::Sheet { root, bounds } => {
+                let distance = Self::sheet_distance(ui, bounds);
+                let offset = if !still && !self.closing { ui.sheet_dismiss_offset(root.box_slot) } else { 0.0 };
+                let y = distance * (1.0 - p) + offset;
+                ui.view_offset(stage, 0.0, if still { 0.0 } else { y as f32 });
+                ui.view_opacity(stage, if still { p as f32 } else { 1.0 });
+                ui.node_mut(backdrop).look.opacity = if still { p as f32 } else { (1.0 - y / distance).clamp(0.0, 1.0) as f32 };
+                if !self.done(ui.now) { ui.request_frame(); }
+                return;
+            }
+        };
         ui.view_opacity(stage, 1.0);
-        let p = self.paper.at(ui.now).0 as f32;
-        let p = p.clamp(0.0, 1.0);
-        let b = self.parts.bounds;
+        let p = p as f32;
         let mut a = if self.opts.flags & PxuiPopupPlate::FROM_REST != 0 {
             Rect::new(b.x + b.w * 0.02, b.y + 24.0, b.w * 0.96, b.h * 0.96)
         } else {
             self.opts.origin
         };
-        if self.parts.menu && a.w > 12.0 {
+        if menu && a.w > 12.0 {
             if b.y > a.y + a.h - 6.0 {
                 (a.y, a.h) = (b.y, 2.0);
             } else if b.y + b.h < a.y + 6.0 {
@@ -173,8 +210,8 @@ impl PlateRun {
             let entry = window(q, self.opts.ink_start, self.opts.ink_end);
             ui.view_opacity(view, entry + (window(p, 0.3, 0.8) - entry) * exit);
         };
-        let paper = &self.parts.paper;
-        let ink = &self.parts.ink;
+        let paper = &paper;
+        let ink = &ink;
         let own_ink = self.opts.flags & PxuiPopupPlate::PAPER_ONLY != 0;
         let reset = |ui: &mut Ui, view| {
             ui.view_offset(view, 0.0, 0.0);
@@ -183,7 +220,7 @@ impl PlateRun {
         if still {
             reset(ui, paper);
             reset(ui, ink);
-            for row in self.parts.rows.iter().flatten() {
+            for row in rows.iter().flatten() {
                 reset(ui, row);
                 ui.view_opacity(row, 1.0);
             }
@@ -195,9 +232,9 @@ impl PlateRun {
             ui.view_opacity(paper, 1.0);
             if own_ink {
                 ui.view_opacity(ink, f32::from(!self.closing));
-            } else if self.parts.menu {
+            } else if menu {
                 ui.view_opacity(ink, 1.0);
-                for (i, row) in self.parts.rows.iter().enumerate() {
+                for (i, row) in rows.iter().enumerate() {
                     if let Some(row) = row {
                         print(
                             ui,

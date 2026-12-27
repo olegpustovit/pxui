@@ -187,3 +187,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.55 | Adds pxui_ui_edge_back_travel. Both travel calls report the projected verdict at lift and preserve the settle completion events. |
 | 2.56 | Adds pxui_ui_modal_surfaces to replace or omit a single modal’s scrim and edge ground. |
 | 2.57 | Adds pxui_ui_popup_plate and the PxuiPopupPlate options for retained menu paper and ink. |
+| 2.58 | Adds the bottom-sheet flag to the existing PxuiPopupPlate record. |

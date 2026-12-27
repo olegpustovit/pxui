@@ -1,22 +1,24 @@
 //! Modals that arrive and leave (`ui_core/modal_motion.rs`).
 use crate::support::{frame_at, move_to, new_ui, press, release};
-use input::{Event, Key};
+use input::{Event, Key, Touch, TouchPhase};
 use pxui_core::{geom::Rgba, theme::Theme, ui::*};
-use pxui_types::ui::Presentation;
+use pxui_types::{ffi::PxuiPopupPlate, ui::Presentation};
 
 const RED: Rgba = Rgba::rgb(200, 0, 0);
+const PAPER: Rgba = Rgba::rgb(25, 100, 170);
 
-struct Page { ui: Ui, frame: input::frame::Frame, time: f64, open: bool, present: Presentation, field: bool, under: usize, value: String, builds: usize, sheet: Option<Handle> }
+struct Page { ui: Ui, frame: input::frame::Frame, time: f64, open: bool, present: Presentation, plate: bool, field: bool, under: usize, value: String, builds: usize, sheet: Option<Handle> }
 
 impl Page {
     fn new(present: Presentation, moves: bool) -> Self {
         let mut ui = new_ui(None);
         let mut theme = Theme::default();
         (theme.tokens.motion.normal, theme.tokens.motion.slow, theme.tokens.reduced_motion) = (0.2, 0.4, !moves);
+        theme.modal.idle.fill = PAPER;
         ui.set_theme(theme);
         ui.set_a11y(true);
         ui.modal_motion = Some(Rgba::rgba(0, 0, 0, 100));
-        let mut page = Self { ui, frame: frame_at(vec![], 2.0, 0.0, Vec::with_capacity(8)), time: 0.0, open: false, present, field: false, under: 0, value: "text".into(), builds: 0, sheet: None };
+        let mut page = Self { ui, frame: frame_at(vec![], 2.0, 0.0, Vec::with_capacity(8)), time: 0.0, open: false, present, plate: false, field: false, under: 0, value: "text".into(), builds: 0, sheet: None };
         page.step(0.0, &[]);
         page
     }
@@ -25,9 +27,10 @@ impl Page {
         self.frame.input.t = self.time;
         self.frame.input.events.clear();
         self.frame.input.events.extend_from_slice(events);
-        let Self { ui, open, present, field, under, value, builds, sheet, .. } = self;
+        let Self { ui, open, present, plate, field, under, value, builds, sheet, .. } = self;
         ui.frame(&self.frame, &mut |ui| {
             if *open {
+                if *plate { ui.popup_plate(PxuiPopupPlate::bottom_sheet()); }
                 let overlay = Overlay::DEFAULT.present(*present).w_px(200.0).name("sheet");
                 let root = ui.modal_root("sheet", &overlay, &mut |ui| {
                     *builds += 1;
@@ -203,7 +206,85 @@ fn modal_motion_moves_a_menu_without_a_backdrop() {
     assert!(step(2.1, false, &[]).0.is_none(), "gone");
 }
 
+fn plate_sample(p: &Page, rest: f32, distance: f32) {
+    let out = p.ui.output();
+    let mut shapes = out.draw.iter().flat_map(|l| l.instances.iter());
+    let paper = shapes.clone().find(|i| i.color[..3] == [25, 100, 170]).expect("sheet paper");
+    let ink = shapes.clone().find(|i| i.color[..3] == [200, 0, 0]).expect("sheet ink");
+    let stage = out.views.iter().find(|(i, _)| *i == ink.view).unwrap().1;
+    assert_eq!(paper.view, ink.view);
+    assert_eq!((paper.color[3], ink.color[3], stage.opacity), (255, 255, 1.0));
+    let scrim = shapes.find(|i| i.color[..3] == [0, 0, 0] && i.view == 0).expect("scrim");
+    let progress = (1.0 - (p.y() - rest) / distance).clamp(0.0, 1.0);
+    assert!((f32::from(scrim.color[3]) - progress * 100.0).abs() <= 1.0, "scrim {scrim:?}, p={progress}");
+}
+
+fn bottom_plate_moves_full_ink_and_scrim_together() {
+    let mut p = Page::new(Presentation::Bottom, true);
+    p.plate = true;
+    p.open = true;
+    p.settle();
+    let rest = p.y();
+    let distance = 240.0 - rest + 8.0;
+    p.open = false;
+    p.step(0.01, &[]);
+    p.step(0.10, &[]);
+    plate_sample(&p, rest, distance);
+    let s = 0.10_f32 / (0.56 * 0.8);
+    let remaining = (1.0 - s).powi(3) * (1.0 + 15.0 * s) / (1.0 + 6.0 * s).powi(2);
+    assert!((p.y() - (rest + distance * (1.0 - remaining))).abs() < 0.1);
+    assert!(!p.read());
+    p.step(0.35, &[]);
+    assert!(!p.shown() && !p.ui.wants_frame(&[], p.time + 0.01));
+
+    p.open = true;
+    p.step(0.05, &[]);
+    p.step(0.05, &[]);
+    p.step(0.1, &[]);
+    assert!(p.y() > rest && p.y() < 240.0, "sheet at {}", p.y());
+    plate_sample(&p, rest, distance);
+    p.settle();
+    assert_eq!(p.y(), rest);
+    p.ui.destroy();
+}
+
+fn touch_plate_to_dismiss(p: &mut Page) {
+    let sheet = p.ui.rect(&p.sheet.unwrap());
+    let point = (f64::from(sheet.x + 45.0), f64::from(sheet.y + 10.0));
+    for (phase, offset) in [(TouchPhase::Began, 0.0), (TouchPhase::Moved, 13.0), (TouchPhase::Moved, 47.0), (TouchPhase::Ended, 47.0)] {
+        let event = Event::Touch(Touch { device: 9, finger: 1, point: (point.0, point.1 + offset), time: p.time + 0.02, pressure: 1.0, phase });
+        let previous = p.y();
+        p.step(0.02, &[event]);
+        if phase == TouchPhase::Ended {
+            assert!(!p.open && !p.read());
+            // No jump back to rest or to the start of the exit curve when the contact lifts.
+            assert!((p.y() - previous).abs() < 0.1, "from {previous} to {}", p.y());
+            plate_sample(p, sheet.y, 240.0 - sheet.y + 8.0);
+        }
+    }
+}
+
+fn bottom_plate_touch_dismiss_stays_warm() {
+    let mut p = Page::new(Presentation::Bottom, true);
+    p.plate = true;
+    let cycle = |p: &mut Page| {
+        p.open = true;
+        p.settle();
+        touch_plate_to_dismiss(p);
+        p.settle();
+        assert!(!p.shown());
+    };
+    cycle(&mut p);
+    cycle(&mut p);
+    mem_sys::local_reset();
+    cycle(&mut p);
+    assert_eq!(mem_sys::local_alloc_count(), 0);
+    p.ui.destroy();
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("bottom_plate_moves_full_ink_and_scrim_together", bottom_plate_moves_full_ink_and_scrim_together),
+    ("bottom_plate_touch_dismiss_stays_warm", bottom_plate_touch_dismiss_stays_warm),
     ("modal_motion_slides_a_centred_sheet_that_the_keyboard_pushes", modal_motion_slides_a_centred_sheet_that_the_keyboard_pushes),
     ("modal_motion_moves_a_menu_without_a_backdrop", modal_motion_moves_a_menu_without_a_backdrop),
     ("modal_motion_arrives_and_leaves_by_itself", modal_motion_arrives_and_leaves_by_itself),

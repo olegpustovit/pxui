@@ -51,7 +51,9 @@ impl Ui {
         let still = self.theme().tokens.reduced_motion;
         let known = self.staged.iter_mut().find(|s| s.key == key);
         let plate = plate.map(|(opts, parts)| {
-            let mut run = known.as_ref().and_then(|s| s.plate).unwrap_or_else(|| PlateRun::initial(opts, parts, self.now, still));
+            let mut run = known.as_ref().and_then(|s| s.plate)
+                .filter(|run| std::mem::discriminant(&run.parts) == std::mem::discriminant(&parts))
+                .unwrap_or_else(|| PlateRun::initial(opts, parts, self.now, still));
             run.update(parts, self.now, still);
             run
         });
@@ -116,7 +118,10 @@ impl Ui {
         let v = self.slots[slot].view;
         if v == NO_VIEW || modal.phase == Phase::Unmeasured { return false; }
         if let Some(plate) = &mut modal.plate {
-            if modal.phase != Phase::Leaving { plate.redirect(self.now, tokens.reduced_motion, true); }
+            if modal.phase != Phase::Leaving {
+                let release = plate.take_sheet_release(self);
+                plate.redirect(self.now, tokens.reduced_motion, true, release);
+            }
             if plate.done(self.now) { return false; }
         } else if !tokens.moves() || modal.phase == Phase::Leaving && self.tween_of(slot).is_none() { return false; }
         // the stage shows what it last built: a press or a focus that changed since is not drawn, anything global ends it at once

@@ -1735,7 +1735,7 @@ pub struct PxuiGestureOut {
 pub struct PxuiPopupPlate {
     /// Number of bytes available in this record.
     pub size: u32,
-    /// Flags: bit 0 derives the origin from the resting card, bit 1 leaves open content to the caller.
+    /// Flags: bit 0 derives the card origin, bit 1 leaves open content to the caller, bit 2 slides a bottom sheet whole.
     pub flags: u32,
     /// Window-point rectangle of the key which opened the surface.
     pub origin: crate::geom::Rect,
@@ -1760,6 +1760,22 @@ impl PxuiPopupPlate {
     pub const FROM_REST: u32 = 1;
     /// Paint only the paper and scrim. The caller animates the content.
     pub const PAPER_ONLY: u32 = 2;
+    /// A bottom sheet slides as one surface with a scrim at the same progress.
+    pub const BOTTOM_SHEET: u32 = 4;
+
+    /// Slide a modal using [Presentation::Bottom](crate::ui::Presentation::Bottom) in as one surface.
+    /// The opening takes 560 ms and an exit without a flick takes 80 percent of that time.
+    /// The paper and its content stay fully opaque in motion. Reduced motion fades the sheet in place.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::ffi::PxuiPopupPlate;
+    /// assert_eq!(PxuiPopupPlate::bottom_sheet().enter, 0.56);
+    /// ```
+    pub const fn bottom_sheet() -> Self {
+        Self { flags: Self::BOTTOM_SHEET, enter: 0.56, leave: 0.56 * 0.8, launch: 0.0, beat: 0.0, rise: 0.0, ink_start: 0.0, ink_end: 1.0, ..Self::card_from_rest() }
+    }
 
     /// A paper rectangle and separately staggered ink for the next popup.
     /// The origin is in window points. Adjust the arrival, departure and ink fields for a card.
@@ -1810,7 +1826,7 @@ impl PxuiPopupPlate {
         Self { flags: Self::FROM_REST, ..Self::card(crate::geom::Rect::new(0.0, 0.0, 0.0, 0.0)) }
     }
 
-    /// Move the paper and scrim. The caller choreographs its own content, including any exit paint.
+    /// Move a printed plate's paper and scrim. The caller choreographs its own content, including exit paint.
     /// Allocates: never.
     /// Panics: never.
     ///

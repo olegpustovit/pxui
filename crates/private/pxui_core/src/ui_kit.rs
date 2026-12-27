@@ -717,22 +717,24 @@ impl Ui {
     /// `panel`, returning the panel's root.
     pub fn panel_root(&mut self, key: &str, overlay: &Overlay, f: &mut dyn FnMut(&mut Ui)) -> Handle {
         let opts = panel_opts(overlay, 280.0);
-        self.sheet(&opts, if opts.window { Sheet::Window } else { Sheet::Panel }, key, Some(overlay.name.unwrap_or("")), None, (Presentation::Centered, DismissOpts::DEFAULT), 180.0, f)
+        self.sheet(&opts, if opts.window { Sheet::Window } else { Sheet::Panel }, key, Some(overlay.name.unwrap_or("")), None, (Presentation::Centered, DismissOpts::DEFAULT, false), 180.0, f)
     }
 
     /// A sheet of `kind`: its node (named `name`, the label when `None`; given `role` and its states before the body runs, so a
     /// registered body may set another), then the body of that kind around the caller's content.
     /// A bottom or full-screen `present` takes the drag-to-dismiss with `dismiss`'s thresholds and is moved down by the drag.
     #[allow(clippy::too_many_arguments)]
-    fn sheet(&mut self, opts: &PanelOpts, kind: Sheet, label: &str, name: Option<&str>, role: Option<(Role, u32)>, style: (Presentation, DismissOpts), min_width: f32, f: &mut dyn FnMut(&mut Ui)) -> UiBox {
-        let (present, dismiss) = style;
+    fn sheet(&mut self, opts: &PanelOpts, kind: Sheet, label: &str, name: Option<&str>, role: Option<(Role, u32)>, style: (Presentation, DismissOpts, bool), min_width: f32, f: &mut dyn FnMut(&mut Ui)) -> UiBox {
+        let (present, dismiss, staged_drag) = style;
         let (node, previous) = self.panel_enter_width(opts, label, min_width);
         if let Some(name) = name { self.a11y_name(&node, name); }
         if let Some((role, states)) = role { self.set_role(&node, role, states); }
         if present != Presentation::Centered {
             // the engine's drag-to-dismiss on the sheet's node; its offset moves the sheet down (the commit closes it at the next build)
             let drag = self.dismiss(&node, dismiss.fraction.unwrap_or(0.0), dismiss.velocity.unwrap_or(0.0));
-            self.node_mut(&node).at = Some((opts.x, opts.y + drag.offset)).into();
+            if !staged_drag {
+                self.node_mut(&node).at = Some((opts.x, opts.y + drag.offset)).into();
+            }
         }
         let c = PanelConfig { node, present };
         // a body is given the sheet's name, never its key (a label's part after `##`)
@@ -811,7 +813,10 @@ impl Ui {
     /// `name` is the sheet's accessible name, given before its body runs (`None`: the label).
     #[allow(clippy::too_many_arguments)]
     pub fn popup_with_related(&mut self, opts: PopupOpts, at: (f32, f32), width: f32, height: f32, label: &str, name: Option<&str>, keep: &[Rect], related: &[i64], f: &mut dyn FnMut(&mut Ui)) -> Option<UiBox> {
-        let plate = self.take_popup_plate();
+        use crate::ui_core::plate_motion::PlateParts;
+        use pxui_types::ffi::PxuiPopupPlate;
+        let plate = self.take_popup_plate().filter(|plate| plate.flags & PxuiPopupPlate::BOTTOM_SHEET == 0 || opts.present == Presentation::Bottom);
+        let bottom_plate = plate.is_some_and(|plate| plate.flags & PxuiPopupPlate::BOTTOM_SHEET != 0);
         let (x, y) = at;
         let [scrim, ground_fill] = if opts.role == Role::Dialog { std::mem::take(&mut self.modal_surfaces) } else { [None; 2] };
         let key = key_of(self.current_seed(), label);
@@ -872,7 +877,7 @@ impl Ui {
         // a menu is already sized to the visible content, which can be narrower than a panel's minimum
         let min_width = if opts.role == Role::Menu { 0.0 } else { 180.0 };
         let kind = if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup };
-        let style = (opts.present, opts.dismiss);
+        let style = (opts.present, opts.dismiss, bottom_plate);
         let layer = if opts.role == Role::Dialog { LayerRole::Modal } else { LayerRole::Popup };
         // A submenu normally rides with its own menu. Explicit modal surfaces also need a stage without motion.
         let moves = self.modal_motion.is_some() && (opts.role == Role::Dialog || opts.role == Role::Menu && !opts.attached);
@@ -888,7 +893,7 @@ impl Ui {
                 let mut parts = None;
                 self.view_in(nodes.1, "modal-stage", self.frame_index(), true, true, &mut |ui| {
                     let ground = (edge && ground_fill != Some(Rgba::default())).then(|| ui.node_keyed(key_of(key, "modal-ground"), Node { w: Size::Px(across), h: Size::Px(window), ..Node::DEFAULT }));
-                    let fill = if plate.is_some() {
+                    let fill = if plate.is_some() && !bottom_plate {
                         let paper = ui.node_keyed(key_of(key, "plate-paper"), Node::column().w_px(bounds.w).h_px(bounds.h).at(bounds.x, bounds.y));
                         let ink = ui.node_keyed(key_of(key, "plate-ink"), Node::column().w_px(across).h_px(window).at(0.0, 0.0));
                         let menu = opts.role == Role::Menu;
@@ -903,10 +908,11 @@ impl Ui {
                         ui.view_in(paper, "plate-paper", ui.frame_index(), true, false, &mut |ui| {
                             ui.node_ref("paper", &Node::column().w(Size::Grow).h(Size::Grow).look(look));
                         });
-                        parts = Some(crate::ui_core::plate_motion::PlateParts { paper, ink, rows, bounds, menu });
+                        parts = Some(PlateParts::Print { paper, ink, rows, bounds, menu });
                         look.fill
                     } else {
                         root = ui.sheet(&popts, kind, label, name, Some((opts.role, modal)), style, min_width, f);
+                        if bottom_plate { parts = Some(PlateParts::Sheet { root, bounds }); }
                         ui.node_mut(&root).look.fill
                     };
                     if let Some(ground) = ground {
@@ -963,7 +969,7 @@ impl Ui {
         let mut sheet = root;
         self.view_in(root, "contextual-popup", self.frame_index(), true, false, &mut |ui| {
             sheet = ui.sheet(&opts, Sheet::Popup, "sheet", Some(name), Some((Role::Menu, 0)),
-                (Presentation::Centered, DismissOpts::DEFAULT), 0.0, &mut |ui| f(ui, root));
+                (Presentation::Centered, DismissOpts::DEFAULT, false), 0.0, &mut |ui| f(ui, root));
         });
         self.view_offset(&root, 0.0, pose.dy);
         self.view_clip(&root, pose.clip);
