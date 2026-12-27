@@ -444,6 +444,7 @@ impl Ui {
     /// position and width determine which corner stays fixed. A choice returns its index as usual
     /// and keeps the menu mounted so the app can change step. Stop declaring the menu to close it.
     /// Uses an ordinary printed menu plate. Menus with MenuContext keep their own presentation.
+    /// Turning on reduced motion settles any moving paper immediately and fades in its new rows.
     /// Allocates: never on a warm frame.
     /// Identity: step identifies the row set within this menu key, including when stepping back.
     /// Panics: outside a build or if the library refuses invalid geometry or motion.

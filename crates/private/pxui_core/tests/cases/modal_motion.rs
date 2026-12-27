@@ -439,6 +439,23 @@ fn menu_step_counts_a_press_on_paper_outside_the_new_bounds_as_inside() {
     m.ui.destroy();
 }
 
+fn menu_step_reduced_motion_stops_paper_already_moving() {
+    let mut m = MenuPage::new(false);
+    let a = m.paper().unwrap();
+    m.step(1.0, Some(1), &[]);
+    m.step(1.06, Some(1), &[]);
+    let mut theme = Theme::default();
+    theme.popup.idle.fill = PAPER;
+    theme.tokens.reduced_motion = true;
+    m.ui.set_theme(theme);
+    m.step(1.07, Some(1), &[]);
+    let still = m.paper().unwrap();
+    m.step(1.10, Some(1), &[]);
+    bounds_near(m.paper().unwrap(), still);
+    bounds_near(still, [a[0] - 50.0, a[1], a[2], a[3] + 24.0]);
+    m.ui.destroy();
+}
+
 fn menu_step_reduced_motion_and_warm_frames() {
     let mut m = MenuPage::new(true);
     let a = m.paper().unwrap();
@@ -502,6 +519,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("menu_step_reversal_keeps_paper_position_and_speed", menu_step_reversal_keeps_paper_position_and_speed),
     ("menu_step_replaces_input_focus_and_accessibility_on_the_change", menu_step_replaces_input_focus_and_accessibility_on_the_change),
     ("menu_step_counts_a_press_on_paper_outside_the_new_bounds_as_inside", menu_step_counts_a_press_on_paper_outside_the_new_bounds_as_inside),
+    ("menu_step_reduced_motion_stops_paper_already_moving", menu_step_reduced_motion_stops_paper_already_moving),
     ("menu_step_reduced_motion_and_warm_frames", menu_step_reduced_motion_and_warm_frames),
     ("printed_plate_instant_scrim_arrives_full_and_keeps_its_exit", printed_plate_instant_scrim_arrives_full_and_keeps_its_exit),
     ("bottom_plate_moves_full_ink_and_scrim_together", bottom_plate_moves_full_ink_and_scrim_together),

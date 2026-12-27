@@ -27,6 +27,7 @@ struct StepMotion {
     edges: [GlideSettle; 4],
     ink: GlideSettle,
     rise: f32,
+    reduced: bool,
 }
 
 fn edges(b: Rect) -> [f64; 4] {
@@ -42,6 +43,17 @@ impl StepMotion {
             let (place, speed) = from[i];
             GlideSettle::timed(place, to[i], (speed != 0.0).then_some(speed), now, seconds, launch)
         })
+    }
+
+    fn opacity(&self, p: f32) -> f32 {
+        if self.reduced { p } else { ((p - 0.1) / 0.5).clamp(0.0, 1.0) }
+    }
+
+    fn reduce(&mut self, now: f64, bounds: Rect) {
+        let ink = self.opacity(self.ink.at(now).0.clamp(0.0, 1.0) as f32);
+        self.edges = edges(bounds).map(|p| GlideSettle::timed(p, p, None, now, 0.0, 0.0));
+        self.ink = GlideSettle::timed(f64::from(ink), 1.0, None, now, 0.12, 0.0);
+        self.reduced = true;
     }
 
     fn done(&self, now: f64) -> bool {
@@ -133,6 +145,8 @@ impl PlateRun {
             let end = if closing { Self::origin(&self.opts, self.parts.bounds(), true) } else { self.parts.bounds() };
             step.edges = StepMotion::travel(step.bounds(now), end, now, if still { 0.0 } else { seconds }, self.opts.launch);
             let (ink, speed) = step.ink.sample(now);
+            let (ink, speed) = if still && !step.reduced { (f64::from(step.opacity(ink as f32)), 0.0) } else { (ink, speed) };
+            step.reduced |= still;
             step.ink = GlideSettle::timed(ink, to, Some(speed), now, seconds, 0.0);
         }
         // A direction change can interpolate two different print poses. Keep their visible mix on a reversal.
@@ -184,6 +198,7 @@ impl PlateRun {
                 edges: StepMotion::travel(from, b, now, if still { 0.0 } else { seconds }, 6.0),
                 ink: GlideSettle::timed(0.0, 1.0, None, now, seconds, if still { 0.0 } else { 6.0 }),
                 rise: (step.pressed_y - b.y).clamp(-80.0, 80.0) * 0.35,
+                reduced: still,
             });
             self.paper = GlideSettle::timed(1.0, 1.0, None, now, 0.0, 0.0);
             self.words = [self.paper; ROWS];
@@ -191,7 +206,13 @@ impl PlateRun {
         } else {
             self.step_id = step.map(|step| step.id);
             // Once at rest, all future layout and the normal close use the new menu as usual.
-            if !self.closing && self.step_motion.is_some_and(|motion| motion.done(now)) { self.step_motion = None; }
+            if !self.closing {
+                if self.step_motion.is_some_and(|motion| motion.done(now)) {
+                    self.step_motion = None;
+                } else if still && let Some(motion) = &mut self.step_motion && !motion.reduced {
+                    motion.reduce(now, b);
+                }
+            }
         }
         self.parts = parts;
         if self.closing {
@@ -304,8 +325,8 @@ impl PlateRun {
                 ui.view_opacity(row, 1.0);
             }
             reset(ui, ink);
-            ui.view_offset(ink, 0.0, if still { 0.0 } else { step.rise * (1.0 - ink_p) });
-            ui.view_opacity(ink, if still { ink_p } else { window(ink_p, 0.1, 0.6) });
+            ui.view_offset(ink, 0.0, if step.reduced { 0.0 } else { step.rise * (1.0 - ink_p) });
+            ui.view_opacity(ink, step.opacity(ink_p));
         } else if still {
             reset(ui, paper);
             reset(ui, ink);
