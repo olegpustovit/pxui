@@ -1787,16 +1787,38 @@ impl PxuiPopupPlate {
     }
 
     /// The name or confirmation dialog uses one form with no rise or stagger.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::{ffi::PxuiPopupPlate, geom::Rect};
+    /// assert_eq!(PxuiPopupPlate::dialog(Rect::new(0.0, 0.0, 24.0, 20.0)).beat, 0.0);
+    /// ```
     pub const fn dialog(origin: crate::geom::Rect) -> Self {
         Self { beat: 0.0, rise: 0.0, ink_end: 0.6, ..Self::card(origin) }
     }
 
     /// A card with no source key. The origin sits 24 points below its rest at 96 percent size.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::ffi::PxuiPopupPlate;
+    /// assert_eq!(PxuiPopupPlate::card_from_rest().flags, PxuiPopupPlate::FROM_REST);
+    /// ```
     pub const fn card_from_rest() -> Self {
         Self { flags: Self::FROM_REST, ..Self::card(crate::geom::Rect::new(0.0, 0.0, 0.0, 0.0)) }
     }
 
     /// Move the paper and scrim. The caller choreographs its own content, including any exit paint.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::ffi::PxuiPopupPlate;
+    /// let plate = PxuiPopupPlate::card_from_rest().paper_only();
+    /// assert_ne!(plate.flags & PxuiPopupPlate::PAPER_ONLY, 0);
+    /// ```
     pub const fn paper_only(self) -> Self { Self { flags: self.flags | Self::PAPER_ONLY, ..self } }
 }
 
