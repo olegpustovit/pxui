@@ -571,6 +571,7 @@ struct ViewRec {
     outer: Rect,
     screen: Rect,
     stamp: u64,
+    composed_shown: bool,
     /// the transforms of the views around it composed (`q = pa * p + pb`, window points), applied
     /// after its own: identity unless an enclosing view is scaled or transformed
     pa: [f32; 4],
@@ -648,6 +649,7 @@ impl ViewRec {
             outer: UNBOUNDED,
             screen: Rect::new(0.0, 0.0, 0.0, 0.0),
             stamp: 0,
+            composed_shown: false,
             pa: IDENTITY_2X2,
             pb: [0.0; 2],
             flat: true,
@@ -10808,28 +10810,35 @@ impl Ui {
         false
     }
 
-    /// Compose view `v`'s entry from its parent's.
-    fn compose(&mut self, v: u32) {
+    /// Compose the view entry and paint visibility from the same parent walk.
+    fn compose(&mut self, v: u32, out: Option<&mut Vec<(u16, ViewEntry)>>) -> bool {
         let stamp = self.stamp;
-        if v == 0 || self.views[v as usize].stamp == stamp {
-            return;
+        if v == 0 { return false; }
+        let r = &self.views[v as usize];
+        if r.stamp == stamp {
+            if r.composed_shown && let Some(out) = out { out.push((r.index, r.entry())); }
+            return r.composed_shown;
         }
-        let parent = self.views[v as usize].parent;
-        self.compose(parent);
+        let parent = r.parent;
+        let parent_shown = self.compose(parent, None);
         // A child can compose a recycled parent before the refresh loop reaches it.
         let r = &self.views[v as usize];
+        let p = &self.views[parent as usize];
+        let shown = r.visited == self.painted || (parent != 0 &&
+            if p.visited == self.painted { p.kept == self.painted } else { parent_shown });
         let tracked = r.index != 0 && r.slot != NONE;
-        let old_entry = r.entry();
-        let old_cover = (tracked && self.shown(v) && !self.full_damage
+        let old_entry = tracked.then(|| r.entry());
+        let old_cover = (tracked && shown && !self.full_damage
             && (self.promotion.current.is_empty() || !self.promoted_view(r.index)))
             .then(|| (r.cover(r.screen), r.drawn.map(|d| r.window_cover(d))));
         let pxf = self.views[parent as usize].xf;
         let p = &self.views[pxf as usize];
         let (pshift, palpha, pouter) = (p.shift, p.alpha, p.outer);
         // the enclosing transforms: none at the root, else the parent entry's composed with its own
-        let (pa, pb) = if pxf == 0 || (p.plain() && p.parent_plain()) { (IDENTITY_2X2, [0.0; 2]) } else { p.affine() };
+        let (pa, pb) = if p.flat { (IDENTITY_2X2, [0.0; 2]) } else { p.affine() };
         let c = self.views[v as usize].box_clip;
-        let box_clip = p.cover(Rect::new(c.x + pshift.0, c.y + pshift.1, c.w, c.h));
+        let local = Rect::new(c.x + pshift.0, c.y + pshift.1, c.w, c.h);
+        let box_clip = if p.flat { local } else { p.cover(local) };
         let slot = self.views[v as usize].slot;
         let (dx, dy, opacity, scale, reveal) = if let Some(i) = self.tween_of(slot) {
             if let Some(pose) = self.independent_pose(&self.tweens[i], self.now) {
@@ -10847,6 +10856,7 @@ impl Ui {
         };
         let r = &mut self.views[v as usize];
         r.stamp = stamp;
+        r.composed_shown = shown;
         let mut local_clip = None;
         if r.index == 0 {
             (r.shift, r.alpha, r.outer) = (pshift, palpha, pouter);
@@ -10877,7 +10887,10 @@ impl Ui {
         r.flat = r.plain() && r.parent_plain();
         let b = r.built_rect;
         r.screen = Rect::new(b.x + r.shift.0, b.y + r.shift.1, b.w, b.h).intersect(local_clip.unwrap_or(r.outer));
-        if tracked && r.entry() != old_entry {
+        if let Some(old_entry) = old_entry {
+            let entry = r.entry();
+            if shown && let Some(out) = out { out.push((r.index, entry)); }
+            if entry == old_entry { return shown; }
             if let Some((old_cover, old_drawn)) = old_cover {
                 let cover = if r.flat { r.screen } else { r.cover(r.screen) };
                 let drawn = r.drawn.map(|d| r.window_cover(d));
@@ -10890,6 +10903,7 @@ impl Ui {
             }
             self.invalidate_a11y_view(v);
         }
+        shown
     }
 
     /// Recompose every shown view's entry into `view_out`; the damage gets each moved view's old
@@ -10904,11 +10918,7 @@ impl Ui {
                 continue;
             }
             // Culled views still place rect/accessibility queries, without retaining draw runs.
-            self.compose(v);
-            if self.shown(v) {
-                let r = &self.views[v as usize];
-                out.push((r.index, r.entry()));
-            }
+            self.compose(v, Some(&mut out));
         }
         let changed = out != self.view_out;
         self.a11y_dirty |= changed;

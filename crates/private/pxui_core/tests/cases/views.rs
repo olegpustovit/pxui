@@ -235,6 +235,56 @@ pub fn window_pxui_view_offset() {
     ui.destroy();
 }
 
+pub fn window_pxui_nested_view_refresh_keeps_paint_and_accessibility_aligned() {
+    use pxui_core::a11y::Role;
+    let mut ui = new_ui(None);
+    ui.set_a11y(true);
+    let (outer, label, revision) = (Cell::new(None), Cell::new(None), Cell::new(0));
+    let mut build = |ui: &mut Ui| {
+        outer.set(Some(ui.view("outer", revision.get(), Size::Px(120.0), Size::Px(100.0), &mut |ui| {
+            if revision.get() == 0 {
+                ui.view_flat("flat", 0, Size::Px(80.0), Size::Px(60.0), &mut |ui| {
+                    ui.view("inner", 0, Size::Px(60.0), Size::Px(40.0), &mut |ui| {
+                        let node = ui.node_ref("label", &Node::DEFAULT.w_px(20.0).h_px(12.0).at(8.0, 6.0)
+                            .look(Look::NONE.fill(RED)).role(Role::Label));
+                        ui.a11y_name(&node, "Leaf");
+                        label.set(Some(node));
+                    });
+                });
+            }
+        })));
+    };
+    let mut frame = at(0.0, vec![]);
+    ui.frame(&frame, &mut build);
+    frame.input.t = 0.1;
+    ui.frame(&frame, &mut build);
+    assert_eq!(ui.rebuilt_views(), 0);
+    let leaf = label.get().unwrap();
+    let before = ui.rect(&leaf);
+    let instances = ui.output().draw[0].instances.clone();
+    let red_view = instances.iter().find(|i| i.color == [200, 0, 0, 255]).unwrap().view;
+    assert!(ui.output().views.iter().any(|(index, _)| *index == red_view));
+    ui.drawn(0);
+    mem_sys::local_reset();
+    ui.view_transform(&outer.get().unwrap(), 1.5, [1.0, 0.0, 0.0, 1.0], (0.0, 0.0));
+    assert_eq!(mem_sys::local_alloc_count(), 0);
+    let after = ui.rect(&leaf);
+    assert_ne!(before, after);
+    assert_eq!(ui.output().draw[0].instances, instances);
+    assert!(ui.output().damage.covers(before) && ui.output().damage.covers(after));
+    frame.input.t = 0.2;
+    ui.frame(&frame, &mut build);
+    let published = ui.output().a11y;
+    assert_eq!(published.nodes.iter().find(|node| published.str(node.name) == "Leaf").unwrap().rect, after);
+    revision.set(1);
+    frame.input.t = 0.3;
+    ui.frame(&frame, &mut build);
+    assert!(!ui.output().views.iter().any(|(index, _)| *index == red_view));
+    let published = ui.output().a11y;
+    assert!(published.nodes.iter().all(|node| published.str(node.name) != "Leaf"));
+    ui.destroy();
+}
+
 /// A view that draws outside its own box (a moat or a shadow around a leaving sheet) is damaged there too when it moves
 /// or fades: nothing else repaints that part, and what it showed would stay on screen.
 pub fn window_pxui_view_overflow_damage() {
@@ -1909,6 +1959,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges", window_pxui_full_damage_uploads_fresh_and_relocated_kept_ranges),
     ("window_pxui_view_damage", window_pxui_view_damage),
     ("window_pxui_view_overflow_damage", window_pxui_view_overflow_damage),
+    ("window_pxui_nested_view_refresh_keeps_paint_and_accessibility_aligned", window_pxui_nested_view_refresh_keeps_paint_and_accessibility_aligned),
     ("window_pxui_view_overflow_damage_of_moved_children", window_pxui_view_overflow_damage_of_moved_children),
     ("window_pxui_settle_keeps_the_earlier_builds_damage", window_pxui_settle_keeps_the_earlier_builds_damage),
     ("window_pxui_moved_view_under_an_earlier_record_is_damaged", window_pxui_moved_view_under_an_earlier_record_is_damaged),
