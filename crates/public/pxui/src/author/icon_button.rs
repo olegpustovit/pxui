@@ -135,7 +135,7 @@ impl<'a> IconButton<'a> {
     /// ```
     /// use pxui::{theme::Curve, IconButton};
     /// const EASE: Curve = Curve::Bezier { duration: 0.24, points: [0.16, 1.0, 0.3, 1.0] };
-    /// const KEY: IconButton = IconButton::sized(36.0, 36.0).press_scale(0.96).press_curves(&[Curve::Spring { omega: 80.0 }, EASE]);
+    /// const KEY: IconButton = IconButton::sized(36.0, 36.0).press_scale(0.96).press_curves(&[Curve::Glide { duration: 0.08, c: 7.0 }, EASE]);
     /// let _ = KEY;
     /// ```
     pub const fn press_curves(mut self, curves: &'static [Curve; 2]) -> IconButton<'a> { self.press = Some(curves); self }
@@ -356,7 +356,8 @@ mod tests {
         let text = "icon_button.body = recording";
         ui.set_theme(&crate::ThemeHandle::parse(&text).unwrap()).unwrap();
         assert_eq!(ui.theme().body.icon_button, id);
-        for (button, seen) in [(KEY, core::ptr::null()), (KEY.press_curves(&EASED), EASED.as_ptr()), (IconButton::DEFAULT, core::ptr::null())] {
+        static GLIDING: [crate::theme::Curve; 2] = [crate::theme::Curve::Glide { duration: 0.08, c: 7.0 }, crate::theme::Curve::Glide { duration: 0.24, c: 9.0 }];
+        for (button, seen) in [(KEY, core::ptr::null()), (KEY.press_curves(&EASED), EASED.as_ptr()), (KEY.press_curves(&GLIDING), GLIDING.as_ptr()), (IconButton::DEFAULT, core::ptr::null())] {
             testing::frame(&mut ui, &[], &mut |ui| { ui.icon_button("k", PLAY, "Play", &button); });
             assert_eq!(CURVES.with(|s| s.get()), seen);
         }

@@ -106,15 +106,15 @@ unsafe fn icon_button_call(ui: *mut PxuiUi, desc: *const PxuiIconButtonDesc, out
 }
 
 /// The two press curves behind `press` (null: `Some(None)`, the kit's), checked before they are read as `Curve`s: `None` for a pointer
-/// that is not 4-aligned or a curve whose kind byte is past `Steps`. Their parameters are the trusted entry's to check (`Curve::valid`).
+/// that is not 4-aligned or a curve whose kind byte is past `Glide`. Their parameters are the trusted entry's to check (`Curve::valid`).
 /// The reference is `'static` to the engine's types but the caller's record is only borrowed for the call: nothing keeps it after.
 unsafe fn press_curves(press: *const pxui_types::Curve) -> Option<Option<&'static [pxui_types::Curve; 2]>> {
     if press.is_null() { return Some(None); }
     let stride = core::mem::size_of::<pxui_types::Curve>();
     if press as usize % core::mem::align_of::<pxui_types::Curve>() != 0 { return None; }
-    // the tag is the first byte of a `repr(C, u8)` enum: 0 Bezier, 1 Spring, 2 Table, 3 Steps
+    // the tag is the first byte of a `repr(C, u8)` enum: 0 Bezier, 1 Spring, 2 Table, 3 Steps, 4 Glide
     let tags = unsafe { [press.cast::<u8>().read(), press.cast::<u8>().add(stride).read()] };
-    if tags.iter().any(|t| *t > 3) { return None; }
+    if tags.iter().any(|t| *t > 4) { return None; }
     Some(Some(unsafe { &*press.cast::<[pxui_types::Curve; 2]>() }))
 }
 
