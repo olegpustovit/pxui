@@ -3,6 +3,7 @@ use super::{gesture::GlideSettle, *};
 use pxui_types::ffi::PxuiPopupPlate;
 
 const ROWS: usize = 16;
+const SCRIM_SECONDS: f32 = 0.56;
 
 #[derive(Clone, Copy)]
 pub(crate) enum PlateParts {
@@ -73,6 +74,7 @@ pub(super) struct PlateRun {
     pub(super) opts: PxuiPopupPlate,
     pub(super) parts: PlateParts,
     paper: GlideSettle,
+    paper_inset_until: f64,
     scrim: Option<GlideSettle>,
     words: [GlideSettle; ROWS],
     ink_exit: GlideSettle,
@@ -83,6 +85,14 @@ pub(super) struct PlateRun {
 }
 
 impl PlateRun {
+    fn paper_inset_until(parts: PlateParts, now: f64, seconds: f32, still: bool) -> f64 {
+        if !still && matches!(parts, PlateParts::Print { top_inset, .. } if top_inset > 0.0) {
+            now + f64::from(seconds.max(SCRIM_SECONDS))
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
     pub(super) fn initial(opts: PxuiPopupPlate, parts: PlateParts, step: Option<MenuStep>, now: f64, still: bool) -> Self {
         let b = parts.bounds();
         let measured = b.w > 0.0 && b.h > 0.0;
@@ -91,7 +101,7 @@ impl PlateRun {
         let paper = GlideSettle::timed(0.0, 1.0, None, now, enter, launch);
         let scrim = matches!(parts, PlateParts::Print { menu: false, .. }).then(|| {
             let from = f64::from(u8::from(opts.flags & PxuiPopupPlate::INSTANT_SCRIM != 0));
-            GlideSettle::timed(from, 1.0, None, now, if still { 0.12 } else { 0.56 }, 0.0)
+            GlideSettle::timed(from, 1.0, None, now, if still { 0.12 } else { SCRIM_SECONDS }, 0.0)
         });
         let words = if matches!(parts, PlateParts::Sheet { .. }) { [paper; ROWS] } else { std::array::from_fn(|i| {
             let lag = if still {
@@ -105,6 +115,7 @@ impl PlateRun {
             opts,
             parts,
             paper,
+            paper_inset_until: Self::paper_inset_until(parts, now, enter, still),
             scrim,
             words,
             ink_exit: GlideSettle::timed(0.0, 0.0, None, now, 0.0, 0.0),
@@ -177,13 +188,14 @@ impl PlateRun {
                 if still {
                     0.12
                 } else if closing {
-                    0.56 * 0.72
+                    SCRIM_SECONDS * 0.72
                 } else {
-                    0.56
+                    SCRIM_SECONDS
                 },
                 0.0,
             )
         });
+        self.paper_inset_until = Self::paper_inset_until(self.parts, now, seconds, still || closing);
         self.closing = closing;
     }
 
@@ -224,11 +236,13 @@ impl PlateRun {
         self.parts = parts;
         if self.closing {
             self.redirect(now, still, false, None);
+        } else if still {
+            self.paper_inset_until = f64::NEG_INFINITY;
         }
     }
 
     pub(super) fn done(&self, now: f64) -> bool {
-        if self.step_motion.is_some_and(|motion| !motion.done(now)) || !self.paper.at(now).1 || self.scrim.is_some_and(|glide| !glide.at(now).1) { return false; }
+        if now <= self.paper_inset_until || self.step_motion.is_some_and(|motion| !motion.done(now)) || !self.paper.at(now).1 || self.scrim.is_some_and(|glide| !glide.at(now).1) { return false; }
         match self.parts {
             PlateParts::Sheet { .. } => true,
             PlateParts::Print { rows, menu, .. } => self.opts.flags & PxuiPopupPlate::PAPER_ONLY != 0
@@ -272,8 +286,7 @@ impl PlateRun {
             ui.request_frame();
             return;
         }
-        let (p, paper_done) = self.paper.at(ui.now);
-        let p = p.clamp(0.0, 1.0);
+        let p = self.paper.at(ui.now).0.clamp(0.0, 1.0);
         let (paper, ink, rows, b, menu, top_inset) = match self.parts {
             PlateParts::Print { paper, ink, rows, bounds, menu, top_inset } => (paper, ink, rows, bounds, menu, top_inset),
             PlateParts::Sheet { root, bounds } => {
@@ -346,7 +359,7 @@ impl PlateRun {
             ui.view_opacity(ink, if own_ink { f32::from(!self.closing) } else { p });
         } else {
             // Inset the paper before scaling it. Its bottom and the separate ink pose stay put.
-            let (paper_y, paper_h) = if self.closing || paper_done || top_inset == 0.0 || b.h <= 0.0 {
+            let (paper_y, paper_h) = if ui.now > self.paper_inset_until || top_inset == 0.0 || b.h <= 0.0 {
                 (dy, h)
             } else {
                 let inset = top_inset.min(b.h);

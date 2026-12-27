@@ -523,7 +523,7 @@ fn centered_plate_insets_only_the_opening_paper() {
         ui.set_theme(theme);
         ui.modal_motion = Some(Rgba::rgba(0, 0, 0, 100));
         ui.frame(&frame_at(vec![], 2.0, 1.0, vec![]), &mut |ui| {
-            let plate = PxuiPopupPlate::dialog(TRIGGER);
+            let plate = PxuiPopupPlate::dialog(TRIGGER).instant_scrim();
             if let Some(inset) = inset { ui.popup_plate_with_paper_inset(plate, inset); }
             else { ui.popup_plate(plate); }
             ui.modal_root("card", &Overlay::DEFAULT.w_px(200.0), &mut |ui| {
@@ -533,7 +533,7 @@ fn centered_plate_insets_only_the_opening_paper() {
         let mut step = |time: f64, open: bool| {
             ui.frame(&frame_at(vec![], 2.0, time, vec![]), &mut |ui| {
                 if open {
-                    let plate = PxuiPopupPlate::dialog(TRIGGER);
+                    let plate = PxuiPopupPlate::dialog(TRIGGER).instant_scrim();
                     if let Some(inset) = inset { ui.popup_plate_with_paper_inset(plate, inset); }
                     else { ui.popup_plate(plate); }
                     ui.modal_root("card", &Overlay::DEFAULT.w_px(200.0), &mut |ui| {
@@ -557,23 +557,24 @@ fn centered_plate_insets_only_the_opening_paper() {
         };
         let opening = step(1.0, true);
         let moving = step(1.06, true);
+        let held = step(1.56, true);
         let rest = step(1.7, true);
         step(1.8, false);
         let leaving = if reduced { rest } else { step(1.86, false) };
         ui.destroy();
-        [opening, moving, rest, leaving]
+        [opening, moving, held, rest, leaving]
     };
     let normal = run(None, false);
     let inset = run(Some(16.0), false);
-    let height = normal[2].0[3] - normal[2].0[1];
-    for i in [0, 1] {
+    let height = normal[3].0[3] - normal[3].0[1];
+    for i in [0, 1, 2] {
         let (paper, ink, scrim) = normal[i];
         let top = paper[1] + 16.0 * (paper[3] - paper[1]) / height;
         bounds_near(inset[i].0, [paper[0], top, paper[2], paper[3]]);
         bounds_near(inset[i].1, ink);
         assert_eq!(inset[i].2, scrim);
     }
-    assert_eq!(inset[2..], normal[2..]);
+    assert_eq!(inset[3..], normal[3..]);
     assert_eq!(run(Some(16.0), true), run(None, true));
 }
 
