@@ -9869,6 +9869,7 @@ impl Ui {
                     // room for a list row's nodes: a recycled record seldom grows when a view of another size takes it
                     self.views.push(ViewRec { name: String::with_capacity(label.len().max(32)), nodes: Vec::with_capacity(VIEW_NODES), prev: Vec::with_capacity(VIEW_NODES), hits: Vec::with_capacity(VIEW_NODES / 4), ..ViewRec::new() });
                     self.palette_shapes.push([PaletteShape::default(); PALETTE_SHAPES]);
+                    self.free_views.reserve(self.views.capacity().saturating_sub(self.free_views.len()));
                     self.views.len() as u32 - 1
                 });
                 // a table index of its own (unless flat): a freed one, else the next (the painter's
@@ -9882,6 +9883,7 @@ impl Ui {
                             return 0;
                         }
                         self.index_owner.push(0);
+                        self.free_indices.reserve(self.index_owner.capacity().saturating_sub(self.free_indices.len()));
                         next as u16
                     })
                 };
