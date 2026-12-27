@@ -22,6 +22,14 @@ fn dialog_buttons<'a, 'b>(texts: &[&'a str], details: &[&'a str], (default_at, c
     Some(&buf[..n])
 }
 
+// ABI 2.56: per-modal paint overrides. Neither surface owns input.
+export!(build pub unsafe fn pxui_ui_modal_surfaces(ui: *mut PxuiUi, set: u32, scrim: pxui_types::geom::Rgba, ground: pxui_types::geom::Rgba) -> i32 {
+    if set & !3 != 0 { return unsafe { fail(ui, "invalid modal surface flags") }; }
+    let Some(engine) = (unsafe { crate::state::engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    engine.set_modal_surfaces([(set & 1 != 0).then_some(scrim), (set & 2 != 0).then_some(ground)]);
+    0
+});
+
 // ABI 1.86: the one modal route with a presentation: a modal keyed by `keyed.key`, named `keyed.name`, presented as `sheet` says
 // (centred, a bottom sheet, full screen or top-anchored at `sheet.top`; a bottom or full-screen sheet takes a downward drag-to-dismiss with `sheet`'s thresholds) and
 // `sheet.width` wide when `has_width` is 1. Every field of `sheet` is checked before the build: a short record, `has_width` or `present`

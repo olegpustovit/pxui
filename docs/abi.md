@@ -185,3 +185,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.53 | Adds pxui_ui_paint_only_view to keep a retained view drawn without input or accessibility, including across builds after its body stops running. |
 | 2.54 | Adds pxui_ui_vertical_travel and its output record for signed point travel, release speed and a catchable settle. |
 | 2.55 | Adds pxui_ui_edge_back_travel. Both travel calls report the projected verdict at lift and preserve the settle completion events. |
+| 2.56 | Adds pxui_ui_modal_surfaces to replace or omit a single modal’s scrim and edge ground. |

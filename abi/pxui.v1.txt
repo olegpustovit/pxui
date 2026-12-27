@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 55
+minor 56
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -152,6 +152,7 @@ function pxui_ui_load_text_edit int32_t pxui_ui_load_text_edit ( PxuiUi * ui , i
 function pxui_ui_local_rect int32_t pxui_ui_local_rect ( PxuiUi * ui , const PxuiBox * box , PxuiRect * out ) ;
 function pxui_ui_menu_bar int32_t pxui_ui_menu_bar ( PxuiUi * ui , const PxuiMenuBarDesc * desc , PxuiMenuOut * out , uint8_t * dismissed ) ;
 function pxui_ui_modal int32_t pxui_ui_modal ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiSheetDesc * sheet , PxuiBuild build , void * user , uint8_t * out , PxuiBox * root ) ;
+function pxui_ui_modal_surfaces int32_t pxui_ui_modal_surfaces ( PxuiUi * ui , uint32_t set , PxuiColor scrim , PxuiColor ground ) ;
 function pxui_ui_node int32_t pxui_ui_node ( PxuiUi * ui , PxuiStr label , const PxuiNode * node , PxuiBox * out ) ;
 function pxui_ui_node_fields int32_t pxui_ui_node_fields ( PxuiUi * ui , const PxuiBox * box , PxuiNodeFields * out ) ;
 function pxui_ui_node_keyed int32_t pxui_ui_node_keyed ( PxuiUi * ui , int64_t key , const PxuiNode * node , PxuiBox * out ) ;

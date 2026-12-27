@@ -6,7 +6,30 @@ use super::Key;
 use crate::{Chosen, OverlayResponse, Picker, Ui};
 use pxui_types::{geom::Rect, ui::{Overlay, PickRows, PickerResponse, Toast}, Node};
 
+library!(surfaces {
+    fn pxui_ui_modal_surfaces(ui: *mut PxuiUi, set: u32, scrim: pxui_types::geom::Rgba, ground: pxui_types::geom::Rgba) -> i32;
+});
+
 impl Ui {
+    /// Replace the scrim and safe-area ground of the next modal or dialog in this build.
+    /// A transparent colour omits that surface. None uses the theme scrim or the sheet's own fill.
+    /// The ground only applies to bottom and full-screen presentations. Input and focus are unchanged.
+    /// Allocates: never.
+    /// Panics: outside a build.
+    ///
+    /// ```
+    /// use pxui::{Overlay, Rgba};
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     ui.modal_surfaces(Some(Rgba::default()), Some(Rgba::default()));
+    ///     ui.modal("player", &Overlay::DEFAULT, |_| {});
+    /// });
+    /// ```
+    #[track_caller]
+    pub fn modal_surfaces(&mut self, scrim: Option<pxui_types::geom::Rgba>, ground: Option<pxui_types::geom::Rgba>) {
+        let set = u32::from(scrim.is_some()) | (u32::from(ground.is_some()) << 1);
+        crate::check(self, unsafe { surfaces::pxui_ui_modal_surfaces(self.0.as_ptr(), set, scrim.unwrap_or_default(), ground.unwrap_or_default()) });
+    }
+
     /// Declares a floating panel placed and dressed by `overlay` (280 wide at (12, 12) by default) and builds `f` inside it.
     ///
     /// Content sets its height unless `Overlay::h` fixes it; rows past the height or `Overlay::max_h` scroll. `Overlay::window` lays
@@ -430,6 +453,54 @@ mod tests {
         }
         drop(scope);
         assert!(mem_sys::take_reports().is_empty());
+    }
+
+    #[test]
+    fn modal_surface_override_changes_paint_without_changing_dismissal() {
+        use crate::{Event, Presentation, Rgba, ThemeHandle};
+        use std::cell::Cell;
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        let (default, paper, tint) = ([16, 54, 72, 196], [226, 225, 209, 255], [101, 82, 94, 255]);
+        let color = |[r, g, b, a]: [u8; 4]| Rgba::rgba(r, g, b, a);
+        let mut theme = ThemeHandle::default();
+        theme.modal_motion(color(default));
+        ui.set_theme(&theme).unwrap();
+        ui.set_a11y(true);
+        let mode = Cell::new(0);
+        let open = Cell::new(true);
+        let mut build = |ui: &mut Ui| {
+            match mode.get() {
+                0 => ui.modal_surfaces(Some(Rgba::default()), Some(color(paper))),
+                1 => ui.modal_surfaces(Some(color(tint)), Some(Rgba::default())),
+                _ => {}
+            }
+            let overlay = Overlay::DEFAULT.present(Presentation::Bottom).w_px(200.0).name("Player");
+            open.set(ui.modal(if mode.get() < 2 { "player" } else { "normal" }, &overlay, |ui| {
+                ui.button("play", "Play", &crate::Button::DEFAULT);
+            }).open);
+        };
+        let frame = |ui: &mut Ui, time, events, build: &mut dyn FnMut(&mut Ui)| {
+            ui.frame(&FrameIn::new(320.0, 240.0).time(time).events(events), build).unwrap();
+        };
+        let paints = |ui: &Ui, color| ui.layers().any(|layer| layer.instances.iter().any(|i| i.color == color));
+        for time in [0.0, 0.02, 0.9] { frame(&mut ui, time, &[], &mut build); }
+        assert!(open.get() && testing::find(&ui, Role::Button, "Play").is_some());
+        assert!(!paints(&ui, default) && paints(&ui, paper));
+        mode.set(1);
+        frame(&mut ui, 1.0, &[], &mut build);
+        assert!(!paints(&ui, default) && !paints(&ui, paper) && paints(&ui, tint));
+        mem_sys::set_peer(crate::library_counter);
+        mem_sys::local_reset();
+        frame(&mut ui, 1.01, &[], &mut build);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+        let outside = [Event::pointer(Event::POINTER_PRESSED, 0, 10.0, 10.0)];
+        frame(&mut ui, 1.1, &outside, &mut build);
+        assert!(!open.get() && testing::find(&ui, Role::Button, "Play").is_none());
+        assert!(!paints(&ui, default), "the retained exit keeps its override");
+        mode.set(2);
+        for time in [2.0, 2.02, 2.8] { frame(&mut ui, time, &[], &mut build); }
+        assert!(open.get() && paints(&ui, default));
+        assert!(!paints(&ui, tint) && !paints(&ui, paper));
     }
 
     /// A press on a popup attached to another one picks in it and closes neither; a press beside both closes them.

@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 55u)
+#define PXUI_ABI_BUILT ((2u << 16) | 56u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1340,6 +1340,9 @@ int32_t pxui_ui_spinner(PxuiUi *ui, const PxuiKeyedDesc *keyed, PxuiBox *out);
 int32_t pxui_ui_badge(PxuiUi *ui, const PxuiKeyedDesc *keyed, PxuiStr value, PxuiBox *out);
 /* the one modal route with a presentation (see PxuiSheetDesc); writes out (1 while open) and the modal's root (the empty box once dismissed). Every field of sheet is checked before the build. */
 int32_t pxui_ui_modal(PxuiUi *ui, const PxuiKeyedDesc *keyed, const PxuiSheetDesc *sheet, PxuiBuild build, void *user, uint8_t *out, PxuiBox *root);
+/* Optional paint of the next modal this build. set bit 0 replaces the scrim and bit 1 the ground of an edge sheet.
+   Transparent omits that paint. Input, focus and dismissal are unchanged. */
+int32_t pxui_ui_modal_surfaces(PxuiUi *ui, uint32_t set, PxuiColor scrim, PxuiColor ground);
 int32_t pxui_ui_anchored(PxuiUi *ui, const PxuiKeyedDesc *keyed, const PxuiAnchorDesc *anchor, PxuiSizeDesc width, PxuiSizeDesc height, PxuiBuild build, void *user, PxuiBox *out);
 /* the scroll view laid out by node (checked as pxui_ui_node checks it; no grid): the frame adds its scroll flags, look,
    thumbs, row scroll step and role, and insets the content one point inside the node's padding. */

@@ -12,7 +12,7 @@ pub(crate) struct ModalWay { pub(crate) y: f32, pub(crate) fades: bool }
 /// A modal on screen: its sheet's key, the frame that declared it last, its place among that frame's overlays, its way, where it rests and
 /// what it is at.
 #[derive(Clone, Copy)]
-pub(super) struct Staged { key: i64, seen: i64, at: usize, role: LayerRole, travel: ModalWay, y: f32, phase: Phase }
+pub(super) struct Staged { key: i64, seen: i64, at: usize, role: LayerRole, travel: ModalWay, y: f32, phase: Phase, backdrop: Rgba }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase { /// kept out of sight until its first layout gives its height
@@ -21,16 +21,19 @@ enum Phase { /// kept out of sight until its first layout gives its height
 fn stage_key(modal: i64) -> i64 { key_of(modal, "modal-stage") }
 
 impl Ui {
+    /// Replace the paint of the next modal's scrim and safe-area ground in this build.
+    pub fn set_modal_surfaces(&mut self, surfaces: [Option<Rgba>; 2]) { self.modal_surfaces = surfaces; }
+
     /// Enters the stage of the modal `key`; `arrive_modal` moves it once its view is built.
-    pub(crate) fn enter_modal_stage(&mut self, key: i64, role: LayerRole) -> (Handle, Handle) {
+    pub(crate) fn enter_modal_stage(&mut self, key: i64, role: LayerRole, scrim: Option<Rgba>) -> (Handle, Handle) {
         let at = self.overlays.len();
-        let nodes = self.modal_nodes(key, role, at);
+        let backdrop = scrim.or_else(|| self.modal_motion.filter(|_| role == LayerRole::Modal)).unwrap_or_default();
+        let nodes = self.modal_nodes(key, role, at, backdrop);
         self.parents.push(nodes.1.index);
         nodes
     }
 
-    fn modal_nodes(&mut self, key: i64, role: LayerRole, at: usize) -> (Handle, Handle) {
-        let backdrop = self.modal_motion.filter(|_| role == LayerRole::Modal).unwrap_or(Rgba::rgba(0, 0, 0, 0));
+    fn modal_nodes(&mut self, key: i64, role: LayerRole, at: usize, backdrop: Rgba) -> (Handle, Handle) {
         let window = Node { w: Size::Px(self.view_w), h: Size::Px(self.view_h), at: Some((0.0, 0.0)).into(), ..Node::DEFAULT };
         let behind = self.node_keyed(key_of(key, "modal-backdrop"), Node { look: Look::NONE.fill(backdrop), ..window });
         let stage = self.node_keyed(stage_key(key), window);
@@ -43,10 +46,11 @@ impl Ui {
     pub(crate) fn arrive_modal(&mut self, key: i64, role: LayerRole, y: f32, travel: Option<ModalWay>, (behind, stage): (Handle, Handle)) {
         self.popup_passive(stage.index, false);
         let (seen, at) = (self.frame_number, self.overlays.iter().position(|o| o.0 == behind.index).unwrap_or(0));
+        let backdrop = self.node_mut(&behind).look.fill;
         let known = self.staged.iter_mut().find(|s| s.key == key);
         let (was, rested) = (known.as_ref().map(|s| s.phase), known.as_ref().map_or(y, |s| s.y));
         let phase = if travel.is_none() && was.is_none_or(|p| p == Phase::Unmeasured) { Phase::Unmeasured } else { Phase::Shown };
-        let now = Staged { key, seen, at, role, travel: travel.unwrap_or(ModalWay { y: 0.0, fades: true }), y, phase };
+        let now = Staged { key, seen, at, role, travel: travel.unwrap_or(ModalWay { y: 0.0, fades: true }), y, phase, backdrop };
         match known { Some(s) => *s = now, None => self.staged.push(now) }
         let (moves, motion) = (self.theme().tokens.moves(), self.theme().tokens.motion);
         let curve = |duration| Curve::Bezier { duration, points: motion.ease };
@@ -105,7 +109,7 @@ impl Ui {
         let r = &self.views[v as usize];
         if r.built < 0 || !r.valid || r.escapes || r.reflow || r.epoch != self.epoch || r.theme != self.theme_id { return false; }
         let saved = self.enter_root();
-        let (behind, stage) = self.modal_nodes(modal.key, modal.role, modal.at.min(self.overlays.len()));
+        let (behind, stage) = self.modal_nodes(modal.key, modal.role, modal.at.min(self.overlays.len()), modal.backdrop);
         self.leave(saved);
         let r = &mut self.views[v as usize];
         (r.dirty, r.parent, r.kept) = (false, 0, self.frame_number);

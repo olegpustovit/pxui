@@ -31,6 +31,7 @@ canvas to each drawable. Use `Graphics::set_full_damage` to force a full canvas 
 |---|---|---|---|
 | Containers | `row/column/stack<F>(node: Node, f: F) -> Handle` (keyless, D25.1); `id<K, F>(key, f)` scopes descendant identities without adding a node; the instance getter `id() -> usize` is renamed `instance_id() -> usize` (D26) so `id` names one thing; `node<K>(key: K, node: Node) -> Handle` (HEAD takes `Key`; becomes key-first generic like every other call, codemod drops `.into()`); `within(&Handle, &mut dyn FnMut(&mut Ui))` | — | keyless + `id` U1b.6; `node` U1b.2; `enter/leave` → crate-private U1a.3 |
 | Pressable / disabled | `pressable<K, F>(key, node: Node, &Pressable, f: F /* (ui, State) */) -> Response`; `disabled<F>(bool, f)` | — | HEAD |
+| Modal surface paint | `modal_surfaces(scrim, ground)` overrides the next modal’s scrim or edge ground without changing input handling. | — | ABI 2.56 |
 | Edge-back travel | `edge_back_travel(&Handle) -> GlideTravel` reports point travel, release verdict and completion after gliding back is enabled. | — | ABI 2.55 |
 | Vertical travel | `vertical_travel(&Handle, distance, threshold, exclude) -> VerticalTravel`. | — | ABI 2.54 |
 | Paint-only view | `paint_only_view(&Handle) -> Option<Handle>` for an outgoing page or decorative view. | — | ABI 2.53 |

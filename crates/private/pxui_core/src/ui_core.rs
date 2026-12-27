@@ -1519,6 +1519,7 @@ pub struct Ui {
     overlays: Vec<(usize, LayerRole)>,
     /// the backdrop of moving modals, when the theme asks for them (`ui_core/modal_motion.rs`), and the modals on screen
     pub modal_motion: Option<Rgba>,
+    pub(crate) modal_surfaces: [Option<Rgba>; 2],
     staged: Vec<modal_motion::Staged>,
     foreground: Vec<(i64, usize, LayerRole)>,
     seeds: Vec<i64>,
@@ -1904,6 +1905,7 @@ impl Ui {
             parents: Vec::new(),
             overlays: Vec::new(),
             modal_motion: None,
+            modal_surfaces: [None; 2],
             staged: Vec::new(),
             foreground: Vec::new(),
             seeds: Vec::new(),
@@ -8911,6 +8913,7 @@ impl Ui {
         if !frame.input.t.is_finite() {
             panic!("Ui.frame: time must be finite");
         }
+        self.modal_surfaces = [None; 2];
         self.phase_at = self.timing.then(std::time::Instant::now);
         self.counter_at = self.phase_counter.and_then(|clock| clock());
         // text the prepare queue delivered since the last frame: this frame draws it

@@ -812,6 +812,7 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     pub fn popup_with_related(&mut self, opts: PopupOpts, at: (f32, f32), width: f32, height: f32, label: &str, name: Option<&str>, keep: &[Rect], related: &[i64], f: &mut dyn FnMut(&mut Ui)) -> Option<UiBox> {
         let (x, y) = at;
+        let [scrim, ground_fill] = if opts.role == Role::Dialog { std::mem::take(&mut self.modal_surfaces) } else { [None; 2] };
         let key = key_of(self.current_seed(), label);
         // Build a popup before the body it shields. Previous popups arbitrate in `route`; this also
         // shields a newly opened/dismissed popup's frame. An `attached` popup shields nothing of its
@@ -872,21 +873,22 @@ impl Ui {
         let kind = if opts.role == Role::Dialog { Sheet::Modal } else { Sheet::Popup };
         let style = (opts.present, opts.dismiss);
         let layer = if opts.role == Role::Dialog { LayerRole::Modal } else { LayerRole::Popup };
-        // a menu moves as a modal does; a submenu is part of the menu it hangs from
+        // A submenu normally rides with its own menu. Explicit modal surfaces also need a stage without motion.
         let moves = self.modal_motion.is_some() && (opts.role == Role::Dialog || opts.role == Role::Menu && !opts.attached);
-        let root = match moves {
+        let edge = matches!(opts.present, Presentation::Bottom | Presentation::Full);
+        let staged = moves || scrim.is_some() || (edge && ground_fill.is_some());
+        let root = match staged {
             true => {
-                let nodes = self.enter_modal_stage(key, layer);
+                let nodes = self.enter_modal_stage(key, layer, scrim);
                 let mut root = nodes.1;
                 let ((across, window), content) = (self.view_size(), self.content_rect());
                 // a sheet of an edge reaches the window's edge: past the content area (the status bar, the home indicator) it is ground
-                let edge = matches!(opts.present, Presentation::Bottom | Presentation::Full);
                 self.view_in(nodes.1, "modal-stage", self.frame_index(), true, true, &mut |ui| {
-                    let ground = edge.then(|| ui.node_keyed(key_of(key, "modal-ground"), Node { w: Size::Px(across), h: Size::Px(window), ..Node::DEFAULT }));
+                    let ground = (edge && ground_fill != Some(Rgba::default())).then(|| ui.node_keyed(key_of(key, "modal-ground"), Node { w: Size::Px(across), h: Size::Px(window), ..Node::DEFAULT }));
                     root = ui.sheet(&popts, kind, label, name, Some((opts.role, modal)), style, min_width, f);
                     if let Some(ground) = ground {
                         let sheet = ui.node_mut(&root);
-                        let (fill, top) = (sheet.look.fill, sheet.at.get().map_or(y, |at| at.1));
+                        let (fill, top) = (ground_fill.unwrap_or(sheet.look.fill), sheet.at.get().map_or(y, |at| at.1));
                         let top = if opts.present == Presentation::Full { top - content.y } else { top.max(content.y + content.h) };
                         let ground = ui.node_mut(&ground);
                         (ground.look, ground.at) = (Look::NONE.fill(fill), Some((0.0, top)).into());
@@ -902,7 +904,9 @@ impl Ui {
                     Presentation::Centered => Some(ModalWay { y: 24.0, fades: true }),
                 };
                 // only a centred sheet has a place that moves with the room around it
-                self.arrive_modal(key, layer, if opts.present == Presentation::Centered { y } else { 0.0 }, travel, nodes);
+                if moves {
+                    self.arrive_modal(key, layer, if opts.present == Presentation::Centered { y } else { 0.0 }, travel, nodes);
+                }
                 root
             }
             false => {
