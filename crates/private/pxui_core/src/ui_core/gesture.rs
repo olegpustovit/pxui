@@ -118,15 +118,30 @@ pub(super) struct GlideSettle {
 
 impl GlideSettle {
     pub(super) fn new(from: f64, to: f64, v0: f64, start: f64, reduced: bool) -> Self {
+        Self::timed(from, to, Some(v0), start, if reduced { 0.12 } else { 0.56 }, 0.0)
+    }
+
+    pub(super) fn timed(from: f64, to: f64, speed: Option<f64>, start: f64, duration: f32, launch: f32) -> Self {
         let distance = to - from;
-        let mut duration = if reduced { 0.12 } else { 0.56 };
-        let mut c = 15.0;
+        let mut duration = f64::from(duration);
+        let mut c = 15.0 - f64::from(launch);
         if distance == 0.0 { duration = 0.0; }
-        else {
-            c -= v0 * duration / distance;
+        else if let Some(v0) = speed {
+            c = 15.0 - v0 * duration / distance;
             if c < 0.0 { duration = 15.0 * distance / v0; c = 0.0; }
         }
         Self { from: from as f32, to: to as f32, start, duration: duration as f32, c: c as f32 }
+    }
+
+    pub(super) fn sample(self, now: f64) -> (f64, f64) {
+        let (place, done) = self.at(now);
+        if done || now < self.start { return (place, 0.0); }
+        let s = ((now - self.start) as f32 / self.duration).clamp(0.0, 1.0);
+        let left = 1.0 - s;
+        let den = 1.0 + 6.0 * s;
+        let tail = 1.0 + self.c * s;
+        let derivative = left * left / (den * den) * (left * self.c - 3.0 * tail - 12.0 * left * tail / den);
+        (place, f64::from((self.from - self.to) * derivative / self.duration))
     }
 
     pub(super) fn at(self, now: f64) -> (f64, bool) {

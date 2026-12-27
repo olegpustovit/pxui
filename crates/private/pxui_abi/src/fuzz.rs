@@ -99,7 +99,7 @@ arg!(float: f32, f64);
 arg!(strided: Event, A11yAction, pxui_types::ffi::PxuiMenuRow);
 arg!(span: Str, u8, i64, PxuiHintDesc, PxuiKeyframeDesc, pxui_types::ffi::PxuiPickItem);
 arg!(sized: pxui_types::ffi::PxuiInputSnapshot, PxuiTextFieldDesc, pxui_types::ffi::PxuiDiagnostics, Environment, Gpu, Keyboard, Pass, pxui_text::TextSpans<'static>, Commands, A11yAction, Input, PxuiButtonDesc, PxuiDialogDesc, PxuiDialogResult, PxuiSegmentedResult,
-    PxuiDismissIn, PxuiDismissOut, PxuiFooterDesc, PxuiGestureIn, PxuiGestureOut, PxuiVerticalTravelOut, PxuiGridListDesc, PxuiHeaderDesc, PxuiHeadOut, PxuiIconButtonDesc,
+    PxuiDismissIn, PxuiDismissOut, PxuiFooterDesc, PxuiGestureIn, PxuiGestureOut, PxuiVerticalTravelOut, PxuiPopupPlate, PxuiGridListDesc, PxuiHeaderDesc, PxuiHeadOut, PxuiIconButtonDesc,
     PxuiInspectorRowDesc, PxuiInspectorSectionDesc, PxuiInspectorTextDesc, PxuiInspectorValueDesc, PxuiKeyframeDesc, PxuiLabelStyle, PxuiLookDesc, PxuiMenuBarDesc, PxuiMenuContext, PxuiMenuOptions, PxuiMenuOut, PxuiNodeFields, PxuiPopupDesc, PxuiResponse,
     PxuiScrubOut, PxuiSignal, pxui_types::ffi::PxuiTravel, PxuiSplitDesc, PxuiStateDesc, PxuiSwipeIn, PxuiTreeViewDesc, PxuiValueFieldDesc, ThemeTokens, FrameIn, FrameOut, Image, Node, PxuiPanel,
     PxuiUiDesc, TextMetrics, PxuiTextStyle, PxuiAnchorDesc, PxuiAreaCallbacks, PxuiLabelBox, PxuiMarkDesc, PxuiSegmentedDesc,
@@ -260,7 +260,7 @@ fuzz!(
     pxui_ui_color/2, pxui_ui_content_rect/2, pxui_ui_context_at/4, pxui_ui_context_menu/10, pxui_ui_context_menu_with_context/11, pxui_ui_density/1,
     pxui_ui_damage_list/2, pxui_ui_damage_image/5, pxui_ui_image_alone/3, pxui_ui_promote/2, pxui_ui_promoted/3, pxui_ui_set_promotion/2, pxui_ui_dialog/5, pxui_ui_disabled/4, pxui_ui_diagnostics/2, pxui_ui_dismiss/4, pxui_ui_dismiss_popup/1, pxui_ui_draw/6, pxui_ui_draw_pixels/6, pxui_ui_draw_pixels_images/9,
     pxui_ui_drop_target/5, pxui_ui_environment/2, pxui_ui_expanded/3, pxui_ui_field_drag/4, pxui_ui_focus_box/2, pxui_ui_focus_default/2,
-    pxui_ui_focused/3, pxui_ui_font_points/2, pxui_ui_footer/2, pxui_ui_frame_index/1, pxui_ui_gesture/5, pxui_ui_vertical_travel/6, pxui_ui_edge_back_travel/3, pxui_ui_grid_list/3, pxui_ui_grip/7,
+    pxui_ui_focused/3, pxui_ui_font_points/2, pxui_ui_footer/2, pxui_ui_frame_index/1, pxui_ui_gesture/5, pxui_ui_vertical_travel/6, pxui_ui_edge_back_travel/3, pxui_ui_popup_plate/2, pxui_ui_grid_list/3, pxui_ui_grip/7,
     pxui_ui_hover_delay/3, pxui_ui_key_seed/2, pxui_ui_hovered/4, pxui_ui_icon_button_plain/5, pxui_ui_icon_button/3, pxui_ui_icon_word/2, pxui_ui_image/8, pxui_ui_inject_a11y/2, pxui_ui_input/4, pxui_ui_item_text/2, pxui_ui_key_down/3, pxui_ui_key_pressed/4, pxui_ui_key_pressed_in/5, pxui_ui_keyboard/2, pxui_ui_label/5, pxui_ui_label_at/6, pxui_ui_label_measure/6,
     pxui_ui_label_quads/9, pxui_ui_label_rasterize_rgba/13, pxui_ui_label_prewarm/4, pxui_ui_layer_drawn/2, pxui_ui_load_text_edit/6, pxui_ui_local_rect/3, pxui_ui_node/4,
     pxui_ui_node_fields/3, pxui_ui_node_keyed/4, pxui_ui_node_layout/3, pxui_ui_now/1, pxui_ui_output/1, pxui_ui_passed_undo/1, pxui_ui_patch_field/5,

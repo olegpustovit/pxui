@@ -184,3 +184,4 @@ PxuiProseAreaDesc 296 8 0 4 8 24 40 56 72 136 200 216 240 244 248 252 260 264 27
 PxuiMenuContext 80 8 0 4 5 6 8 24 28 32 36 40 44 48 56 64 72
 PxuiTravel 16 4 0 4 8
 PxuiVerticalTravelOut 20 4 0 4 8 12 16
+PxuiPopupPlate 52 4 0 4 8 24 28 32 36 40 44 48

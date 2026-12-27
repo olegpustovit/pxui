@@ -811,6 +811,7 @@ impl Ui {
     /// `name` is the sheet's accessible name, given before its body runs (`None`: the label).
     #[allow(clippy::too_many_arguments)]
     pub fn popup_with_related(&mut self, opts: PopupOpts, at: (f32, f32), width: f32, height: f32, label: &str, name: Option<&str>, keep: &[Rect], related: &[i64], f: &mut dyn FnMut(&mut Ui)) -> Option<UiBox> {
+        let plate = self.take_popup_plate();
         let (x, y) = at;
         let [scrim, ground_fill] = if opts.role == Role::Dialog { std::mem::take(&mut self.modal_surfaces) } else { [None; 2] };
         let key = key_of(self.current_seed(), label);
@@ -876,22 +877,43 @@ impl Ui {
         // A submenu normally rides with its own menu. Explicit modal surfaces also need a stage without motion.
         let moves = self.modal_motion.is_some() && (opts.role == Role::Dialog || opts.role == Role::Menu && !opts.attached);
         let edge = matches!(opts.present, Presentation::Bottom | Presentation::Full);
-        let staged = moves || scrim.is_some() || (edge && ground_fill.is_some());
+        let staged = plate.is_some() || moves || scrim.is_some() || (edge && ground_fill.is_some());
         let root = match staged {
             true => {
                 let nodes = self.enter_modal_stage(key, layer, scrim);
                 let mut root = nodes.1;
                 let ((across, window), content) = (self.view_size(), self.content_rect());
                 // a sheet of an edge reaches the window's edge: past the content area (the status bar, the home indicator) it is ground
+                let bounds = slot.map_or(Rect::default(), |slot| self.slot_rect(slot));
+                let mut parts = None;
                 self.view_in(nodes.1, "modal-stage", self.frame_index(), true, true, &mut |ui| {
                     let ground = (edge && ground_fill != Some(Rgba::default())).then(|| ui.node_keyed(key_of(key, "modal-ground"), Node { w: Size::Px(across), h: Size::Px(window), ..Node::DEFAULT }));
-                    root = ui.sheet(&popts, kind, label, name, Some((opts.role, modal)), style, min_width, f);
-                    if let Some(ground) = ground {
+                    let fill = if plate.is_some() {
+                        let paper = ui.node_keyed(key_of(key, "plate-paper"), Node::column().w_px(bounds.w).h_px(bounds.h).at(bounds.x, bounds.y));
+                        let ink = ui.node_keyed(key_of(key, "plate-ink"), Node::column().w_px(across).h_px(window).at(0.0, 0.0));
+                        let menu = opts.role == Role::Menu;
+                        let rows = ui.collect_plate_rows(menu);
+                        ui.plate_ink(ink, &mut |ui| {
+                            root = ui.sheet(&popts, kind, label, name, Some((opts.role, modal)), style, min_width, f);
+                        });
+                        let rows = ui.finish_plate_rows(rows);
                         let sheet = ui.node_mut(&root);
-                        let (fill, top) = (ground_fill.unwrap_or(sheet.look.fill), sheet.at.get().map_or(y, |at| at.1));
+                        let look = sheet.look;
+                        (sheet.look.fill, sheet.look.gradient, sheet.look.border_w, sheet.look.shadows) = (Look::NONE.fill, Look::NONE.gradient, 0.0, Look::NONE.shadows);
+                        ui.view_in(paper, "plate-paper", ui.frame_index(), true, false, &mut |ui| {
+                            ui.node_ref("paper", &Node::column().w(Size::Grow).h(Size::Grow).look(look));
+                        });
+                        parts = Some(crate::ui_core::plate_motion::PlateParts { paper, ink, rows, bounds, menu });
+                        look.fill
+                    } else {
+                        root = ui.sheet(&popts, kind, label, name, Some((opts.role, modal)), style, min_width, f);
+                        ui.node_mut(&root).look.fill
+                    };
+                    if let Some(ground) = ground {
+                        let top = ui.node_mut(&root).at.get().map_or(y, |at| at.1);
                         let top = if opts.present == Presentation::Full { top - content.y } else { top.max(content.y + content.h) };
                         let ground = ui.node_mut(&ground);
-                        (ground.look, ground.at) = (Look::NONE.fill(fill), Some((0.0, top)).into());
+                        (ground.look, ground.at) = (Look::NONE.fill(ground_fill.unwrap_or(fill)), Some((0.0, top)).into());
                     }
                 });
                 self.leave(saved);
@@ -904,8 +926,8 @@ impl Ui {
                     Presentation::Centered => Some(ModalWay { y: 24.0, fades: true }),
                 };
                 // only a centred sheet has a place that moves with the room around it
-                if moves {
-                    self.arrive_modal(key, layer, if opts.present == Presentation::Centered { y } else { 0.0 }, travel, nodes);
+                if moves || plate.is_some() {
+                    self.arrive_modal(key, layer, if opts.present == Presentation::Centered { y } else { 0.0 }, travel, nodes, plate.zip(parts));
                 }
                 root
             }

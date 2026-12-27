@@ -12,6 +12,7 @@ library!(lib {
     fn pxui_ui_keep_scroll_on_prepend(ui: *mut PxuiUi, list: *const PxuiBox, count: usize) -> i32;
     fn pxui_ui_dismiss(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiDismissIn, out: *mut pxui_types::ffi::PxuiDismissOut) -> i32;
     fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiSwipeIn) -> i32;
+    fn pxui_ui_popup_plate(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate) -> i32;
     fn pxui_ui_edge_back_travel(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32;
     fn pxui_ui_vertical_travel(ui: *mut PxuiUi, box_: *const PxuiBox, distance: f32, threshold: f32, exclude: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32;
     fn pxui_ui_gesture(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiGestureIn, commands: u32, out: *mut pxui_types::ffi::PxuiGestureOut) -> i32;
@@ -382,6 +383,27 @@ impl GlideTravel {
 }
 
 impl Ui {
+    /// Gives the next popup, modal, dialog or ordinary menu its own origin and motion.
+    /// Menus using MenuContext already specify their own presentation and ignore this setting.
+    /// Call immediately before declaring that surface, every build while it is open. The old paper
+    /// and ink depart after the declaration stops. If it returns during that time, it resumes from
+    /// its current place and speed. The origin rectangle is in window points.
+    /// Allocates: never on a warm frame.
+    /// Panics: outside a build or if the library refuses invalid geometry or motion.
+    ///
+    /// ```
+    /// use pxui::{Menu, MenuItem, Point, PopupPlate, Rect};
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     ui.popup_plate(&PopupPlate::menu(Rect::new(104.0, 16.0, 26.0, 26.0)));
+    ///     ui.menu("actions", Point::new(40.0, 42.0), &[MenuItem::new("Play")], &Menu::DEFAULT);
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn popup_plate(&mut self, plate: &crate::PopupPlate) {
+        check(self, unsafe { lib::pxui_ui_popup_plate(self.0.as_ptr(), plate) });
+    }
+
     /// Read travel after declaring a region with GestureOpts::gliding_back.
     /// Offset and displacement are logical points, positive inward in either layout direction.
     /// On release, offset and velocity describe the moment of lift. A catch starts a fresh contact.

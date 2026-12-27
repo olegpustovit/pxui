@@ -261,6 +261,93 @@ mod tests {
         assert!(mem_sys::take_reports().is_empty());
     }
 
+    #[test]
+    fn menu_plate_keeps_row_order_and_gives_up_input_on_a_warm_exit() {
+        use crate::{Point, PopupPlate, Rect};
+        mem_sys::set_peer(crate::library_counter);
+        let mut ui = crate::Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        ui.verify_views(false);
+        let shown = Cell::new(true);
+        let chosen = Cell::new(None);
+        const ROWS: [MenuItem; 2] = [MenuItem::new("Play"), MenuItem::new("Queue")];
+        let mut build = |ui: &mut Ui| {
+            if shown.get() {
+                ui.popup_plate(&PopupPlate::menu(Rect::new(150.0, 16.0, 26.0, 26.0)));
+                chosen.set(ui.menu("plate", Point::new(50.0, 44.0), &ROWS, &Menu::DEFAULT).chosen);
+            }
+        };
+        let frame = |ui: &mut Ui, time, build: &mut dyn FnMut(&mut Ui)| { ui.frame(&FrameIn::new(320.0, 240.0).time(time), build).unwrap(); };
+        frame(&mut ui, 0.0, &mut build);
+        frame(&mut ui, 0.016, &mut build);
+        frame(&mut ui, 0.116, &mut build);
+        let first = testing::find(&ui, Role::MenuItem, "Play").unwrap();
+        let second = testing::find(&ui, Role::MenuItem, "Queue").unwrap();
+        let p = crate::theme::Curve::Glide { duration: 0.32, c: 9.0 }.at(0.1);
+        let scale = 26.0 / 180.0 * (1.0 - p) + p;
+        assert!((first.x - (50.0 + 100.0 * (1.0 - p) + scale)).abs() < 0.05, "{first:?}");
+        assert!((first.w - 178.0 * scale).abs() < 0.05, "{first:?}");
+        assert!(second.y > first.y + first.h - 0.01);
+        shown.set(false);
+        frame(&mut ui, 0.116, &mut build);
+        assert!(testing::find(&ui, Role::MenuItem, "Play").is_none());
+        assert!(ui.layers().any(|layer| !layer.instances.is_empty()), "exit retains the paint");
+        shown.set(true);
+        frame(&mut ui, 0.116, &mut build);
+        assert_eq!(testing::find(&ui, Role::MenuItem, "Play"), Some(first));
+        assert_eq!(testing::find(&ui, Role::MenuItem, "Queue"), Some(second));
+        frame(&mut ui, 0.8, &mut build);
+        let at = testing::find(&ui, Role::MenuItem, "Play").unwrap();
+        assert!(at.x < first.x && at.w > first.w);
+        for cycle in 0..5 {
+            let t = 2.0 + f64::from(cycle);
+            mem_sys::local_reset();
+            shown.set(false);
+            frame(&mut ui, t, &mut build);
+            frame(&mut ui, t + 0.09, &mut build);
+            shown.set(true);
+            frame(&mut ui, t + 0.09, &mut build);
+            frame(&mut ui, t + 0.8, &mut build);
+            if cycle >= 2 { assert_eq!(mem_sys::local_alloc_count(), 0, "warmed plate {cycle}"); }
+        }
+        let events = [Event::pointer(Event::POINTER_PRESSED, 0, f64::from(at.x + 8.0), f64::from(at.y + 8.0)),
+            Event::pointer(Event::POINTER_RELEASED, 0, f64::from(at.x + 8.0), f64::from(at.y + 8.0))];
+        ui.frame(&FrameIn::new(320.0, 240.0).time(8.0).events(&events), &mut build).unwrap();
+        assert_eq!(chosen.get(), Some(0));
+    }
+
+    #[test]
+    fn attached_menu_uses_its_own_plate_and_keeps_choice_routing() {
+        use crate::{Point, PopupPlate, Rect};
+        const CHILDREN: [MenuItem; 2] = [MenuItem::new("Private"), MenuItem::new("Shared")];
+        const ROWS: [MenuItem; 2] = [MenuItem::new("Add to list").submenu(&CHILDREN), MenuItem::new("Cancel")];
+        let mut ui = crate::Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        let chosen = Cell::new(None);
+        let mut build = |ui: &mut Ui| {
+            ui.popup_plate(&PopupPlate::menu(Rect::new(54.0, 20.0, 28.0, 28.0)));
+            chosen.set(ui.menu("lists", Point::new(30.0, 58.0), &ROWS, &Menu::DEFAULT).chosen);
+        };
+        let frame = |ui: &mut Ui, time, events, build: &mut dyn FnMut(&mut Ui)| {
+            ui.frame(&FrameIn::new(640.0, 300.0).time(time).events(events), build).unwrap();
+        };
+        for t in [0.0, 0.02, 0.6] { frame(&mut ui, t, &[], &mut build); }
+        let (x, y) = centre(&ui, "Add to list");
+        let hover = [Event::pointer(Event::POINTER_MOVED, 0, x, y)];
+        frame(&mut ui, 1.0, &hover, &mut build);
+        frame(&mut ui, 1.02, &[], &mut build);
+        frame(&mut ui, 1.08, &[], &mut build);
+        let early = testing::find(&ui, Role::MenuItem, "Shared").unwrap();
+        frame(&mut ui, 1.6, &[], &mut build);
+        let rest = testing::find(&ui, Role::MenuItem, "Shared").unwrap();
+        assert!(early.x + 10.0 < rest.x, "{early:?} → {rest:?}");
+        let (x, y) = centre(&ui, "Shared");
+        let click = [Event::pointer(Event::POINTER_MOVED, 0, x, y), Event::pointer(Event::POINTER_PRESSED, 0, x, y),
+            Event::pointer(Event::POINTER_RELEASED, 0, x, y)];
+        frame(&mut ui, 1.7, &click, &mut build);
+        assert_eq!(chosen.get(), Some(3));
+    }
+
     /// Open, held open, closed and reopened, with a mark slot, a shortcut, a danger row and a 40-row scrolling menu, a warm frame allocates nothing, and
     /// neither does the frame a settled menu opens on.
     #[test]

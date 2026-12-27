@@ -2820,52 +2820,56 @@ fn menu_rows_body(this: &mut Ui, items: &[MenuItem], m: &MenuLook) -> (Option<i6
     let mut picked = None;
     let body = body_of!(this, menu_row);
     for (index, item) in items.iter().enumerate() {
-        let index = index as i64;
-        let (text, enabled) = (menu_text(item.text), item.enabled);
-        let t = this.theme();
-        if text.is_empty() {
-            let look = t.separator.idle;
-            // Centre the hairline in the separator's allocated space.
-            let line_h = m.gap.min(1.0);
-            let line = this.box_fmt(format_args!("separator-{}", index), BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(line_h)));
-            this.set_look(&line, look, State::default());
-            this.set_role(&line, Role::Separator, 0);
-            let space = (m.gap - line_h) * 0.5;
-            this.node_mut(&line).margin = Edges { t: space, b: space, ..Edges::ZERO };
-        } else {
-            // a row is keyed by its id, else by its place: never by its text, so rows of one text are distinct (a submenu's by place)
-            let key = menu_row_key(this.current_seed(), item, m.top, index);
-            let tab = if m.focus_on_click { Flags::NONE } else { Flags::TAB_ONLY };
-            let mark = if m.contextual { Flags::FOCUS_MARK } else { Flags::NONE };
-            let flags = if enabled { Flags::CLICKABLE | Flags::FOCUSABLE | Flags::BLOCKING | tab | mark } else { Flags::BLOCKING };
-            let row = this.box_keyed(key, BoxOpts::default().flags(flags).w(Size::Grow).h(Size::Px(m.row_h)));
-            let signal = this.signal(&row);
-            if enabled && signal.hovered {
-                hovered = Some(index);
+        let seed = this.current_seed();
+        let height = if item.text.is_empty() { m.gap } else { m.row_h };
+        this.popup_plate_row(index, height, &mut |this| {
+            let index = index as i64;
+            let (text, enabled) = (menu_text(item.text), item.enabled);
+            let t = this.theme();
+            if text.is_empty() {
+                let look = t.separator.idle;
+                // Centre the hairline in the separator's allocated space.
+                let line_h = m.gap.min(1.0);
+                let line = this.box_fmt(format_args!("separator-{}", index), BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(line_h)));
+                this.set_look(&line, look, State::default());
+                this.set_role(&line, Role::Separator, 0);
+                let space = (m.gap - line_h) * 0.5;
+                this.node_mut(&line).margin = Edges { t: space, b: space, ..Edges::ZERO };
+            } else {
+                // a row is keyed by its id, else by its place: never by its text, so rows of one text are distinct (a submenu's by place)
+                let key = menu_row_key(seed, item, m.top, index);
+                let tab = if m.focus_on_click { Flags::NONE } else { Flags::TAB_ONLY };
+                let mark = if m.contextual { Flags::FOCUS_MARK } else { Flags::NONE };
+                let flags = if enabled { Flags::CLICKABLE | Flags::FOCUSABLE | Flags::BLOCKING | tab | mark } else { Flags::BLOCKING };
+                let row = this.box_keyed(key, BoxOpts::default().flags(flags).w(Size::Grow).h(Size::Px(m.row_h)));
+                let signal = this.signal(&row);
+                if enabled && signal.hovered {
+                    hovered = Some(index);
+                }
+                let chevron = m.top && !item.submenu.is_empty();
+                // `checked` on the state is the current choice of a settings menu (`MenuItem::selected`, a row of the menu itself, not of a
+                // submenu, whose rows cross the C ABI without it), its look the menu's `checked`
+                let current = item.selected && m.top;
+                let highlight = m.highlighted == Some(index as usize);
+                if highlight && m.focus_highlight { this.focus_box(&row); }
+                let state = State { hovered: if m.contextual { highlight } else { signal.hovered || m.opened == Some(index) }, disabled: !enabled, checked: current, ..State::default() };
+                let selected = item.checked == Some(true);
+                let current = if current { crate::a11y::state::CHECKED | crate::a11y::state::SELECTED } else { 0 };
+                let states = current | if selected { crate::a11y::state::CHECKED } else { 0 } | if chevron { crate::a11y::state::EXPANDABLE } else { 0 };
+                this.set_role(&row, Role::MenuItem, states | if highlight { crate::a11y::state::SELECTED } else { 0 });
+                this.a11y_name(&row, shown(text));
+                let config = MenuRowConfig {
+                    state, index, row, selected, chevron, danger: item.danger, lead: if item.checked.is_some() { MENU_LEAD } else { 0.0 },
+                    swatch_pad: m.swatch_pad, swatch: item.swatch.map(|c| this.resolve_color(c)), row_h: m.row_h,
+                };
+                let key = Some(menu_text(item.shortcut)).filter(|k| !k.is_empty());
+                in_item!(this, body, row.box_key, row, default_menu_row(&config, text, key));
+                let clicked = if m.contextual { this.a11y_pressed(&row) } else { signal.clicked };
+                if enabled && clicked && !chevron && picked.is_none() {
+                    picked = Some(index);
+                }
             }
-            let chevron = m.top && !item.submenu.is_empty();
-            // `checked` on the state is the current choice of a settings menu (`MenuItem::selected`, a row of the menu itself, not of a
-            // submenu, whose rows cross the C ABI without it), its look the menu's `checked`
-            let current = item.selected && m.top;
-            let highlight = m.highlighted == Some(index as usize);
-            if highlight && m.focus_highlight { this.focus_box(&row); }
-            let state = State { hovered: if m.contextual { highlight } else { signal.hovered || m.opened == Some(index) }, disabled: !enabled, checked: current, ..State::default() };
-            let selected = item.checked == Some(true);
-            let current = if current { crate::a11y::state::CHECKED | crate::a11y::state::SELECTED } else { 0 };
-            let states = current | if selected { crate::a11y::state::CHECKED } else { 0 } | if chevron { crate::a11y::state::EXPANDABLE } else { 0 };
-            this.set_role(&row, Role::MenuItem, states | if highlight { crate::a11y::state::SELECTED } else { 0 });
-            this.a11y_name(&row, shown(text));
-            let config = MenuRowConfig {
-                state, index, row, selected, chevron, danger: item.danger, lead: if item.checked.is_some() { MENU_LEAD } else { 0.0 },
-                swatch_pad: m.swatch_pad, swatch: item.swatch.map(|c| this.resolve_color(c)), row_h: m.row_h,
-            };
-            let key = Some(menu_text(item.shortcut)).filter(|k| !k.is_empty());
-            in_item!(this, body, row.box_key, row, default_menu_row(&config, text, key));
-            let clicked = if m.contextual { this.a11y_pressed(&row) } else { signal.clicked };
-            if enabled && clicked && !chevron && picked.is_none() {
-                picked = Some(index);
-            }
-        }
+        });
     }
     (picked, hovered)
 }
@@ -3095,8 +3099,10 @@ pub(crate) fn default_text_field(this: &mut Ui, c: &TextFieldConfig, text: &str,
 
 fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], menu: &Menu) -> Chosen {
     if let Some(context) = menu.context {
+        this.take_popup_plate();
         return contextual_menu(this, key, at, items, menu, context);
     }
+    let plate = this.take_popup_plate();
     let mut label_buf = [0u8; 17];
     let label = key.label(&mut label_buf);
     let (x, y) = at;
@@ -3153,6 +3159,7 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
     let popts = PopupOpts { look: Some(sheet), role: Role::Menu, max_height: Some(if scrolls { height } else { bounds.h }), ..PopupOpts::default() };
     let mut opened: Option<i64> = None;
     let mut picked: Option<i64> = None;
+    if let Some(plate) = plate { this.popup_plate(plate); }
     let shown = this.popup_with_related(popts, (x, y), width, height, label, name, &keep[..keep_len], &related[..usize::from(has_submenus)], &mut |ui: &mut Ui| {
         let top = ui.box_("menu-top", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
         let open_row = ui.state(&top, -1);
@@ -3184,6 +3191,15 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
     let Rect { x: sx, y: sy, w: sw, h: sh } = sub_geometry(this, row);
     let mut sub_picked: Option<i64> = None;
     let sub_opts = PopupOpts { look: Some(sheet), attached: true, role: Role::Menu, max_height: Some(bounds.h), ..PopupOpts::default() };
+    if let Some(mut plate) = plate {
+        plate.origin = Rect::new(x, row_top(row), width, row_height);
+        plate.beat = 0.0;
+        plate.rise = ((plate.origin.y - sy).clamp(-80.0, 80.0)) * 0.35;
+        plate.ink_start = 0.1;
+        plate.ink_end = 0.6;
+        plate.flags &= !pxui_types::ffi::PxuiPopupPlate::FROM_REST;
+        this.popup_plate(plate);
+    }
     this.popup_with_related(sub_opts, (sx, sy), sw, sh, sub_label, Some(""), &[], &[], &mut |ui: &mut Ui| {
         ui.box_("menu-top", BoxOpts::default().flags(Flags::BLOCKING).w(Size::Grow).h(Size::Px(pad)));
         let m = MenuLook { opened: None, top: false, swatch_pad, gap, row_h: row_height, focus_on_click: menu.focus_on_click, contextual: false, highlighted: None, focus_highlight: false };

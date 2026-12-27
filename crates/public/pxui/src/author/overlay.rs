@@ -456,6 +456,34 @@ mod tests {
     }
 
     #[test]
+    fn card_plate_can_print_the_body_or_leave_it_to_the_caller() {
+        use crate::{Event, PopupPlate};
+        for manual in [false, true] {
+            let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+            ui.set_a11y(true);
+            let open = std::cell::Cell::new(false);
+            let mut build = |ui: &mut Ui| {
+                let plate = PopupPlate::card_from_rest();
+                ui.popup_plate(&if manual { plate.paper_only() } else { plate });
+                open.set(ui.modal("card", &Overlay::DEFAULT.name("Card"), |ui| {
+                    ui.button("apply", "Apply", &crate::Button::DEFAULT);
+                }).open);
+            };
+            let frame = |ui: &mut Ui, t, events, build: &mut dyn FnMut(&mut Ui)| {
+                ui.frame(&FrameIn::new(480.0, 300.0).time(t).events(events), build).unwrap();
+            };
+            for t in [0.0, 0.02, 0.14] { frame(&mut ui, t, &[], &mut build); }
+            let start = testing::find(&ui, Role::Button, "Apply").unwrap();
+            frame(&mut ui, 0.65, &[], &mut build);
+            let rest = testing::find(&ui, Role::Button, "Apply").unwrap();
+            if manual { assert_eq!(start, rest); } else { assert!(start.y > rest.y, "{start:?} → {rest:?}"); }
+            let outside = [Event::pointer(Event::POINTER_PRESSED, 0, 0.0, 0.0)];
+            frame(&mut ui, 0.66, &outside, &mut build);
+            assert!(!open.get() && testing::find(&ui, Role::Button, "Apply").is_none());
+        }
+    }
+
+    #[test]
     fn modal_surface_override_changes_paint_without_changing_dismissal() {
         use crate::{Event, Presentation, Rgba, ThemeHandle};
         use std::cell::Cell;

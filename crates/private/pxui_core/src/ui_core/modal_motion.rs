@@ -1,7 +1,8 @@
 //! Modals and menus that arrive and leave (`ThemeHandle::modal_motion`). A moving modal's sheet is built in a view that fills the window, its
 //! stage, over a backdrop that fades (a menu has none). The application only stops declaring the modal: the engine then keeps the stage as last built,
 //! out of reach of input, focus and accessibility, until its way out has run. Built again before that, it turns back.
-use super::*;
+use super::{plate_motion::{PlateParts, PlateRun}, *};
+use pxui_types::ffi::PxuiPopupPlate;
 use pxui_types::ui::{Keyframe, Keyframes};
 
 /// How a modal enters and leaves: how far below its place it starts and ends (negative: above), and whether it fades on the way. A sheet
@@ -12,7 +13,7 @@ pub(crate) struct ModalWay { pub(crate) y: f32, pub(crate) fades: bool }
 /// A modal on screen: its sheet's key, the frame that declared it last, its place among that frame's overlays, its way, where it rests and
 /// what it is at.
 #[derive(Clone, Copy)]
-pub(super) struct Staged { key: i64, seen: i64, at: usize, role: LayerRole, travel: ModalWay, y: f32, phase: Phase, backdrop: Rgba }
+pub(super) struct Staged { key: i64, seen: i64, at: usize, role: LayerRole, travel: ModalWay, y: f32, phase: Phase, backdrop: Rgba, plate: Option<PlateRun> }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase { /// kept out of sight until its first layout gives its height
@@ -43,15 +44,22 @@ impl Ui {
     }
 
     /// `travel` is `None` for a sheet that has not been laid out yet and moves by its own height: it waits, unseen, for the next build.
-    pub(crate) fn arrive_modal(&mut self, key: i64, role: LayerRole, y: f32, travel: Option<ModalWay>, (behind, stage): (Handle, Handle)) {
+    pub(crate) fn arrive_modal(&mut self, key: i64, role: LayerRole, y: f32, travel: Option<ModalWay>, (behind, stage): (Handle, Handle), plate: Option<(PxuiPopupPlate, PlateParts)>) {
         self.popup_passive(stage.index, false);
         let (seen, at) = (self.frame_number, self.overlays.iter().position(|o| o.0 == behind.index).unwrap_or(0));
         let backdrop = self.node_mut(&behind).look.fill;
+        let still = self.theme().tokens.reduced_motion;
         let known = self.staged.iter_mut().find(|s| s.key == key);
+        let plate = plate.map(|(opts, parts)| {
+            let mut run = known.as_ref().and_then(|s| s.plate).unwrap_or_else(|| PlateRun::initial(opts, parts, self.now, still));
+            run.update(parts, self.now, still);
+            run
+        });
         let (was, rested) = (known.as_ref().map(|s| s.phase), known.as_ref().map_or(y, |s| s.y));
         let phase = if travel.is_none() && was.is_none_or(|p| p == Phase::Unmeasured) { Phase::Unmeasured } else { Phase::Shown };
-        let now = Staged { key, seen, at, role, travel: travel.unwrap_or(ModalWay { y: 0.0, fades: true }), y, phase, backdrop };
+        let now = Staged { key, seen, at, role, travel: travel.unwrap_or(ModalWay { y: 0.0, fades: true }), y, phase, backdrop, plate };
         match known { Some(s) => *s = now, None => self.staged.push(now) }
+        if let Some(plate) = now.plate { plate.apply(self, &behind, &stage, still); return; }
         let (moves, motion) = (self.theme().tokens.moves(), self.theme().tokens.motion);
         let curve = |duration| Curve::Bezier { duration, points: motion.ease };
         if !moves { return; }
@@ -90,8 +98,10 @@ impl Ui {
     pub(super) fn leave_modals(&mut self) {
         let mut i = 0;
         while let Some(&modal) = self.staged.get(i) {
-            if modal.seen == self.frame_number || self.leave_modal(modal) {
-                if modal.seen != self.frame_number { self.staged[i].phase = Phase::Leaving; }
+            let mut modal = modal;
+            if modal.seen == self.frame_number || self.leave_modal(&mut modal) {
+                if modal.seen != self.frame_number { modal.phase = Phase::Leaving; }
+                self.staged[i] = modal;
                 i += 1;
             } else {
                 self.staged.remove(i);
@@ -99,12 +109,16 @@ impl Ui {
         }
     }
 
-    fn leave_modal(&mut self, modal: Staged) -> bool {
+    fn leave_modal(&mut self, modal: &mut Staged) -> bool {
         let tokens = self.theme().tokens;
-        if self.modal_motion.is_none() { return false; }
+        if self.modal_motion.is_none() && modal.plate.is_none() { return false; }
         let Some(slot) = self.table.find(stage_key(modal.key)) else { return false };
         let v = self.slots[slot].view;
-        if v == NO_VIEW || !tokens.moves() || modal.phase == Phase::Unmeasured || modal.phase == Phase::Leaving && self.tween_of(slot).is_none() { return false; }
+        if v == NO_VIEW || modal.phase == Phase::Unmeasured { return false; }
+        if let Some(plate) = &mut modal.plate {
+            if modal.phase != Phase::Leaving { plate.redirect(self.now, tokens.reduced_motion, true); }
+            if plate.done(self.now) { return false; }
+        } else if !tokens.moves() || modal.phase == Phase::Leaving && self.tween_of(slot).is_none() { return false; }
         // the stage shows what it last built: a press or a focus that changed since is not drawn, anything global ends it at once
         let r = &self.views[v as usize];
         if r.built < 0 || !r.valid || r.escapes || r.reflow || r.epoch != self.epoch || r.theme != self.theme_id { return false; }
@@ -114,6 +128,10 @@ impl Ui {
         let r = &mut self.views[v as usize];
         (r.dirty, r.parent, r.kept) = (false, 0, self.frame_number);
         (self.boxes[stage.index].view, self.boxes[stage.index].kept) = (v, true);
+        if let Some(plate) = modal.plate {
+            self.popup_passive(stage.index, true);
+            plate.apply(self, &behind, &stage, tokens.reduced_motion);
+        }
         if modal.phase == Phase::Leaving { return true; }
         if self.focus != 0 && self.hit_within(self.focus, modal.key) { self.unfocus(); }
         if self.active.is_some_and(|active| self.hit_within(active, modal.key)) {
@@ -121,6 +139,7 @@ impl Ui {
             self.active = None;
         }
         self.popup_passive(stage.index, true);
+        if modal.plate.is_some() { return true; }
         // the theme's curve run backwards: it lets go slowly and is gone at full speed
         let [x1, y1, x2, y2] = tokens.motion.ease;
         let curve = Curve::Bezier { duration: tokens.motion.normal, points: [1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1] };

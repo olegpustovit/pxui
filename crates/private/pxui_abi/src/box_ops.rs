@@ -290,6 +290,26 @@ export!(pub unsafe fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBo
     0
 });
 
+export!(pub unsafe fn pxui_ui_popup_plate(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate) -> i32 {
+    enter!(ui);
+    let Some(request) = sized!(request) else { return unsafe { fail(ui, "invalid popup plate descriptor") }; };
+    let r = request.origin;
+    if request.flags & !3 != 0
+        || request.flags & pxui_types::ffi::PxuiPopupPlate::FROM_REST == 0
+            && (!(0.001..=65536.0).contains(&r.w) || !(0.001..=65536.0).contains(&r.h))
+        || !finite(&[r.x, r.y, r.x + r.w, r.y + r.h])
+        || ![request.enter, request.leave].into_iter().all(|v| (0.0..=10.0).contains(&v))
+        || !(0.0..=15.0).contains(&request.launch) || !(0.0..=0.5).contains(&request.beat)
+        || !(-65536.0..=65536.0).contains(&request.rise) || !(0.0..=1.0).contains(&request.ink_start)
+        || !(request.ink_start..=1.0).contains(&request.ink_end) || request.ink_start == request.ink_end
+    {
+        return unsafe { fail(ui, "invalid popup plate geometry or motion") };
+    }
+    let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    e.popup_plate(*request);
+    0
+});
+
 export!(pub unsafe fn pxui_ui_vertical_travel(ui: *mut PxuiUi, box_: *const PxuiBox, distance: f32, threshold: f32, exclude: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32 {
     enter!(ui);
     let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };

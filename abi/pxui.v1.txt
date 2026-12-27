@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 56
+minor 57
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -171,6 +171,7 @@ function pxui_ui_patch_text int32_t pxui_ui_patch_text ( PxuiUi * ui , const Pxu
 function pxui_ui_pick int32_t pxui_ui_pick ( PxuiUi * ui , const PxuiKeyedDesc * keyed , uint32_t kind , PxuiPickItemSpan items , uint8_t has_selected , size_t selected , PxuiResponse * out , PxuiSegmentedResult * result ) ;
 function pxui_ui_platform uint32_t pxui_ui_platform ( PxuiUi * ui ) ;
 function pxui_ui_popup int32_t pxui_ui_popup ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiPopupDesc * desc , PxuiBuild build , void * user , uint8_t * out , PxuiBox * root ) ;
+function pxui_ui_popup_plate int32_t pxui_ui_popup_plate ( PxuiUi * ui , const PxuiPopupPlate * request ) ;
 function pxui_ui_press_keys int32_t pxui_ui_press_keys ( PxuiUi * ui , const PxuiBox * box , const uint32_t * * ptr , size_t * len ) ;
 function pxui_ui_progress int32_t pxui_ui_progress ( PxuiUi * ui , const PxuiKeyedDesc * keyed , uint8_t has_value , float value , PxuiBox * out ) ;
 function pxui_ui_promote int32_t pxui_ui_promote ( PxuiUi * ui , const PxuiBox * box ) ;
@@ -377,6 +378,7 @@ layout PxuiPickRow 64 8 0 4 5 8 16 32 48
 layout PxuiPlacement 16 4 0 1 4 8 12
 layout PxuiPoint 8 4 0 4
 layout PxuiPopupDesc 48 8 0 4 5 6 7 8 12 16 20 24 28 32
+layout PxuiPopupPlate 52 4 0 4 8 24 28 32 36 40 44 48
 layout PxuiProgressConfig 72 8 0 4 8 16 48 64
 layout PxuiPromoted 432 8 0 4 8 10 11 12 14 16 24 32 36 40 56 72
 layout PxuiPromotedKey 40 4 0 4 20 24

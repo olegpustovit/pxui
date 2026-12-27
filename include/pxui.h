@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 56u)
+#define PXUI_ABI_BUILT ((2u << 16) | 57u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -456,6 +456,12 @@ typedef struct { uint32_t size, flags; float swipe, back, pull; } PxuiGestureOut
 /* Gliding travel flags: held=1, settling=2, released=4, cancelled=8, committed=16, returned=32,
    release chose commit=64. Release and completion signals each last one frame. */
 typedef struct { uint32_t size, flags; float offset, displacement, velocity; } PxuiVerticalTravelOut;
+/* Arrival and departure in seconds, origin in window points. */
+typedef struct {
+    uint32_t size, flags; /* bit 0 derives origin from the resting card; bit 1 leaves open ink to the caller. */
+    PxuiRect origin;
+    float enter, leave, launch, beat, rise, ink_start, ink_end;
+} PxuiPopupPlate;
 /* row-swipe action widths in points, 0 disables a side (leading follows the layout direction), and the finger
    travel that commits the edge action on release (0: no full swipe). Initialize size before calling. */
 typedef struct { uint32_t size; float leading, trailing, full; } PxuiSwipeIn;
@@ -1249,6 +1255,8 @@ int32_t pxui_ui_reveal(PxuiUi *ui, const PxuiBox *list, size_t index);
 int32_t pxui_ui_reveal_descendant(PxuiUi *ui, const PxuiBox *scroll, const PxuiBox *child);
 /* Keep the visible row of a measured list when its next build prepends count rows. */
 int32_t pxui_ui_keep_scroll_on_prepend(PxuiUi *ui, const PxuiBox *list, size_t count);
+/* Sets the next popup's retained paper and ink motion for this build only. */
+int32_t pxui_ui_popup_plate(PxuiUi *ui, const PxuiPopupPlate *request);
 /* Signed distance and displacement in points, positive down. Threshold is projected progress from 0 to 1.
    exclude may be NULL. Read while the region stays mounted. */
 int32_t pxui_ui_vertical_travel(PxuiUi *ui, const PxuiBox *box, float distance, float threshold, const PxuiBox *exclude, PxuiVerticalTravelOut *out);
@@ -1597,6 +1605,7 @@ PXUI_STATIC_ASSERT(sizeof(PxuiProseAreaDesc) == 296 && offsetof(PxuiProseAreaDes
 PXUI_STATIC_ASSERT(sizeof(PxuiMenuContext) == 80 && offsetof(PxuiMenuContext, size) == 0 && offsetof(PxuiMenuContext, flags) == 4 && offsetof(PxuiMenuContext, placement) == 5 && offsetof(PxuiMenuContext, reserved) == 6 && offsetof(PxuiMenuContext, bounds) == 8 && offsetof(PxuiMenuContext, clearance) == 24 && offsetof(PxuiMenuContext, margin) == 28 && offsetof(PxuiMenuContext, group_gap) == 32 && offsetof(PxuiMenuContext, shift) == 36 && offsetof(PxuiMenuContext, input_from) == 40 && offsetof(PxuiMenuContext, reserved2) == 44 && offsetof(PxuiMenuContext, opened_at) == 48 && offsetof(PxuiMenuContext, closed_at) == 56 && offsetof(PxuiMenuContext, enter) == 64 && offsetof(PxuiMenuContext, leave) == 72, "PxuiMenuContext layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiTravel) == 16 && offsetof(PxuiTravel, size) == 0 && offsetof(PxuiTravel, flags) == 4 && offsetof(PxuiTravel, delta) == 8, "PxuiTravel layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiVerticalTravelOut) == 20 && offsetof(PxuiVerticalTravelOut, size) == 0 && offsetof(PxuiVerticalTravelOut, flags) == 4 && offsetof(PxuiVerticalTravelOut, offset) == 8 && offsetof(PxuiVerticalTravelOut, displacement) == 12 && offsetof(PxuiVerticalTravelOut, velocity) == 16, "PxuiVerticalTravelOut layout");
+PXUI_STATIC_ASSERT(sizeof(PxuiPopupPlate) == 52 && offsetof(PxuiPopupPlate, size) == 0 && offsetof(PxuiPopupPlate, flags) == 4 && offsetof(PxuiPopupPlate, origin) == 8 && offsetof(PxuiPopupPlate, enter) == 24 && offsetof(PxuiPopupPlate, leave) == 28 && offsetof(PxuiPopupPlate, launch) == 32 && offsetof(PxuiPopupPlate, beat) == 36 && offsetof(PxuiPopupPlate, rise) == 40 && offsetof(PxuiPopupPlate, ink_start) == 44 && offsetof(PxuiPopupPlate, ink_end) == 48, "PxuiPopupPlate layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiDiagnostics) == 160 && offsetof(PxuiDiagnostics, size) == 0 && offsetof(PxuiDiagnostics, timing) == 4 && offsetof(PxuiDiagnostics, has_text_layouts) == 5 && offsetof(PxuiDiagnostics, has_cpu) == 6 && offsetof(PxuiDiagnostics, reserved) == 7 && offsetof(PxuiDiagnostics, rebuilt_prefix) == 8 && offsetof(PxuiDiagnostics, calls) == 24 && offsetof(PxuiDiagnostics, text_layouts) == 32 && offsetof(PxuiDiagnostics, rebuilt) == 40 && offsetof(PxuiDiagnostics, phase_nanos) == 48 && offsetof(PxuiDiagnostics, phase_cpu_nanos) == 104, "PxuiDiagnostics layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiFooterConfig) == 88 && offsetof(PxuiFooterConfig, size) == 0 && offsetof(PxuiFooterConfig, row) == 8 && offsetof(PxuiFooterConfig, has_right) == 40 && offsetof(PxuiFooterConfig, right) == 48 && offsetof(PxuiFooterConfig, hints) == 64 && offsetof(PxuiFooterConfig, variant) == 80, "PxuiFooterConfig layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiFooterDesc) == 40 && offsetof(PxuiFooterDesc, size) == 0 && offsetof(PxuiFooterDesc, has_right) == 4 && offsetof(PxuiFooterDesc, reserved) == 5 && offsetof(PxuiFooterDesc, right) == 8 && offsetof(PxuiFooterDesc, ptr) == 24, "PxuiFooterDesc layout");

@@ -1729,6 +1729,77 @@ pub struct PxuiGestureOut {
     /// Progress of the pull gesture.
     pub pull: f32,
 }
+/// Options for an opt-in retained popup plate.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PxuiPopupPlate {
+    /// Number of bytes available in this record.
+    pub size: u32,
+    /// Flags: bit 0 derives the origin from the resting card, bit 1 leaves open content to the caller.
+    pub flags: u32,
+    /// Window-point rectangle of the key which opened the surface.
+    pub origin: crate::geom::Rect,
+    /// Duration of the arrival in seconds.
+    pub enter: f32,
+    /// Duration of the departure in seconds.
+    pub leave: f32,
+    /// Initial speed in fractions of the way per run, from 0 to 15.
+    pub launch: f32,
+    /// Lag in seconds between successive rows, or before a card body.
+    pub beat: f32,
+    /// How far the ink rises into place in points.
+    pub rise: f32,
+    /// Progress when the opening ink begins to appear.
+    pub ink_start: f32,
+    /// Progress when the opening ink reaches full opacity.
+    pub ink_end: f32,
+}
+
+impl PxuiPopupPlate {
+    /// Use the resting card geometry to derive the origin.
+    pub const FROM_REST: u32 = 1;
+    /// Paint only the paper and scrim. The caller animates the content.
+    pub const PAPER_ONLY: u32 = 2;
+
+    /// A paper rectangle and separately staggered ink for the next popup.
+    /// The origin is in window points. Adjust the arrival, departure and ink fields for a card.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let plate = pxui_types::ffi::PxuiPopupPlate::menu(pxui_types::geom::Rect::new(40.0, 20.0, 22.0, 22.0));
+    /// assert_eq!(plate.origin.x, 40.0);
+    /// ```
+    pub const fn menu(origin: crate::geom::Rect) -> Self {
+        Self { size: core::mem::size_of::<Self>() as u32, flags: 0, origin, enter: 0.32, leave: 0.32 * 0.72, launch: 6.0, beat: 0.018, rise: 8.0, ink_start: 0.15, ink_end: 0.7 }
+    }
+
+    /// The plate timing and ink for a dialog or card with an app-drawn body.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let card = pxui_types::ffi::PxuiPopupPlate::card(pxui_types::geom::Rect::new(0.0, 0.0, 32.0, 24.0));
+    /// assert_eq!(card.enter, 0.46);
+    /// ```
+    pub const fn card(origin: crate::geom::Rect) -> Self {
+        Self { enter: 0.46, leave: 0.46 * 0.72, launch: 3.0, rise: 16.0, ..Self::menu(origin) }
+    }
+
+    /// The name or confirmation dialog uses one form with no rise or stagger.
+    pub const fn dialog(origin: crate::geom::Rect) -> Self {
+        Self { beat: 0.0, rise: 0.0, ink_end: 0.6, ..Self::card(origin) }
+    }
+
+    /// A card with no source key. The origin sits 24 points below its rest at 96 percent size.
+    pub const fn card_from_rest() -> Self {
+        Self { flags: Self::FROM_REST, ..Self::card(crate::geom::Rect::new(0.0, 0.0, 0.0, 0.0)) }
+    }
+
+    /// Move the paper and scrim. The caller choreographs its own content, including any exit paint.
+    pub const fn paper_only(self) -> Self { Self { flags: self.flags | Self::PAPER_ONLY, ..self } }
+}
+
 /// Output of a signed gliding edge back or vertical travel gesture.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -3629,6 +3700,7 @@ pub(crate) mod layout {
         check("PxuiDismissOut", size_of::<PxuiDismissOut>(), align_of::<PxuiDismissOut>(), &[("size", core::mem::offset_of!(PxuiDismissOut, size)), ("flags", core::mem::offset_of!(PxuiDismissOut, flags)), ("offset", core::mem::offset_of!(PxuiDismissOut, offset))]);
         check("PxuiGestureOut", size_of::<PxuiGestureOut>(), align_of::<PxuiGestureOut>(), &[("size", core::mem::offset_of!(PxuiGestureOut, size)), ("flags", core::mem::offset_of!(PxuiGestureOut, flags)), ("swipe", core::mem::offset_of!(PxuiGestureOut, swipe)), ("back", core::mem::offset_of!(PxuiGestureOut, back)), ("pull", core::mem::offset_of!(PxuiGestureOut, pull))]);
         check("PxuiVerticalTravelOut", size_of::<PxuiVerticalTravelOut>(), align_of::<PxuiVerticalTravelOut>(), &[("size", core::mem::offset_of!(PxuiVerticalTravelOut, size)), ("flags", core::mem::offset_of!(PxuiVerticalTravelOut, flags)), ("offset", core::mem::offset_of!(PxuiVerticalTravelOut, offset)), ("displacement", core::mem::offset_of!(PxuiVerticalTravelOut, displacement)), ("velocity", core::mem::offset_of!(PxuiVerticalTravelOut, velocity))]);
+        check("PxuiPopupPlate", size_of::<PxuiPopupPlate>(), align_of::<PxuiPopupPlate>(), &[("size", core::mem::offset_of!(PxuiPopupPlate, size)), ("flags", core::mem::offset_of!(PxuiPopupPlate, flags)), ("origin", core::mem::offset_of!(PxuiPopupPlate, origin)), ("enter", core::mem::offset_of!(PxuiPopupPlate, enter)), ("leave", core::mem::offset_of!(PxuiPopupPlate, leave)), ("launch", core::mem::offset_of!(PxuiPopupPlate, launch)), ("beat", core::mem::offset_of!(PxuiPopupPlate, beat)), ("rise", core::mem::offset_of!(PxuiPopupPlate, rise)), ("ink_start", core::mem::offset_of!(PxuiPopupPlate, ink_start)), ("ink_end", core::mem::offset_of!(PxuiPopupPlate, ink_end))]);
         check("PxuiValueFieldDesc", size_of::<PxuiValueFieldDesc>(), align_of::<PxuiValueFieldDesc>(), &[("size", core::mem::offset_of!(PxuiValueFieldDesc, size)), ("flags", core::mem::offset_of!(PxuiValueFieldDesc, flags)), ("font_size", core::mem::offset_of!(PxuiValueFieldDesc, font_size)), ("fraction", core::mem::offset_of!(PxuiValueFieldDesc, fraction)), ("tracking", core::mem::offset_of!(PxuiValueFieldDesc, tracking)), ("line", core::mem::offset_of!(PxuiValueFieldDesc, line)), ("lead_color", core::mem::offset_of!(PxuiValueFieldDesc, lead_color)), ("trail_color", core::mem::offset_of!(PxuiValueFieldDesc, trail_color)), ("reserved", core::mem::offset_of!(PxuiValueFieldDesc, reserved)), ("x", core::mem::offset_of!(PxuiValueFieldDesc, x)), ("y", core::mem::offset_of!(PxuiValueFieldDesc, y)), ("width", core::mem::offset_of!(PxuiValueFieldDesc, width)), ("height", core::mem::offset_of!(PxuiValueFieldDesc, height)), ("display", core::mem::offset_of!(PxuiValueFieldDesc, display)), ("placeholder", core::mem::offset_of!(PxuiValueFieldDesc, placeholder)), ("lead", core::mem::offset_of!(PxuiValueFieldDesc, lead)), ("trail", core::mem::offset_of!(PxuiValueFieldDesc, trail)), ("label", core::mem::offset_of!(PxuiValueFieldDesc, label)), ("value", core::mem::offset_of!(PxuiValueFieldDesc, value))]);
         check("PxuiPaintInfo", size_of::<PxuiPaintInfo>(), align_of::<PxuiPaintInfo>(), &[("size", core::mem::offset_of!(PxuiPaintInfo, size)), ("rtl", core::mem::offset_of!(PxuiPaintInfo, rtl)), ("reserved", core::mem::offset_of!(PxuiPaintInfo, reserved)), ("font_size", core::mem::offset_of!(PxuiPaintInfo, font_size)), ("row_height", core::mem::offset_of!(PxuiPaintInfo, row_height)), ("density", core::mem::offset_of!(PxuiPaintInfo, density)), ("clip", core::mem::offset_of!(PxuiPaintInfo, clip)), ("clip_radius", core::mem::offset_of!(PxuiPaintInfo, clip_radius)), ("theme", core::mem::offset_of!(PxuiPaintInfo, theme))]);
         check("PxuiPopupDesc", size_of::<PxuiPopupDesc>(), align_of::<PxuiPopupDesc>(), &[("size", core::mem::offset_of!(PxuiPopupDesc, size)), ("has_stroke", core::mem::offset_of!(PxuiPopupDesc, has_stroke)), ("has_max_height", core::mem::offset_of!(PxuiPopupDesc, has_max_height)), ("dismiss_initial", core::mem::offset_of!(PxuiPopupDesc, dismiss_initial)), ("attached", core::mem::offset_of!(PxuiPopupDesc, attached)), ("stroke", core::mem::offset_of!(PxuiPopupDesc, stroke)), ("max_height", core::mem::offset_of!(PxuiPopupDesc, max_height)), ("x", core::mem::offset_of!(PxuiPopupDesc, x)), ("y", core::mem::offset_of!(PxuiPopupDesc, y)), ("width", core::mem::offset_of!(PxuiPopupDesc, width)), ("height", core::mem::offset_of!(PxuiPopupDesc, height)), ("label", core::mem::offset_of!(PxuiPopupDesc, label))]);

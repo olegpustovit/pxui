@@ -322,6 +322,7 @@ rows). `view_of(key, &inputs, |ui| ..)` rebuilds its subtree only when `inputs` 
 | Keep outgoing paint without input or accessibility | `ui.paint_only_view(&previous_handle)` keeps a still-cached view without calling its builder. A current handle makes a decorative view inert. |
 | Replace the scrim or edge ground of one modal | `ui.modal_surfaces(scrim, ground)` immediately before the modal. Pass a transparent colour to omit paint or None to keep the default. |
 | Gliding edge-back release | `ui.edge_back_travel(&region)` after `gesture` with `gliding_back()` gives inward points and release speed. `released` and `release_commits` describe lift for both axes. `committed` and `returned` describe completion. |
+| Open a menu or modal from its key | `ui.popup_plate(&PopupPlate::menu(key_rect))` before the surface. The paper and the staggered ink use separate poses. |
 | Direct vertical presentation or dismissal | `ui.vertical_travel(&region, signed_distance, threshold, exclude)` gives point travel, release speed and a catchable settle. |
 `inputs` everything the closure reads, or it goes stale. `row`, `column` and `stack` take a `Node` and the children
 closure and no key: each is the n-th container of its scope. Put a container under `if`, `match` or a loop, or one that

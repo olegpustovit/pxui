@@ -51,6 +51,7 @@ mod files;
 pub mod gesture;
 pub mod vertical;
 mod modal_motion;
+pub(crate) mod plate_motion;
 pub(crate) use modal_motion::ModalWay;
 mod reorder;
 mod promotion;
@@ -1521,6 +1522,8 @@ pub struct Ui {
     pub modal_motion: Option<Rgba>,
     pub(crate) modal_surfaces: [Option<Rgba>; 2],
     staged: Vec<modal_motion::Staged>,
+    popup_plate: Option<pxui_types::ffi::PxuiPopupPlate>,
+    plate_rows: Option<[Option<Handle>; 16]>,
     foreground: Vec<(i64, usize, LayerRole)>,
     seeds: Vec<i64>,
     building: bool,
@@ -1907,6 +1910,8 @@ impl Ui {
             modal_motion: None,
             modal_surfaces: [None; 2],
             staged: Vec::new(),
+            popup_plate: None,
+            plate_rows: None,
             foreground: Vec::new(),
             seeds: Vec::new(),
             building: false,
@@ -9136,6 +9141,8 @@ impl Ui {
         }
         self.foreground.clear();
         self.overlays.clear();
+        self.popup_plate = None;
+        self.plate_rows = None;
         self.prune();
         if self.focus != 0 && self.table.find(self.focus).is_none() {
             self.focus = 0;
