@@ -1424,9 +1424,11 @@ fn search_field_body(this: &mut Ui, label: &str, icon: &str, value: &str, placeh
             }
             None => ui.node_keyed(int_key(key, 1), Node { flags: editing, h: Size::Grow, inset: Edges { l: 2.0, ..Edges::ZERO }, role: Role::TextField, a11y: st::EDITABLE, ..Node::DEFAULT }),
         };
-        let size = body_editor.and_then(|part| {
-            let font = ui.node_at(part.index).look.font;
-            (font.size != 0).then(|| crate::ui_core::font_px(&font, ui.font_px()))
+        let body_look = body_editor.map(|part| ui.node_at(part.index).look);
+        let size = body_look.filter(|look| look.font.size != 0).map(|look| font_px(&look.font, ui.font_px()));
+        let custom = body_look.map(|look| {
+            let style = plain_style(&look, look.font.points(ui.font_px() as f32), Flags::NONE);
+            (style, ui.resolve_color(look.text), None)
         });
         ui.input_box = Some(field);
         // the scalars only: the key events are read in place below
@@ -1443,7 +1445,11 @@ fn search_field_body(this: &mut Ui, label: &str, icon: &str, value: &str, placeh
             // the frame's key events, read in place (as a text field's): a keystroke copies no list
             ui.edit_in_order(&field, &mut |ui, key| {
                 let Some((event, modifiers)) = key else {
-                    ui.point_text_caret(size, &mut e, &s, shift, r.x + 2.0, r.x + r.w - 2.0);
+                    if let Some((style, ..)) = &custom {
+                        ui.point_styled_caret(style, &mut e, &s, shift, r.x + 2.0, r.x + r.w - 2.0);
+                    } else {
+                        ui.point_text_caret(None, &mut e, &s, shift, r.x + 2.0, r.x + r.w - 2.0);
+                    }
                     return;
                 };
                 if *event == Event::KeyPressed(Key::Escape) {
@@ -1493,7 +1499,7 @@ fn search_field_body(this: &mut Ui, label: &str, icon: &str, value: &str, placeh
                 let range = ui.stage_edit_paint(&edit.text);
                 ui.canvas(&field, move |paint, rect| {
                     let r = crate::ui_kit::ints(rect);
-                    crate::ui_text::paint_staged_edit(paint, key, range.clone(), size, 2.0, marks, r, crate::ui_kit::label_y(font_size, r.1, r.3), caret, anchor, None);
+                    crate::ui_text::paint_staged_edit(paint, key, range.clone(), size, 2.0, marks, r, crate::ui_kit::label_y(font_size, r.1, r.3), caret, anchor, custom);
                 });
                 ui.edit_work = edit.text;
             }

@@ -1357,7 +1357,7 @@ pub(crate) fn round_points(points: f32) -> i64 {
     (points.round() as i64).max(1)
 }
 
-fn plain_style(look:&Look,size:f32,flags:Flags)->Style {
+pub(crate) fn plain_style(look:&Look,size:f32,flags:Flags)->Style {
     Style {font:look.font.family,size,weight:look.font.weight,
         tracking:look.font.tracking*size,
         ellipsis:if flags.any(Flags::FIT_TEXT) {pxui_text::Ellipsis::End} else {pxui_text::Ellipsis::None},

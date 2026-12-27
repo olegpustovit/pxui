@@ -1844,6 +1844,83 @@ pub fn search_field_icon_clear_body() {
     idle_allocs("search_field", &install, &search_build);
 }
 
+const SEARCH_EDITOR_FONT: pxui_types::Font = pxui_types::Font::BODY.family(1).size(26.0).weight(700).tracking(-0.02);
+const SEARCH_EDITOR_INK: pxui_core::geom::Rgba = pxui_core::geom::Rgba::rgb(28, 102, 207);
+
+fn styled_search(ui: &mut Ui, c: &SearchFieldConfig, _: &str, editor: &mut dyn FnMut(&mut Ui) -> bool) {
+    ui.node_mut(&c.well).h = Size::Px(40.0);
+    ui.part(Part::EDITOR, Node::DEFAULT.w(Size::Grow).h(Size::Grow).inset(Edges::ZERO.l(2.0))
+        .look(Look::NONE.font(SEARCH_EDITOR_FONT).text(SEARCH_EDITOR_INK)));
+    editor(ui);
+}
+
+fn search_editor_paints_and_hits_with_its_body_style() {
+    use pxui_core::text::{PRAGMASEVKA, Style, Text};
+    const QUERY: &str = "remix";
+    for custom in [true, false] {
+        let mut ui = Ui::create(input::Platform::Apple, Some(13.0), Text::new(&[DEPARTURE_MONO, PRAGMASEVKA]));
+        ui.set_a11y(true);
+        if custom {
+            pick(&mut ui, &|t, id| t.body.search_field = id, &|ui| ui.register_search_field_body("styled-search", styled_search));
+        }
+        let value = std::cell::RefCell::new(QUERY.to_owned());
+        let step = |ui: &mut Ui, t, events| {
+            ui.frame(&frame(t, events), &mut |ui| {
+                let changed = ui.search_field("Find", "", &value.borrow(), "", pxui_types::TextTraits::SEARCH).map(str::to_owned);
+                if let Some(changed) = changed { *value.borrow_mut() = changed; }
+            });
+        };
+        let style = if custom { Style { font: 1, size: 26.0, weight: 700, tracking: -0.02 * 26.0, ..Style::default() } }
+            else { Style { size: 13.0, ..Style::default() } };
+        let key = pxui_text::content_key(&style, 0.0, QUERY, &[]);
+        let metrics = ui.text_metrics(&style, 0.0, QUERY);
+        let end = ui.text_mut().caret(key, QUERY.len()).x;
+        for t in [0.0, 0.1] { step(&mut ui, t, vec![]); }
+        let rect = tree_node(&ui, Role::TextField, "Find").rect;
+        let query_glyphs = |ui: &Ui| {
+            ui.output().draw.iter().flat_map(|l| l.instances.iter()).filter(|i| {
+                let x = (i.rect[0] + i.rect[2]) * 0.5;
+                i.kind == pxui_types::draw::kind::MASK && x >= rect.x && x < rect.x + rect.w
+            }).copied().collect::<Vec<_>>()
+        };
+        let unfocused = query_glyphs(&ui);
+        let (x, y) = mid(rect, 4.0);
+        step(&mut ui, 1.0, vec![move_to((x, y)), press((x, y)), release((x, y))]);
+        step(&mut ui, 1.1, vec![key_down(Key::End)]);
+        assert_eq!(tree_node(&ui, Role::TextField, "Find").rect, rect);
+        let ink = if custom { SEARCH_EDITOR_INK } else { ui.theme().tokens.foreground };
+        let glyphs = query_glyphs(&ui);
+        assert_eq!(glyphs.len(), QUERY.len(), "custom={custom}: query glyph count");
+        assert!(glyphs.iter().all(|i| i.color == [ink.r, ink.g, ink.b, ink.a]), "custom={custom}: query ink");
+        if custom {
+            assert_eq!(glyphs.iter().map(|i| (i.rect, i.aux)).collect::<Vec<_>>(), unfocused.iter().map(|i| (i.rect, i.aux)).collect::<Vec<_>>(), "focus changed the body's glyphs");
+        }
+        assert_eq!(ui.output().platform.ime.unwrap().1, (2.0 + end).round() as i64, "custom={custom}: caret at end");
+
+        // The first key signal returns its storage on the next frame.
+        step(&mut ui, 1.2, vec![]);
+        mem_sys::local_reset();
+        step(&mut ui, 1.3, vec![]);
+        assert_eq!(mem_sys::local_alloc_count(), 0, "custom={custom}: warm focused field");
+
+        let plain = Style { size: style.size, ..Style::default() };
+        let plain_key = pxui_text::content_key(&plain, 0.0, QUERY, &[]);
+        let plain_metrics = ui.text_metrics(&plain, 0.0, QUERY);
+        let text = ui.text_mut();
+        let hit = |dx| text.hit(key, dx as f32, metrics.h / 2.0);
+        let dx = if custom {
+            (1..end as i64).find(|&dx| hit(dx) != text.hit(plain_key, dx as f32, plain_metrics.h / 2.0))
+                .expect("the probe must distinguish the body font from the kit font")
+        } else { 12 };
+        let at = hit(dx);
+        let point = (rect.x as i64 + 2 + dx, y);
+        step(&mut ui, 2.0, vec![move_to(point), press(point), release(point)]);
+        step(&mut ui, 2.1, vec![Event::TextInput("X".into())]);
+        assert_eq!(*value.borrow(), format!("{}X{}", &QUERY[..at], &QUERY[at..]), "custom={custom}: click insertion");
+        ui.destroy();
+    }
+}
+
 pub fn focused_search_keeps_its_paint_text_after_another_editor() {
     let mut ui = new_ui(None);
     ui.set_a11y(true);
@@ -2060,6 +2137,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("picker_label_body", picker_label_body),
     ("kept_view_runs_no_item_body", kept_view_runs_no_item_body),
     ("search_field_icon_clear_body", search_field_icon_clear_body),
+    ("search_editor_paints_and_hits_with_its_body_style", search_editor_paints_and_hits_with_its_body_style),
     ("focused_search_keeps_its_paint_text_after_another_editor", focused_search_keeps_its_paint_text_after_another_editor),
     ("text_field_leading_body", text_field_leading_body),
     ("line_field_inked_body", line_field_inked_body),

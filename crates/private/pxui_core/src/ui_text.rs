@@ -775,7 +775,7 @@ impl Ui {
         self.point_styled_caret(&kit_style(size.unwrap_or(self.font_px()), 0.0), edit, signal, shift, x, right);
     }
 
-    fn point_styled_caret(&mut self, style: &pxui_text::Style, edit: &mut TextEdit, signal: &Signal, shift: bool, x: f32, right: f32) {
+    pub(crate) fn point_styled_caret(&mut self, style: &pxui_text::Style, edit: &mut TextEdit, signal: &Signal, shift: bool, x: f32, right: f32) {
         if self.earlier_press.is_none() && signal.button != Some(MouseButton::LeftButton) { return; }
         let scroll = self.edit_scroll_x;
         let at = |ui: &mut Ui, px: f32, text: &str| ui.styled_caret_at(style, text, 0.0f32.max(right.min(px) - x + scroll));
