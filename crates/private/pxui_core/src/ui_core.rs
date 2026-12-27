@@ -1415,6 +1415,7 @@ pub struct Ui {
     /// colour table change resolves it again
     theme_raw: Option<Box<Theme>>,
     repaint_palette: Option<(u64, u64)>,
+    palette_recoloured: bool,
     theme_id: u32,
     /// this `Ui`'s number among the process's, for `theme_key`: from one process-wide counter, per process by design (an atomic `u64`
     /// taken once per `Ui`, so thread-safe and never wrapping; it holds no other state)
@@ -1843,6 +1844,7 @@ impl Ui {
             theme_ids: Vec::new(),
             theme_raw: None,
             repaint_palette: None,
+            palette_recoloured: false,
             theme_id: 0,
             serial: { static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1); NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) },
             tweens: Vec::new(),
@@ -8953,7 +8955,9 @@ impl Ui {
         }
         self.density = density;
         self.pixel_scale = pixel_scale;
+        self.palette_recoloured = false;
         if let Some((source, target)) = self.repaint_palette.take() && target == self.epoch {
+            self.palette_recoloured = true;
             self.recolor_views(source);
         }
         // outside a panel the kit row is the theme's row (a panel sets its own while it builds)
@@ -11345,7 +11349,11 @@ impl Ui {
                 }
             }
         }
-        if fits {
+        // Preserve the usual capacity growth from compaction. Skipping it on a growing layer
+        // can postpone the renderer's retained buffer reservation until a later busy frame.
+        let moved = !fits && self.palette_recoloured && self.full_damage && old_len <= budget
+            && self.fit_short_gaps(s, old_len as u32, packed);
+        if fits || moved {
             let track_gaps = !self.full_damage && kept != 0 && d.images.is_empty() && s.images.is_empty();
             if track_gaps {
                 // End alignment can move unchanged fresh instances through the slack. The kept
@@ -11359,6 +11367,17 @@ impl Ui {
                     }
                 }
                 self.damage_paint_gap(&d.instances, d.paint_gap(old_at..d.instances.len()), &s.instances, s.paint_gap(fresh_at..s.instances.len()));
+            }
+            if moved {
+                // The old ranges were used for damage above and still index the old cull runs.
+                // Copy in each direction away from the destination that could cover the next source.
+                for &(a, b, to) in self.moves.iter().filter(|&&(a, _, to)| to < a)
+                    .chain(self.moves.iter().rev().filter(|&&(a, _, to)| to > a)) {
+                    d.instances.copy_within(a as usize..b as usize, to as usize);
+                    d.bounds.copy_within(a as usize..b as usize, to as usize);
+                    add_range(&mut d.dirty, to, to + (b - a));
+                }
+                changed = true;
             }
             s.place_mono();
             w = 0;
@@ -11421,9 +11440,9 @@ impl Ui {
                 } else {
                     let (a, b) = self.views[p.view as usize].run;
                     if a != b {
-                        if w < a && !s.mono.is_empty() { s.slack.push(w as usize..a as usize); }
-                        changed |= self.clear_piece_gap(&mut d, w, a, track_gaps);
-                        w = b;
+                        if w < at && !s.mono.is_empty() { s.slack.push(w as usize..at as usize); }
+                        changed |= self.clear_piece_gap(&mut d, w, at, track_gaps);
+                        w = at + (b - a);
                     }
                 }
             }
@@ -11446,10 +11465,11 @@ impl Ui {
                         fresh_runs(&mut runs, &d, p.at, p.at + p.b - p.a);
                     } else {
                         let (a, b) = self.views[p.view as usize].run;
-                        if a != b { kept_runs(&mut runs, &d.runs, a, b, a); }
+                        if a != b { kept_runs(&mut runs, &d.runs, a, b, p.at); }
                     }
                 }
             }
+            if moved { self.move_runs(d.key); }
         } else {
             changed = true;
             self.compact_layer(s, &mut d, old_len, &mut runs);
@@ -11461,6 +11481,57 @@ impl Ui {
         std::mem::swap(&mut d.mono, &mut s.mono);
         self.draw[at] = d;
         changed
+    }
+
+    /// Fit a small shift in the existing buffer when a gap runs short in paint order.
+    fn fit_short_gaps(&mut self, s: &mut Layer, old_len: u32, packed: usize) -> bool {
+        let fresh_before_last_kept = s.pieces.iter().rev().find(|p| {
+            if p.view == NO_VIEW { return false; }
+            let (a, b) = self.views[p.view as usize].run;
+            a < b
+        }).map_or(0, |p| p.a as usize);
+        if packed + fresh_before_last_kept > (old_len as usize).max(256) { return false; }
+        self.moves.clear();
+        let mut limit = old_len;
+        for p in s.pieces.iter_mut().rev() {
+            let len = if p.view == NO_VIEW {
+                p.b - p.a
+            } else {
+                let (a, b) = self.views[p.view as usize].run;
+                b - a
+            };
+            let Some(start) = limit.checked_sub(len) else { return false };
+            p.at = start;
+            limit = start;
+        }
+        let (mut first, mut w, mut old_end, mut moved) = (0, 0, 0, 0usize);
+        for k in 0..s.pieces.len() {
+            let p = s.pieces[k];
+            if p.view == NO_VIEW { continue; }
+            let (a, b) = self.views[p.view as usize].run;
+            if a == b { continue; }
+            if a < old_end { return false; }
+            let start = s.pieces[first].a;
+            let len = p.a - start;
+            let to = a.min(p.at).max(w + len);
+            if a != to {
+                moved += (b - a) as usize;
+                if moved > 4 * SLACK || a.abs_diff(to) as usize > 2 * SLACK { return false; }
+                self.moves.push((a, b, to));
+            }
+            for fresh in &mut s.pieces[first..k] {
+                fresh.at = to - len + fresh.a - start;
+            }
+            s.pieces[k].at = to;
+            old_end = b;
+            w = to + (b - a);
+            first = k + 1;
+        }
+        let start = s.pieces[first].a;
+        for p in &mut s.pieces[first..] {
+            p.at = w + p.a - start;
+        }
+        true
     }
 
     fn finish_cull_runs(&mut self, layer: &mut Layer, mut runs: Vec<CullRun>) {

@@ -4,6 +4,7 @@
 use crate::gpu;
 use crate::png;
 use input::{frame, Event, Platform};
+use pxui_core::geom::Rgba;
 use pxui_core::ui::*;
 
 const WIDTH: i64 = 320;
@@ -548,7 +549,122 @@ fn gpu_text_cost() {
     ui.destroy();
 }
 
+/// Recolouring retains a row while the fresh strips on either side change size.
+fn gpu_rebuilt_view_preserves_spare_on_both_sides() {
+    retained_gap_replay(false);
+}
+
+/// An ordinary scroll still packs a newly visible row and its fresh lead-in.
+fn gpu_newly_visible_view_preserves_leading_room() {
+    retained_gap_replay(true);
+}
+
+fn retained_gap_replay(scroll: bool) {
+    if !gpu::available() { return; }
+    let mut ui = crate::support::new_ui(None);
+    let mut reference = crate::support::new_ui(None);
+    let mut painter = gpu::painter(&mut ui);
+    let mut full = gpu::painter(&mut reference);
+    let mut settled = 0;
+    let mut previous = Vec::new();
+    for tick in 0..16 {
+        let frame = frame_at(tick, 80, 1);
+        let dark = (tick + 1) / 2 % 2 != 0;
+        let fresh = tick % 2 == 0;
+        let mut theme = Theme::default();
+        theme.tokens.accent = if dark && !scroll { Rgba::rgb(20, 90, 160) } else { Rgba::rgb(160, 90, 20) };
+        let build = |ui: &mut Ui, force| {
+            let ink = ui.tokens().accent;
+            let paint = |ui: &mut Ui, key, count, y, color| {
+                let tile = ui.node_ref(key, &Node::DEFAULT.at(0.0, y).w(Size::Px(120.0)).h(Size::Px(20.0)));
+                ui.canvas(&tile, move |p, r| {
+                    for i in 0..count {
+                        p.fill(r.x + 2.0 * i as f32, r.y, 6.0, r.h, color);
+                    }
+                });
+            };
+            let static_rev = if force { tick as u64 } else { 0 };
+            ui.view("left", static_rev, Size::Px(120.0), Size::Px(16.0), &mut |ui| {
+                ui.retain_palette_paint();
+                paint(ui, "left-ink", 2, 0.0, Rgba::WHITE);
+            });
+            let wider_before = if scroll { tick >= 2 } else { !fresh && !dark };
+            paint(ui, "before", if wider_before { 35 } else { 1 }, 16.0, ink);
+            if !scroll || tick != 0 {
+                ui.view("row", if scroll { static_rev } else { (tick / 2) as u64 + static_rev }, Size::Px(120.0), Size::Px(20.0), &mut |ui| {
+                    ui.retain_palette_paint();
+                    paint(ui, "row-ink", 34, 0.0, Rgba::WHITE);
+                });
+            }
+            let wider_after = !scroll && !fresh && dark;
+            paint(ui, "after", if wider_after { 35 } else { 1 }, 30.0, Rgba::rgb(20, 30, 200));
+            ui.view("right", static_rev, Size::Px(120.0), Size::Px(16.0), &mut |ui| {
+                ui.retain_palette_paint();
+                paint(ui, "right-ink", 2, 0.0, Rgba::WHITE);
+            });
+        };
+        mem_sys::local_reset();
+        ui.set_theme_with_palette(&theme, false, None, false);
+        ui.frame(&frame, &mut |ui| build(ui, false));
+        if tick >= if scroll { 3 } else { 4 } {
+            assert_eq!(mem_sys::local_alloc_count(), 0, "tick {tick}");
+            assert_eq!(ui.layer_rewrites().1, settled, "tick {tick}");
+        } else {
+            settled = ui.layer_rewrites().1;
+        }
+        reference.set_theme_with_palette(&theme, false, None, false);
+        reference.frame(&frame, &mut |ui| build(ui, true));
+        let damage = *ui.output().damage;
+        let ground = [0, 0, 0, 255];
+        let pixels = gpu::render_with(&mut painter, &mut ui, (WIDTH as u32, 80), 1, ground);
+        let rebuilt = gpu::render_with(&mut full, &mut reference, (WIDTH as u32, 80), 1, ground);
+        assert!(pixels == rebuilt, "tick {tick}: retained paint differs from full rebuild");
+        for (i, (old, new)) in previous.chunks_exact(4).zip(pixels.chunks_exact(4)).enumerate() {
+            if old != new {
+                let (x, y) = (i % WIDTH as usize, i / WIDTH as usize);
+                assert!(damage.covers(Rect::new(x as f32, y as f32, 1.0, 1.0)), "tick {tick}: no damage at ({x}, {y})");
+            }
+        }
+        previous = pixels;
+    }
+    ui.destroy();
+    reference.destroy();
+}
+
+/// Exercise retained painter storage when a wider release frame follows gap changes.
+fn gpu_retained_release_uses_buffer_reserved_at_growth() {
+    if !gpu::available() { return; }
+    let mut ui = crate::support::new_ui(None);
+    let mut painter = gpu::painter(&mut ui);
+    for (tick, (gap, tail)) in [(0, 30), (10, 30), (53, 0), (53, 0), (140, 0), (140, 0)].into_iter().enumerate() {
+        let frame = frame_at(tick as i64, 80, 1);
+        let paint = |ui: &mut Ui, key, count, y| {
+            let node = ui.node_ref(key, &Node::DEFAULT.at(0.0, y).w(Size::Px(300.0)).h(Size::Px(10.0)));
+            ui.canvas(&node, move |p, r| {
+                for i in 0..count {
+                    p.fill(r.x + 2.0 * i as f32, r.y, 3.0, r.h, Rgba::WHITE);
+                }
+            });
+        };
+        ui.frame(&frame, &mut |ui| {
+            ui.view("left", 0, Size::Px(300.0), Size::Px(16.0), &mut |ui| paint(ui, "left", 40, 0.0));
+            paint(ui, "gap", gap, 14.0);
+            ui.view("middle", 0, Size::Px(300.0), Size::Px(16.0), &mut |ui| paint(ui, "middle", 40, 0.0));
+            ui.view("right", 0, Size::Px(300.0), Size::Px(16.0), &mut |ui| paint(ui, "right", 1, 0.0));
+            paint(ui, "tail", tail, 32.0);
+        });
+        let (_, allocs) = gpu::render_with_count(&mut painter, &mut ui, (WIDTH as u32, 80), 1, [0, 0, 0, 255]);
+        if tick >= 4 {
+            assert_eq!(allocs, 0, "release frame {tick}: retained draw grew storage");
+        }
+    }
+    ui.destroy();
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("gpu_retained_release_uses_buffer_reserved_at_growth", gpu_retained_release_uses_buffer_reserved_at_growth),
+    ("gpu_rebuilt_view_preserves_spare_on_both_sides", gpu_rebuilt_view_preserves_spare_on_both_sides),
+    ("gpu_newly_visible_view_preserves_leading_room", gpu_newly_visible_view_preserves_leading_room),
     ("gpu_grayscale_glyph_coverage", gpu_grayscale_glyph_coverage),
     ("gpu_text_cost", gpu_text_cost),
     ("gpu_plain_keyframe_cached_owner_visibility", gpu_plain_keyframe_cached_owner_visibility),

@@ -84,6 +84,11 @@ pub fn render(ui: &mut Ui, size: (u32, u32), density: u32, ground: [u8; 4]) -> (
 /// Draw the UI's last frame with `painter` as a host does: new glyphs uploaded, the view table set,
 /// each layer drawn retained with its dirty ranges (then marked drawn).
 pub fn render_with(painter: &mut Painter, ui: &mut Ui, size: (u32, u32), density: u32, ground: [u8; 4]) -> Vec<u8> {
+    render_with_count(painter, ui, size, density, ground).0
+}
+
+/// Count allocations inside retained draws, excluding the offscreen target and readback.
+pub fn render_with_count(painter: &mut Painter, ui: &mut Ui, size: (u32, u32), density: u32, ground: [u8; 4]) -> (Vec<u8>, u64) {
     let (device, queue) = device().expect("a GPU backend");
     let mut uploads = Vec::new();
     ui.text_mut().drain_uploads(&mut |kind, x, y, w, h, bytes, stride| uploads.push((kind, x, y, w, h, bytes.to_vec(), stride)));
@@ -112,6 +117,7 @@ pub fn render_with(painter: &mut Painter, ui: &mut Ui, size: (u32, u32), density
     for (index, v) in ui.output().views {
         ok(painter.set_view(*index, View { offset: v.offset, opacity: v.opacity, clip: v.clip, scale: v.scale, transform: v.transform, pivot: v.pivot }));
     }
+    let mut allocations = 0;
     for index in 0..ui.output().draw.len() {
         let layer = &ui.output().draw[index];
         // designed limit (specification/pxui.md): PXUI's own tests draw no host images; a break back to the colour atlas is all
@@ -119,12 +125,14 @@ pub fn render_with(painter: &mut Painter, ui: &mut Ui, size: (u32, u32), density
             assert_eq!(b.image, pxui_core::draw::ATLAS, "host images need a host");
             Break { at_instance: b.at_instance, texture: None }
         }).collect();
+        let before = mem_sys::local_alloc_count();
         ok(painter.draw_retained(&encoder, [w, h], density as f32, layer.id, &layer.instances, &layer.dirty, &breaks));
+        allocations += mem_sys::local_alloc_count() - before;
         ui.drawn(index);
     }
     ok(be::end_render(&encoder));
     ok(be::complete_through(&queue, ok(be::commit(&commands)).epoch));
     let pixels = ok(be::read_texture(&target, (w * 4) as i64));
     ok(be::destroy_texture(&target));
-    pixels
+    (pixels, allocations)
 }
