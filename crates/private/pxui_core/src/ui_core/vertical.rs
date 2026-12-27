@@ -144,7 +144,7 @@ impl Ui {
         let slot = self.table.find(key)?;
         let tr = &mut self.gestures[slot].travel;
         tr.settle?;
-        tr.tick(self.touches.clock, self.frame_number);
+        if !tr.tick(self.touches.clock, self.frame_number) { return None; }
         tr.settle = None;
         let offset = tr.state.offset;
         // Undo the edge resistance so moving after the catch still follows the finger exactly.

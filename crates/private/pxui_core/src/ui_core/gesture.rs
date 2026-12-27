@@ -328,8 +328,9 @@ impl Ui {
         let slot = self.table.find(key)?;
         let gesture = &mut self.gestures[slot];
         let (BackSettle::Glide(glide), _) = gesture.back_spring? else { return None };
+        let (p, done) = glide.at(self.touches.clock);
+        if done { return None; }
         gesture.back_spring = None;
-        let (p, _) = glide.at(self.touches.clock);
         let p = p.clamp(0.0, 1.0);
         gesture.back = p as f32;
         gesture.back_release_frame = -1;

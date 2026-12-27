@@ -239,6 +239,55 @@ fn gliding_back_tracks_the_finger_and_can_be_caught() {
     scene.ui.destroy();
 }
 
+fn gesture_touch_after_expired_travel_reaches_the_button() {
+    use pxui_core::ui::vertical::*;
+    let mut ui = new_ui(None);
+    let mut frame = frame_at(vec![], 2.0, 0.0, Vec::with_capacity(2));
+    let mut step = |at, events: &[Event]| {
+        frame.input.t = at;
+        frame.input.events.clear();
+        frame.input.events.extend_from_slice(events);
+        let mut result = None;
+        ui.frame(&frame, &mut |ui| {
+            let region = ui.box_("region", BoxOpts::default().w(Size::Px(200.0)).h(Size::Px(200.0)));
+            let saved = ui.enter(&region);
+            let button = ui.box_("button", BoxOpts::default().w(Size::Px(130.0)).h(Size::Px(150.0)).flags(Flags::CLICKABLE));
+            ui.leave(saved);
+            result = Some((ui.vertical_travel(&region, -100.0, 0.4, 0), ui.signal(&button).clicked));
+        });
+        result.unwrap()
+    };
+    step(0.0, &[]);
+    step(1.0, &[touch(Began, (80.0, 100.0), 1.0)]);
+    step(1.1, &[touch(Moved, (80.0, 85.0), 1.1)]);
+    let release = step(1.3, &[touch(Ended, (80.0, 85.0), 1.3)]).0;
+    assert_eq!(release.flags, SETTLING | RELEASED);
+    // Rendering was suspended over the return's deadline. This is a new button tap.
+    let down = step(3.0, &[touch(Began, (80.0, 100.0), 3.0)]).0;
+    let (up, clicked) = step(3.05, &[touch(Ended, (80.0, 100.0), 3.05)]);
+    assert!(clicked, "expired settle captured the tap: {:#x} -> {:#x}", down.flags, up.flags);
+    assert_eq!(down.flags, RETURNED);
+    ui.destroy();
+}
+
+
+fn gesture_touch_after_expired_back_reaches_the_button() {
+    use pxui_core::ui::vertical::*;
+    let mut scene = Scene::new();
+    scene.nav = GestureCfg { kinds: EDGE_BACK | GLIDING_BACK, ..Default::default() };
+    scene.step(0.0, &[]);
+    scene.step(1.0, &[touch(Began, (25.0, 25.0), 1.0)]);
+    scene.step(1.02, &[touch(Moved, (29.0, 25.0), 1.02)]);
+    scene.step(1.1, &[touch(Moved, (45.0, 25.0), 1.1)]);
+    let release = scene.step(1.3, &[touch(Ended, (45.0, 25.0), 1.3)]);
+    assert_eq!(release.travel.flags, SETTLING | RELEASED);
+    let down = scene.step(3.0, &[touch(Began, (25.0, 25.0), 3.0)]);
+    let up = scene.step(3.05, &[touch(Ended, (25.0, 25.0), 3.05)]);
+    assert!(up.clicked, "expired back settle captured the tap");
+    assert_eq!((down.nav.flags, down.travel.flags), (BACK_CANCEL, RETURNED));
+    scene.ui.destroy();
+}
+
 fn vertical_travel_keeps_taps_and_seek_then_projects_a_catchable_settle() {
     use pxui_core::ui::vertical::*;
 
@@ -746,6 +795,8 @@ pub const CASES: &[(&str, fn())] = &[
     ("gesture_row_swipe_axis_lock_offset_snap_and_close", row_swipe_axis_lock_offset_snap_and_close),
     ("gesture_row_swipe_both_sides_open_full_swipe_commit_close_and_mirror", row_swipe_both_sides_open_full_swipe_commit_close_and_mirror),
     ("gesture_gliding_back_tracks_the_finger_and_can_be_caught", gliding_back_tracks_the_finger_and_can_be_caught),
+    ("gesture_touch_after_expired_travel_reaches_the_button", gesture_touch_after_expired_travel_reaches_the_button),
+    ("gesture_touch_after_expired_back_reaches_the_button", gesture_touch_after_expired_back_reaches_the_button),
     ("gesture_vertical_travel_keeps_taps_and_seek_then_projects_a_catchable_settle", vertical_travel_keeps_taps_and_seek_then_projects_a_catchable_settle),
     ("gesture_edge_back_progress_commit_cancel_and_direction", edge_back_progress_commit_cancel_and_direction),
     ("gesture_pull_to_refresh_threshold_hold_and_end", pull_to_refresh_threshold_hold_and_end),
