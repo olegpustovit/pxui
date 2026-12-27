@@ -820,7 +820,7 @@ pub(crate) fn gpu_painted_pointer_is_in_the_screen_alone() {
             graphics.show_pixels(&mut desk_ui, window, &pixels(48, dmabuf::XRGB8888, &solid(48, color)), &[[0, 0, 48, 48]]).unwrap();
         }
         let (image, side) = images[which];
-        graphics.set_pointer(at.map(|at| Pointer { pixels: image, side, at, image: which as u64 })).unwrap();
+        graphics.set_pointer(at.map(|at| (&image[..], Pointer { side, at, image: which as u64 }))).unwrap();
         let drawn = graphics.render_to(&desk_ui, screens[back]).unwrap();
         let same = at == before.0 && (at.is_none() || which == before.1);
         assert_eq!(drawn.is_none(), same && !changes, "step {step}");
@@ -865,7 +865,7 @@ pub(crate) fn gpu_painted_pointer_is_in_the_screen_alone() {
     let mut before = 0;
     for step in 0..12 {
         if step == 6 { mem_sys::local_reset(); before = mem_sys::local_alloc_count(); }
-        graphics.set_pointer(Some(Pointer { pixels: &arrow, side: 16, at: (20 + step, 30), image: 9 })).unwrap();
+        graphics.set_pointer(Some((&arrow, Pointer { side: 16, at: (20 + step, 30), image: 9 }))).unwrap();
         assert!(graphics.render_to(&desk_ui, screens[back]).unwrap().is_some());
         back = 1 - back;
     }
