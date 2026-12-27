@@ -2838,6 +2838,7 @@ impl Ui {
             let s = &self.slots[slot];
             let parent = if s.parent_slot == NONE { NO_PARENT } else { map[s.parent_slot] };
             map[slot] = parent;
+            if s.view != NO_VIEW && self.views[s.view as usize].paint_only { continue; }
             if s.node.role != Role::Unknown {
                 let n = &s.node;
                 // where it shows: offset and transformed as `rect` reports it
@@ -9897,6 +9898,7 @@ impl Ui {
             v => v,
         };
         self.boxes[b.index].view = v;
+        if self.views[v as usize].paint_only { self.popup_passive(b.index, false); }
         let xf = if self.views[v as usize].index != 0 { v } else { self.views[parent as usize].xf };
         let parent_reflow = self.views[parent as usize].reflow;
         let lead = self.views[v as usize].kit_lead;
@@ -10443,6 +10445,36 @@ impl Ui {
         if self.live(b) { Some(self.slots[b.box_slot].view).filter(|v| *v != NO_VIEW) } else { None }
     }
 
+    /// Leave a retained view on screen without its input and accessibility nodes.
+    pub fn paint_only_view(&mut self, b: &Handle) -> Option<Handle> {
+        let v = self.view_id(b)?;
+        let slot = &self.slots[b.box_slot];
+        let parent = self.current_parent();
+        let b = if self.is_build_record(b) && self.is_current_build_box(b) {
+            *b
+        } else {
+            let r = &self.views[v as usize];
+            if slot.touched == self.frame_number || slot.parent_slot != self.boxes[parent].slot
+                || r.parent != self.view_cur || !r.valid || r.epoch != self.epoch || r.theme != self.theme_id
+            {
+                return None;
+            }
+            let index = self.append_box(b.box_key, Some(b.box_slot), parent);
+            self.reset_box(index);
+            self.boxes[index].view = v;
+            self.boxes[index].kept = true;
+            self.views[v as usize].kept = self.frame_number;
+            Handle { index, ..*b }
+        };
+        self.popup_passive(b.index, true);
+        if let Some(slot) = self.slot_for(self.focus) {
+            let mut owner = self.slots[slot].owner;
+            while owner != 0 && owner != v { owner = self.views[owner as usize].parent; }
+            if owner == v { self.unfocus(); }
+        }
+        Some(b)
+    }
+
     /// Move a view's output by `(dx, dy)` points from where layout put it: one table entry changes,
     /// nothing is rebuilt or rewritten. Hit testing and `rect` follow it.
     pub fn view_offset(&mut self, b: &Handle, dx: f32, dy: f32) {
@@ -10921,6 +10953,7 @@ impl Ui {
                 }
             }
             let hit_parent = r.hit_parent;
+            let paint_only = r.paint_only;
             r.reflow |= resized;
             if resized || moved || !here {
                 // Reach a dirty nested view through every enclosing cache on the settling build.
@@ -10928,6 +10961,7 @@ impl Ui {
                 self.frame_requested = true;
                 self.settle = true;
             }
+            if paint_only { return; }
             for k in 0..self.views[v as usize].hits.len() {
                 let mut h = self.views[v as usize].hits[k];
                 if h.parent == hit_parent {

@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 52
+minor 53
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -157,6 +157,7 @@ function pxui_ui_node_keyed int32_t pxui_ui_node_keyed ( PxuiUi * ui , int64_t k
 function pxui_ui_node_layout int32_t pxui_ui_node_layout ( PxuiUi * ui , const PxuiBox * box , PxuiNode * out ) ;
 function pxui_ui_now double pxui_ui_now ( PxuiUi * ui ) ;
 function pxui_ui_output const PxuiOutput * pxui_ui_output ( PxuiUi * ui ) ;
+function pxui_ui_paint_only_view int32_t pxui_ui_paint_only_view ( PxuiUi * ui , const PxuiBox * box , PxuiBox * out ) ;
 function pxui_ui_panel int32_t pxui_ui_panel ( PxuiUi * ui , const PxuiKeyedDesc * keyed , const PxuiPanel * panel , PxuiBuild build , void * user , PxuiBox * root ) ;
 function pxui_ui_part int32_t pxui_ui_part ( PxuiUi * ui , uint32_t part , const PxuiNode * node , PxuiBox * out ) ;
 function pxui_ui_part_box int32_t pxui_ui_part_box ( PxuiUi * ui , int64_t owner , uint32_t part , PxuiBox * out ) ;

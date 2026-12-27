@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 52u)
+#define PXUI_ABI_BUILT ((2u << 16) | 53u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -1281,6 +1281,9 @@ int32_t pxui_ui_view_offset(PxuiUi *ui, const PxuiBox *box, float dx, float dy);
    window-point clip (NULL removes it). Use regular views with their own entries; no offscreen group opacity. */
 int32_t pxui_ui_view_opacity(PxuiUi *ui, const PxuiBox *box, float opacity);
 int32_t pxui_ui_view_scale(PxuiUi *ui, const PxuiBox *box, float scale);
+/* Keeps a retained view inert. An earlier handle declares it without rebuilding under its original parent.
+   Writes a zero handle if the view has gone or its old paint is unavailable. */
+int32_t pxui_ui_paint_only_view(PxuiUi *ui, const PxuiBox *box, PxuiBox *out);
 int32_t pxui_ui_view_clip(PxuiUi *ui, const PxuiBox *box, const PxuiRect *clip);
 int32_t pxui_ui_view_transform_about(PxuiUi *ui, const PxuiBox *box, float scale, const float *transform, float px, float py);
 int32_t pxui_ui_view_backdrop_blur(PxuiUi *ui, const PxuiBox *box, float sigma);

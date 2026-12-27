@@ -39,6 +39,7 @@ library!(lib {
     fn pxui_ui_hovered(ui: *mut PxuiUi, box_: *const PxuiBox, within: u8, out: *mut u8) -> i32;
     fn pxui_ui_press_keys(ui: *mut PxuiUi, box_: *const PxuiBox, ptr: *mut *const u32, len: *mut usize) -> i32;
     fn pxui_ui_root_at(ui: *mut PxuiUi, x: f32, y: f32, roots: Slice<i64>, present: *mut u8, out: *mut i64) -> i32;
+    fn pxui_ui_paint_only_view(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut PxuiBox) -> i32;
     fn pxui_ui_view_offset(ui: *mut PxuiUi, box_: *const PxuiBox, dx: f32, dy: f32) -> i32;
     fn pxui_ui_view_opacity(ui:*mut PxuiUi,box_:*const PxuiBox,opacity:f32)->i32;
     fn pxui_ui_view_scale(ui:*mut PxuiUi,box_:*const PxuiBox,scale:f32)->i32;
@@ -943,6 +944,31 @@ impl Ui {
         }
         last
     }
+    /// Paints a retained view without its input or accessibility nodes.
+    /// Call in a build. A handle from this build makes the view inert. A handle from a previous
+    /// build declares the still-cached view again under the same parent without running its body.
+    /// A discarded or invalidated view returns None. A normal view declaration restores input.
+    /// Allocates: never on a warm frame.
+    /// Panics: outside a build or when the handle is from another UI.
+    ///
+    /// ```
+    /// let mut kept = None;
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     if let Some(handle) = kept {
+    ///         ui.paint_only_view(&handle);
+    ///     } else {
+    ///         kept = Some(ui.view_of("old page", &0, |ui| { ui.label("Songs", pxui::Label::BODY); }));
+    ///     }
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn paint_only_view(&mut self, b: &Handle) -> Option<Handle> {
+        let mut out = Handle::default();
+        check(self, unsafe { lib::pxui_ui_paint_only_view(self.0.as_ptr(), b, &mut out) });
+        (out.box_key != 0).then_some(out)
+    }
+
     /// Sets the view `b`'s table entry to `view`: the fields it sets take effect, the ones it leaves unset keep the entry's current value.
     /// One table entry, no rebuild; unchanged values change nothing, and a scale of 1 leaves every point exact.
     /// Every field is checked before any is applied, so a refused call changes nothing.

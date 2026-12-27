@@ -432,6 +432,15 @@ export!(pub unsafe fn pxui_ui_root_at(ui: *mut PxuiUi, x: f32, y: f32, roots: Sl
 
 // ------------------------------------------------------------------ views
 
+export!(pub unsafe fn pxui_ui_paint_only_view(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut PxuiBox) -> i32 {
+    enter!(ui);
+    if out.is_null() || box_.is_null() { return unsafe { fail(ui, "null paint-only view argument") }; }
+    let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
+    let b = e.paint_only_view(&b).map_or_else(PxuiBox::default, crate::state::to_abi_box);
+    unsafe { *out = b; }
+    0
+});
+
 export!(pub unsafe fn pxui_ui_promote(ui:*mut PxuiUi, box_:*const PxuiBox) -> i32 {
     let (e,b)=match unsafe { boxed(ui,box_) } { Ok(v)=>v,Err(code)=>return code };
     if e.promote(&b) { 0 } else { unsafe { fail(ui, "promotion requires a retained view") } }

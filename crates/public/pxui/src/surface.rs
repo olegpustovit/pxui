@@ -4875,3 +4875,51 @@ fn right_click_text_editor_preserves_selection_and_passwords() {
         assert_eq!(value, "inserted");
     }
 }
+
+#[test]
+fn paint_only_view_keeps_paint_without_building_or_hitting() {
+    use crate::{Button, Role, ViewTransform};
+    use std::cell::Cell;
+
+    mem_sys::set_peer(crate::library_counter);
+    let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+    ui.verify_views(false);
+    ui.set_a11y(true);
+    let old = Cell::new(None);
+    let builds = Cell::new(0);
+    let clicks = Cell::new(0);
+    let draw = |ui: &mut Ui| {
+        let view = ui.view_of("page", &0, |ui| {
+            builds.set(builds.get() + 1);
+            let tile = ui.node("tile", Node::row().w_px(40.0).h_px(16.0));
+            ui.canvas(&tile, |p, r| p.fill(r, crate::Fill::new(crate::Rgba::rgb(10, 20, 200))));
+            let response = ui.button("play", "Play", &Button::DEFAULT.size(Size::Px(120.0), Size::Px(40.0)));
+            clicks.set(clicks.get() + usize::from(response.clicked));
+        });
+        old.set(Some(view));
+    };
+    ui.frame(&input(), &mut |ui| { ui.column(Node::column().w_px(320.0).h_px(240.0), draw); }).unwrap();
+    assert!(crate::testing::find(&ui, Role::Button, "Play").is_some());
+    let before = builds.get();
+    let instances = |ui: &Ui| ui.layers().map(|layer| layer.instances.len()).sum::<usize>();
+    assert!(instances(&ui) > 0, "initial paint");
+    let offset = Cell::new(0.0);
+    let mut ghost = |ui: &mut Ui| { ui.column(Node::column().w_px(320.0).h_px(240.0), |ui| {
+        let view = ui.paint_only_view(&old.get().unwrap()).unwrap();
+        ui.set_view(&view, &ViewTransform::DEFAULT.offset(offset.get(), 0.0));
+    }); };
+    ui.frame(&input(), &mut ghost).unwrap();
+    assert!(crate::testing::find(&ui, Role::Button, "Play").is_none());
+    assert!(instances(&ui) > 0, "retained paint");
+    crate::testing::click(&mut ui, 30.0, 20.0, &mut ghost);
+    for i in 1..8 {
+        offset.set(i as f32);
+        mem_sys::local_reset();
+        ui.frame(&input(), &mut ghost).unwrap();
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
+    assert_eq!(builds.get(), before);
+    assert_eq!(clicks.get(), 0);
+    ui.frame(&input(), &mut |ui| { ui.column(Node::column().w_px(320.0).h_px(240.0), draw); }).unwrap();
+    assert!(crate::testing::find(&ui, Role::Button, "Play").is_some());
+}
