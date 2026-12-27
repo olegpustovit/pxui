@@ -527,7 +527,7 @@ pub fn layout_page(ui: &mut Ui, s: &mut Gallery) {
         let a = chip(ui, "anchor".into(), 2, px(60.0, 16.0));
         anchor = Some(ui.rect(&a));
         if s.slide.is_some() {
-            s.slide_chip = Some(ui.view_of("bouncer", &0, |ui| {
+            s.slide_chip = Some(ui.view_of("bouncer", &0, &mut |ui: &mut Ui| {
                 chip(ui, "ink".into(), 0, px(16.0, 16.0));
             }));
         } else {

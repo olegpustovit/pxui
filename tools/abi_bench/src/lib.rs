@@ -1,7 +1,14 @@
 //! The gallery pages compiled against the engine directly: the page source is the gallery's own, and the `pxui` module below names
 //! the engine's types where the wrapper names its own. The text inputs go through `inputs`, which the gallery implements over the wrapper and
 //! this tool over the engine. A tool for the A7 bench, so it may name the private crates.
+use pxui_types::{geom::Rect, theme, ui};
+
+// The shared gallery uses the same Rust-only motion helpers in both link paths.
+#[path = "../../../crates/public/pxui/src/motion.rs"]
+pub(crate) mod motion;
+
 pub mod pxui {
+    pub(crate) use super::motion;
     pub use pxui_core::text;
     pub use pxui_core::ui::*;
     pub use pxui_core::ui_widgets::TreeNode;
