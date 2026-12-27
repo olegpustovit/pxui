@@ -8,7 +8,6 @@ license.workspace = true
 [lib]
 name = "pxui_core"
 path = "src/lib.rs"
-test = false
 
 [dependencies]
 cfmt = { path = "../../open/cfmt" }

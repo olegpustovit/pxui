@@ -21,6 +21,10 @@ use std::rc::Rc;
 
 mod edit_menu;
 mod prose;
+mod undo_bytes;
+use undo_bytes::UndoBytes;
+#[cfg(test)]
+mod undo_alloc_tests;
 pub(crate) use edit_menu::EditMenu;
 pub use prose::{ProseArea, ProsePreview};
 pub(crate) use prose::{Layout, ProseState};
@@ -83,8 +87,8 @@ pub(crate) enum EditRun { Insert, Backspace, Delete }
 #[derive(Clone)]
 pub(crate) struct EditDelta {
     start: usize,
-    removed: String,
-    inserted: String,
+    removed: UndoBytes,
+    inserted: UndoBytes,
     before: (usize, usize),
     after: (usize, usize),
     group: u64,
@@ -101,12 +105,13 @@ impl EditDelta {
         if edit.text.get(range.clone()) != Some(from.as_str()) {
             return false;
         }
-        edit.text.replace_range(range, to);
+        edit.text.replace_range(range, to.as_str());
         (edit.caret, edit.anchor) = (edit.text.floor_char_boundary(caret), edit.text.floor_char_boundary(anchor));
         true
     }
 }
 
+#[derive(Default)]
 pub(crate) struct ShelfEntry {
     key: i64,
     value: String,
@@ -148,44 +153,57 @@ impl TextDiff {
 }
 
 fn stack_bytes(stack: &VecDeque<EditDelta>) -> usize {
-    stack.iter().map(|d| d.removed.capacity() + d.inserted.capacity() + std::mem::size_of::<EditDelta>()).sum()
+    stack.iter().map(|d| d.removed.heap_bytes() + d.inserted.heap_bytes() + std::mem::size_of::<EditDelta>()).sum()
 }
 
-/// Carry the external change through the historical states, newest first. A step whose
-/// source overlaps the incoming replacement cannot safely replay against it.
-fn rebase_text_history(stack: &mut VecDeque<EditDelta>, mut external: TextDiff, redo: bool) -> bool {
-    let mut conflict = false;
-    for i in (0..stack.len()).rev() {
-        let d = &mut stack[i];
-        let (from, to, before, after) = if redo {
-            (d.removed.len(), d.inserted.len(), &mut d.before, &mut d.after)
-        } else {
-            (d.inserted.len(), d.removed.len(), &mut d.after, &mut d.before)
+/// Carry the external change through this step into the next historical state.
+fn rebase_edit_step(d: &EditDelta, external: &mut TextDiff, redo: bool) -> Option<(usize, (usize, usize), (usize, usize))> {
+    let (from, to, before, after) = if redo {
+        (d.removed.len(), d.inserted.len(), d.before, d.after)
+    } else {
+        (d.inserted.len(), d.removed.len(), d.after, d.before)
+    };
+    let before = external.selection(before);
+    let stop = d.start + from;
+    let mut at = d.start;
+    if stop <= external.start && (d.start < external.start || external.start < external.end) {
+        external.start = external.start - from + to;
+        external.end = external.end - from + to;
+    } else if external.end <= d.start {
+        at = external.map(at);
+    } else {
+        // The step overlaps the replacement, but still happened in the original history.
+        let start = d.start.min(external.start);
+        let end = stop.max(external.end);
+        *external = TextDiff {
+            start,
+            end: end - from + to,
+            inserted: end - start - (external.end - external.start) + external.inserted,
         };
-        *before = external.selection(*before);
-        let stop = d.start + from;
-        if stop <= external.start && (d.start < external.start || external.start < external.end) {
-            external.start = external.start - from + to;
-            external.end = external.end - from + to;
-        } else if external.end <= d.start {
-            d.start = external.map(d.start);
-        } else {
-            // The active timeline retains the external bytes. In the historical timeline the
-            // step still happened, so widen the difference for the next (older) step.
-            let start = d.start.min(external.start);
-            let end = stop.max(external.end);
-            external = TextDiff {
-                start,
-                end: end - from + to,
-                inserted: end - start - (external.end - external.start) + external.inserted,
-            };
-            stack.remove(i);
-            conflict = true;
-            continue;
-        }
-        *after = external.selection(*after);
+        return None;
     }
-    conflict
+    let after = external.selection(after);
+    Some(if redo { (at, before, after) } else { (at, after, before) })
+}
+
+fn history_conflicts(stack: &VecDeque<EditDelta>, mut change: TextDiff, redo: bool) -> bool {
+    stack.iter().rev().any(|d| rebase_edit_step(d, &mut change, redo).is_none())
+}
+
+fn rebase_text_history(stack: &mut VecDeque<EditDelta>, mut change: TextDiff, redo: bool) {
+    for d in stack.iter_mut().rev() {
+        if let Some(positions) = rebase_edit_step(d, &mut change, redo) {
+            (d.start, d.before, d.after) = positions;
+        }
+    }
+}
+
+fn branch_text_history(source: &VecDeque<EditDelta>, out: &mut VecDeque<EditDelta>, mut change: TextDiff, redo: bool) {
+    for d in source.iter().rev() {
+        if let Some((start, before, after)) = rebase_edit_step(d, &mut change, redo) {
+            out.push_front(EditDelta { start, before, after, ..d.clone() });
+        }
+    }
 }
 
 pub fn text_selection(edit: &TextEdit) -> (usize, usize) {
@@ -409,15 +427,17 @@ impl Ui {
             && (self.edit_caret, self.edit_anchor) == (end, end)) {
             return;
         }
-        self.edit_shelf.insert(0, ShelfEntry {
-            key: self.edit_owner,
-            value: std::mem::take(&mut self.edit_value),
-            selection: (self.edit_caret, self.edit_anchor),
-            undo: std::mem::take(&mut self.edit_undo),
-            redo: std::mem::take(&mut self.edit_redo),
-            pending: self.edit_pending.take(),
-        });
-        self.edit_shelf.truncate(4);
+        let mut entry = if self.edit_shelf.len() == 4 { self.edit_shelf.pop().unwrap_or_default() } else { ShelfEntry::default() };
+        entry.value.clear();
+        entry.undo.clear();
+        entry.redo.clear();
+        entry.key = self.edit_owner;
+        entry.selection = (self.edit_caret, self.edit_anchor);
+        std::mem::swap(&mut self.edit_value, &mut entry.value);
+        std::mem::swap(&mut self.edit_undo, &mut entry.undo);
+        std::mem::swap(&mut self.edit_redo, &mut entry.redo);
+        entry.pending = self.edit_pending.take();
+        self.edit_shelf.insert(0, entry);
     }
 
     /// Start a fresh edit, with the requested selection and empty local history.
@@ -463,7 +483,8 @@ impl Ui {
             if self.edit_owner != key || restored.is_some() {
                 // reset_edit shelves on owner changes. Only a restore within the same field needs to shelve here.
                 if self.edit_owner == key { self.shelve_text_edit(); }
-                self.reset_edit(key, text, text.len());
+                let initial = if restored.is_some() { "" } else { text };
+                self.reset_edit(key, initial, initial.len());
                 if let Some(entry) = restored {
                     self.edit_value = entry.value;
                     (self.edit_caret, self.edit_anchor) = entry.selection;
@@ -478,13 +499,15 @@ impl Ui {
                 let selection = change.selection((self.edit_caret, self.edit_anchor));
                 if self.edit_pending.is_some() {
                     self.finish_text_change_to(text, selection);
-                } else {
-                    let (mut undo, mut redo) = (self.edit_undo.clone(), self.edit_redo.clone());
-                    let conflict = rebase_text_history(&mut undo, change, false) | rebase_text_history(&mut redo, change, true);
-                    if conflict {
-                        self.shelve_text_edit();
+                } else if history_conflicts(&self.edit_undo, change, false) || history_conflicts(&self.edit_redo, change, true) {
+                    self.shelve_text_edit();
+                    if let Some(entry) = self.edit_shelf.first() {
+                        branch_text_history(&entry.undo, &mut self.edit_undo, change, false);
+                        branch_text_history(&entry.redo, &mut self.edit_redo, change, true);
                     }
-                    (self.edit_undo, self.edit_redo) = (undo, redo);
+                } else {
+                    rebase_text_history(&mut self.edit_undo, change, false);
+                    rebase_text_history(&mut self.edit_redo, change, true);
                 }
                 self.edit_value.clear();
                 self.edit_value.push_str(text);
@@ -494,6 +517,10 @@ impl Ui {
                 self.edit_column = -1.0;
             }
             self.enforce_text_undo();
+        }
+        // Keep room for the next typed change as well as today's value.
+        if self.edit_value.capacity() < text.len() + 4 {
+            self.edit_value.reserve((text.len() + 64).saturating_sub(self.edit_value.len()));
         }
         if self.focus_key() == key { self.edit_focus = key; }
         // A screen reader's Select lands in whichever field loads its edit.
@@ -561,8 +588,8 @@ impl Ui {
                     self.edit_serial += 1;
                     entry.undo.push_back(EditDelta {
                         start: diff.start,
-                        removed: before.text[diff.start..diff.end].to_owned(),
-                        inserted: edit.text[diff.start..diff.start + diff.inserted].to_owned(),
+                        removed: UndoBytes::from_str(&before.text[diff.start..diff.end]),
+                        inserted: UndoBytes::from_str(&edit.text[diff.start..diff.start + diff.inserted]),
                         before: (before.caret, before.anchor),
                         after: (edit.caret, edit.anchor),
                         group: self.edit_serial,
@@ -623,13 +650,8 @@ impl Ui {
             true
         });
         if !merged {
-            // Typing runs grow `inserted` via push_str; reserve a line's worth so warm keys don't realloc.
-            let mut ins = String::with_capacity(inserted.len().max(if run == Some(EditRun::Insert) { 64 } else { inserted.len() }));
-            ins.push_str(inserted);
-            let mut rem = String::with_capacity(removed.len().max(8));
-            rem.push_str(removed);
             self.edit_undo.push_back(EditDelta {
-                start, removed: rem, inserted: ins,
+                start, removed: UndoBytes::from_str(removed), inserted: UndoBytes::from_str(inserted),
                 before, after, group: self.edit_serial,
             });
         }
