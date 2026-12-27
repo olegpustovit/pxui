@@ -2,9 +2,9 @@
 use super::inputs;
 use pxui::{Dialog, DialogButton, Handle, Image, Menu, MenuItem, Overlay, Pick, TreeNode, Ui};
 use pxui::theme::Look;
-use pxui::motion::{Glide, rect_travel};
+use pxui::motion::{Glide, rect_travel, staggered_entry_keys};
 use pxui_types::{a11y::Role, geom::Edges, layout::{Align, Along, Cell, Grid, Justify, Placement, Side, Track}, Axis, Flags, Node, Size};
-use pxui_types::theme::Font;
+use pxui_types::theme::{Curve, Font};
 use pxui_types::ui::{Keyframe, Keyframes};
 use pxui_types::theme::Part;
 use pxui_types::ui::{Key, Presentation, SectionList, SectionPart};
@@ -511,10 +511,12 @@ pub fn layout_page(ui: &mut Ui, s: &mut Gallery) {
         });
     });
     let mut anchor = None;
+    let mut stagger = false;
     demo(ui, "Anchored popup, keyframes", (x(2), 244.0), (col_w, 104.0), Node::DEFAULT.gap(6.0), &mut |ui: &mut Ui| {
         let now = ui.now();
         if ui.button("button", "Bounce", &pxui::Button::DEFAULT).clicked {
             s.slide_right = !s.slide_right;
+            stagger = !ui.tokens().reduced_motion;
             let target = if s.slide_right { 1.0 } else { 0.0 };
             let run = s.slide.map_or_else(
                 || Glide::new(0.42, 4.0, 0.0, None, target),
@@ -550,9 +552,14 @@ pub fn layout_page(ui: &mut Ui, s: &mut Gallery) {
             let border = ui.theme().field.idle.border;
             let col = node(ui, "col", Node::DEFAULT.w(Size::Grow).h(Size::Fit).gap(2.0).padding(Edges::new(4.0, 2.0, 4.0, 2.0)).look(Look::NONE.border(border, 1.0)));
             ui.within(&col, &mut |ui: &mut Ui| {
-                for w in words {
+                for (i, w) in words.iter().enumerate() {
                     let n = node(ui, w, Node::DEFAULT.w(Size::Grow).h(Size::Px(16.0)).look(ink).inset(Edges::ZERO.l(2.0)));
                     let _ = ui.text(&n, w);
+                    if stagger {
+                        let curve = Curve::Glide { duration: 0.4, c: 9.0 };
+                        let keys = staggered_entry_keys(curve, 0.4, i as f32 * 0.06, (20.0, 0.0), (0.1, 0.9), [0.06, 0.13, 0.25]);
+                        ui.animate_keys(&n, &keys, &Keyframes::DEFAULT);
+                    }
                 }
             });
         }

@@ -1,5 +1,5 @@
 //! Compose retained movement with sampled tracks. Times are in seconds.
-use crate::{Rect, theme::Curve};
+use crate::{Rect, theme::Curve, ui::Keyframe};
 
 /// A scalar animation sample.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,9 +155,137 @@ pub fn rect_travel(from: Rect, to: Rect, (x, y): (f32, f32)) -> ((f32, f32), f32
     )
 }
 
+/// Builds an ordered one-axis slide and opacity timeline for an item entering a scene.
+/// Delay and duration are in seconds. Use a timed curve and a positive duration
+/// greater than f32::EPSILON. The curve is resized to that duration. Set only
+/// one component of the offset in points. Ink fades from 0 to 1 over the given
+/// curve progress window, or stays at 1 when the window is empty. The three
+/// ink samples are seconds after the delay, in addition to the implicit sample
+/// at the start. Choose a final sample that reaches the desired resting opacity.
+/// Start once per entrance. Use Keyframes::offset with the scene's elapsed time
+/// when the item mounts after the entrance clock started.
+/// Allocates: never.
+/// Panics: never.
+/// ```
+/// use pxui::{Keyframes, Node, motion::staggered_entry_keys, theme::Curve};
+/// pxui::doc::frames(1, &mut |ui| {
+///     let row = ui.node("row", Node::row().w_px(40.0).h_px(16.0));
+///     let curve = Curve::Glide { duration: 0.4, c: 9.0 };
+///     let keys = staggered_entry_keys(curve, 0.4, 0.06, (0.0, 12.0), (0.1, 0.8), [0.05, 0.12, 0.25]);
+///     ui.animate_keys(&row, &keys, &Keyframes::DEFAULT.offset(0.10));
+/// });
+/// ```
+#[inline]
+pub fn staggered_entry_keys(
+    curve: Curve,
+    seconds: f32,
+    delay: f32,
+    (x, y): (f32, f32),
+    (a, b): (f32, f32),
+    ink_samples: [f32; 3],
+) -> [Keyframe; 8] {
+    let curve = curve.with_duration(seconds);
+    let ink = |t| {
+        Keyframe::opacity(
+            delay + t,
+            if b > a {
+                ((curve.at(t) - a) / (b - a)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        )
+        .curve(Curve::Bezier {
+            duration: 0.0,
+            points: [0.0, 0.0, 1.0, 1.0],
+        })
+    };
+    let slide = if x != 0.0 {
+        Keyframe::offset_x
+    } else {
+        Keyframe::offset_y
+    };
+    let distance = if x != 0.0 { x } else { y };
+    let mut keys = [
+        slide(0.0, distance),
+        slide(delay.max(f32::EPSILON), distance),
+        slide(delay + seconds, 0.0).curve(curve),
+        Keyframe::opacity(0.0, if b > a { 0.0 } else { 1.0 }),
+        ink(0.0),
+        ink(ink_samples[0]),
+        ink(ink_samples[1]),
+        ink(ink_samples[2]),
+    ];
+    keys.sort_unstable_by(|a, b| a.time().total_cmp(&b.time()));
+    keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stagger_joins_a_running_scene_without_warm_allocations() {
+        use crate::{FrameIn, Keyframes, Node, Rgba, Ui, UiDesc, theme::Look};
+        mem_sys::set_peer(crate::library_counter);
+        let mut ui = Ui::new(&UiDesc::DEFAULT).unwrap();
+        ui.verify_views(false);
+        let frame = |ui: &mut Ui, time, early, late| {
+            ui.frame(&FrameIn::new(240.0, 160.0).time(time), &mut |ui| {
+                for (id, (start, color)) in [(early, 50), (late, 100)].into_iter().enumerate() {
+                    let row = ui.node(
+                        crate::Key::Id(id as i64),
+                        Node::row()
+                            .w_px(24.0)
+                            .h_px(16.0)
+                            .look(Look::NONE.fill(Rgba::rgb(color, 20, 10))),
+                    );
+                    if let Some(age) = start {
+                        let curve = Curve::Glide {
+                            duration: 0.4,
+                            c: 9.0,
+                        };
+                        let keys = staggered_entry_keys(
+                            curve,
+                            0.4,
+                            0.06,
+                            (32.0, 0.0),
+                            (0.1, 0.9),
+                            [0.06, 0.13, 0.25],
+                        );
+                        assert!(keys.windows(2).all(|pair| pair[0].time() <= pair[1].time()));
+                        ui.animate_keys(&row, &keys, &Keyframes::DEFAULT.offset(age));
+                    }
+                }
+            })
+            .unwrap();
+        };
+        let ink = |ui: &Ui, color| {
+            ui.layers()
+                .flat_map(|layer| layer.instances.iter())
+                .find(|instance| instance.color[..3] == [color, 20, 10])
+                .map(|instance| instance.color[3])
+                .unwrap_or(0)
+        };
+        for start in [1.0, 2.0] {
+            frame(&mut ui, start, Some(0.0), None);
+            let _ = ink(&ui, 50);
+            frame(&mut ui, start + 0.125, None, Some(0.125));
+            let _ = ink(&ui, 50);
+            frame(&mut ui, start + 0.55, None, None);
+            let _ = ink(&ui, 50);
+        }
+        mem_sys::local_reset();
+        frame(&mut ui, 3.0, Some(0.0), None);
+        assert_eq!(ink(&ui, 50), 0);
+        frame(&mut ui, 3.125, None, Some(0.125));
+        let midway = ink(&ui, 50);
+        assert!((1..255).contains(&midway), "midway alpha {midway}");
+        assert_eq!(ink(&ui, 100), midway);
+        frame(&mut ui, 3.55, None, None);
+        assert_eq!(ink(&ui, 50), 255);
+        assert_eq!(ink(&ui, 100), 255);
+        assert_eq!(mem_sys::local_alloc_count(), 0);
+    }
 
     #[test]
     fn rect_travel_matches_both_ends_without_warm_allocations() {
