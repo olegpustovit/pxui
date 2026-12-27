@@ -2,7 +2,7 @@
 //! edge back and pull to refresh. The finger side lives in `touch`; this holds the per-node retained
 //! state, the closed-form settle spring and the app-facing read. Touch input only: a mouse or
 //! trackpad never starts one. Timing runs on the frame clock, so a held finger needs no events.
-use super::{Direction, Ui, UiBox};
+use super::{Direction, Ui, UiBox, vertical::{self, TravelOut}};
 
 pub const LONG_PRESS: u32 = 1;
 pub const ROW_SWIPE: u32 = 2;
@@ -173,6 +173,8 @@ pub(super) struct GSlot {
     pub(super) back_active: bool,
     pub(super) back: f32,
     back_spring: Option<(BackSettle, bool)>,
+    back_travel: TravelOut,
+    back_release_frame: i64,
     pub(super) travel: super::vertical::Travel,
     pub(super) refreshing: bool,
     dismiss_fraction: f32,
@@ -186,7 +188,7 @@ pub(super) struct GSlot {
 impl GSlot {
     pub(super) const REST: GSlot = GSlot {
         kinds: 0, reveal: 0.0, threshold: 0.0, leading: 0.0, full: 0.0, highlighted: false, swiping: false, open: 0, swipe: 0.0, swipe_raw: 0.0, swipe_spring: None,
-        back_active: false, back: 0.0, back_spring: None, travel: super::vertical::Travel::REST, refreshing: false, dismiss_fraction: 0.0, dismiss_velocity: 0.0, dismiss: 0.0, dismiss_dragging: false, dismiss_spring: None, pulses: 0, pulse_frame: -1,
+        back_active: false, back: 0.0, back_spring: None, back_travel: TravelOut { flags: 0, offset: 0.0, displacement: 0.0, velocity: 0.0 }, back_release_frame: -1, travel: super::vertical::Travel::REST, refreshing: false, dismiss_fraction: 0.0, dismiss_velocity: 0.0, dismiss: 0.0, dismiss_dragging: false, dismiss_spring: None, pulses: 0, pulse_frame: -1,
     };
     pub(super) fn hold(&self) -> f64 {
         if self.refreshing { -f64::from(self.threshold_or_default()) } else { 0.0 }
@@ -315,14 +317,17 @@ impl Ui {
         let (p, _) = glide.at(self.touches.clock);
         let p = p.clamp(0.0, 1.0);
         gesture.back = p as f32;
+        gesture.back_release_frame = -1;
+        gesture.back_travel.displacement = 0.0;
         self.mark_key(key);
         Some(p)
     }
 
-    pub(super) fn back_move(&mut self, key: i64, progress: f64) {
+    pub(super) fn back_move(&mut self, key: i64, progress: f64, displacement: f64) {
         let Some(slot) = self.table.find(key) else { return };
         let s = &mut self.gestures[slot];
         (s.back_active, s.back_spring, s.back) = (true, None, progress.clamp(0.0, 1.0) as f32);
+        s.back_travel.displacement = vertical::points(displacement);
         self.mark_key(key);
     }
 
@@ -334,8 +339,16 @@ impl Ui {
         let at = f64::from(s.back);
         let v0 = if width > 0.0 && !cancelled { velocity / width } else { 0.0 };
         let gliding = s.kinds & GLIDING_BACK != 0;
-        let commit = !cancelled && if gliding { at + 0.16 * v0 > 0.5 }
-            else if velocity.abs() >= BACK_VELOCITY { velocity > 0.0 } else { at >= 0.5 };
+        let commit = if gliding {
+            let flags = vertical::release_flags(at, v0, 0.5, cancelled);
+            s.back_release_frame = self.frame_number;
+            s.back_travel.flags = flags;
+            s.back_travel.offset = (at * width) as f32;
+            s.back_travel.velocity = if cancelled { 0.0 } else { vertical::points(velocity) };
+            flags & vertical::RELEASE_COMMITS != 0
+        } else {
+            !cancelled && if velocity.abs() >= BACK_VELOCITY { velocity > 0.0 } else { at >= 0.5 }
+        };
         let to = f64::from(u8::from(commit));
         let settle = if gliding {
             let v0 = if (at == 0.0 && v0 < 0.0) || (at == 1.0 && v0 > 0.0) { 0.0 } else { v0 };
@@ -468,6 +481,30 @@ impl Ui {
         (s.kinds, s.dismiss_fraction, s.dismiss_velocity) = (s.kinds | DISMISS, finite(fraction), finite(velocity));
         let pulses = if s.pulse_frame == self.frame_number { s.pulses & (DISMISS_COMMIT | DISMISS_CANCEL) } else { 0 };
         DismissState { flags: pulses | if s.dismiss_dragging || s.dismiss_spring.is_some() { DISMISSING } else { 0 }, offset: s.dismiss }
+    }
+
+    /// Read gliding edge-back travel in inward logical points, with the lift preserved for one frame.
+    pub fn edge_back_travel(&self, b: &UiBox) -> TravelOut {
+        if !self.live(b) { return TravelOut::default(); }
+        let s = &self.gestures[b.box_slot];
+        if s.kinds & GLIDING_BACK == 0 { return TravelOut::default(); }
+        let release = s.back_release_frame == self.frame_number;
+        let mut out = if release { s.back_travel } else { TravelOut::default() };
+        let width = self.slots[b.box_slot].rw;
+        if !release {
+            out.offset = s.back * width;
+            if s.back_active { out.displacement = s.back_travel.displacement; }
+        }
+        if s.back_spring.is_some() { out.flags |= vertical::SETTLING; }
+        else if s.back_active { out.flags |= vertical::HELD; }
+        if s.pulse_frame == self.frame_number {
+            if s.pulses & BACK_COMMIT != 0 {
+                out.flags |= vertical::COMMITTED;
+                if !release { out.offset = width; }
+            }
+            if s.pulses & BACK_CANCEL != 0 { out.flags |= vertical::RETURNED; }
+        }
+        out
     }
 
     /// Read (and, with `cfg`, set) a node's gesture state; `commands` close a swiped row or end a

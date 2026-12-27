@@ -184,3 +184,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.52 | Adds the finite glide curve (curve kind 5, coefficient in PxuiCurveDesc.omega), and keyframe targets 5 (X) and 6 (Y), both using values[0]. A run with either new target accepts offsets and opacity and samples those three channels independently. Gesture kind bit 6 opts an edge-back node into a 26-point, projected and catchable glide. |
 | 2.53 | Adds pxui_ui_paint_only_view to keep a retained view drawn without input or accessibility, including across builds after its body stops running. |
 | 2.54 | Adds pxui_ui_vertical_travel and its output record for signed point travel, release speed and a catchable settle. |
+| 2.55 | Adds pxui_ui_edge_back_travel. Both travel calls report the projected verdict at lift and preserve the settle completion events. |

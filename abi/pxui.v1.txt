@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 54
+minor 55
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -111,6 +111,7 @@ function pxui_ui_draw int32_t pxui_ui_draw ( PxuiUi * ui , const PxuiBox * box ,
 function pxui_ui_draw_pixels int32_t pxui_ui_draw_pixels ( PxuiUi * ui , uint8_t * pixels , size_t stride , uint32_t width , uint32_t height , float scale ) ;
 function pxui_ui_draw_pixels_images int32_t pxui_ui_draw_pixels_images ( PxuiUi * ui , uint8_t * pixels , size_t stride , uint32_t width , uint32_t height , float scale , const PxuiImage * images , const uint8_t * * texels , size_t count ) ;
 function pxui_ui_drop_target int32_t pxui_ui_drop_target ( PxuiUi * ui , const PxuiBox * box , uint32_t * tag , PxuiStr * kind , PxuiStr * value ) ;
+function pxui_ui_edge_back_travel int32_t pxui_ui_edge_back_travel ( PxuiUi * ui , const PxuiBox * box , PxuiVerticalTravelOut * out ) ;
 function pxui_ui_email_text_input uint8_t pxui_ui_email_text_input ( PxuiUi * ui ) ;
 function pxui_ui_environment int32_t pxui_ui_environment ( PxuiUi * ui , PxuiEnvironment * out ) ;
 function pxui_ui_expanded int32_t pxui_ui_expanded ( PxuiUi * ui , PxuiStr key , uint8_t * out ) ;

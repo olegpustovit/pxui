@@ -12,6 +12,7 @@ library!(lib {
     fn pxui_ui_keep_scroll_on_prepend(ui: *mut PxuiUi, list: *const PxuiBox, count: usize) -> i32;
     fn pxui_ui_dismiss(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiDismissIn, out: *mut pxui_types::ffi::PxuiDismissOut) -> i32;
     fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiSwipeIn) -> i32;
+    fn pxui_ui_edge_back_travel(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32;
     fn pxui_ui_vertical_travel(ui: *mut PxuiUi, box_: *const PxuiBox, distance: f32, threshold: f32, exclude: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32;
     fn pxui_ui_gesture(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiGestureIn, commands: u32, out: *mut pxui_types::ffi::PxuiGestureOut) -> i32;
     fn pxui_ui_set_at(ui: *mut PxuiUi, box_: *const PxuiBox, x: f32, y: f32) -> i32;
@@ -341,15 +342,17 @@ pub struct GestureState {
     pub dismiss: f32,
 }
 
-/// The finger and settle state of a nominated vertical region.
+/// The finger and settle state of a gliding edge back or a nominated vertical region.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct VerticalTravel {
+pub struct GlideTravel {
     /// A captured contact is directly driving the surface.
     pub held: bool,
     /// The surface is settling to either endpoint and can be caught again.
     pub settling: bool,
     /// The contact lifted on this frame.
     pub released: bool,
+    /// A release chose the far endpoint. Check this alongside the release pulse.
+    pub release_commits: bool,
     /// The contact was cancelled on this frame.
     pub cancelled: bool,
     /// The surface reached the far endpoint on this frame.
@@ -360,11 +363,46 @@ pub struct VerticalTravel {
     pub offset: f32,
     /// The latest contact's signed movement from touch-down in points.
     pub displacement: f32,
-    /// Signed points per second on release, positive down.
+    /// Signed points per second on release, positive inward for edge back and down for vertical travel.
     pub velocity: f32,
 }
 
+/// The finger and settle state returned by vertical travel.
+pub type VerticalTravel = GlideTravel;
+
+impl GlideTravel {
+    fn from_wire(out: pxui_types::ffi::PxuiVerticalTravelOut) -> Self {
+        Self {
+            held: out.flags & 1 != 0, settling: out.flags & 2 != 0, released: out.flags & 4 != 0,
+            cancelled: out.flags & 8 != 0, committed: out.flags & 16 != 0, returned: out.flags & 32 != 0,
+            release_commits: out.flags & 64 != 0,
+            offset: out.offset, displacement: out.displacement, velocity: out.velocity,
+        }
+    }
+}
+
 impl Ui {
+    /// Read travel after declaring a region with GestureOpts::gliding_back.
+    /// Offset and displacement are logical points, positive inward in either layout direction.
+    /// On release, offset and velocity describe the moment of lift. A catch starts a fresh contact.
+    /// Allocates: never.
+    /// Panics: outside a build or if the region is stale.
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let page = ui.node("page", pxui::Node::row().w_px(120.0).h_px(90.0));
+    ///     ui.gesture(&page, &pxui::GestureOpts::DEFAULT.gliding_back());
+    ///     assert!(!ui.edge_back_travel(&page).released);
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn edge_back_travel(&mut self, region: &Handle) -> GlideTravel {
+        let mut out = pxui_types::ffi::PxuiVerticalTravelOut::default();
+        check(self, unsafe { lib::pxui_ui_edge_back_travel(self.0.as_ptr(), region, &mut out) });
+        GlideTravel::from_wire(out)
+    }
+
     /// Captures a vertical drag starting inside `region` and settles to an endpoint on release.
     /// Declare the region every build while the surface is being driven, keeping any new modal out
     /// of the touch path until it commits. Negative distance opens upward, positive moves downward.
@@ -388,11 +426,7 @@ impl Ui {
         let mut out = pxui_types::ffi::PxuiVerticalTravelOut::default();
         let exclude = exclude.map_or(core::ptr::null(), |b| b);
         check(self, unsafe { lib::pxui_ui_vertical_travel(self.0.as_ptr(), region, distance, threshold, exclude, &mut out) });
-        VerticalTravel {
-            held: out.flags & 1 != 0, settling: out.flags & 2 != 0, released: out.flags & 4 != 0,
-            cancelled: out.flags & 8 != 0, committed: out.flags & 16 != 0, returned: out.flags & 32 != 0,
-            offset: out.offset, displacement: out.displacement, velocity: out.velocity,
-        }
+        GlideTravel::from_wire(out)
     }
 }
 

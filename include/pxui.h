@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 54u)
+#define PXUI_ABI_BUILT ((2u << 16) | 55u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -453,7 +453,8 @@ typedef struct { uint32_t size, kinds; float reveal, threshold; } PxuiGestureIn;
    64 back cancel (this frame), 128 refresh fired (this frame), 256 refreshing. swipe is the signed shift to paint a
    swiped row's content at (mirrored right to left), back is progress 0..1, pull the pull-down in points. */
 typedef struct { uint32_t size, flags; float swipe, back, pull; } PxuiGestureOut;
-/* Vertical travel release flags: held=1, settling=2, released=4, cancelled=8, committed=16, returned=32. */
+/* Gliding travel flags: held=1, settling=2, released=4, cancelled=8, committed=16, returned=32,
+   release chose commit=64. Release and completion signals each last one frame. */
 typedef struct { uint32_t size, flags; float offset, displacement, velocity; } PxuiVerticalTravelOut;
 /* row-swipe action widths in points, 0 disables a side (leading follows the layout direction), and the finger
    travel that commits the edge action on release (0: no full swipe). Initialize size before calling. */
@@ -1248,11 +1249,14 @@ int32_t pxui_ui_reveal(PxuiUi *ui, const PxuiBox *list, size_t index);
 int32_t pxui_ui_reveal_descendant(PxuiUi *ui, const PxuiBox *scroll, const PxuiBox *child);
 /* Keep the visible row of a measured list when its next build prepends count rows. */
 int32_t pxui_ui_keep_scroll_on_prepend(PxuiUi *ui, const PxuiBox *list, size_t count);
-/* read, and with `in` set (may be NULL) request a node's touch gestures; commands bit 0 closes a swiped row,
-   bit 1 ends a refresh. Touch only; mouse and trackpad are unchanged. */
 /* Signed distance and displacement in points, positive down. Threshold is projected progress from 0 to 1.
    exclude may be NULL. Read while the region stays mounted. */
 int32_t pxui_ui_vertical_travel(PxuiUi *ui, const PxuiBox *box, float distance, float threshold, const PxuiBox *exclude, PxuiVerticalTravelOut *out);
+/* Read after declaring gliding back on the region. All distances and speeds are positive inward.
+   On release the offset and velocity describe the moment of lift. */
+int32_t pxui_ui_edge_back_travel(PxuiUi *ui, const PxuiBox *box, PxuiVerticalTravelOut *out);
+/* Read, and with in set (may be NULL) request a node's touch gestures; commands bit 0 closes a swiped row,
+   bit 1 ends a refresh. Touch only; mouse and trackpad are unchanged. */
 int32_t pxui_ui_gesture(PxuiUi *ui, const PxuiBox *box, const PxuiGestureIn *in, uint32_t commands, PxuiGestureOut *out);
 /* enable a node's row swipe with actions on both sides and a full-swipe commit, keeping its other gestures;
    call after pxui_ui_gesture each build. Extra PxuiGestureOut flags: 512 commit leading and 1024 commit trailing (this

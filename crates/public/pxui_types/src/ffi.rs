@@ -1729,7 +1729,7 @@ pub struct PxuiGestureOut {
     /// Progress of the pull gesture.
     pub pull: f32,
 }
-/// Output of the signed vertical travel gesture.
+/// Output of a signed gliding edge back or vertical travel gesture.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PxuiVerticalTravelOut {
@@ -1737,11 +1737,11 @@ pub struct PxuiVerticalTravelOut {
     pub size: u32,
     /// Held, settling and one-frame release or completion flags.
     pub flags: u32,
-    /// Visual offset in points along the screen's Y axis.
+    /// Visual offset in points, positive inward for edge back and down for vertical travel.
     pub offset: f32,
     /// Finger displacement from this touch's start in points.
     pub displacement: f32,
-    /// Signed Y speed at release in points per second.
+    /// Signed speed at release in points per second, in the same direction as offset.
     pub velocity: f32,
 }
 impl Default for PxuiVerticalTravelOut {

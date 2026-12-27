@@ -442,7 +442,7 @@ impl Ui {
             } else if gesture.mode == 7 {
                 self.dismiss_move(gesture.dismiss, gesture.base + travel.1);
             } else if gesture.mode == 5 && gesture.width > 0.0 {
-                self.back_move(gesture.edge, gesture.base + travel.0 * s / gesture.width);
+                self.back_move(gesture.edge, gesture.base + travel.0 * s / gesture.width, travel.0 * s);
             } else if gesture.mode == 8 {
                 self.travel_move(gesture.vertical, gesture.base + travel.1, travel.1);
             }
@@ -502,6 +502,9 @@ impl Ui {
             }
             if gesture.mode == 8 && gesture.point != t.point {
                 self.travel_move(gesture.vertical, gesture.base + travel.1, travel.1);
+            } else if gesture.mode == 5 && gesture.width > 0.0 && gesture.point != t.point && self.uses_back_glide(gesture.edge) {
+                let dx = if self.dir == Direction::Rtl { -travel.0 } else { travel.0 };
+                self.back_move(gesture.edge, gesture.base + dx / gesture.width, dx);
             }
             let special = matches!(gesture.mode, 4..=8);
             self.finish_touch(gesture, special, t.time);

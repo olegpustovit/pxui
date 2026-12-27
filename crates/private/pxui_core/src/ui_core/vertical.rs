@@ -10,6 +10,13 @@ pub const RELEASED: u32 = 4;
 pub const CANCELLED: u32 = 8;
 pub const COMMITTED: u32 = 16;
 pub const RETURNED: u32 = 32;
+pub const RELEASE_COMMITS: u32 = 64;
+
+pub(super) fn release_flags(place: f64, velocity: f64, threshold: f64, cancelled: bool) -> u32 {
+    if cancelled { CANCELLED }
+    else if place + 0.16 * velocity > threshold { RELEASED | RELEASE_COMMITS }
+    else { RELEASED }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct TravelOut {
@@ -26,6 +33,7 @@ pub(super) struct Travel {
     exclude: i64,
     state: TravelOut,
     pulse: i64,
+    release_offset: f32,
     settle: Option<(GlideSettle, bool)>,
 }
 
@@ -41,6 +49,7 @@ impl Travel {
             velocity: 0.0,
         },
         pulse: -1,
+        release_offset: 0.0,
         settle: None,
     };
 
@@ -52,7 +61,7 @@ impl Travel {
             if done {
                 self.settle = None;
                 let pulse = if self.pulse == frame {
-                    self.state.flags & (RELEASED | CANCELLED)
+                    self.state.flags & (RELEASED | CANCELLED | RELEASE_COMMITS)
                 } else {
                     0
                 };
@@ -68,7 +77,7 @@ fn rubber(past: f32) -> f32 {
     14.0 - 196.0 / (14.0 + past * 0.3)
 }
 
-fn points(value: f64) -> f32 {
+pub(super) fn points(value: f64) -> f32 {
     value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
 }
 
@@ -98,6 +107,8 @@ impl Ui {
         let mut out = tr.state;
         if tr.pulse != self.frame_number {
             out.flags &= HELD | SETTLING;
+        } else if out.flags & (RELEASED | CANCELLED) != 0 {
+            out.offset = tr.release_offset;
         }
         out
     }
@@ -193,7 +204,8 @@ impl Ui {
         } else {
             f64::from(points(velocity)) / d
         };
-        let commit = !cancelled && at + 0.16 * v > f64::from(tr.threshold);
+        let flags = release_flags(at, v, f64::from(tr.threshold), cancelled);
+        let commit = flags & RELEASE_COMMITS != 0;
         // Outside an endpoint the rubber band already removed the outward velocity.
         let v = if at <= 0.0 && v < 0.0 || at >= 1.0 && v > 0.0 {
             0.0
@@ -202,7 +214,8 @@ impl Ui {
         };
         let to = f64::from(u8::from(commit));
         tr.settle = Some((GlideSettle::new(at, to, v, now, reduced), commit));
-        tr.state.flags = SETTLING | if cancelled { CANCELLED } else { RELEASED };
+        tr.release_offset = tr.state.offset;
+        tr.state.flags = SETTLING | flags;
         tr.state.velocity = if cancelled { 0.0 } else { points(velocity) };
         tr.pulse = self.frame_number;
         self.gsettle_push(slot);

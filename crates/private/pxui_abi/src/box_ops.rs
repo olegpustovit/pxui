@@ -309,6 +309,17 @@ export!(pub unsafe fn pxui_ui_vertical_travel(ui: *mut PxuiUi, box_: *const Pxui
     0
 });
 
+// ABI 2.55: read the release and settle of a gliding edge back declared with pxui_ui_gesture.
+export!(pub unsafe fn pxui_ui_edge_back_travel(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32 {
+    enter!(ui);
+    let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
+    let Some(out) = sized_mut!(out) else { return unsafe { fail(ui, "invalid edge back travel output") }; };
+    if !e.is_build_record(&b) { return unsafe { crate::state::fail_code(ui, "stale edge back region", crate::PXUI_ERR_STALE) }; }
+    let state = e.edge_back_travel(&b);
+    *out = pxui_types::ffi::PxuiVerticalTravelOut { flags: state.flags, offset: state.offset, displacement: state.displacement, velocity: state.velocity, ..Default::default() };
+    0
+});
+
 // ABI 1.41: take the vertical drag-to-dismiss on a node (after `pxui_ui_gesture` each build) and read it.
 export!(pub unsafe fn pxui_ui_dismiss(ui: *mut PxuiUi, box_: *const PxuiBox, in_: *const pxui_types::ffi::PxuiDismissIn, out: *mut pxui_types::ffi::PxuiDismissOut) -> i32 {
     let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };

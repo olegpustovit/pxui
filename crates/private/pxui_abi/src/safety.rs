@@ -1195,6 +1195,7 @@ fn every_box_taking_export_answers_a_foreign_handle_with_the_stale_status() {
         ("view_scale", Box::new(|u, h| unsafe { pxui_ui_view_scale(u, h, 1.0) })),
         ("view_clip", Box::new(|u, h| unsafe { pxui_ui_view_clip(u, h, &PxuiRect::default()) })),
         ("paint_only_view", Box::new(|u, h| unsafe { pxui_ui_paint_only_view(u, h, &mut PxuiBox::default()) })),
+        ("edge_back_travel", Box::new(|u, h| unsafe { pxui_ui_edge_back_travel(u, h, &mut pxui_types::ffi::PxuiVerticalTravelOut::default()) })),
         ("vertical_travel", Box::new(|u, h| unsafe { pxui_ui_vertical_travel(u, h, -100.0, 0.4, core::ptr::null(), &mut pxui_types::ffi::PxuiVerticalTravelOut::default()) })),
         ("view_transform_about", Box::new(move |u, h| unsafe { pxui_ui_view_transform_about(u, h, 1.0, transform.as_ptr(), 0.0, 0.0) })),
         ("view_backdrop_blur", Box::new(|u, h| unsafe { pxui_ui_view_backdrop_blur(u, h, 1.0) })),

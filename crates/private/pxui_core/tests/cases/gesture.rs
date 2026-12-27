@@ -25,6 +25,7 @@ struct Seen {
     dismiss: DismissState,
     row: GestureState,
     nav: GestureState,
+    travel: pxui_core::ui::vertical::TravelOut,
     list: GestureState,
     clicked: bool,
     offset: f32,
@@ -49,6 +50,7 @@ impl Scene {
         self.ui.frame(&self.frame, &mut |ui| {
             let nav = ui.box_("nav", BoxOpts::default().at((0.0, 0.0)).w(Size::Px(200.0)).h(Size::Px(200.0)).flags(Flags::CLIP));
             let nav_state = ui.gesture(&nav, Some(nav_cfg), commands[0]);
+            let travel = ui.edge_back_travel(&nav);
             let dismissed = dismiss.map_or_else(DismissState::default, |(fraction, velocity)| ui.dismiss(&nav, fraction, velocity));
             let saved = ui.enter(&nav);
             let list = ui.box_("list", BoxOpts::default().w(Size::Px(200.0)).h(Size::Px(200.0)).flags(Flags::CLIP | Flags::SCROLL));
@@ -65,13 +67,13 @@ impl Scene {
             ui.leave(inner);
             ui.leave(saved);
             let (row, clicked) = first.unwrap();
-            seen = Some((row, nav_state, clicked, dismissed));
+            seen = Some((row, nav_state, travel, clicked, dismissed));
         });
         // scroll motion is applied by layout, after the build: read it once the frame is done
-        let (row, nav, clicked, dismiss) = seen.unwrap();
+        let (row, nav, travel, clicked, dismiss) = seen.unwrap();
         let list = list_box.unwrap();
         self.list_box = Some(list);
-        Seen { dismiss, row, nav, list: self.ui.gesture(&list, None, 0), clicked, offset: self.ui.scroll_offset(&list), position: self.ui.scroll_position(&list) }
+        Seen { dismiss, row, nav, travel, list: self.ui.gesture(&list, None, 0), clicked, offset: self.ui.scroll_offset(&list), position: self.ui.scroll_position(&list) }
     }
 }
 
@@ -191,6 +193,7 @@ fn row_swipe_axis_lock_offset_snap_and_close() {
 }
 
 fn gliding_back_tracks_the_finger_and_can_be_caught() {
+    use pxui_core::ui::vertical::*;
     let mut scene = Scene::new();
     scene.nav = GestureCfg { kinds: EDGE_BACK | GLIDING_BACK, ..Default::default() };
     scene.step(0.0, &[]);
@@ -200,17 +203,38 @@ fn gliding_back_tracks_the_finger_and_can_be_caught() {
     scene.step(2.0, &[touch(Began, (25.0, 100.0), 2.0)]);
     assert_eq!(scene.step(2.01, &[touch(Moved, (29.0, 100.0), 2.01)]).nav.back, 0.02);
     assert_eq!(scene.step(2.1, &[touch(Moved, (65.0, 100.0), 2.1)]).nav.back, 0.2);
-    scene.step(2.3, &[touch(Ended, (65.0, 100.0), 2.3)]);
-    let before = scene.step(2.35, &[]).nav.back;
+    let release = scene.step(2.3, &[touch(Ended, (65.0, 100.0), 2.3)]).travel;
+    assert_eq!((release.flags, release.offset, release.displacement, release.velocity), (SETTLING | RELEASED, 40.0, 40.0, 0.0));
+    let between = scene.step(2.35, &[]);
+    assert_eq!(between.travel.flags, SETTLING);
+    let before = between.nav.back;
     assert!(before > 0.0 && before < 0.2);
-    let caught = scene.step(2.36, &[touch(Began, (25.0, 100.0), 2.36)]).nav;
+    let catch = scene.step(2.36, &[touch(Began, (25.0, 100.0), 2.36)]);
+    let caught = catch.nav;
     assert_eq!(caught.flags, BACK_ACTIVE);
+    assert_eq!((catch.travel.flags, catch.travel.displacement), (HELD, 0.0));
     assert!(caught.back > 0.0 && caught.back <= before);
     let pulled = scene.step(2.38, &[touch(Moved, (45.0, 100.0), 2.38)]).nav;
     assert!((pulled.back - caught.back - 0.1).abs() < 1e-6);
-    scene.step(2.39, &[touch(Ended, (45.0, 100.0), 2.39)]);
-    assert_eq!(scene.step(3.0, &[]).nav.flags, BACK_COMMIT);
-    assert_eq!(scene.step(3.1, &[]).nav.flags, 0);
+    let flick = scene.step(2.39, &[touch(Ended, (47.0, 100.0), 2.39)]).travel;
+    assert_eq!(flick.flags, SETTLING | RELEASED | RELEASE_COMMITS);
+    assert_eq!(flick.displacement, 22.0);
+    assert!((flick.offset - caught.back * 200.0 - 22.0).abs() < 1e-4);
+    assert!((flick.velocity - 1000.0).abs() < 0.1);
+    let end = scene.step(3.0, &[]);
+    assert_eq!(end.nav.flags, BACK_COMMIT);
+    assert_eq!((end.travel.flags, end.travel.offset), (COMMITTED, 200.0));
+    assert_eq!(scene.step(3.1, &[]).travel.flags, 0);
+
+    scene.step(4.0, &[touch(Began, (25.0, 100.0), 4.0)]);
+    scene.step(4.1, &[touch(Moved, (155.0, 100.0), 4.1)]);
+    let release = scene.step(4.2, &[touch(Ended, (155.0, 100.0), 4.2)]).travel;
+    assert_eq!((release.flags, release.offset, release.velocity), (SETTLING | RELEASED | RELEASE_COMMITS, 130.0, 0.0));
+    assert_eq!(scene.step(4.25, &[touch(Began, (25.0, 100.0), 4.25)]).travel.flags, HELD);
+    let abort = scene.step(4.26, &[touch(Cancelled, (25.0, 100.0), 4.26)]).travel;
+    assert_eq!((abort.flags, abort.velocity), (SETTLING | CANCELLED, 0.0));
+    let end = scene.step(5.0, &[]);
+    assert_eq!((end.nav.flags, end.travel.flags), (BACK_CANCEL, RETURNED));
     scene.ui.destroy();
 }
 
@@ -261,7 +285,7 @@ fn vertical_travel_keeps_taps_and_seek_then_projects_a_catchable_settle() {
     assert_eq!((state.flags, state.offset, state.displacement), (HELD, -20.0, -20.0));
     step(1.06, (120.0, 70.0), Some(Moved), -180.0);
     let release = step(1.07, (120.0, 70.0), Some(Ended), -180.0).0;
-    assert_eq!(release.flags, SETTLING | RELEASED);
+    assert_eq!(release.flags, SETTLING | RELEASED | RELEASE_COMMITS);
     assert!((release.velocity + 500.0).abs() < 0.1);
     let between = step(1.12, (0.0, 0.0), None, -180.0).0;
     assert!(between.offset < -30.0 && between.offset > -180.0);
