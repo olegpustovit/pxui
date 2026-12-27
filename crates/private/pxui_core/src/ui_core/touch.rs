@@ -386,6 +386,9 @@ impl Ui {
                 if gesture.axis == 2 && travel.0 * s > 0.0 {
                     gesture.mode = 5;
                     gesture.owner = gesture.edge;
+                    if gesture.width > 0.0 && self.uses_back_glide(gesture.edge) {
+                        gesture.base = -travel.0 * s / gesture.width;
+                    }
                 } else {
                     gesture.edge = 0;
                 }

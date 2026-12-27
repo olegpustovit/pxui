@@ -201,14 +201,14 @@ fn gliding_back_tracks_the_finger_and_can_be_caught() {
     assert_eq!(scene.step(1.01, &[touch(Moved, (80.0, 100.0), 1.01)]).nav.back, 0.0);
     scene.step(1.02, &[touch(Ended, (80.0, 100.0), 1.02)]);
     scene.step(2.0, &[touch(Began, (25.0, 100.0), 2.0)]);
-    assert_eq!(scene.step(2.01, &[touch(Moved, (29.0, 100.0), 2.01)]).nav.back, 0.02);
-    assert_eq!(scene.step(2.1, &[touch(Moved, (65.0, 100.0), 2.1)]).nav.back, 0.2);
+    assert_eq!(scene.step(2.01, &[touch(Moved, (29.0, 100.0), 2.01)]).nav.back, 0.0);
+    assert_eq!(scene.step(2.1, &[touch(Moved, (65.0, 100.0), 2.1)]).nav.back, 0.18);
     let release = scene.step(2.3, &[touch(Ended, (65.0, 100.0), 2.3)]).travel;
-    assert_eq!((release.flags, release.offset, release.displacement, release.velocity), (SETTLING | RELEASED, 40.0, 40.0, 0.0));
+    assert_eq!((release.flags, release.offset, release.displacement, release.velocity), (SETTLING | RELEASED, 36.0, 40.0, 0.0));
     let between = scene.step(2.35, &[]);
     assert_eq!(between.travel.flags, SETTLING);
     let before = between.nav.back;
-    assert!(before > 0.0 && before < 0.2);
+    assert!(before > 0.0 && before < 0.18);
     let catch = scene.step(2.36, &[touch(Began, (25.0, 100.0), 2.36)]);
     let caught = catch.nav;
     assert_eq!(caught.flags, BACK_ACTIVE);
@@ -227,9 +227,10 @@ fn gliding_back_tracks_the_finger_and_can_be_caught() {
     assert_eq!(scene.step(3.1, &[]).travel.flags, 0);
 
     scene.step(4.0, &[touch(Began, (25.0, 100.0), 4.0)]);
+    scene.step(4.02, &[touch(Moved, (29.0, 100.0), 4.02)]);
     scene.step(4.1, &[touch(Moved, (155.0, 100.0), 4.1)]);
     let release = scene.step(4.2, &[touch(Ended, (155.0, 100.0), 4.2)]).travel;
-    assert_eq!((release.flags, release.offset, release.velocity), (SETTLING | RELEASED | RELEASE_COMMITS, 130.0, 0.0));
+    assert_eq!((release.flags, release.offset, release.velocity), (SETTLING | RELEASED | RELEASE_COMMITS, 126.0, 0.0));
     assert_eq!(scene.step(4.25, &[touch(Began, (25.0, 100.0), 4.25)]).travel.flags, HELD);
     let abort = scene.step(4.26, &[touch(Cancelled, (25.0, 100.0), 4.26)]).travel;
     assert_eq!((abort.flags, abort.velocity), (SETTLING | CANCELLED, 0.0));
