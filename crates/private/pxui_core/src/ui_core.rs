@@ -9875,12 +9875,14 @@ impl Ui {
             NO_VIEW => {
                 // Reopen the same view kind with its warmed node/hit buffers.
                 let matching = self.free_views.iter().rposition(|&v| self.views[v as usize].name == label);
-                // No label match: take the smallest record, so a newcomer does not strip a named view's big
-                // warmed buffers that its own label (a layout flipped away and back) reopens later.
+                // A view with few direct nodes can still hold many descendant hits or texture breaks.
+                // Prefer the smallest buffers together so a new view does not take a returning view's warm storage.
                 let reused = matching.or_else(|| {
                     (0..self.free_views.len()).min_by_key(|&i| {
                         let r = &self.views[self.free_views[i] as usize];
-                        r.nodes.capacity() + r.prev.capacity()
+                        (r.nodes.capacity() + r.prev.capacity()) * size_of::<usize>()
+                            + r.hits.capacity() * size_of::<HitRec>()
+                            + r.breaks.capacity() * size_of::<(u32, Option<Image>)>()
                     })
                 }).map(|i| self.free_views.swap_remove(i));
                 let v = reused.unwrap_or_else(|| {
@@ -11681,6 +11683,8 @@ impl Ui {
         images.clear();
         let mut current: Option<Image> = None;
         let mut set = |at: u32, tex: &Option<Image>, breaks: &mut Vec<Break>, images: &mut Vec<Image>| {
+            // Compaction can leave an empty piece at the end. Nothing there samples a texture.
+            if at as usize >= d.instances.len() { return; }
             let same = match (&current, tex) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Rc::ptr_eq(&a.handle, &b.handle),
@@ -11726,7 +11730,6 @@ impl Ui {
                 }
             }
         }
-        // a texture break with no instance after it is dropped by the painter's rule anyway
         let changed = breaks != d.breaks || images.len() != d.images.len() || images.iter().zip(&d.images).any(|(a, b)| !Rc::ptr_eq(&a.handle, &b.handle));
         if changed && !self.full_damage && !self.damage.is_full() {
             // An image can change without altering its instance bytes, for example when a

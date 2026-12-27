@@ -70,3 +70,72 @@ fn hover_reads_use_warm_recycled_view_storage() {
     assert_eq!(ui.views[v as usize].hover_reads.borrow().len(), ROWS);
     ui.destroy();
 }
+
+fn reuse_tripwire(ui: &mut Ui, mut frame: rframe::Frame, heavy: &mut dyn FnMut(&mut Ui) -> Handle) -> (usize, u64) {
+    let mut warmed = NO_VIEW;
+    ui.frame(&frame, &mut |ui| {
+        let view = heavy(ui);
+        warmed = ui.slots[view.box_slot].view;
+        ui.view("spare", 0, Size::Px(120.0), Size::Px(40.0), &mut |ui| {
+            for i in 0..ROWS {
+                ui.node_keyed(int_key(2, i as i64), Node::DEFAULT.w_px(1.0).h_px(1.0));
+            }
+        });
+    });
+    frame.input.t += 0.1;
+    ui.frame(&frame, &mut |_| {});
+    assert!(ui.free_views.contains(&warmed));
+    let small = |ui: &mut Ui| {
+        ui.view("new", 0, Size::Px(8.0), Size::Px(8.0), &mut |_| {});
+    };
+    frame.input.t += 0.1;
+    ui.frame(&frame, &mut |ui| small(ui));
+    frame.input.t += 0.1;
+    let mut reopened = NO_VIEW;
+    mem_sys::local_reset();
+    ui.frame(&frame, &mut |ui| {
+        let view = heavy(ui);
+        reopened = ui.slots[view.box_slot].view;
+        small(ui);
+    });
+    (reopened as usize, mem_sys::local_alloc_count())
+}
+
+#[test]
+fn nested_hits_use_warm_storage_when_a_view_returns() {
+    let (mut ui, frame) = fixture();
+    let (view, allocations) = reuse_tripwire(&mut ui, frame, &mut |ui| {
+        ui.view("hit-heavy", 0, Size::Px(120.0), Size::Px(180.0), &mut |ui| {
+            ui.view("nested-rows", 0, Size::Px(120.0), Size::Px(180.0), &mut |ui| {
+                for i in 0..ROWS * 2 {
+                    ui.node_keyed(int_key(1, i as i64), Node::row().w_px(40.0).h_px(2.0).flags(Flags::CLICKABLE));
+                }
+            });
+        })
+    });
+    assert_eq!(ui.views[view].hits.len(), ROWS * 2);
+    assert_eq!(allocations, 0);
+    ui.destroy();
+}
+
+#[test]
+fn texture_breaks_use_warm_storage_when_a_view_returns() {
+    let (mut ui, frame) = fixture();
+    let a = Image { handle: Rc::new(1), width: 4, height: 4, alpha: 0 };
+    let b = Image { handle: Rc::new(2), ..a.clone() };
+    let (view, allocations) = reuse_tripwire(&mut ui, frame, &mut |ui| {
+        ui.view("texture-heavy", 0, Size::Px(120.0), Size::Px(180.0), &mut |ui| {
+            let canvas = ui.node("tiles".into(), Node::row().w_px(120.0).h_px(180.0));
+            let (a, b) = (a.clone(), b.clone());
+            ui.canvas(&canvas, move |paint, rect| {
+                for i in 0..ROWS * 2 {
+                    let image = if i % 2 == 0 { &a } else { &b };
+                    paint.image(rect.x + (i % 20) as f32 * 4.0, rect.y + (i / 20) as f32 * 4.0, 4.0, 4.0, image);
+                }
+            });
+        })
+    });
+    assert_eq!(ui.views[view].breaks.len(), ROWS * 2 - 1);
+    assert_eq!(allocations, 0);
+    ui.destroy();
+}
