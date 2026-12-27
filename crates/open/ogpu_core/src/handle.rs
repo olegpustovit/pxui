@@ -50,13 +50,18 @@ pub fn device_destroyed(device: &Device) -> bool {
 }
 
 pub fn create(device: &Device) -> ResourceHandle {
-    ResourceHandle(Arc::new(Mutex::new(ResourceState {
+    let handle = ResourceHandle(Arc::new(Mutex::new(ResourceState {
         id: NEXT_HANDLE.fetch_add(1, Ordering::Relaxed),
         device: device.clone(),
         device_epoch: device.0.lock().unwrap().epoch,
         generation: 1,
         dead: false,
-    })))
+    })));
+    // Some platforms allocate the underlying mutex on its first lock. Do that while creating
+    // the resource, before a command context retains it or a later frame retires it.
+    #[cfg(target_vendor = "apple")]
+    drop(handle.0.lock().unwrap());
+    handle
 }
 
 pub fn id(handle: &ResourceHandle) -> i64 {

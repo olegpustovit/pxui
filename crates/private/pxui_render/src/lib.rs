@@ -154,12 +154,17 @@ pub const FRAMES: usize = 3;
 const _: () = assert!(pxui_core::text::FRAMES_IN_FLIGHT as usize == FRAMES);
 /// Storage-buffer offset alignment that every Vulkan device satisfies.
 const ALIGN: usize = 256;
+const HEADER_SLOTS: usize = 4;
+const MAX_PACKED_INSTANCES: usize = 512;
+const MIN_RING_REGION: usize = 64 * 1024;
 fn align(n: usize) -> usize { (n + ALIGN - 1) & !(ALIGN - 1) }
 fn invalid(operation: &str, message: &str) -> Error { error::make(operation, ErrorKind::InvalidArgument, message) }
 
 pub mod cull;
 mod occlude;
 mod damage;
+#[cfg(test)]
+mod ring_tests;
 mod compositor;
 pub mod cpu;
 pub use damage::DamageClip;
@@ -189,7 +194,7 @@ pub struct Painter {
     /// This frame's globals in the ring for (target size, scale) and each first-instance offset
     /// 0..4 (`usize::MAX`: not written): retained draws share them, so the view table is written at
     /// most four times a frame whatever the layers and breaks.
-    headers: [usize; 4],
+    headers: [usize; HEADER_SLOTS],
     header_key: ([u32; 2], u32),
     solid_format: Option<ColorFormat>,
     solid: Option<Pipeline>,
@@ -373,7 +378,7 @@ impl Painter {
         let mask = atlas(device, "pxui_render.mask", TextureFormat::R8Unorm, mask_size)?;
         let empty_color = atlas(device, "pxui_render.empty_color", TextureFormat::Rgba8Unorm, (1, 1))?;
         // Room for the 512-instance damage pack plus its view header. Larger draws grow the ring.
-        let region_size = 64 * 1024;
+        let region_size = MIN_RING_REGION;
         let (ring, ring_ptr) = host_ring(device, region_size)?;
         let legacy_clip = std::env::var_os("PXUI_LEGACY_CLIP").as_deref() == Some(std::ffi::OsStr::new("1"));
         let no_opaque_fast = std::env::var_os("PXUI_NO_OPAQUE_FAST").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -384,7 +389,7 @@ impl Painter {
             ring, ring_ptr, region_size, region: 0, cursor: 0, retired: Vec::new(),
             solid_format, solid: None, legacy_clip, no_opaque_fast,
             legacy_blur: std::env::var_os("PXUI_LEGACY_BLUR").as_deref() == Some(std::ffi::OsStr::new("1")),
-            views: vec![View::IDENTITY], views_len: 1, headers: [usize::MAX; 4], header_key: ([0, 0], 0), draw_calls: 0, cull_ranges: Vec::new(), occluders: Default::default(), layers: Vec::new(), retained_bytes: 0, blur: None, retired_textures: Vec::new(), layer_surfaces: Default::default(), layer_pipeline: None,
+            views: vec![View::IDENTITY], views_len: 1, headers: [usize::MAX; HEADER_SLOTS], header_key: ([0, 0], 0), draw_calls: 0, cull_ranges: Vec::new(), occluders: Default::default(), layers: Vec::new(), retained_bytes: 0, blur: None, retired_textures: Vec::new(), layer_surfaces: Default::default(), layer_pipeline: None,
         })
     }
 
@@ -401,10 +406,18 @@ impl Painter {
     pub fn set_view(&mut self, index: u16, view: View) -> Result<(), Error> {
         let index = index as usize;
         if index == 0 || index >= MAX_VIEWS { return Err(invalid("Painter.set_view", "view index must be in 1..MAX_VIEWS")); }
-        if index >= self.views.len() { self.views.resize(index + 1, View::IDENTITY); }
+        if index >= self.views.len() {
+            // Prepare scratch when the view table grows. The four alignment offsets can all be
+            // needed on the first complex damage frame, even when warm frames only wrote one.
+            // Per region the scratch payload is at most four 16-bit view tables and one
+            // 512-instance pack. Ring growth keeps the existing geometric headroom.
+            let needed = align(16 + (index + 1) * VIEW_BYTES) * HEADER_SLOTS + MAX_PACKED_INSTANCES * 64;
+            if needed > self.region_size { self.grow_ring(needed)?; }
+            self.views.resize(index + 1, View::IDENTITY);
+        }
         self.views[index] = view;
         self.views_len = self.views_len.max(index + 1);
-        self.headers = [usize::MAX; 4];
+        self.headers = [usize::MAX; HEADER_SLOTS];
         Ok(())
     }
 
@@ -413,7 +426,7 @@ impl Painter {
         self.region = (self.region + 1) % FRAMES;
         self.cursor = self.region * self.region_size;
         self.retained_bytes = 0;
-        self.headers = [usize::MAX; 4];
+        self.headers = [usize::MAX; HEADER_SLOTS];
         for (buffer, frames) in &mut self.retired {
             *frames -= 1;
             if *frames == 0 { let _ = backend::destroy_buffer(buffer); }
@@ -474,18 +487,23 @@ impl Painter {
         Ok(())
     }
 
-    /// Reserve `need` bytes in this frame's region, growing the ring (a new allocation) if it is full.
+    fn grow_ring(&mut self, needed: usize) -> Result<(), Error> {
+        let region_size = align(needed.max(self.region_size * 2));
+        let (ring, pointer) = host_ring(&self.device, region_size)?;
+        self.retired.push((std::mem::replace(&mut self.ring, ring), FRAMES));
+        self.ring_ptr = pointer;
+        self.headers = [usize::MAX; HEADER_SLOTS];
+        self.region_size = region_size;
+        self.cursor = self.region * region_size;
+        Ok(())
+    }
+
+    /// Reserve bytes in this frame's region. Large caller-owned instance uploads may still grow it.
     fn reserve(&mut self, need: usize) -> Result<usize, Error> {
         let end = (self.region + 1) * self.region_size;
         if self.cursor + need > end {
             let used = self.cursor - self.region * self.region_size;
-            let region_size = align((used + need).max(self.region_size * 2));
-            let (ring, pointer) = host_ring(&self.device, region_size)?;
-            self.retired.push((std::mem::replace(&mut self.ring, ring), FRAMES));
-            self.ring_ptr = pointer;
-            self.headers = [usize::MAX; 4];
-            self.region_size = region_size;
-            self.cursor = self.region * region_size;
+            self.grow_ring(used + need)?;
         }
         let at = self.cursor;
         self.cursor += need;
@@ -509,7 +527,7 @@ impl Painter {
     /// This frame's globals for `first`, written on first use (see `headers`).
     fn header(&mut self, size_px: [u32; 2], scale: f32, first: u32) -> Result<usize, Error> {
         let key = (size_px, scale.to_bits());
-        if self.header_key != key { (self.header_key, self.headers) = (key, [usize::MAX; 4]); }
+        if self.header_key != key { (self.header_key, self.headers) = (key, [usize::MAX; HEADER_SLOTS]); }
         if self.headers[first as usize] == usize::MAX {
             let header = align(16 + self.views_len * VIEW_BYTES);
             let start = self.reserve(header)?;
@@ -552,11 +570,13 @@ impl Painter {
                 nonempty += 1;
             }
         }
-        if nonempty < 2 || instances > 512 { return Ok(None); }
+        if nonempty < 2 || instances > MAX_PACKED_INSTANCES { return Ok(None); }
         let bytes = instances * 64;
-        let header = if self.header_key != (size, scale.to_bits()) || self.headers[0] == usize::MAX {
-            align(16 + self.views_len * VIEW_BYTES)
-        } else { 0 };
+        // An optional pack must leave room for every unwritten alignment offset, including
+        // those first needed by a later segment. Otherwise draw retained ranges directly.
+        let headers = if self.header_key != (size, scale.to_bits()) { HEADER_SLOTS }
+            else { self.headers.iter().filter(|&&start| start == usize::MAX).count() };
+        let header = headers * align(16 + self.views_len * VIEW_BYTES);
         if self.cursor + align(bytes) + header > (self.region + 1) * self.region_size { return Ok(None); }
         let offset = self.reserve(align(bytes))?;
         let store = self.layers[layer].as_ref().expect("layer was just stored");

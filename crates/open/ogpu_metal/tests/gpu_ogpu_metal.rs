@@ -1644,8 +1644,21 @@ fn gpu_rebegin_commands() {
     finish(device);
 }
 
-/// Warm owned submit with nonempty held resources: `submit_native`'s retained shell is recycled
-/// (`free_retained`), so commit + complete allocate 0 after a cold seed frame.
+fn gpu_first_handle_use_does_not_allocate() {
+    use ogpu_core::handle;
+    assert!(mem_sys::COUNTING, "needs counting allocator");
+    let device = handle::create_device();
+    let used = handle::create(&device);
+    let retired = handle::create(&device);
+    mem_sys::local_reset();
+    let alive = !handle::destroyed(&used);
+    handle::destroy(&retired);
+    let allocations = mem_sys::local_alloc_count();
+    assert!(alive && handle::destroyed(&retired));
+    assert_eq!(allocations, 0, "first resource retention and retirement allocate inside a frame");
+}
+
+/// Warm owned submit with nonempty held resources: its retained shell is recycled.
 fn gpu_warm_owned_submit_held_resources_alloc_free() {
     assert!(mem_sys::COUNTING, "needs counting allocator");
     let device = open();
@@ -1744,6 +1757,7 @@ pub const CASES: &[(&str, fn())] = &[
         ("gpu_conformance_render", gpu_conformance_render),
         ("gpu_painter_primitives", gpu_painter_primitives),
         ("gpu_rebegin_commands", gpu_rebegin_commands),
+        ("gpu_first_handle_use_does_not_allocate", gpu_first_handle_use_does_not_allocate),
         ("gpu_warm_owned_submit_held_resources_alloc_free", gpu_warm_owned_submit_held_resources_alloc_free),
         ("gpu_owned_rebegin_prepared_target_uses_current_buffer", gpu_owned_rebegin_prepared_target_uses_current_buffer),
     ];
