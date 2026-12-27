@@ -1537,6 +1537,7 @@ pub(crate) fn main() {
         ("gpu_a_failed_preparation_leaves_the_ui_its_own_device", crate::headless_tests::gpu_a_failed_preparation_leaves_the_ui_its_own_device),
         #[cfg(target_os = "linux")]
         ("gpu_a_device_opened_ahead_is_prepared_first", crate::headless_tests::gpu_a_device_opened_ahead_is_prepared_first),
+        ("gpu_a_paint_only_view_keeps_a_replaced_image", crate::headless_tests::gpu_a_paint_only_view_keeps_a_replaced_image),
         ("gpu_images_of_closed_graphics_show_nothing", crate::headless_tests::gpu_images_of_closed_graphics_show_nothing),
         #[cfg(target_os = "linux")]
         ("gpu_device_opened_ahead_for_two_threads", crate::headless_tests::gpu_device_opened_ahead_for_two_threads),

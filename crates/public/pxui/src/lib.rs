@@ -315,7 +315,8 @@ impl Renderer {
     ///
     /// An image that was redirected stops being so, and its own texture may then be forgotten too.
     ///
-    /// Errors: InvalidInput for an unknown image or a `completed` that goes back; State while a draw of the image is incomplete.
+    /// Errors: InvalidInput for an unknown image or a `completed` that goes back; State while a draw of the image is incomplete or a
+    /// view kept by [`Ui::paint_only_view`] still paints it: try again after a later frame.
     /// Allocates: never.
     /// Panics: never.
     ///

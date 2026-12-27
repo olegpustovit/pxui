@@ -10451,6 +10451,18 @@ impl Ui {
         if self.live(b) { Some(self.slots[b.box_slot].view).filter(|v| *v != NO_VIEW) } else { None }
     }
 
+    /// Whether a paint-only view in the last frame still paints an image `same` picks: nothing rebuilds it, so its texture must stay.
+    pub fn paint_only_holds(&self, same: impl Fn(&Image) -> bool) -> bool {
+        self.views.iter().filter(|r| r.valid && r.tex0.iter().chain(r.breaks.iter().filter_map(|b| b.1.as_ref())).any(&same)).any(|r| {
+            let mut r = r;
+            loop {
+                if r.paint_only && r.kept == self.frame_number { return true; }
+                if r.parent == 0 || r.parent == NO_VIEW { return false; }
+                r = &self.views[r.parent as usize];
+            }
+        })
+    }
+
     /// Leave a retained view on screen without its input and accessibility nodes.
     pub fn paint_only_view(&mut self, b: &Handle) -> Option<Handle> {
         let v = self.view_id(b)?;

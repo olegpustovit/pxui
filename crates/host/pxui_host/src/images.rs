@@ -1,6 +1,6 @@
 //! Retire textures only after actual completed GPU serials. Forget every image on each sampling
 //! renderer after its final sampling serial completes and before destroying/reusing its native
-//! handle. Cache bounds are 1,024 entries and a configurable resident texel budget (default 128 MiB). Scan only pending
+//! handle. A replaced texture outlives the next submitted frame, and any view kept paint-only that shows it. Cache bounds are 1,024 entries and a configurable resident texel budget (default 128 MiB). Scan only pending
 //! retirements, without extra frames to observe completion. Retained segments with no IMAGE
 //! instances must ignore stale bindings.
 //!
@@ -13,6 +13,8 @@ use pxui::images::{BYTE_LIMIT, CAPACITY, Images, MAX_SIDE, Want};
 use pxui::Error;
 
 const RETIRED_LIMIT: usize = CAPACITY * 3;
+/// A retired texture's serial until a frame is submitted without it: only that frame's build shows whether a kept view still paints it.
+const NEXT_FRAME: u64 = u64::MAX;
 struct Texture {
     id: usize,
     value: be::Texture,
@@ -103,6 +105,9 @@ impl ImageCache {
     }
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(crate) fn retired(&self) -> usize { self.retired.len() }
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn texture(&self, id: usize) -> Option<&be::Texture> {
         self.textures.iter().find(|texture| texture.id == id).map(|texture| &texture.value)
     }
@@ -113,10 +118,18 @@ impl ImageCache {
     ) -> Result<(), Error> {
         let mut index = 0;
         while index < self.retired.len() {
-            let entry = &self.retired[index];
+            let entry = &mut self.retired[index];
             if entry.serial <= completed {
                 if let Some(renderer) = renderer.as_deref_mut() {
-                    renderer.forget_image(&entry.image, completed)?;
+                    match renderer.forget_image(&entry.image, completed) {
+                        // a paint-only view still shows it: ask again after the next frame
+                        Err(Error::State) => {
+                            entry.serial = NEXT_FRAME;
+                            index += 1;
+                            continue;
+                        }
+                        released => released?,
+                    }
                 }
                 be::destroy_texture(&entry.value).map_err(error)?;
                 self.retired.swap_remove(index);
@@ -132,8 +145,9 @@ impl ImageCache {
             if self.retired.len() == RETIRED_LIMIT {
                 return Err(Error::State);
             }
-            let texture = self.textures.swap_remove(index);
+            let mut texture = self.textures.swap_remove(index);
             self.bytes -= texture.bytes;
+            texture.serial = NEXT_FRAME;
             self.retired.push(texture);
         }
         Ok(())
@@ -291,6 +305,9 @@ impl ImageCache {
     }
     pub(crate) fn submitted(&mut self, serial: u64) {
         for texture in &mut self.textures {
+            texture.serial = serial;
+        }
+        for texture in self.retired.iter_mut().filter(|texture| texture.serial == NEXT_FRAME) {
             texture.serial = serial;
         }
     }

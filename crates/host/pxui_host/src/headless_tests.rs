@@ -378,6 +378,57 @@ fn images_of_closed_graphics_show_nothing() {
     }
 }
 
+/// A better cover replaces the one a page shows, first in the frame that turns the page paint-only: the page keeps its old pixels
+/// until it is gone, and only then does the old texture go.
+pub(crate) fn gpu_a_paint_only_view_keeps_a_replaced_image() {
+    use pxui::images::Want;
+    let mut ui = ui();
+    let mut graphics = Graphics::headless(&mut ui, (64, 64), 1.0).unwrap();
+    let epoch = graphics.images().epoch();
+    let red = solid(16, [255, 0, 0, 255]);
+    assert!(graphics.upload_image(Want::new(1, 16).unwrap(), epoch, 1, Some((16, 16, &red))).unwrap());
+    let old = graphics.images().get(1, "cover", 16., None).unwrap();
+    let page = std::cell::Cell::new(None);
+    ui.frame(&FrameIn::new(64., 64.), &mut |ui| {
+        page.set(Some(ui.view_of("page", &0, |ui| {
+            // the image belongs to a view inside the page
+            ui.view_of("cover", &0, |ui| {
+                let node = ui.node("image", Node::stack().w_px(64.).h_px(64.));
+                ui.canvas(&node, move |paint, rect| paint.image(rect, &old, &pxui::ImageStyle::DEFAULT).unwrap());
+            });
+        })));
+    }).unwrap();
+    assert!(graphics.render(&ui).unwrap());
+    assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255]);
+    for frame in 0..6u32 {
+        graphics.sync_images(0).unwrap();
+        // two sizes better, each with a sync before the build as a host may have
+        if frame < 2 {
+            let side = 32 << frame;
+            assert!(graphics.upload_image(Want::new(1, side).unwrap(), epoch, u64::from(frame) + 2, Some((side, side, &solid(side, [0, 0, 255, 255])))).unwrap());
+            graphics.sync_images(0).unwrap();
+        }
+        ui.frame(&FrameIn::new(64., 64.).time(f64::from(frame + 1) / 60.), &mut |ui| {
+            let view = ui.paint_only_view(&page.get().unwrap()).unwrap();
+            ui.set_view(&view, &pxui::ViewTransform::DEFAULT.offset(frame as f32 + 1., 0.));
+        }).unwrap();
+        assert!(graphics.render(&ui).unwrap());
+        assert_eq!(pixel(&mut graphics, 32, 32), [255, 0, 0, 255], "frame {frame}");
+        assert!(graphics.retired_images() > 0, "the page's texture is kept");
+    }
+    for frame in 0..3 {
+        graphics.sync_images(0).unwrap();
+        ui.frame(&FrameIn::new(64., 64.).time(1. + f64::from(frame) / 60.), &mut |ui| {
+            let node = ui.node("next", Node::stack().at(frame as f32, 0.).w_px(8.).h_px(8.));
+            ui.canvas(&node, |paint, rect| paint.fill(rect, Fill::new(WHITE)));
+        }).unwrap();
+        graphics.render(&ui).unwrap();
+        pixel(&mut graphics, 0, 0);
+    }
+    graphics.sync_images(0).unwrap();
+    assert_eq!(graphics.retired_images(), 0, "and goes with the page");
+}
+
 pub(crate) fn gpu_images_of_closed_graphics_show_nothing() { images_of_closed_graphics_show_nothing(); }
 
 /// The same when the second device of a pair keeps the driver's device open.

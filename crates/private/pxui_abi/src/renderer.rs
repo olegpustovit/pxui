@@ -277,6 +277,9 @@ export!(pub unsafe fn pxui_renderer_forget_image(renderer:*mut PxuiRenderer, raw
     if !crate::image::valid(raw) { return renderer.fail(PXUI_ERR_ARGUMENT,"invalid image descriptor"); }
     if completed<renderer.completed { return renderer.fail(PXUI_ERR_ARGUMENT,"completed must not go back"); }
     let key=crate::image::image_key(&raw);
+    if unsafe { &*renderer.engine }.paint_only_holds(|image|crate::image::raw_image(image).is_some_and(|held|crate::image::image_key(&held)==key)) {
+        return renderer.fail(PXUI_ERR_STATE,"a paint-only view still paints this image");
+    }
     if let Some(entry)=renderer.redirects.remove(&crate::image::handle_key(&raw)).and_then(|current|renderer.textures.get_mut(&current)) { entry.shown-=1; }
     if renderer.textures.get(&key).into_iter().chain(renderer.blur_sources.get(&key)).any(|entry|entry.used>completed) {
         return renderer.fail(PXUI_ERR_STATE,"image still has an incomplete GPU frame");

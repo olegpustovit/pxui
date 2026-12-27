@@ -182,7 +182,7 @@ and name the replacement; nothing is removed from the manifest.
 | 2.50 | Added `pxui_theme_modal_motion`: modals, dialogs and menus that move in and out (modals over a fading backdrop) while the theme is installed. Off by default. |
 | 2.51 | Added the status `PXUI_ERR_MEMORY` (-7): a renderer call found no memory or other room. Callers built before 2.51 keep `PXUI_ERR_GPU` for it. No new exports or record changes. Commits `0281f46f` to `7e7b74f2` have this status under the number 2.49: they are not the 2.49 above, and no app that links the library should be built against them. |
 | 2.52 | Adds the finite glide curve (curve kind 5, coefficient in PxuiCurveDesc.omega), and keyframe targets 5 (X) and 6 (Y), both using values[0]. A run with either new target accepts offsets and opacity and samples those three channels independently. Gesture kind bit 6 opts an edge-back node into a 26-point, projected and catchable glide. |
-| 2.53 | Adds pxui_ui_paint_only_view to keep a retained view drawn without input or accessibility, including across builds after its body stops running. |
+| 2.53 | Adds pxui_ui_paint_only_view to keep a retained view drawn without input or accessibility, including across builds after its body stops running. While such a view paints an image, pxui_renderer_forget_image returns PXUI_ERR_STATE for it: the host keeps the texture and asks again after a later frame. |
 | 2.54 | Adds pxui_ui_vertical_travel and its output record for signed point travel, release speed and a catchable settle. |
 | 2.55 | Adds pxui_ui_edge_back_travel. Both travel calls report the projected verdict at lift and preserve the settle completion events. |
 | 2.56 | Adds pxui_ui_modal_surfaces to replace or omit a single modal’s scrim and edge ground. |

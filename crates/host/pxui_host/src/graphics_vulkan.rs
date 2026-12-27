@@ -271,6 +271,8 @@ impl Graphics {
     }
 
     pub fn images(&self) -> &pxui::images::Images { &self.images.descriptors }
+    #[cfg(test)]
+    pub(crate) fn retired_images(&self) -> usize { self.images.retired() }
     /// Cached GPU image texel bytes, including mip levels and excluding pending retirements.
     pub fn resident_image_bytes(&self) -> usize { self.images.resident_bytes() }
 
