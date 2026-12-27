@@ -220,7 +220,7 @@ fn gliding_back_tracks_the_finger_and_can_be_caught() {
     assert_eq!(flick.flags, SETTLING | RELEASED | RELEASE_COMMITS);
     assert_eq!(flick.displacement, 22.0);
     assert!((flick.offset - caught.back * 200.0 - 22.0).abs() < 1e-4);
-    assert!((flick.velocity - 1000.0).abs() < 0.1);
+    assert!((flick.velocity - 22.0 / 0.03).abs() < 0.1);
     let end = scene.step(3.0, &[]);
     assert_eq!(end.nav.flags, BACK_COMMIT);
     assert_eq!((end.travel.flags, end.travel.offset), (COMMITTED, 200.0));
@@ -320,6 +320,11 @@ fn vertical_travel_keeps_taps_and_seek_then_projects_a_catchable_settle() {
         step(t + 0.7, (0.0, 0.0), None, -180.0);
         if i >= 2 { assert_eq!(mem_sys::local_alloc_count(), 0, "warm travel {i}"); }
     }
+    step(10.0, (120.0, 100.0), Some(Began), -100.0);
+    step(10.07, (120.0, 96.0), Some(Moved), -100.0);
+    let release = step(10.078, (120.0, 81.0), Some(Ended), -100.0).0;
+    assert_eq!(release.displacement, -19.0);
+    assert_ne!(release.flags & RELEASE_COMMITS, 0, "last touch segment was dropped, v={}", release.velocity);
     ui.destroy();
 }
 

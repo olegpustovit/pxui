@@ -515,6 +515,9 @@ impl Ui {
             // a lift after a pause carries no flick; one at the last point keeps the last segment's
             let dt = t.time - gesture.time;
             let v = if gesture.mode == 8 || gesture.mode == 5 && self.uses_back_glide(gesture.edge) {
+                if gesture.point != t.point {
+                    self.touches.speed.push(t.time, t.point);
+                }
                 self.touches.speed.lift(t.time)
             } else if dt > 0.1 {
                 (0.0, 0.0)
