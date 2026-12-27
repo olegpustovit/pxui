@@ -1761,6 +1761,7 @@ pub struct Ui {
     arena: Arena,
     painting: bool,
     frame_requested: bool,
+    build_requested: bool,
     /// Frame time of the last interaction that affected a control or its input state.
     input_at: f64,
     /// Sample time and phase shared by the visible ambient animations.
@@ -2093,6 +2094,7 @@ impl Ui {
             arena: Arena::default(),
             painting: false,
             frame_requested: false,
+            build_requested: false,
             input_at: f64::NEG_INFINITY,
             trace_frame_reasons: AtomicBool::new(std::env::var_os("PXUI_FRAME_REASONS").is_some_and(|value| value == "1")),
             frame_reasons: PxuiFrameReasons::default(),
@@ -4385,6 +4387,7 @@ impl Ui {
     /// animation or timer the app drives calls it every frame it runs).
     pub fn request_frame(&mut self) {
         self.frame_requested = true;
+        self.build_requested |= self.building;
         self.escape();
     }
 
@@ -4442,7 +4445,7 @@ impl Ui {
     fn next_repaint(&mut self, now: f64) -> Option<f64> {
         use pxui_types::ui::Rate;
         let trace = self.trace_frame_reasons.load(Ordering::Relaxed);
-        let requested = self.frame_requested || self.keyboard.flags & pxui_types::Keyboard::ANIMATING != 0;
+        let requested = self.frame_requested || self.build_requested || self.keyboard.flags & pxui_types::Keyboard::ANIMATING != 0;
         let interacting = self.active.is_some() || !self.moving.is_empty() || !self.gsettle.is_empty();
         if trace {
             if requested { self.frame_reasons.requested += 1; }
@@ -8819,7 +8822,7 @@ impl Ui {
             if trace { self.frame_reasons.step_state += 1; }
             return false;
         }
-        if self.settle || !self.repatch.is_empty() || self.frame_requested {
+        if self.settle || !self.repatch.is_empty() || self.frame_requested || self.build_requested {
             if trace { self.frame_reasons.step_build += 1; }
             return false;
         }
@@ -8966,7 +8969,11 @@ impl Ui {
         self.row_points = self.theme.row_h * self.theme.tokens.density;
         self.kit_row_height = self.row_points.round() as i64;
         self.frame_number += 1;
-        if routing != FrameRouting::Settle { self.first_build = self.frame_number; }
+        if routing != FrameRouting::Settle {
+            self.first_build = self.frame_number;
+            // Same-time settling passes do not consume the next frame a builder requested.
+            self.build_requested = false;
+        }
         // a request made between frames is this frame; one made while building is the next
         self.frame_requested = false;
         self.out.clipboard = None;

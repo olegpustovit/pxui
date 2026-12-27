@@ -1521,6 +1521,7 @@ impl Ui {
         out
     }
     /// Requests another frame from the host.
+    /// A request made in the builder requires a new build even if the host tries to step transitions first.
     ///
     /// Allocates: never.
     /// Panics: when the UI is poisoned or the operation is refused in its current state.
