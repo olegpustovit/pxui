@@ -10459,8 +10459,8 @@ impl Ui {
     }
 
     /// Whether a paint-only view in the last frame still paints an image `same` picks: nothing rebuilds it, so its texture must stay.
-    pub fn paint_only_holds(&self, same: impl Fn(&Image) -> bool) -> bool {
-        self.views.iter().filter(|r| r.valid && r.tex0.iter().chain(r.breaks.iter().filter_map(|b| b.1.as_ref())).any(&same)).any(|r| {
+    pub fn paint_only_holds(&self, same: &dyn Fn(&Image) -> bool) -> bool {
+        self.views.iter().filter(|r| r.valid && r.tex0.iter().chain(r.breaks.iter().filter_map(|b| b.1.as_ref())).any(same)).any(|r| {
             let mut r = r;
             loop {
                 if r.paint_only && r.kept == self.frame_number { return true; }
