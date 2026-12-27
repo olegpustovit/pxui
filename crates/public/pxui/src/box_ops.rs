@@ -194,6 +194,7 @@ impl GestureOpts {
     pub const fn edge_back(self) -> GestureOpts { GestureOpts { edge_back: true, ..self } }
     /// A back gesture in the leading 26 points with a finite, catchable release glide.
     /// The page follows the finger. Release commits if projected progress at 160 ms exceeds one half.
+    /// Travel starts at the move that claims the drag. Catching a settle starts at its displayed offset.
     /// Allocates: never.
     /// Panics: never.
     ///
