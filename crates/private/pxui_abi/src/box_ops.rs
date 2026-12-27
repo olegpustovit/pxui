@@ -301,6 +301,18 @@ export!(pub unsafe fn pxui_ui_popup_plate(ui: *mut PxuiUi, request: *const pxui_
     0
 });
 
+export!(pub unsafe fn pxui_ui_popup_plate_with_paper_inset(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate, top_inset: f32) -> i32 {
+    enter!(ui);
+    let Some(request) = sized!(request) else { return unsafe { fail(ui, "invalid popup plate descriptor") }; };
+    let Some(e) = (unsafe { engine(ui) }) else { return PXUI_ERR_ARGUMENT; };
+    if e.client_minor < 60 || !(0.0..=65536.0).contains(&top_inset)
+        || request.flags & pxui_types::ffi::PxuiPopupPlate::BOTTOM_SHEET != 0 || !valid_popup_plate(request, e.client_minor) {
+        return unsafe { fail(ui, "invalid modal paper inset or motion") };
+    }
+    e.popup_plate_with_paper_inset(*request, top_inset);
+    0
+});
+
 fn valid_popup_plate(request: &pxui_types::ffi::PxuiPopupPlate, minor: u16) -> bool {
     let r = request.origin;
     use pxui_types::ffi::PxuiPopupPlate as Plate;

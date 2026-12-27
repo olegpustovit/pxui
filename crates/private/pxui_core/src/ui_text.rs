@@ -3129,7 +3129,7 @@ fn menu_body(this: &mut Ui, key: NodeKey, at: (f32, f32), items: &[MenuItem], me
         this.take_popup_plate();
         return contextual_menu(this, key, at, items, menu, context);
     }
-    let (plate, step) = this.take_popup_plate().map_or((None, None), |(plate, step)| (Some(plate), step));
+    let (plate, step) = this.take_popup_plate().map_or((None, None), |plate| (Some(plate.opts), plate.step));
     let mut label_buf = [0u8; 17];
     let label = key.label(&mut label_buf);
     let (x, y) = at;

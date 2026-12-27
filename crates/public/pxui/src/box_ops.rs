@@ -14,6 +14,7 @@ library!(lib {
     fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiSwipeIn) -> i32;
     fn pxui_ui_modal_surfaces(ui: *mut PxuiUi, set: u32, scrim: pxui_types::geom::Rgba, ground: pxui_types::geom::Rgba) -> i32;
     fn pxui_ui_popup_plate(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate) -> i32;
+    fn pxui_ui_popup_plate_with_paper_inset(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate, top_inset: f32) -> i32;
     fn pxui_ui_popup_plate_step(ui: *mut PxuiUi, request: *const pxui_types::ffi::PxuiPopupPlate, step: u64, pressed_y: f32) -> i32;
     fn pxui_ui_edge_back_travel(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32;
     fn pxui_ui_vertical_travel(ui: *mut PxuiUi, box_: *const PxuiBox, distance: f32, threshold: f32, exclude: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32;
@@ -436,6 +437,26 @@ impl Ui {
     #[track_caller]
     pub fn popup_plate(&mut self, plate: &crate::PopupPlate) {
         check(self, unsafe { lib::pxui_ui_popup_plate(self.0.as_ptr(), plate) });
+    }
+
+    /// Sets the next centered modal's plate and insets the top of its paper during arrival.
+    /// The inset is measured in points before scaling. The paper's bottom, the form,
+    /// the scrim and the modal's input stay in their usual positions. At rest, on exit
+    /// and with reduced motion the paper uses its usual bounds. A menu ignores the inset.
+    /// Allocates: never on a warm frame.
+    /// Panics: outside a build, for insets outside 0..=65536, or for invalid plate options.
+    ///
+    /// ```
+    /// use pxui::{Overlay, PopupPlate, Rect};
+    /// pxui::doc::frames(2, &mut |ui| {
+    ///     let trigger = Rect::new(12.0, 16.0, 30.0, 20.0);
+    ///     ui.popup_plate_with_paper_inset(&PopupPlate::dialog(trigger), 12.0);
+    ///     ui.modal("confirm", &Overlay::DEFAULT, |ui| { ui.label("Confirm", pxui::Label::BODY); });
+    /// });
+    /// ```
+    #[track_caller]
+    pub fn popup_plate_with_paper_inset(&mut self, plate: &crate::PopupPlate, top_inset: f32) {
+        check(self, unsafe { lib::pxui_ui_popup_plate_with_paper_inset(self.0.as_ptr(), plate, top_inset) });
     }
 
     /// Gives an ordinary menu a retained paper plate that resizes when its explicit step changes.

@@ -189,3 +189,4 @@ and name the replacement; nothing is removed from the manifest.
 | 2.57 | Adds pxui_ui_popup_plate and the PxuiPopupPlate options for retained menu paper and ink. |
 | 2.58 | Adds the bottom-sheet flag to the existing PxuiPopupPlate record. |
 | 2.59 | Adds pxui_ui_popup_plate_step for an explicit step within a retained menu. Adds the instant-scrim flag to the existing PxuiPopupPlate record for printed dialogs and cards. |
+| 2.60 | Adds pxui_ui_popup_plate_with_paper_inset for a top inset on the opening paper of a centered modal. The existing popup plate record and exports are unchanged. |

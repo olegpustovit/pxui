@@ -6,7 +6,7 @@ const ROWS: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) enum PlateParts {
-    Print { paper: Handle, ink: Handle, rows: [Option<Handle>; ROWS], bounds: Rect, menu: bool },
+    Print { paper: Handle, ink: Handle, rows: [Option<Handle>; ROWS], bounds: Rect, menu: bool, top_inset: f32 },
     Sheet { root: Handle, bounds: Rect },
 }
 
@@ -20,6 +20,13 @@ impl PlateParts {
 pub(crate) struct MenuStep {
     pub(crate) id: u64,
     pub(crate) pressed_y: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlateRequest {
+    pub(crate) opts: PxuiPopupPlate,
+    pub(crate) step: Option<MenuStep>,
+    pub(crate) top_inset: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -265,9 +272,10 @@ impl PlateRun {
             ui.request_frame();
             return;
         }
-        let p = self.paper.at(ui.now).0.clamp(0.0, 1.0);
-        let (paper, ink, rows, b, menu) = match self.parts {
-            PlateParts::Print { paper, ink, rows, bounds, menu } => (paper, ink, rows, bounds, menu),
+        let (p, paper_done) = self.paper.at(ui.now);
+        let p = p.clamp(0.0, 1.0);
+        let (paper, ink, rows, b, menu, top_inset) = match self.parts {
+            PlateParts::Print { paper, ink, rows, bounds, menu, top_inset } => (paper, ink, rows, bounds, menu, top_inset),
             PlateParts::Sheet { root, bounds } => {
                 let distance = Self::sheet_distance(ui, bounds);
                 let offset = if !still && !self.closing { ui.sheet_dismiss_offset(root.box_slot) } else { 0.0 };
@@ -337,8 +345,15 @@ impl PlateRun {
             ui.view_opacity(paper, p);
             ui.view_opacity(ink, if own_ink { f32::from(!self.closing) } else { p });
         } else {
-            ui.view_offset(paper, dx, dy);
-            ui.view_transform(paper, 1.0, [w, 0.0, 0.0, h], (0.0, 0.0));
+            // Inset the paper before scaling it. Its bottom and the separate ink pose stay put.
+            let (paper_y, paper_h) = if self.closing || paper_done || top_inset == 0.0 || b.h <= 0.0 {
+                (dy, h)
+            } else {
+                let inset = top_inset.min(b.h);
+                (dy + inset * h, h * (1.0 - inset / b.h))
+            };
+            ui.view_offset(paper, dx, paper_y);
+            ui.view_transform(paper, 1.0, [w, 0.0, 0.0, paper_h], (0.0, 0.0));
             ui.view_opacity(paper, 1.0);
             if own_ink {
                 ui.view_opacity(ink, f32::from(!self.closing));
@@ -373,15 +388,20 @@ impl PlateRun {
 impl Ui {
     /// Applies to the next popup declaration in this build.
     pub fn popup_plate(&mut self, opts: PxuiPopupPlate) {
-        self.popup_plate = Some((opts, None));
+        self.popup_plate_with_paper_inset(opts, 0.0);
+    }
+
+    /// Applies a plate with a top inset to the next centered modal's opening paper.
+    pub fn popup_plate_with_paper_inset(&mut self, opts: PxuiPopupPlate, top_inset: f32) {
+        self.popup_plate = Some(PlateRequest { opts, step: None, top_inset });
     }
 
     /// Applies a plate with an explicit row step to the next standard menu declaration.
     pub fn popup_plate_step(&mut self, opts: PxuiPopupPlate, id: u64, pressed_y: f32) {
-        self.popup_plate = Some((opts, Some(MenuStep { id, pressed_y })));
+        self.popup_plate = Some(PlateRequest { opts, step: Some(MenuStep { id, pressed_y }), top_inset: 0.0 });
     }
 
-    pub(crate) fn take_popup_plate(&mut self) -> Option<(PxuiPopupPlate, Option<MenuStep>)> {
+    pub(crate) fn take_popup_plate(&mut self) -> Option<PlateRequest> {
         self.popup_plate.take()
     }
 

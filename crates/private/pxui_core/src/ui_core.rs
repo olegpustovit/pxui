@@ -1528,7 +1528,7 @@ pub struct Ui {
     pub modal_motion: Option<Rgba>,
     pub(crate) modal_surfaces: [Option<Rgba>; 2],
     staged: Vec<modal_motion::Staged>,
-    popup_plate: Option<(pxui_types::ffi::PxuiPopupPlate, Option<plate_motion::MenuStep>)>,
+    popup_plate: Option<plate_motion::PlateRequest>,
     plate_rows: Option<[Option<Handle>; 16]>,
     foreground: Vec<(i64, usize, LayerRole)>,
     seeds: Vec<i64>,

@@ -815,10 +815,10 @@ impl Ui {
     pub fn popup_with_related(&mut self, opts: PopupOpts, at: (f32, f32), width: f32, height: f32, label: &str, name: Option<&str>, keep: &[Rect], related: &[i64], f: &mut dyn FnMut(&mut Ui)) -> Option<UiBox> {
         use crate::ui_core::plate_motion::PlateParts;
         use pxui_types::ffi::PxuiPopupPlate;
-        let plate = self.take_popup_plate().filter(|(plate, step)| (plate.flags & PxuiPopupPlate::BOTTOM_SHEET == 0 || opts.present == Presentation::Bottom)
-            && (step.is_none() || opts.role == Role::Menu && !opts.attached));
-        let menu_step = plate.is_some_and(|(_, step)| step.is_some());
-        let bottom_plate = plate.is_some_and(|(plate, _)| plate.flags & PxuiPopupPlate::BOTTOM_SHEET != 0);
+        let plate = self.take_popup_plate().filter(|plate| (plate.opts.flags & PxuiPopupPlate::BOTTOM_SHEET == 0 || opts.present == Presentation::Bottom)
+            && (plate.step.is_none() || opts.role == Role::Menu && !opts.attached));
+        let menu_step = plate.is_some_and(|plate| plate.step.is_some());
+        let bottom_plate = plate.is_some_and(|plate| plate.opts.flags & PxuiPopupPlate::BOTTOM_SHEET != 0);
         let (x, y) = at;
         let [scrim, ground_fill] = if opts.role == Role::Dialog { std::mem::take(&mut self.modal_surfaces) } else { [None; 2] };
         let key = key_of(self.current_seed(), label);
@@ -912,7 +912,10 @@ impl Ui {
                         ui.view_in(paper, "plate-paper", ui.frame_index(), true, false, &mut |ui| {
                             ui.node_ref("paper", &Node::column().w(Size::Grow).h(Size::Grow).look(look));
                         });
-                        parts = Some(PlateParts::Print { paper, ink, rows, bounds, menu });
+                        let top_inset = if opts.role == Role::Dialog && opts.present == Presentation::Centered {
+                            plate.map_or(0.0, |plate| plate.top_inset)
+                        } else { 0.0 };
+                        parts = Some(PlateParts::Print { paper, ink, rows, bounds, menu, top_inset });
                         look.fill
                     } else {
                         root = ui.sheet(&popts, kind, label, name, Some((opts.role, modal)), style, min_width, f);
@@ -937,7 +940,7 @@ impl Ui {
                 };
                 // only a centred sheet has a place that moves with the room around it
                 if moves || plate.is_some() {
-                    self.arrive_modal(key, layer, if opts.present == Presentation::Centered { y } else { 0.0 }, travel, nodes, plate.zip(parts));
+                    self.arrive_modal(key, layer, if opts.present == Presentation::Centered { y } else { 0.0 }, travel, nodes, plate.map(|plate| (plate.opts, plate.step)).zip(parts));
                 }
                 root
             }
