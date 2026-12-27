@@ -27,11 +27,10 @@ pub struct Extent {
     pub drawable: (i64, i64),
 }
 /// The pointer to paint over a frame where the screen has no cursor plane, see [`Screen::paint_pointer`]: `side` by
-/// `side` premultiplied ARGB8888 pixels, `side` to a row, with their top left at `at` in the screen's pixels, some of
-/// them off it at its edges. `image` changes with the pixels.
+/// `side` pixels with their top left at `at` in the screen's pixels, some of them off it at its edges. `image` changes
+/// with the pixels.
 #[derive(Clone, Copy, Debug)]
-pub struct PaintedPointer<'a> {
-    pub pixels: &'a [u8],
+pub struct PaintedPointer {
     pub side: u32,
     pub at: (i32, i32),
     pub image: u64,
@@ -1139,8 +1138,9 @@ impl Window {
         (painting != 0).then_some(painting > 1)
     }
     /// The pointer for the frame about to be drawn, as it is now. None where a cursor plane shows it, or it is hidden.
+    /// The bytes are its pixels: premultiplied ARGB8888, `side` to a row.
     /// Call it for every frame this program draws; if nothing was then drawn, say [`Screen::keep_pointer`].
-    pub fn painted_pointer(&mut self) -> Option<PaintedPointer<'_>> {
+    pub fn painted_pointer(&mut self) -> Option<(&[u8], PaintedPointer)> {
         #[repr(C)]
         struct Painted { pixels: *const u8, x: i32, y: i32, side: u32, image: u64 }
         unsafe extern "C" {
@@ -1152,7 +1152,7 @@ impl Window {
         if unsafe { pxui_drm_painted(host, &mut out) } == 0 { return None; }
         // SAFETY: side rows of side pixels, which only a call on this screen changes, and it is borrowed for as long.
         let pixels = unsafe { std::slice::from_raw_parts(out.pixels, (out.side * out.side * 4) as usize) };
-        Some(PaintedPointer { pixels, side: out.side, at: (out.x, out.y), image: out.image })
+        Some((pixels, PaintedPointer { side: out.side, at: (out.x, out.y), image: out.image }))
     }
     /// Nothing was drawn for the last [`Screen::painted_pointer`]: the frame on screen has the pointer so.
     pub fn keep_pointer(&mut self) {

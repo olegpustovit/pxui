@@ -65,9 +65,8 @@ pub use capture::{CaptureLayer, CaptureReader, CaptureId};
 
 /// A pointer to paint over the targets, see [`Graphics::set_pointer`].
 #[derive(Clone, Copy, Debug)]
-pub struct Pointer<'a> {
-    /// `side` by `side` premultiplied ARGB8888 pixels, `side` to a row, at most 256 each way.
-    pub pixels: &'a [u8],
+pub struct Pointer {
+    /// Its pixels are `side` by `side`, at most 256 each way.
     pub side: u32,
     /// Its top left in the targets' pixels. It may lie partly off them.
     pub at: (i32, i32),
@@ -523,10 +522,11 @@ impl Graphics {
     /// plane. A frame is drawn for a change of it alone too, and copies nothing but the two places. From the first call
     /// with one, frames are made in a canvas and copied to the targets: [`Graphics::read_canvas`] and
     /// [`Graphics::capture_to`] never have the pointer in them. Give it anew before every frame that is to move it.
+    /// The bytes are its pixels: premultiplied ARGB8888, `side` to a row.
     /// Allocates: the canvas and the pointer's texture, the first time.
-    pub fn set_pointer(&mut self, pointer: Option<Pointer<'_>>) -> Result<(), Error> {
+    pub fn set_pointer(&mut self, pointer: Option<(&[u8], Pointer)>) -> Result<(), Error> {
         if self.surface.is_some() { return Err(Error::State); }
-        if let Some(p) = pointer && (p.side == 0 || p.side > POINTER_SIDE || p.pixels.len() < (p.side * p.side * 4) as usize) { return Err(Error::InvalidInput); }
+        if let Some((pixels, p)) = pointer && (p.side == 0 || p.side > POINTER_SIDE || pixels.len() < (p.side * p.side * 4) as usize) { return Err(Error::InvalidInput); }
         if self.pointer.is_none() {
             if pointer.is_none() { return Ok(()); }
             if self.layered.is_none() { self.layered = Some(capture::Composite::new(&self.device).map_err(|failure| refused(Error::Gpu, failure))?); }
@@ -546,15 +546,15 @@ impl Graphics {
             self.pointer = Some(Box::new(PointerState { texture, image: None, size: (0, 0), at: None, changed: false, shown: Rect::default() }));
         }
         let state = self.pointer.as_mut().expect("just made");
-        let at = pointer.map(|p| p.at);
-        if let Some(p) = pointer && state.image != Some(p.image) {
+        let at = pointer.map(|(_, p)| p.at);
+        if let Some((pixels, p)) = pointer && state.image != Some(p.image) {
             use ogpu_core::types::{Extent, Origin};
             let side = i64::from(p.side);
             be::write_texture(&state.texture, None, Origin { x: 0, y: 0, z: 0 }, Extent { width: side, height: side, depth: 1 }, side * 4,
-                &p.pixels[..(p.side * p.side * 4) as usize]).map_err(|failure| refused(Error::Gpu, failure))?;
+                &pixels[..(p.side * p.side * 4) as usize]).map_err(|failure| refused(Error::Gpu, failure))?;
             // Only what shows anything is drawn, copied back and reported: a picture is mostly clear.
             let mut size = (0, 0);
-            for (y, row) in p.pixels.chunks_exact(p.side as usize * 4).take(p.side as usize).enumerate() {
+            for (y, row) in pixels.chunks_exact(p.side as usize * 4).take(p.side as usize).enumerate() {
                 if let Some(x) = row.chunks_exact(4).rposition(|pixel| pixel != [0; 4]) { size = (size.0.max(x as u32 + 1), y as u32 + 1); }
             }
             (state.image, state.size, state.changed) = (Some(p.image), size, true);

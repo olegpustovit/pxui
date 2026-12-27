@@ -112,19 +112,19 @@ mod tests {
     }
 
     /// Pixels painted for `areas` when every instance below `top` covers the screen, and for a sample of pixels the lowest one drawn.
-    fn painted(o: &Occluders, areas: &[[u32; 4]], top: u32) -> (u64, impl Fn(u32, u32) -> Option<u32>) {
+    fn painted(o: &Occluders, areas: &[[u32; 4]], top: u32) -> (u64, Box<dyn Fn(u32, u32) -> Option<u32>>) {
         let mut cut = [[0; 4]; 8];
         let count = o.cut(areas, &mut cut);
         let rects = if count > 0 { cut[..count].to_vec() } else { areas.to_vec() };
         let clip = DamageClip::new(&rects);
         let pieces: Vec<_> = (0..rects.len()).flat_map(|at| clip.rect(at).iter().map(|&p| (p, o.floor(rects[at]))).collect::<Vec<_>>()).collect();
         let sum = pieces.iter().map(|&([_, _, w, h], floor)| u64::from(w) * u64::from(h) * u64::from(top - floor)).sum();
-        (sum, move |x, y| {
+        (sum, Box::new(move |x, y| {
             let mut at = pieces.iter().filter(|&&([l, t, w, h], _)| (l..l + w).contains(&x) && (t..t + h).contains(&y));
             let floor = at.next().map(|p| p.1);
             assert!(at.next().is_none(), "({x}, {y}) is painted twice");
             floor
-        })
+        }))
     }
 
     #[test]
