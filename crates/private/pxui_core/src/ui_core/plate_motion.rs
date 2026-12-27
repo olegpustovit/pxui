@@ -404,22 +404,24 @@ impl Ui {
         std::mem::replace(&mut self.plate_rows, saved).unwrap_or([None; ROWS])
     }
 
-    pub(crate) fn popup_plate_row(
-        &mut self,
-        index: usize,
-        height: f32,
-        f: &mut dyn FnMut(&mut Ui),
-    ) {
-        if self.plate_rows.is_none() || index >= ROWS {
-            f(self);
+    pub(crate) fn popup_plate_rows(&mut self, count: usize, height: &dyn Fn(usize) -> f32, f: &mut dyn FnMut(&mut Ui, usize)) {
+        if self.plate_rows.is_none() {
+            for i in 0..count { f(self, i); }
             return;
         }
-        let key = int_key(self.current_seed(), -(0x15000 + index as i64));
-        let row = self.node_keyed(key, Node::column().w(Size::Grow).h_px(height));
-        self.plate_rows
-            .as_mut()
-            .expect("plate rows are collected only while building a plate")[index] = Some(row);
-        self.view_in(row, "plate-row", self.frame_index(), true, false, f);
-        if let Some(view) = self.view_id(&row) { self.views[view as usize].moving_box_clip = true; }
+        for index in 0..count.min(ROWS) {
+            // Every later row shares the last track and its retained view.
+            let end = if index == ROWS - 1 { count } else { index + 1 };
+            let total = (index..end).map(|i| f64::from(height(i))).sum::<f64>();
+            let key = int_key(self.current_seed(), -(0x15000 + index as i64));
+            let row = self.node_keyed(key, Node::column().w(Size::Grow).h_px(total.min(f64::from(f32::MAX)) as f32));
+            self.plate_rows
+                .as_mut()
+                .expect("plate rows are collected only while building a plate")[index] = Some(row);
+            self.view_in(row, "plate-row", self.frame_index(), true, false, &mut |ui| {
+                for i in index..end { f(ui, i); }
+            });
+            if let Some(view) = self.view_id(&row) { self.views[view as usize].moving_box_clip = true; }
+        }
     }
 }

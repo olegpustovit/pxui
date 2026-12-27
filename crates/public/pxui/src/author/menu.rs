@@ -31,6 +31,7 @@ impl Ui {
     /// declare a new step or stop declaring it to close. A disabled row is never chosen and empty text is a separator. Build it before the content it shields; it
     /// floats at the root inside `Ui::content_rect`, and a menu taller than those bounds scrolls. Its width follows its longest row and
     /// `Menu::w_px`, up to the content width. Rows with a submenu open it beside the menu; its rows are numbered after the menu's own.
+    /// Later rows in a printed plate share the sixteenth row's timing.
     /// Rows are drawn by the registered
     /// `menu_row` body; a `MenuItem::selected` row reads as the current choice. The sheet is built by the registered `popup` body, which
     /// may give it a role of its own (else it is a Menu); it is named `Menu::name` (none without), has `Menu::padding` above its first row
@@ -315,6 +316,30 @@ mod tests {
             Event::pointer(Event::POINTER_RELEASED, 0, f64::from(at.x + 8.0), f64::from(at.y + 8.0))];
         ui.frame(&FrameIn::new(320.0, 240.0).time(8.0).events(&events), &mut build).unwrap();
         assert_eq!(chosen.get(), Some(0));
+    }
+
+    #[test]
+    fn menu_plate_moves_rows_after_sixteen() {
+        use crate::{Point, PopupPlate, Rect};
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        let names: Vec<_> = (1..=18).map(|row| format!("Row {row}")).collect();
+        let rows: Vec<_> = names.iter().map(|name| MenuItem::new(name)).collect();
+        let mut build = |ui: &mut Ui| {
+            ui.popup_plate(&PopupPlate::menu(Rect::new(150.0, 16.0, 26.0, 26.0)));
+            ui.menu("plate", Point::new(50.0, 44.0), &rows, &Menu::DEFAULT.max_rows(18).max_h(700.0));
+        };
+        let frame = |ui: &mut Ui, time, build: &mut dyn FnMut(&mut Ui)| {
+            ui.frame(&FrameIn::new(440.0, 800.0).time(time), build).unwrap();
+            [16, 17].map(|row| testing::find(ui, Role::MenuItem, &names[row - 1]).unwrap())
+        };
+        ui.frame(&FrameIn::new(440.0, 800.0).time(0.0), &mut build).unwrap();
+        let _ = frame(&mut ui, 0.016, &mut build);
+        let early = frame(&mut ui, 0.116, &mut build);
+        let settled = frame(&mut ui, 1.0, &mut build);
+        assert_ne!(early[0].x, settled[0].x);
+        assert_ne!(early[1].x, settled[1].x, "row 17 is already at its final position: {early:?}");
+        assert!((early[1].x - early[0].x).abs() < 0.01, "the final two rows share their print pose");
     }
 
     #[test]
