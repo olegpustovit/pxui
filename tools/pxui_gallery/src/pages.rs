@@ -2,10 +2,11 @@
 use super::inputs;
 use pxui::{Dialog, DialogButton, Handle, Image, Menu, MenuItem, Overlay, Pick, TreeNode, Ui};
 use pxui::theme::Look;
+use pxui::motion::Glide;
 use pxui_types::{a11y::Role, geom::Edges, layout::{Align, Along, Cell, Grid, Justify, Placement, Side, Track}, Axis, Flags, Node, Size};
-use pxui_types::theme::{Curve, Font};
+use pxui_types::theme::Font;
 use pxui_types::theme::Part;
-use pxui_types::ui::{Key, Keyframe, Keyframes, Presentation, SectionList, SectionPart};
+use pxui_types::ui::{Key, Presentation, SectionList, SectionPart};
 use std::fmt::Write;
 
 /// The page area every page is laid out for (the goldens render it at this size).
@@ -98,8 +99,10 @@ pub struct Gallery {
     pub menu_at: Option<pxui_types::geom::Point>,
     pub picker: bool,
     pub said: &'static str,
-    // layout page: the keyframed chip and whether its button asked for a run
-    pub bounce: bool,
+    // layout page: target and track of the reversible chip
+    slide: Option<(f64, Glide)>,
+    slide_right: bool,
+    slide_chip: Option<Handle>,
     /// the toasts shown (each goes `TOAST_SECONDS` after it showed, or when clicked), each keyed by its id, and the ids given so far
     pub toasts: Vec<pxui::Toast<'static>>,
     pub toasted: i64,
@@ -131,7 +134,7 @@ impl Gallery {
             check: true, radio: 1, slider: 0.4, tab: 0, segment: 1, choice: 2, search: String::new(), adds: 0, image: None,
             list: pxui::ListState::new(), nodes: (0..ROWS).map(|i| TreeNode { depth: [0, 1, 2, 2, 1, 2][i % 6], children: matches!(i % 6, 0 | 1 | 4) as u8 }).collect(),
             tree: pxui::TreeState { open: (0..ROWS).map(|i| (i < 6) as u8).collect(), selected: Some(2), visible: vec![0; ROWS], revision: Some(0) }, table: Gallery::points(), old_table: pxui::TableState::new(), cell: String::new(), split: 0.34,
-            dialog: false, menu_at: None, picker: false, said: "", bounce: false, toasts: Vec::with_capacity(8), toasted: 0, busy: Vec::with_capacity(4), readout: None,
+            dialog: false, menu_at: None, picker: false, said: "", slide: None, slide_right: false, slide_chip: None, toasts: Vec::with_capacity(8), toasted: 0, busy: Vec::with_capacity(4), readout: None,
             queue: (0..8).collect(), playlists: pxui::ListState::new(), palette: false, dropped: "",
         }
     }
@@ -508,21 +511,24 @@ pub fn layout_page(ui: &mut Ui, s: &mut Gallery) {
     });
     let mut anchor = None;
     demo(ui, "Anchored popup, keyframes", (x(2), 244.0), (col_w, 104.0), Node::DEFAULT.gap(6.0), &mut |ui: &mut Ui| {
+        let now = ui.now();
         if ui.button("button", "Bounce", &pxui::Button::DEFAULT).clicked {
-            s.bounce = true;
+            s.slide_right = !s.slide_right;
+            let target = if s.slide_right { 1.0 } else { 0.0 };
+            let run = s.slide.map_or_else(
+                || Glide::new(0.42, 4.0, 0.0, None, target),
+                |(start, run)| run.take_over((now - start) as f32, 0.42, target),
+            );
+            s.slide = Some((now, run));
         }
         let a = chip(ui, "anchor".into(), 2, px(60.0, 16.0));
         anchor = Some(ui.rect(&a));
-        let c = chip(ui, "bouncer".into(), 0, px(16.0, 16.0));
-        if std::mem::take(&mut s.bounce) {
-            let ease = Curve::Bezier { duration: 0.0, points: [0.25, 0.1, 0.25, 1.0] };
-            let keys = [
-                Keyframe::offset(0.2, 120.0, 0.0).curve(ease),
-                Keyframe::opacity(0.35, 0.3).curve(ease),
-                Keyframe::offset(0.6, 0.0, 0.0).curve(Curve::Spring { omega: 18.0 }),
-                Keyframe::opacity(0.7, 1.0).curve(ease),
-            ];
-            let _ = ui.animate_keys(&c, &keys, &Keyframes::DEFAULT);
+        if s.slide.is_some() {
+            s.slide_chip = Some(ui.view_of("bouncer", &0, |ui| {
+                chip(ui, "ink".into(), 0, px(16.0, 16.0));
+            }));
+        } else {
+            chip(ui, "bouncer".into(), 0, px(16.0, 16.0));
         }
     });
     // the popup sits by the anchor's last laid-out rectangle, outside the page's flow (the first
@@ -663,6 +669,15 @@ pub fn app(ui: &mut Ui, s: &mut Gallery) {
             let rev = s.page_rev;
             let index = s.page;
             ui.view_of("page", &rev, &mut |ui: &mut Ui| page(ui, s, index));
+            if index == 4 && let (Some((start, run)), Some(chip)) = (s.slide, s.slide_chip) {
+                let elapsed = (ui.now() - start) as f32;
+                let reduced = ui.tokens().reduced_motion;
+                let p = run.at(if reduced { run.duration() } else { elapsed }).place;
+                ui.set_view(&chip, &pxui::ViewTransform::DEFAULT.offset(108.0 * p, 0.0));
+                if !reduced && elapsed < run.duration() {
+                    ui.request_frame();
+                }
+            }
             let readout = node(ui, "readout-bar", Node::DEFAULT.h(Size::Px(24.0)));
             ui.within(&readout, &mut |ui: &mut Ui| { ui.view_of("readout", &0, &mut |ui: &mut Ui| {
                 let look = ui.theme().footer.idle;

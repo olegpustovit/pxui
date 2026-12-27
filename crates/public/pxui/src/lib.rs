@@ -33,6 +33,7 @@ pub use pxui_types::damage::DamageList;
 
 pub use pxui_types::theme;
 pub mod images;
+pub mod motion;
 #[doc(hidden)]
 pub mod doc;
 pub mod guide;
