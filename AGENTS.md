@@ -3,7 +3,8 @@
 **Building an app on PXUI? This file is not your guide.** It is for work on the engine itself. Read
 [the app-authoring guide](crates/public/pxui/src/guide/SKILL.md) first and in full: it indexes every widget and container by
 job, and covers windows and the frame loop, input, custom drawing and styling. Then read the `///` comment of each call you
-use. See also "Embedding PXUI in an app" below.
+use. See also "Embedding PXUI in an app" below. For animation, view revisions and palette
+reuse, read [Motion and retained views](docs/motion-and-retention.md).
 
 PXUI is a Rust native UI engine: `pxui_core` (layout, widgets, draw list), `pxui_text`, `pxui_render`,
 window hosts (`pxui_sdl`, `pxui_wayland`), the AT-SPI2 bridge (`pxui_atspi`) and the portable GPU layer under them (`ogpu_*`, `*_sys`).
