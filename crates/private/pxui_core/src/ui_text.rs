@@ -427,7 +427,21 @@ impl Ui {
             && (self.edit_caret, self.edit_anchor) == (end, end)) {
             return;
         }
-        let mut entry = if self.edit_shelf.len() == 4 { self.edit_shelf.pop().unwrap_or_default() } else { ShelfEntry::default() };
+        const SLOTS: usize = 4;
+        // Reserve the small working buffers together when the first non-secure history is shelved.
+        if self.edit_shelf.capacity() == 0 {
+            self.edit_shelf.reserve_exact(SLOTS);
+            self.edit_shelf_spares = (0..SLOTS).map(|_| ShelfEntry {
+                value: String::with_capacity(64),
+                undo: VecDeque::with_capacity(4),
+                ..ShelfEntry::default()
+            }).collect();
+        }
+        let mut entry = if self.edit_shelf.len() == SLOTS {
+            self.edit_shelf.pop().unwrap_or_default()
+        } else {
+            self.edit_shelf_spares.pop().unwrap_or_default()
+        };
         entry.value.clear();
         entry.undo.clear();
         entry.redo.clear();

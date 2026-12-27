@@ -1626,6 +1626,7 @@ pub struct Ui {
     pub(crate) edit_diff: Option<crate::ui_text::TextDiff>,
     pub(crate) edit_pending: Option<(crate::ui_text::TextEdit, bool)>,
     pub(crate) edit_shelf: Vec<crate::ui_text::ShelfEntry>,
+    pub(crate) edit_shelf_spares: Vec<crate::ui_text::ShelfEntry>,
     /// the picker's rows, kept between frames so `picker_filled` reuses their strings
     pub(crate) picker_rows: pxui_types::ui::PickRows,
     /// the table's column stops, kept between frames
@@ -1994,6 +1995,7 @@ impl Ui {
             edit_diff: None,
             edit_pending: None,
             edit_shelf: Vec::new(),
+            edit_shelf_spares: Vec::new(),
             picker_rows: pxui_types::ui::PickRows::new(),
             table_stops: Vec::new(),
             bodies: Box::default(),
