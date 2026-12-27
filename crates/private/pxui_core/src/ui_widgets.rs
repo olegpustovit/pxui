@@ -1428,7 +1428,8 @@ fn search_field_body(this: &mut Ui, label: &str, icon: &str, value: &str, placeh
         let size = body_look.filter(|look| look.font.size != 0).map(|look| font_px(&look.font, ui.font_px()));
         let custom = body_look.map(|look| {
             let style = plain_style(&look, look.font.points(ui.font_px() as f32), Flags::NONE);
-            (style, ui.resolve_color(look.text), None)
+            let ink = if look.text == Rgba::CLEAR { ui.theme().tokens.foreground } else { ui.resolve_color(look.text) };
+            (style, ink, None)
         });
         ui.input_box = Some(field);
         // the scalars only: the key events are read in place below

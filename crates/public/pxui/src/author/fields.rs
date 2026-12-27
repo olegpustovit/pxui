@@ -120,6 +120,7 @@ impl Ui {
 
     /// A search field keyed by `key`: its response and the text the user changed the value to, borrowed from the library and valid until the
     /// next call on `ui`.
+    /// A custom editor with default ink uses the theme foreground while focused.
     ///
     /// Allocates: nothing once warm; the changed text is copied into buffers the library reuses.
     /// Identity: `key` is unique among its siblings, resolved under the parent's seed (see `Key`); never the field's text.

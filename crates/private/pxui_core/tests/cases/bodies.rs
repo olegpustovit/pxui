@@ -1854,6 +1854,30 @@ fn styled_search(ui: &mut Ui, c: &SearchFieldConfig, _: &str, editor: &mut dyn F
     editor(ui);
 }
 
+fn unstyled_search_editor(ui: &mut Ui, c: &SearchFieldConfig, _: &str, editor: &mut dyn FnMut(&mut Ui) -> bool) {
+    ui.node_mut(&c.well).h = Size::Px(40.0);
+    ui.part(Part::EDITOR, Node::DEFAULT.w(Size::Grow).h(Size::Grow).inset(Edges::ZERO.l(2.0)));
+    editor(ui);
+}
+
+fn search_editor_default_ink_stays_visible_on_focus() {
+    use pxui_core::text::{PRAGMASEVKA, Text};
+    let mut ui = Ui::create(input::Platform::Apple, Some(13.0), Text::new(&[DEPARTURE_MONO, PRAGMASEVKA]));
+    ui.client_minor = 51;
+    ui.set_a11y(true);
+    pick(&mut ui, &|t, id| t.body.search_field = id, &|ui| ui.register_search_field_body("unstyled-search", unstyled_search_editor));
+    let mut build = |ui: &mut Ui| { ui.search_field("Find", "", "Remix", "", pxui_types::TextTraits::SEARCH); };
+    ui.frame(&frame(0.0, vec![]), &mut build);
+    ui.frame(&frame(0.1, vec![]), &mut build);
+    let point = mid(tree_node(&ui, Role::TextField, "Find").rect, 4.0);
+    ui.frame(&frame(1.0, vec![move_to(point), press(point), release(point)]), &mut build);
+    assert!(ui.text_input_focused());
+    let visible = ui.output().draw.iter().flat_map(|list| list.instances.iter())
+        .filter(|i| i.kind == pxui_types::draw::kind::MASK && i.color[3] != 0).count();
+    assert_eq!(visible, 5, "focusing a custom editor with default ink erased the query");
+    ui.destroy();
+}
+
 fn search_editor_paints_and_hits_with_its_body_style() {
     use pxui_core::text::{PRAGMASEVKA, Style, Text};
     const QUERY: &str = "remix";
@@ -2137,6 +2161,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("picker_label_body", picker_label_body),
     ("kept_view_runs_no_item_body", kept_view_runs_no_item_body),
     ("search_field_icon_clear_body", search_field_icon_clear_body),
+    ("search_editor_default_ink_stays_visible_on_focus", search_editor_default_ink_stays_visible_on_focus),
     ("search_editor_paints_and_hits_with_its_body_style", search_editor_paints_and_hits_with_its_body_style),
     ("focused_search_keeps_its_paint_text_after_another_editor", focused_search_keeps_its_paint_text_after_another_editor),
     ("text_field_leading_body", text_field_leading_body),
