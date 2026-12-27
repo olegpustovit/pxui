@@ -2196,7 +2196,7 @@ impl Ui {
             if r.slot == NONE || !(r.palette_labels || r.palette_paint) || r.epoch != epoch || r.theme != 0 || r.dirty || r.reflow {
                 continue;
             }
-            let reusable = !r.patched && (!r.valid || (self.shown(v as u32) && r.nodes.iter().all(|&slot| {
+            let reusable = !r.patched && (!r.valid || (self.shown_after_refresh(v as u32) && r.nodes.iter().all(|&slot| {
                 let s = &self.slots[slot];
                 let n = &s.node;
                 if s.key == self.focus || self.tween_of(slot).is_some() { return false; }
@@ -10810,6 +10810,12 @@ impl Ui {
         false
     }
 
+    /// Palette reuse runs before the next paint. A flat leaf may not have been composed.
+    fn shown_after_refresh(&self, v: u32) -> bool {
+        let r = &self.views[v as usize];
+        if r.stamp == self.stamp { r.composed_shown } else { self.shown(v) }
+    }
+
     /// Compose the view entry and paint visibility from the same parent walk.
     fn compose(&mut self, v: u32, out: Option<&mut Vec<(u16, ViewEntry)>>) -> bool {
         let stamp = self.stamp;
@@ -12067,3 +12073,7 @@ fn resolve_theme(theme: &mut Theme, table: &Palette) {
 #[cfg(test)]
 #[path = "ui_core/hit_capacity_tests.rs"]
 mod hit_capacity_tests;
+
+#[cfg(test)]
+#[path = "ui_core/palette_visibility_tests.rs"]
+mod palette_visibility_tests;
