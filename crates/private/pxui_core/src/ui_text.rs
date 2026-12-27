@@ -519,9 +519,7 @@ impl Ui {
             self.enforce_text_undo();
         }
         // Keep room for the next typed change as well as today's value.
-        if self.edit_value.capacity() < text.len() + 4 {
-            self.edit_value.reserve((text.len() + 64).saturating_sub(self.edit_value.len()));
-        }
+        self.reserve_text_edit_value(text.len());
         if self.focus_key() == key { self.edit_focus = key; }
         // A screen reader's Select lands in whichever field loads its edit.
         if let Some((anchor, caret)) = self.a11y_select_of(key) {
@@ -557,10 +555,18 @@ impl Ui {
         }
     }
 
+    fn reserve_text_edit_value(&mut self, len: usize) {
+        if self.edit_value.capacity() < len + 4 {
+            self.edit_value.reserve((len + 64).saturating_sub(self.edit_value.len()));
+        }
+    }
+
     pub(crate) fn save_text_edit(&mut self, edit: &TextEdit) {
         self.finish_text_change(edit);
         self.update_edit_menu(edit);
         if !self.edit_secure && self.edit_value != edit.text {
+            // Grow with the edit so that loading its saved value needs no more room.
+            self.reserve_text_edit_value(edit.text.len());
             self.edit_value.clone_from(&edit.text);
         }
         self.edit_caret = edit.caret;
