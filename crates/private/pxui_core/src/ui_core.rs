@@ -10484,6 +10484,10 @@ impl Ui {
             {
                 return None;
             }
+            // A popup can leave its view record alive after its layer lost the paint run.
+            if r.run.0 < r.run.1 && !self.draw[..self.draw_len].iter().any(|d| {
+                d.key == r.layer && r.run.1 as usize <= d.instances.len()
+            }) { return None; }
             let index = self.append_box(b.box_key, Some(b.box_slot), parent);
             self.reset_box(index);
             self.boxes[index].view = v;

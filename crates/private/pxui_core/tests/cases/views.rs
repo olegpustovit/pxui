@@ -1866,6 +1866,7 @@ pub fn window_pxui_streaming_rows_reuse_retained_gaps() {
 }
 
 pub const CASES: &[(&str, fn())] = &[
+    ("paint_only_view_cannot_restore_a_removed_draw_layer", paint_only_view_cannot_restore_a_removed_draw_layer),
     ("inspector_row_view_keeps_the_lead_gap", inspector_row_view_keeps_the_lead_gap),
     ("hover_only_rebuilds_views_that_read_it", hover_only_rebuilds_views_that_read_it),
     ("window_pxui_view_newcomer_keeps_warm_buffers", window_pxui_view_newcomer_keeps_warm_buffers),
@@ -2142,4 +2143,32 @@ pub fn window_pxui_view_entrance_channels() {
     }
     assert_eq!(ui.transitions(),0);
     ui.destroy();
+}
+
+fn paint_only_view_cannot_restore_a_removed_draw_layer() {
+    let mut ui = new_ui(None);
+    let first = at(0.0, vec![]);
+    ui.begin_frame(&first);
+    let original = ui.view("popup", 1, Size::Px(100.0), Size::Px(50.0), &mut |ui| {
+        chip(ui, "ink", BLUE, Flags::NONE);
+    });
+    ui.to_front(1, &original);
+    ui.end_frame(&first);
+    let layer = ui.output().draw.iter().find(|layer| !layer.instances.is_empty()).unwrap().key;
+
+    let second = at(0.1, vec![]);
+    ui.begin_frame(&second);
+    let carried = ui.paint_only_view(&original).expect("the original layer is still present");
+    ui.end_frame(&second);
+    assert!(ui.output().draw.iter().all(|draw| draw.key != layer));
+    assert!(ui.live(&carried));
+
+    let third = at(0.2, vec![]);
+    ui.begin_frame(&third);
+    let stale = ui.paint_only_view(&carried);
+    if let Some(stale) = stale {
+        ui.to_front(1, &stale);
+    }
+    ui.end_frame(&third);
+    assert!(stale.is_none());
 }
