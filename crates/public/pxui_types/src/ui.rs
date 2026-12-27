@@ -1080,6 +1080,10 @@ pub enum Target {
     /// A view's contents, cut to its box less these fractions of its width and height: left, top, right, bottom.
     /// All 0 shows it whole, its overflow included; the cut moves with the view.
     Reveal([f32; 4]),
+    /// Horizontal paint offset in points. In a keyframe run, selects independent channels.
+    OffsetX(f32),
+    /// Vertical paint offset in points. In a keyframe run, selects independent channels.
+    OffsetY(f32),
 }
 
 /// One stop of `Ui::animate_keys`: the node reaches a target `time` seconds after the start, the segment before it shaped by a curve.
@@ -1120,6 +1124,26 @@ impl Keyframe {
     /// let _ = Keyframe::offset(0.2, 0.0, 8.0);
     /// ```
     pub const fn offset(time: f32, x: f32, y: f32) -> Keyframe { Keyframe::new(time, Target::Offset(x, y)) }
+    /// A stop for the horizontal offset, in points, with its own timing and curve.
+    /// A run with this stop accepts only Offset, OffsetX, OffsetY and Opacity stops.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::ui::{Keyframe, Target};
+    /// assert_eq!(Keyframe::offset_x(0.2, 8.0).target(), Target::OffsetX(8.0));
+    /// ```
+    pub const fn offset_x(time: f32, x: f32) -> Keyframe { Keyframe::new(time, Target::OffsetX(x)) }
+    /// A stop for the vertical offset, in points, with its own timing and curve.
+    /// A run with this stop accepts only Offset, OffsetX, OffsetY and Opacity stops.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// use pxui_types::ui::{Keyframe, Target};
+    /// assert_eq!(Keyframe::offset_y(0.2, 8.0).target(), Target::OffsetY(8.0));
+    /// ```
+    pub const fn offset_y(time: f32, y: f32) -> Keyframe { Keyframe::new(time, Target::OffsetY(y)) }
     /// A stop `time` seconds after the start that moves the node's look to `look`.
     /// Allocates: never.
     /// Panics: never.

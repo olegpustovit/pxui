@@ -84,7 +84,14 @@ mod curve_tests {
             bad = table; bad.values[at] = 0.5; assert!(curve(bad).is_none());
         }
         assert!(curve(PxuiCurveDesc { kind: PxuiCurveDesc::STEPS, count: 0, ..table }).is_none());
-        assert!(curve(PxuiCurveDesc { kind: 5, ..table }).is_none());
+        assert!(curve(PxuiCurveDesc { kind: 6, ..table }).is_none());
+        for c in [-1.0, f32::NAN, f32::INFINITY] {
+            assert!(curve(PxuiCurveDesc { kind: PxuiCurveDesc::GLIDE, omega: c, ..table }).is_none());
+        }
+        let glide = pxui_types::Curve::Glide { duration: 0.56, c: 7.0 };
+        assert_eq!(curve(glide.into()), Some(glide));
+        assert!((glide.at(0.00001) / 0.00001 - 8.0 / 0.56).abs() < 0.03);
+        assert_eq!(glide.at(0.56), 1.0);
         assert!(curve(PxuiCurveDesc { kind: PxuiCurveDesc::SPRING, omega: 0.0, ..table }).is_none());
         let mut full = table;
         full.count = 16;
@@ -100,6 +107,7 @@ pub(crate) fn curve(value: PxuiCurveDesc) -> Option<pxui_types::Curve> {
         PxuiCurveDesc::BEZIER => pxui_types::Curve::Bezier { duration: value.duration, points: value.points },
         PxuiCurveDesc::SPRING => pxui_types::Curve::Spring { omega: value.omega },
         PxuiCurveDesc::TABLE => pxui_types::Curve::Table { duration: value.duration, count: value.count, positions: value.positions, values: value.values },
+        PxuiCurveDesc::GLIDE => pxui_types::Curve::Glide { duration: value.duration, c: value.omega },
         PxuiCurveDesc::STEPS => pxui_types::Curve::Steps { duration: value.duration, count: value.count },
         _ => return None,
     };
@@ -169,6 +177,8 @@ unsafe fn decode_key(ui: *mut PxuiUi, key: &PxuiKeyframeDesc, previous: f32) -> 
     }
     let target = match key.target {
         0 => Target::Offset(key.values[0], key.values[1]),
+        5 => Target::OffsetX(key.values[0]),
+        6 => Target::OffsetY(key.values[0]),
         1 if (0.0..=1.0).contains(&key.values[0]) => Target::Opacity(key.values[0]),
         2 => { let Some(look) = decode_look(key.look) else { return Err(unsafe { fail(ui, "invalid animation look") }); }; Target::Look(look) },
         3 => Target::Scale { x: key.values[0], y: key.values[1], anchor: (key.values[2], key.values[3]) },
@@ -178,6 +188,8 @@ unsafe fn decode_key(ui: *mut PxuiUi, key: &PxuiKeyframeDesc, previous: f32) -> 
     let Some(curve) = curve(key.curve) else { return Err(unsafe { fail(ui, "invalid animation curve") }); };
     Ok(match target {
         Target::Offset(x, y) => Keyframe::offset(key.time, x, y),
+        Target::OffsetX(x) => Keyframe::offset_x(key.time, x),
+        Target::OffsetY(y) => Keyframe::offset_y(key.time, y),
         Target::Opacity(v) => Keyframe::opacity(key.time, v),
         Target::Look(look) => Keyframe::look(key.time, &look),
         Target::Scale { x, y, anchor } => Keyframe::scale(key.time, x, y).anchor(anchor.0, anchor.1),
@@ -208,6 +220,10 @@ unsafe fn animate_keys(ui: *mut PxuiUi, box_: *const PxuiBox, keys: Slice<PxuiKe
     for (slot, key) in decoded.iter_mut().zip(raw) {
         match unsafe { decode_key(ui, key, previous) } { Ok(key) => { previous = key.time(); *slot = key; } Err(code) => return code }
     }
+    let channels = &decoded[..raw.len()];
+    if channels.iter().any(|k| matches!(k.target(), Target::OffsetX(_) | Target::OffsetY(_)))
+        && channels.iter().any(|k| !matches!(k.target(), Target::Offset(_, _) | Target::OffsetX(_) | Target::OffsetY(_) | Target::Opacity(_)))
+    { return unsafe { fail(ui, "independent axes accept only offsets and opacity") }; }
     let (count, reverse, offset) = repeat;
     if (count, reverse, offset) != (1, 0, 0.0) && previous <= 0.0 {
         return unsafe { fail(ui, "repeating animation needs positive duration") };

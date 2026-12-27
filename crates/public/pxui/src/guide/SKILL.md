@@ -50,6 +50,9 @@ column); its style value (`Split`, `Tabs`, `Overlay`, ...) has a `DEFAULT` and c
 | Passing notices | `toasts(key, &[Toast], seconds)` | `author/overlay.rs` |
 | A picture | `image(key, name, &Image, &ImageStyle)`; decoding and textures are `pxui::images` and `pxui_host::Graphics` | `author/layout.rs`, `images.rs` |
 | Drag something onto something | `carry`, `carrying`, `drop_target`; declare `drop_target` every build for system files, match `PayloadRef::FILES` and read `payload.files()` on `DropRef::Dropped` (claimed drops leave routed input) | `box_ops.rs` |
+| Independent horizontal, vertical and opacity timing | animate_keys with Keyframe::offset_x and offset_y | kit.rs |
+| A finite animation with a specified initial speed | Curve::Glide with animate or animate_keys | kit_ext.rs, kit.rs |
+| Leading-edge navigation with a catchable glide | gesture with GestureOpts::gliding_back | box_ops.rs |
 | Swipe actions, pull to refresh, long press | `gesture(&handle, &GestureOpts)` | `box_ops.rs` |
 | Shapes, curves and text you place yourself | `canvas(&handle, paint)`: see "Custom drawing" | `paint.rs` |
 
@@ -298,6 +301,10 @@ pxui::doc::frames(2, &mut |ui| {
 });
 assert!(details && saved);
 ```
+
+### Shared elements in a transition
+
+When a title or a cover travels between two pages, leave both layout slots present and suppress their paint while the travelling copy is visible. Draw the decorative copy in a retained view inside an absolutely placed node above the pages in their enclosing stack. Set the travelling view's offset, X/Y scale and opacity as its path changes. Draw the copy on a canvas with the same text style or image descriptor so it adds no second accessibility node. The active page still owns the original accessible name and its controls.
 
 ## Lists, views and layout
 

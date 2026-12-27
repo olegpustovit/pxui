@@ -1497,6 +1497,43 @@ fn sampled_and_stepped_animations_keep_overshoot_and_allocate_nothing_when_warm(
 }
 
 #[test]
+fn independent_keyframes_sample_three_curves_on_the_retained_view() {
+    use crate::{Keyframes, Rgba, ui::{Curve, Keyframe, Look}};
+    use std::cell::Cell;
+    let view = Cell::new(None);
+    let builds = Cell::new(0);
+    let ink = Cell::new(None);
+    let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+    ui.verify_views(false);
+    let mut build = |ui: &mut Ui| {
+        view.set(Some(ui.view_of("moving", &0, |ui| {
+            builds.set(builds.get() + 1);
+            ink.set(Some(ui.node("ink", Node::DEFAULT.w_px(25.0).h_px(25.0).look(Look::NONE.fill(Rgba::rgb(200, 40, 40))))));
+        })));
+    };
+    ui.frame(&input().time(1.0), &mut build).unwrap();
+    let view = view.get().unwrap();
+    let glide = Curve::Glide { duration: 1.0, c: 15.0 };
+    let keys = [
+        Keyframe::offset_x(0.0, 0.0), Keyframe::offset_y(0.0, 0.0), Keyframe::opacity(0.0, 1.0),
+        Keyframe::offset_y(0.5, 10.0).curve(Curve::Steps { duration: 0.5, count: 1 }),
+        Keyframe::offset_x(1.0, 100.0).curve(glide),
+        Keyframe::opacity(1.0, 0.2).curve(Curve::Bezier { duration: 1.0, points: [0.0, 0.0, 1.0, 1.0] }),
+    ];
+    assert!(ui.animate_keys(&view, &keys, &Keyframes::DEFAULT));
+    ui.frame(&input().time(1.25), &mut build).unwrap();
+    let rect = ui.rect(&ink.get().unwrap());
+    assert!((rect.x - 100.0 * glide.at(0.25)).abs() < 1e-4);
+    assert_eq!(rect.y, 0.0);
+    let mut pixels = vec![0; 320 * 240 * 4];
+    ui.draw_pixels(&mut pixels, 320 * 4, (320, 240), 1.0).unwrap();
+    let sample = (5 * 320 + rect.x as usize + 5) * 4;
+    assert_ne!(&pixels[sample..sample + 4], &[200, 40, 40, 255]);
+    assert_ne!(&pixels[sample..sample + 4], &pixels[(5 * 320 * 4)..(5 * 320 * 4 + 4)]);
+    assert_eq!(builds.get(), 1);
+}
+
+#[test]
 fn queries_boxes_patches_and_text_state_have_the_engine_shape() {
     let mut ui = Ui::new(&crate::UiDesc::DEFAULT).expect("library");
     assert_eq!(ui.font_size(), 13.0);

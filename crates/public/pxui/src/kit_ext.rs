@@ -62,6 +62,8 @@ extern "C" fn button_build(user: *mut c_void, raw: *mut c_void, state: *const px
 fn keyframe(target: Target, curve: Curve) -> KeyframeDesc {
     let (kind, values, shape) = match target {
         Target::Offset(x, y) => (0, [x, y, 0.0, 0.0], look(Look::NONE)),
+        Target::OffsetX(x) => (5, [x, 0.0, 0.0, 0.0], look(Look::NONE)),
+        Target::OffsetY(y) => (6, [y, 0.0, 0.0, 0.0], look(Look::NONE)),
         Target::Opacity(value) => (1, [value, 0.0, 0.0, 0.0], look(Look::NONE)),
         Target::Look(value) => (2, [0.0; 4], look(value)),
         Target::Scale { x, y, anchor } => (3, [x, y, anchor.0, anchor.1], look(Look::NONE)),

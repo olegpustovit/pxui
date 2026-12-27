@@ -151,6 +151,7 @@ pub struct GestureOpts {
     long_press: bool,
     row_swipe: Option<f32>,
     edge_back: bool,
+    gliding_back: bool,
     refresh: Option<f32>,
     swipe_actions: Option<SwipeActions>,
     dismiss: Option<DismissOpts>,
@@ -159,7 +160,7 @@ pub struct GestureOpts {
 
 impl GestureOpts {
     /// No gesture.
-    pub const DEFAULT: GestureOpts = GestureOpts { long_press: false, row_swipe: None, edge_back: false, refresh: None, swipe_actions: None, dismiss: None, touch_drag: false };
+    pub const DEFAULT: GestureOpts = GestureOpts { long_press: false, row_swipe: None, edge_back: false, gliding_back: false, refresh: None, swipe_actions: None, dismiss: None, touch_drag: false };
     /// A delayed highlight after 0.1 s and a long press after 0.5 s, within 10 pt of the touch-down.
     /// Allocates: never.
     /// Panics: never.
@@ -187,6 +188,15 @@ impl GestureOpts {
     /// let _ = GestureOpts::DEFAULT.edge_back();
     /// ```
     pub const fn edge_back(self) -> GestureOpts { GestureOpts { edge_back: true, ..self } }
+    /// A back gesture in the leading 26 points with a finite, catchable release glide.
+    /// The page follows the finger. Release commits if projected progress at 160 ms exceeds one half.
+    /// Allocates: never.
+    /// Panics: never.
+    ///
+    /// ```
+    /// let _ = pxui::GestureOpts::DEFAULT.gliding_back();
+    /// ```
+    pub const fn gliding_back(self) -> GestureOpts { GestureOpts { edge_back: true, gliding_back: true, ..self } }
     /// Pull to refresh on a scroll node at UIKit's pull distance (60 points).
     /// Allocates: never.
     /// Panics: never.
@@ -358,7 +368,7 @@ impl Ui {
     /// ```
     #[track_caller]
     pub fn gesture(&mut self, node: &Handle, opts: &GestureOpts) -> GestureState {
-        let kinds = u32::from(opts.long_press) | u32::from(opts.row_swipe.is_some()) << 1 | u32::from(opts.edge_back) << 2 | u32::from(opts.refresh.is_some()) << 3 | u32::from(opts.touch_drag) << 5;
+        let kinds = u32::from(opts.long_press) | u32::from(opts.row_swipe.is_some()) << 1 | u32::from(opts.edge_back) << 2 | u32::from(opts.refresh.is_some()) << 3 | u32::from(opts.touch_drag) << 5 | u32::from(opts.gliding_back) << 6;
         // the C record reads a 0 threshold as the default (UIKit's 60 points)
         let request = pxui_types::ffi::PxuiGestureIn { kinds, reveal: opts.row_swipe.unwrap_or(0.0), threshold: opts.refresh.unwrap_or(0.0), ..Default::default() };
         let state = self.gesture_call(node, Some(request), 0);

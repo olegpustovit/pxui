@@ -268,7 +268,7 @@ export!(pub unsafe fn pxui_ui_gesture(ui: *mut PxuiUi, box_: *const PxuiBox, in_
     let Some(out) = sized_mut!(out) else { return unsafe { fail(ui, "invalid gesture output") }; };
     let cfg = if in_.is_null() { None } else {
         let Some(request) = read_desc!(in_, pxui_types::ffi::PxuiGestureIn) else { return unsafe { fail(ui, "invalid gesture request") }; };
-        if request.kinds & !47 != 0 || !request.reveal.is_finite() || !request.threshold.is_finite() {
+        if request.kinds & !111 != 0 || (request.kinds & 64 != 0 && request.kinds & 4 == 0) || !request.reveal.is_finite() || !request.threshold.is_finite() {
             return unsafe { fail(ui, "invalid gesture request") };
         }
         Some(pxui_core::ui::gesture::GestureCfg { kinds: request.kinds, reveal: request.reveal, threshold: request.threshold, ..Default::default() })

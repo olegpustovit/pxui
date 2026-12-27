@@ -10,6 +10,8 @@ pub const EDGE_BACK: u32 = 4;
 pub const REFRESH: u32 = 8;
 /// A node taking the whole touch at once: a held press and drag like a mouse, never a tap, scroll or other gesture.
 pub const TOUCH_DRAG: u32 = 32;
+/// Edge back with a projected release and finite glide.
+pub const GLIDING_BACK: u32 = 64;
 /// Internal kind bit of a dismiss node (set by `Ui::dismiss`, never by `gesture`).
 pub(super) const DISMISS: u32 = 16;
 /// `Ui::dismiss` flags: finger down or settling, and the release verdict (this frame).
@@ -105,6 +107,25 @@ impl Spring {
 }
 
 #[derive(Clone, Copy)]
+enum BackSettle {
+    Spring(Spring),
+    Glide { from: f32, to: f32, start: f64, duration: f32, c: f32 },
+}
+
+impl BackSettle {
+    fn at(self, now: f64) -> (f64, bool) {
+        match self {
+            Self::Spring(spring) => spring.at(now),
+            Self::Glide { from, to, start, duration, c } => {
+                let age = (now - start).max(0.0) as f32;
+                let p = pxui_types::Curve::Glide { duration, c }.at(age);
+                (f64::from((from + (to - from) * p).clamp(0.0, 1.0)), age >= duration)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct GSlot {
     pub(super) kinds: u32,
     pub(super) reveal: f32,
@@ -122,7 +143,7 @@ pub(super) struct GSlot {
     swipe_spring: Option<Spring>,
     pub(super) back_active: bool,
     pub(super) back: f32,
-    back_spring: Option<(Spring, bool)>,
+    back_spring: Option<(BackSettle, bool)>,
     pub(super) refreshing: bool,
     dismiss_fraction: f32,
     dismiss_velocity: f32,
@@ -184,7 +205,8 @@ impl Ui {
     fn in_edge(&self, slot: usize, point: (f32, f32)) -> bool {
         let s = &self.slots[slot];
         let from_leading = if self.dir == Direction::Rtl { f64::from(s.rx + s.rw - point.0) } else { f64::from(point.0 - s.rx) };
-        (0.0..=EDGE_WIDTH).contains(&from_leading)
+        let width = if self.gestures[slot].kinds & GLIDING_BACK != 0 { 26.0 } else { EDGE_WIDTH };
+        (0.0..=width).contains(&from_leading)
     }
 
     pub(super) fn gesture_width(&self, key: i64) -> f64 {
@@ -251,6 +273,18 @@ impl Ui {
         self.mark_key(key);
     }
 
+    pub(super) fn uses_back_glide(&self, key: i64) -> bool {
+        self.table.find(key).is_some_and(|slot| self.gestures[slot].kinds & GLIDING_BACK != 0)
+    }
+
+    pub(super) fn catch_back(&mut self, key: i64) -> Option<f64> {
+        let slot = self.table.find(key)?;
+        let gesture = &mut self.gestures[slot];
+        let (BackSettle::Glide { .. }, _) = gesture.back_spring? else { return None };
+        gesture.back_spring = None;
+        Some(f64::from(gesture.back))
+    }
+
     pub(super) fn back_move(&mut self, key: i64, progress: f64) {
         let Some(slot) = self.table.find(key) else { return };
         let s = &mut self.gestures[slot];
@@ -261,11 +295,29 @@ impl Ui {
     /// Lift: `velocity` is points per second toward committing, across a screen `width` wide.
     pub(super) fn back_end(&mut self, key: i64, velocity: f64, width: f64, now: f64, cancelled: bool) {
         let Some(slot) = self.table.find(key) else { return };
+        let reduced = self.theme().tokens.reduced_motion;
         let s = &mut self.gestures[slot];
         let at = f64::from(s.back);
-        let commit = !cancelled && if velocity.abs() >= BACK_VELOCITY { velocity > 0.0 } else { at >= 0.5 };
         let v0 = if width > 0.0 && !cancelled { velocity / width } else { 0.0 };
-        s.back_spring = Some((Spring { from: at, to: f64::from(u8::from(commit)), v0, t0: now, eps: 0.002 }, commit));
+        let gliding = s.kinds & GLIDING_BACK != 0;
+        let commit = !cancelled && if gliding { at + 0.16 * v0 > 0.5 }
+            else if velocity.abs() >= BACK_VELOCITY { velocity > 0.0 } else { at >= 0.5 };
+        let to = f64::from(u8::from(commit));
+        let settle = if gliding {
+            let distance = to - at;
+            let mut duration = if reduced { 0.12 } else { 0.56 };
+            let v0 = if (at == 0.0 && v0 < 0.0) || (at == 1.0 && v0 > 0.0) { 0.0 } else { v0 };
+            let mut c = 15.0;
+            if distance == 0.0 { duration = 0.0; }
+            else {
+                c -= v0 * duration / distance;
+                if c < 0.0 { duration = 15.0 * distance / v0; c = 0.0; }
+            }
+            BackSettle::Glide { from: at as f32, to: to as f32, start: now, duration: duration as f32, c: c as f32 }
+        } else {
+            BackSettle::Spring(Spring { from: at, to, v0, t0: now, eps: 0.002 })
+        };
+        s.back_spring = Some((settle, commit));
         self.gsettle_push(slot);
         self.mark_key(key);
     }

@@ -343,6 +343,7 @@ impl Ui {
         out != 0
     }
     /// Runs the keyframes `keys` (1 to 8, times ascending from 0) on the box `box_` as `play` says: how often they repeat (a count includes the reverse legs), whether each cycle plays back, and how far into the first cycle they start.
+    /// When a stop uses offset_x or offset_y, X, Y and opacity have separate clocks. That run accepts only offset and opacity stops.
     /// A `Repeat::Forever` run declared again with the same keys goes on; any other call starts its run.
     /// The run uses the repaint cadence in `play`. Hidden runs request no frames. Call `animate_keys` with another run, or `animate`, to stop it. True while it runs; false for a stale handle.
     /// Allocates: never.
@@ -367,6 +368,8 @@ impl Ui {
         for (out, key) in descriptors.iter_mut().zip(keys) {
             let (target, values, look) = match key.target() {
                 Target::Offset(x, y) => (0, [x, y, 0.0, 0.0], encode_look(Look::NONE)),
+                Target::OffsetX(x) => (5, [x, 0.0, 0.0, 0.0], encode_look(Look::NONE)),
+                Target::OffsetY(y) => (6, [y, 0.0, 0.0, 0.0], encode_look(Look::NONE)),
                 Target::Opacity(value) => (1, [value, 0.0, 0.0, 0.0], encode_look(Look::NONE)),
                 Target::Look(value) => (2, [0.0; 4], encode_look(value)),
                 Target::Scale { x, y, anchor } => (3, [x, y, anchor.0, anchor.1], encode_look(Look::NONE)),

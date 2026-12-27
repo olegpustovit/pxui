@@ -291,6 +291,7 @@ struct Keys {
     n: usize,
     t: [f32; MAX_KEYS],
     pose: [Pose; MAX_KEYS],
+    channels: [u8; MAX_KEYS],
     curve: [Curve; MAX_KEYS],
     repeat: u32,
     autoreverse: bool,
@@ -302,7 +303,22 @@ impl Keys {
     fn same_run(&self, other: &Keys) -> bool {
         let play = |keys: &Keys| (keys.repeat, keys.autoreverse, keys.offset, keys.rate);
         let n = self.n;
-        n == other.n && self.t[..n] == other.t[..n] && self.pose[..n] == other.pose[..n] && self.curve[..n] == other.curve[..n] && play(self) == play(other)
+        n == other.n && self.t[..n] == other.t[..n] && self.channels[..n] == other.channels[..n] && self.pose[..n] == other.pose[..n] && self.curve[..n] == other.curve[..n] && play(self) == play(other)
+    }
+    /// Each selected channel keeps a separate series of stops, with its own clock.
+    fn axis(&self, channel: u8, elapsed: f32, start: f32, field: fn(&Pose) -> f32) -> f32 {
+        let (mut value, mut time) = (start, 0.0);
+        for i in 0..self.n {
+            if self.channels[i] & channel == 0 { continue; }
+            let end = self.t[i];
+            let next = field(&self.pose[i]);
+            if elapsed < end {
+                let p = self.curve[i].with_duration(end - time).at(elapsed - time);
+                return value + (next - value) * p;
+            }
+            (value, time) = (next, end);
+        }
+        value
     }
     fn cycle(&self) -> f64 { f64::from(self.t[self.n - 1]) * if self.autoreverse { 2.0 } else { 1.0 } }
     fn finished(&self, elapsed: f64) -> bool {
@@ -9315,6 +9331,7 @@ impl Ui {
             None => (self.rest(slot), None),
             Some(i) => {
                 let t = &self.tweens[i];
+                if let Some(pose) = self.independent_pose(t, at) { return (pose, None); }
                 let (from, to, p) = self.tween_segment(i, at);
                 let f = |a: f32, b: f32| a + (b - a) * p;
                 let pose = Pose { look: from.look.lerp(&to.look, p), dx: f(from.dx, to.dx), dy: f(from.dy, to.dy), opacity: f(from.opacity, to.opacity), scale: [f(from.scale[0], to.scale[0]), f(from.scale[1], to.scale[1])], anchor: to.anchor, reveal: std::array::from_fn(|i| f(from.reveal[i], to.reveal[i])) };
@@ -9325,6 +9342,16 @@ impl Ui {
                 (pose, steady.then_some(shadows))
             }
         }
+    }
+
+    fn independent_pose(&self, tween: &Tween, at: f64) -> Option<Pose> {
+        let keys = self.keyframes.get(tween.keys as usize).filter(|keys| keys.channels[0] != 0)?;
+        let elapsed = keys.time(self.keyframe_age(tween, keys, at));
+        let mut pose = tween.from;
+        pose.dx = keys.axis(1, elapsed, pose.dx, |p| p.dx);
+        pose.dy = keys.axis(2, elapsed, pose.dy, |p| p.dy);
+        pose.opacity = keys.axis(4, elapsed, pose.opacity, |p| p.opacity).clamp(0.0, 1.0);
+        Some(pose)
     }
 
     /// A view's transform uses the same segment as its painted look.
@@ -9497,6 +9524,8 @@ impl Ui {
         match target {
             Target::Look(look) => to.look = self.resolve_look(&look).unwrap_or(look),
             Target::Offset(dx, dy) => (to.dx, to.dy) = (dx, dy),
+            Target::OffsetX(x) => to.dx = x,
+            Target::OffsetY(y) => to.dy = y,
             Target::Opacity(o) => to.opacity = o.clamp(0.0, 1.0),
             Target::Scale { x, y, anchor } => { to.scale = [x, y]; to.anchor = [anchor.0, anchor.1]; },
             Target::Reveal(cut) => to.reveal = cut,
@@ -9528,25 +9557,37 @@ impl Ui {
         if keys.iter().any(|key| matches!(key.target(), Target::Scale { .. } | Target::Reveal(_))) && !self.view_id(b).is_some_and(|v| self.views[v as usize].index != 0) { return false; }
         let slot = b.box_slot;
         let from = self.pose(slot).0;
-        let mut k = Keys { n: 0, t: [0.0; MAX_KEYS], pose: [from; MAX_KEYS], curve: [Curve::Bezier { duration: 0.0, points: [0.0, 0.0, 1.0, 1.0] }; MAX_KEYS], repeat, autoreverse, offset, rate: play.repaint_rate() };
+        let mut k = Keys { n: 0, t: [0.0; MAX_KEYS], pose: [from; MAX_KEYS], channels: [0; MAX_KEYS], curve: [Curve::Bezier { duration: 0.0, points: [0.0, 0.0, 1.0, 1.0] }; MAX_KEYS], repeat, autoreverse, offset, rate: play.repaint_rate() };
         let mut at = from;
+        let separate = keys.iter().any(|key| matches!(key.target(), Target::OffsetX(_) | Target::OffsetY(_)));
         for key in keys {
             let (t, curve) = (key.time(), key.segment());
-            match key.target() {
-                Target::Look(look) => at.look = self.resolve_look(&look).unwrap_or(look),
-                Target::Offset(dx, dy) => (at.dx, at.dy) = (dx, dy),
-                Target::Opacity(o) => at.opacity = o.clamp(0.0, 1.0),
-                Target::Scale { x, y, anchor } => { at.scale = [x, y]; at.anchor = [anchor.0, anchor.1]; },
-                Target::Reveal(cut) => at.reveal = cut,
-            }
+            let mask = match key.target() {
+                Target::Offset(dx, dy) => { (at.dx, at.dy) = (dx, dy); 3 }
+                Target::OffsetX(x) => { at.dx = x; 1 }
+                Target::OffsetY(y) => { at.dy = y; 2 }
+                Target::Opacity(o) => { at.opacity = o.clamp(0.0, 1.0); 4 }
+                _ if separate => return false,
+                Target::Look(look) => { at.look = self.resolve_look(&look).unwrap_or(look); 0 }
+                Target::Scale { x, y, anchor } => { at.scale = [x, y]; at.anchor = [anchor.0, anchor.1]; 0 }
+                Target::Reveal(cut) => { at.reveal = cut; 0 }
+            };
             // Channels at the same timestamp are one pose, so they interpolate together.
-            let j = if k.n > 0 && k.t[k.n - 1] == t { k.n - 1 } else { k.n += 1; k.n - 1 };
+            let j = if !separate && k.n > 0 && k.t[k.n - 1] == t { k.n - 1 } else { k.n += 1; k.n - 1 };
             (k.t[j], k.pose[j], k.curve[j]) = (t, at, curve);
+            if separate { k.channels[j] = mask; }
         }
         let last = if self.theme().tokens.reduced_motion { 0.0 } else { k.t[k.n - 1] };
         // A widget declares its endless run every frame: the run under way goes on.
         if repeat == 0 && last > 0.0 && self.tween_of(slot).is_some_and(|i| self.tweens[i].keys != NO_KEYS && self.keyframes[self.tweens[i].keys as usize].same_run(&k)) { return true; }
-        if autoreverse { at = if k.t[0] == 0.0 { k.pose[0] } else { from }; }
+        if autoreverse {
+            at = if k.t[0] == 0.0 { k.pose[0] } else { from };
+            if separate {
+                at.dx = k.axis(1, 0.0, from.dx, |p| p.dx);
+                at.dy = k.axis(2, 0.0, from.dy, |p| p.dy);
+                at.opacity = k.axis(4, 0.0, from.opacity, |p| p.opacity);
+            }
+        }
         self.start_tween(slot, Curve::Bezier { duration: last, points: [0.0, 0.0, 1.0, 1.0] }, from, at);
         let tween = self.tween_of(slot).expect("the run just started");
         self.tweens[tween].view_only &= keys.iter().all(|key| !matches!(key.target(), Target::Look(_)));
@@ -10707,11 +10748,15 @@ impl Ui {
         let box_clip = p.cover(Rect::new(c.x + pshift.0, c.y + pshift.1, c.w, c.h));
         let slot = self.views[v as usize].slot;
         let (dx, dy, opacity, scale, reveal) = if let Some(i) = self.tween_of(slot) {
+            if let Some(pose) = self.independent_pose(&self.tweens[i], self.now) {
+                (pose.dx, pose.dy, pose.opacity, [pose.scale[0], pose.scale[1], pose.anchor[0], pose.anchor[1]], pose.reveal)
+            } else {
             let (from, to, p) = self.tween_segment(i, self.now);
             let tween = |a, b| a + (b - a) * p;
             (tween(from.dx, to.dx), tween(from.dy, to.dy), tween(from.opacity, to.opacity),
                 [tween(from.scale[0], to.scale[0]), tween(from.scale[1], to.scale[1]), to.anchor[0], to.anchor[1]],
                 std::array::from_fn(|i| tween(from.reveal[i], to.reveal[i])))
+            }
         } else {
             let (dx, dy, opacity) = self.slots[slot].pose;
             (dx, dy, opacity, self.views[v as usize].scale_pose, self.views[v as usize].reveal)

@@ -1493,7 +1493,7 @@ pub struct PxuiCurveDesc {
     pub duration: f32,
     /// Cubic Bézier control coordinates in x1, y1, x2, y2 order.
     pub points: [f32; 4],
-    /// Natural angular frequency of the spring.
+    /// Spring frequency, or the glide coefficient for GLIDE.
     pub omega: f32,
     /// Number of items.
     pub count: u32,
@@ -1513,6 +1513,7 @@ impl From<crate::Curve> for PxuiCurveDesc {
             Curve::Bezier { duration, points } => PxuiCurveDesc { kind: PxuiCurveDesc::BEZIER, duration, points, ..PxuiCurveDesc::default() },
             Curve::Spring { omega } => PxuiCurveDesc { kind: PxuiCurveDesc::SPRING, omega, ..PxuiCurveDesc::default() },
             Curve::Table { duration, count, positions, values } => PxuiCurveDesc { kind: PxuiCurveDesc::TABLE, duration, count, positions, values, ..PxuiCurveDesc::default() },
+            Curve::Glide { duration, c } => PxuiCurveDesc { kind: PxuiCurveDesc::GLIDE, duration, omega: c, ..PxuiCurveDesc::default() },
             Curve::Steps { duration, count } => PxuiCurveDesc { kind: PxuiCurveDesc::STEPS, duration, count, ..PxuiCurveDesc::default() },
         }
     }
@@ -1529,6 +1530,8 @@ impl PxuiCurveDesc {
     pub const TABLE: u32 = 3;
     /// Selects a step curve.
     pub const STEPS: u32 = 4;
+    /// Selects the finite glide curve.
+    pub const GLIDE: u32 = 5;
 }
 
 impl PxuiMarkDesc {

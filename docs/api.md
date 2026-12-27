@@ -426,6 +426,7 @@ pxui::GestureOpts struct @HEAD
 pxui::GestureOpts::DEFAULT const GestureOpts @HEAD
 pxui::GestureOpts::dismiss fn const (self, dismiss: DismissOpts) -> GestureOpts @HEAD
 pxui::GestureOpts::edge_back fn const (self) -> GestureOpts @HEAD
+pxui::GestureOpts::gliding_back fn const (self) -> GestureOpts @HEAD
 pxui::GestureOpts::long_press fn const (self) -> GestureOpts @HEAD
 pxui::GestureOpts::pull_to_refresh fn const (self) -> GestureOpts @HEAD
 pxui::GestureOpts::refresh fn const (self, points: f32) -> GestureOpts @HEAD
@@ -2007,6 +2008,7 @@ pxui::ui::GestureOpts struct @HEAD
 pxui::ui::GestureOpts::DEFAULT const GestureOpts @HEAD
 pxui::ui::GestureOpts::dismiss fn const (self, dismiss: DismissOpts) -> GestureOpts @HEAD
 pxui::ui::GestureOpts::edge_back fn const (self) -> GestureOpts @HEAD
+pxui::ui::GestureOpts::gliding_back fn const (self) -> GestureOpts @HEAD
 pxui::ui::GestureOpts::long_press fn const (self) -> GestureOpts @HEAD
 pxui::ui::GestureOpts::pull_to_refresh fn const (self) -> GestureOpts @HEAD
 pxui::ui::GestureOpts::refresh fn const (self, points: f32) -> GestureOpts @HEAD
@@ -3154,6 +3156,7 @@ pxui_types::Curve impl StructuralPartialEq @HEAD
 pxui_types::Curve::Bezier variant { duration: f32, points: [f32; 4] } @HEAD
 pxui_types::Curve::Spring variant { omega: f32 } @HEAD
 pxui_types::Curve::Steps variant { duration: f32, count: u32 } @HEAD
+pxui_types::Curve::Glide variant { duration: f32, c: f32 } @HEAD
 pxui_types::Curve::Table variant { duration: f32, count: u32, positions: [f32; 16], values: [f32; 16] } @HEAD
 pxui_types::Curve::at fn (&self, t: f32) -> f32 @HEAD
 pxui_types::Curve::bezier_valid fn (duration: f32, points: &[f32; 4]) -> bool @HEAD
@@ -4492,6 +4495,7 @@ pxui_types::ffi::PxuiCurveDesc::BEZIER const u32 @HEAD
 pxui_types::ffi::PxuiCurveDesc::NONE const u32 @HEAD
 pxui_types::ffi::PxuiCurveDesc::SPRING const u32 @HEAD
 pxui_types::ffi::PxuiCurveDesc::STEPS const u32 @HEAD
+pxui_types::ffi::PxuiCurveDesc::GLIDE const u32 @HEAD
 pxui_types::ffi::PxuiCurveDesc::TABLE const u32 @HEAD
 pxui_types::ffi::PxuiCurveDesc::count field u32 @HEAD
 pxui_types::ffi::PxuiCurveDesc::duration field f32 @HEAD
@@ -6756,6 +6760,7 @@ pxui_types::theme::Curve impl StructuralPartialEq @HEAD
 pxui_types::theme::Curve::Bezier variant { duration: f32, points: [f32; 4] } @HEAD
 pxui_types::theme::Curve::Spring variant { omega: f32 } @HEAD
 pxui_types::theme::Curve::Steps variant { duration: f32, count: u32 } @HEAD
+pxui_types::theme::Curve::Glide variant { duration: f32, c: f32 } @HEAD
 pxui_types::theme::Curve::Table variant { duration: f32, count: u32, positions: [f32; 16], values: [f32; 16] } @HEAD
 pxui_types::theme::Curve::at fn (&self, t: f32) -> f32 @HEAD
 pxui_types::theme::Curve::bezier_valid fn (duration: f32, points: &[f32; 4]) -> bool @HEAD
@@ -7226,6 +7231,8 @@ pxui_types::ui::Keyframe::anchor fn const (self, x: f32, y: f32) -> Keyframe @HE
 pxui_types::ui::Keyframe::curve fn const (self, curve: Curve) -> Keyframe @HEAD
 pxui_types::ui::Keyframe::look fn const (time: f32, look: &Look) -> Keyframe @HEAD
 pxui_types::ui::Keyframe::offset fn const (time: f32, x: f32, y: f32) -> Keyframe @HEAD
+pxui_types::ui::Keyframe::offset_x fn const (time: f32, x: f32) -> Keyframe @HEAD
+pxui_types::ui::Keyframe::offset_y fn const (time: f32, y: f32) -> Keyframe @HEAD
 pxui_types::ui::Keyframe::opacity fn const (time: f32, value: f32) -> Keyframe @HEAD
 pxui_types::ui::Keyframe::scale fn const (time: f32, x: f32, y: f32) -> Keyframe @HEAD
 pxui_types::ui::Keyframe::segment fn const (&self) -> Curve @HEAD
@@ -7639,6 +7646,8 @@ pxui_types::ui::Target impl PartialEq @HEAD
 pxui_types::ui::Target impl StructuralPartialEq @HEAD
 pxui_types::ui::Target::Look variant (Look) @HEAD
 pxui_types::ui::Target::Offset variant (f32, f32) @HEAD
+pxui_types::ui::Target::OffsetX variant (f32) @HEAD
+pxui_types::ui::Target::OffsetY variant (f32) @HEAD
 pxui_types::ui::Target::Opacity variant (f32) @HEAD
 pxui_types::ui::Target::Scale variant { x: f32, y: f32, anchor: (f32, f32) } @HEAD
 pxui_types::ui::TextEdit impl Clone @HEAD

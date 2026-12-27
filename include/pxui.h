@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 51u)
+#define PXUI_ABI_BUILT ((2u << 16) | 52u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -244,7 +244,7 @@ enum PxuiAxis { PXUI_AXIS_ROW=0, PXUI_AXIS_COLUMN=1, PXUI_AXIS_STACK=2 };
 enum PxuiJustify { PXUI_JUSTIFY_START=0, PXUI_JUSTIFY_CENTER=1, PXUI_JUSTIFY_END=2, PXUI_JUSTIFY_SPACE_BETWEEN=3, PXUI_JUSTIFY_SPACE_AROUND=4, PXUI_JUSTIFY_SPACE_EVENLY=5 };
 enum PxuiAlign { PXUI_ALIGN_START=0, PXUI_ALIGN_CENTER=1, PXUI_ALIGN_END=2, PXUI_ALIGN_STRETCH=3, PXUI_ALIGN_BASELINE=4 };
 enum PxuiAnchorSide { PXUI_SIDE_BELOW=0, PXUI_SIDE_ABOVE=1, PXUI_SIDE_RIGHT=2, PXUI_SIDE_LEFT=3 };
-enum PxuiCurveKind { PXUI_CURVE_NONE=0, PXUI_CURVE_BEZIER=1, PXUI_CURVE_SPRING=2, PXUI_CURVE_TABLE=3, PXUI_CURVE_STEPS=4 };
+enum PxuiCurveKind { PXUI_CURVE_NONE=0, PXUI_CURVE_BEZIER=1, PXUI_CURVE_SPRING=2, PXUI_CURVE_TABLE=3, PXUI_CURVE_STEPS=4, PXUI_CURVE_GLIDE=5 }; /* GLIDE uses duration and omega (c) */
 enum PxuiMarkKind { PXUI_MARK_NONE=0, PXUI_MARK_CHEVRON=1, PXUI_MARK_LINE=2 };
 enum PxuiMarkDirection { PXUI_DIR_DOWN=0, PXUI_DIR_UP=1, PXUI_DIR_LEFT=2, PXUI_DIR_RIGHT=3 };
 typedef struct {
@@ -446,7 +446,7 @@ enum { PXUI_CHOICE_RADIO = 0, PXUI_CHOICE_TABS = 1, PXUI_CHOICE_DROPDOWN = 3 };
 /* flags bit 0 preview, bit 1 commit, bit 2 held. Initialize size before calling. */
 typedef struct { uint32_t size, flags; PxuiBox node; float preview, commit; } PxuiScrubOut;
 /* kinds bit 0 long press, 1 row swipe, 2 edge back, 3 pull to refresh, 5 touch drag (the node takes the touch at once as a held press and drag, never a tap, scroll or
-   other gesture; PxuiGestureIn kinds & ~47 is refused); reveal is the row-swipe action
+   other gesture), 6 gliding back (requires bit 2; 26-point band and projected release); reveal is the row-swipe action
    width and threshold the pull distance (0: 60), in points. Initialize size before calling. */
 typedef struct { uint32_t size, kinds; float reveal, threshold; } PxuiGestureIn;
 /* flags: 1 highlighted, 2 long press (this frame), 4 swiping, 8 swipe open, 16 back active, 32 back commit and
@@ -609,6 +609,7 @@ typedef struct { uint32_t size; uint16_t variant, reserved; PxuiStr label; PxuiM
 typedef struct { uint32_t size,reserved; size_t menu,item; } PxuiMenuOut;
 typedef struct { uint32_t size,reserved; PxuiStr key,value; } PxuiHintDesc;
 typedef struct { uint32_t size; uint8_t has_right,reserved[3]; PxuiStr right; const PxuiHintDesc *ptr; size_t len; } PxuiFooterDesc;
+/* Target 5 sets X and 6 sets Y using values[0]. A run with either uses separate X, Y and opacity clocks. */
 typedef struct { uint32_t size; float time; uint32_t target,reserved; float values[4]; PxuiLookDesc look; PxuiCurveDesc curve; } PxuiKeyframeDesc;
 typedef struct { const PxuiKeyframeDesc *ptr; size_t len; } PxuiKeyframeSpan;
 typedef struct { const PxuiHintDesc *ptr; size_t len; } PxuiHintSpan;

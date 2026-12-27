@@ -257,10 +257,12 @@ impl Ui {
             let press = if caught { 0 } else { at(self, LONG_PRESS) };
             let (swipe, edge, dismiss) = (at(self, ROW_SWIPE), at(self, EDGE_BACK), at(self, DISMISS));
             // A contact that may become a swipe, back or long press waits like one on a scroll.
-            let mode = if scroll == [0, 0] && owner != 0 && press == 0 && swipe == 0 && edge == 0 && dismiss == 0 { 1 } else { 0 };
+            let caught_back = self.catch_back(edge);
+            let mode = if caught_back.is_some() { 5 }
+                else if scroll == [0, 0] && owner != 0 && press == 0 && swipe == 0 && edge == 0 && dismiss == 0 { 1 } else { 0 };
             self.touches.gesture = Some(Gesture {
                 id,
-                owner,
+                owner: if mode == 5 { edge } else { owner },
                 start: t.point,
                 point: t.point,
                 time: t.time,
@@ -274,7 +276,7 @@ impl Ui {
                 edge,
                 dismiss,
                 down: self.touches.clock,
-                base: 0.0,
+                base: caught_back.unwrap_or(0.0),
                 width: self.gesture_width(edge),
                 vx: 0.0,
                 vy: 0.0,
@@ -323,7 +325,8 @@ impl Ui {
         let travel = (t.point.0 - gesture.start.0, t.point.1 - gesture.start.1);
         let mut actions = none;
         if t.phase == TouchPhase::Moved {
-            if gesture.axis == 0 && travel.0 * travel.0 + travel.1 * travel.1 >= 64.0 {
+            let slop = if gesture.edge != 0 && self.uses_back_glide(gesture.edge) { 9.0 } else { 64.0 };
+            if gesture.axis == 0 && travel.0 * travel.0 + travel.1 * travel.1 >= slop {
                 gesture.axis = if travel.1.abs() >= travel.0.abs() {
                     1
                 } else {
@@ -389,7 +392,7 @@ impl Ui {
             } else if gesture.mode == 7 {
                 self.dismiss_move(gesture.dismiss, gesture.base + travel.1);
             } else if gesture.mode == 5 && gesture.width > 0.0 {
-                self.back_move(gesture.edge, (t.point.0 - gesture.start.0) * s / gesture.width);
+                self.back_move(gesture.edge, gesture.base + travel.0 * s / gesture.width);
             }
             if matches!(gesture.mode, 2 | 3) {
                 let axis = usize::from(gesture.mode == 3);

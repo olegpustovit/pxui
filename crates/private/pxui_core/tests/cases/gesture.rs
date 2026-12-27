@@ -190,6 +190,29 @@ fn row_swipe_axis_lock_offset_snap_and_close() {
     }
 }
 
+fn gliding_back_tracks_the_finger_and_can_be_caught() {
+    let mut scene = Scene::new();
+    scene.nav = GestureCfg { kinds: EDGE_BACK | GLIDING_BACK, ..Default::default() };
+    scene.step(0.0, &[]);
+    scene.step(1.0, &[touch(Began, (27.0, 100.0), 1.0)]);
+    assert_eq!(scene.step(1.01, &[touch(Moved, (80.0, 100.0), 1.01)]).nav.back, 0.0);
+    scene.step(1.02, &[touch(Ended, (80.0, 100.0), 1.02)]);
+    scene.step(2.0, &[touch(Began, (25.0, 100.0), 2.0)]);
+    assert_eq!(scene.step(2.01, &[touch(Moved, (29.0, 100.0), 2.01)]).nav.back, 0.02);
+    assert_eq!(scene.step(2.1, &[touch(Moved, (65.0, 100.0), 2.1)]).nav.back, 0.2);
+    scene.step(2.3, &[touch(Ended, (65.0, 100.0), 2.3)]);
+    let before = scene.step(2.35, &[]).nav.back;
+    assert!(before > 0.0 && before < 0.2);
+    let caught = scene.step(2.36, &[touch(Began, (25.0, 100.0), 2.36)]).nav;
+    assert_eq!((caught.flags, caught.back), (BACK_ACTIVE, before));
+    let pulled = scene.step(2.38, &[touch(Moved, (45.0, 100.0), 2.38)]).nav;
+    assert!((pulled.back - before - 0.1).abs() < 1e-6);
+    scene.step(2.39, &[touch(Ended, (45.0, 100.0), 2.39)]);
+    assert_eq!(scene.step(3.0, &[]).nav.flags, BACK_COMMIT);
+    assert_eq!(scene.step(3.1, &[]).nav.flags, 0);
+    scene.ui.destroy();
+}
+
 fn edge_back_progress_commit_cancel_and_direction() {
     for rtl in [false, true] {
         let dir = if rtl { -1.0 } else { 1.0 };
@@ -607,6 +630,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("gesture_long_press_highlights_after_delay_fires_once_and_swallows_the_tap", long_press_highlights_after_delay_fires_once_and_swallows_the_tap),
     ("gesture_row_swipe_axis_lock_offset_snap_and_close", row_swipe_axis_lock_offset_snap_and_close),
     ("gesture_row_swipe_both_sides_open_full_swipe_commit_close_and_mirror", row_swipe_both_sides_open_full_swipe_commit_close_and_mirror),
+    ("gesture_gliding_back_tracks_the_finger_and_can_be_caught", gliding_back_tracks_the_finger_and_can_be_caught),
     ("gesture_edge_back_progress_commit_cancel_and_direction", edge_back_progress_commit_cancel_and_direction),
     ("gesture_pull_to_refresh_threshold_hold_and_end", pull_to_refresh_threshold_hold_and_end),
     ("gesture_dismiss_commits_by_distance_or_velocity_and_cancels_otherwise", dismiss_commits_by_distance_or_velocity_and_cancels_otherwise),

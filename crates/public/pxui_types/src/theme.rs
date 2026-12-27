@@ -1408,6 +1408,9 @@ pub enum Curve {
     Table { #[doc = "Animation duration in seconds."] duration: f32, #[doc = "Number of entries used by the curve."] count: u32, #[doc = "Normalized sample positions along the animation."] positions: [f32; 16], #[doc = "Sampled curve values in interpolation order."] values: [f32; 16] },
     /// `count` equal end-steps over `duration` seconds, as CSS `steps(count, jump-end)`.
     Steps { #[doc = "Animation duration in seconds."] duration: f32, #[doc = "Number of entries used by the curve."] count: u32 },
+    /// A finite glide whose initial speed is (15 - c) divided by the duration.
+    /// A negative initial speed moves away first; a finite, nonnegative coefficient never passes the destination.
+    Glide { #[doc = "Animation duration in seconds."] duration: f32, #[doc = "Curve coefficient, finite and nonnegative."] c: f32 },
 }
 
 impl Curve {
@@ -1435,6 +1438,7 @@ impl Curve {
                     && positions[..n].windows(2).all(|w| w[0] < w[1])
             }
             Self::Steps { duration, count } => duration.is_finite() && *duration >= 0.0 && *count > 0,
+            Self::Glide { duration, c } => duration.is_finite() && *duration >= 0.0 && c.is_finite() && *c >= 0.0,
         }
     }
 
@@ -1477,7 +1481,7 @@ impl Curve {
     /// ```
     pub fn instant(&self) -> bool {
         match self {
-            Self::Bezier { duration, .. } | Self::Table { duration, .. } | Self::Steps { duration, .. } => !(*duration > 0.0),
+            Self::Bezier { duration, .. } | Self::Table { duration, .. } | Self::Steps { duration, .. } | Self::Glide { duration, .. } => !(*duration > 0.0),
             Self::Spring { .. } => false,
         }
     }
@@ -1495,7 +1499,7 @@ impl Curve {
     /// ```
     pub fn finished(&self, t: f32) -> bool {
         match self {
-            Self::Bezier { duration, .. } | Self::Table { duration, .. } | Self::Steps { duration, .. } => !(t < *duration),
+            Self::Bezier { duration, .. } | Self::Table { duration, .. } | Self::Steps { duration, .. } | Self::Glide { duration, .. } => !(t < *duration),
             Self::Spring { .. } => self.at(t) >= 1.0,
         }
     }
@@ -1512,7 +1516,7 @@ impl Curve {
     /// ```
     pub fn with_duration(mut self, seconds: f32) -> Self {
         match &mut self {
-            Self::Bezier { duration, .. } | Self::Table { duration, .. } | Self::Steps { duration, .. } => *duration = seconds,
+            Self::Bezier { duration, .. } | Self::Table { duration, .. } | Self::Steps { duration, .. } | Self::Glide { duration, .. } => *duration = seconds,
             Self::Spring { .. } => {},
         }
         self
@@ -1576,6 +1580,13 @@ impl Curve {
                     }
                 }
                 1.0
+            }
+            Curve::Glide { duration, c } => {
+                if !(t < duration) || !(duration > 0.0) { return 1.0; }
+                let s = (t / duration).max(0.0);
+                let left = 1.0 - s;
+                let den = 1.0 + 6.0 * s;
+                1.0 - (left * left * left / (den * den)) * (1.0 + c * s)
             }
             Curve::Steps { duration, count } => {
                 if !(t < duration) || !(duration > 0.0) || count == 0 { return 1.0; }
