@@ -441,8 +441,9 @@ impl Ui {
 
     /// Sets the next centered modal's plate and insets the top of its paper during arrival.
     /// The inset is measured in points before scaling. The paper's bottom, the form,
-    /// the scrim and the modal's input stay in their usual positions. At rest, on exit
-    /// and with reduced motion the paper uses its usual bounds. A menu ignores the inset.
+    /// the scrim and the modal's input stay in their usual positions. At rest and with
+    /// reduced motion the paper uses its usual bounds. Closing during arrival starts
+    /// at the displayed inset and eases it to zero. A menu ignores the inset.
     /// Allocates: never on a warm frame.
     /// Panics: outside a build, for insets outside 0..=65536, or for invalid plate options.
     ///

@@ -75,6 +75,7 @@ pub(super) struct PlateRun {
     pub(super) parts: PlateParts,
     paper: GlideSettle,
     paper_inset_until: f64,
+    closing_inset: bool,
     scrim: Option<GlideSettle>,
     words: [GlideSettle; ROWS],
     ink_exit: GlideSettle,
@@ -116,6 +117,7 @@ impl PlateRun {
             parts,
             paper,
             paper_inset_until: Self::paper_inset_until(parts, now, enter, still),
+            closing_inset: false,
             scrim,
             words,
             ink_exit: GlideSettle::timed(0.0, 0.0, None, now, 0.0, 0.0),
@@ -195,6 +197,8 @@ impl PlateRun {
                 0.0,
             )
         });
+        // A close begun during the arrival starts with the paper's visible inset.
+        self.closing_inset = closing && !still && now <= self.paper_inset_until;
         self.paper_inset_until = Self::paper_inset_until(self.parts, now, seconds, still || closing);
         self.closing = closing;
     }
@@ -359,10 +363,11 @@ impl PlateRun {
             ui.view_opacity(ink, if own_ink { f32::from(!self.closing) } else { p });
         } else {
             // Inset the paper before scaling it. Its bottom and the separate ink pose stay put.
-            let (paper_y, paper_h) = if ui.now > self.paper_inset_until || top_inset == 0.0 || b.h <= 0.0 {
+            let inset_active = if self.closing { self.closing_inset } else { ui.now <= self.paper_inset_until };
+            let (paper_y, paper_h) = if !inset_active || top_inset == 0.0 || b.h <= 0.0 {
                 (dy, h)
             } else {
-                let inset = top_inset.min(b.h);
+                let inset = top_inset.min(b.h) * (1.0 - exit);
                 (dy + inset * h, h * (1.0 - inset / b.h))
             };
             ui.view_offset(paper, dx, paper_y);

@@ -578,7 +578,64 @@ fn centered_plate_insets_only_the_opening_paper() {
     assert_eq!(run(Some(16.0), true), run(None, true));
 }
 
+fn closing_inset_plate_keeps_the_shown_paper_on_reversal() {
+    let run = |inset: Option<f32>, reduced: bool| {
+        let mut ui = new_ui(None);
+        let mut theme = Theme::default();
+        theme.tokens.reduced_motion = reduced;
+        theme.modal.idle.fill = PAPER;
+        ui.set_theme(theme);
+        ui.modal_motion = Some(Rgba::rgba(0, 0, 0, 100));
+        ui.frame(&frame_at(vec![], 2.0, 1.0, vec![]), &mut |ui| {
+            let plate = PxuiPopupPlate::dialog(TRIGGER).instant_scrim();
+            if let Some(inset) = inset { ui.popup_plate_with_paper_inset(plate, inset); }
+            else { ui.popup_plate(plate); }
+            ui.modal_root("card", &Overlay::DEFAULT.w_px(200.0), &mut |ui| {
+                ui.node_ref("content", &Node::column().w_px(100.0).h_px(60.0).look(Look::NONE.fill(RED)));
+            });
+        });
+        let mut step = |time: f64, open: bool| {
+            ui.frame(&frame_at(vec![], 2.0, time, vec![]), &mut |ui| {
+                if open {
+                    let plate = PxuiPopupPlate::dialog(TRIGGER).instant_scrim();
+                    if let Some(inset) = inset { ui.popup_plate_with_paper_inset(plate, inset); }
+                    else { ui.popup_plate(plate); }
+                    ui.modal_root("card", &Overlay::DEFAULT.w_px(200.0), &mut |ui| {
+                        ui.node_ref("content", &Node::column().w_px(100.0).h_px(60.0).look(Look::NONE.fill(RED)));
+                    });
+                }
+            });
+            let output = ui.output();
+            let instances = || output.draw.iter().flat_map(|layer| &layer.instances);
+            let bounds = |ink: Rgba| {
+                let inst = instances().find(|i| i.color[..3] == [ink.r, ink.g, ink.b]).unwrap();
+                let view = output.views.iter().find(|(i, _)| *i == inst.view).unwrap().1;
+                std::array::from_fn(|i| {
+                    let axis = i % 2;
+                    view.pivot[axis] + view.scale * view.transform[axis * 3]
+                        * (inst.rect[i] + view.offset[axis] - view.pivot[axis])
+                })
+            };
+            let scrim = instances().find(|i| i.color[..3] == [0, 0, 0] && i.view == 0).map_or(0, |i| i.color[3]);
+            (bounds(PAPER), bounds(RED), scrim)
+        };
+        step(1.0, true);
+        let before = step(1.18, true).0;
+        let after = step(1.18, false).0;
+        let leaving = step(1.24, false).0;
+        let reopening = step(1.24, true).0;
+        bounds_near(leaving, reopening);
+        ui.destroy();
+        (before, after)
+    };
+    let (a, b) = run(None, false);
+    bounds_near(a, b);
+    let (a, b) = run(Some(16.0), false);
+    bounds_near(a, b);
+}
+
 pub const CASES: &[(&str, fn())] = &[
+    ("closing_inset_plate_keeps_the_shown_paper_on_reversal", closing_inset_plate_keeps_the_shown_paper_on_reversal),
     ("centered_plate_insets_only_the_opening_paper", centered_plate_insets_only_the_opening_paper),
     ("menu_step_paper_and_rows_share_the_prototype_timing", menu_step_paper_and_rows_share_the_prototype_timing),
     ("menu_step_reversal_keeps_paper_position_and_speed", menu_step_reversal_keeps_paper_position_and_speed),
