@@ -520,6 +520,8 @@ struct ViewRec {
     tex0: Option<Image>,
     breaks: Vec<(u32, Option<Image>)>,
     hits: Vec<HitRec>,
+    /// Declared slots in this view and all its nested views, including kept descendants.
+    hit_room: usize,
     /// the slots its last build declared, in order (the accessibility walk), and the build's
     /// before (what `prune` frees from)
     nodes: Vec<usize>,
@@ -614,6 +616,7 @@ impl ViewRec {
             tex0: None,
             breaks: Vec::new(),
             hits: Vec::new(),
+            hit_room: 0,
             hit_parent: 0,
             built_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             fit: (0.0, 0.0),
@@ -9880,7 +9883,7 @@ impl Ui {
                 let v = reused.unwrap_or_else(|| {
                     // Recycled records change labels as adaptive subtrees enter and leave.
                     // room for a list row's nodes: a recycled record seldom grows when a view of another size takes it
-                    self.views.push(ViewRec { name: String::with_capacity(label.len().max(32)), nodes: Vec::with_capacity(VIEW_NODES), prev: Vec::with_capacity(VIEW_NODES), hits: Vec::with_capacity(VIEW_NODES / 4), hover_reads: std::cell::RefCell::new(Vec::with_capacity(4)), ..ViewRec::new() });
+                    self.views.push(ViewRec { name: String::with_capacity(label.len().max(32)), nodes: Vec::with_capacity(VIEW_NODES), prev: Vec::with_capacity(VIEW_NODES), hits: Vec::with_capacity(VIEW_NODES), hover_reads: std::cell::RefCell::new(Vec::with_capacity(VIEW_NODES)), ..ViewRec::new() });
                     self.palette_shapes.push([PaletteShape::default(); PALETTE_SHAPES]);
                     self.free_views.reserve(self.views.capacity().saturating_sub(self.free_views.len()));
                     self.views.len() as u32 - 1
@@ -9927,6 +9930,10 @@ impl Ui {
         let clean = !r.reflow && r.built >= 0 && shown && !r.dirty && !r.escapes && r.revision == revision && r.epoch == self.epoch && r.theme == self.theme_id && placement.is_none_or(|(new, _)| lead == new);
         if clean && !self.verify {
             r.kept = self.frame_number;
+            if parent != 0 {
+                let room = r.hit_room;
+                self.views[parent as usize].hit_room += room;
+            }
             self.boxes[b.index].kept = true;
             if let Some((lead, last)) = placement {
                 self.remember_kit_lead(b.index, last, lead);
@@ -9936,6 +9943,7 @@ impl Ui {
         r.verify = clean;
         r.escapes = false;
         r.hover_reads.get_mut().clear();
+        r.hit_room = 0;
         r.kit_lead = if entered { KitLead::Opaque } else { KitLead::Unread };
         r.palette_labels = false;
         r.palette_paint = false;
@@ -9969,11 +9977,15 @@ impl Ui {
         // the next build fills `prev`: room now, so a view's second build does not grow it
         r.prev.reserve(r.nodes.len().saturating_sub(r.prev.len()));
         // A warmed node can become interactive without growing the tree (e.g. on reveal).
-        r.hits.reserve(r.nodes.len().saturating_sub(r.hits.len()));
+        r.hit_room += r.nodes.len();
+        r.hits.reserve(r.hit_room.saturating_sub(r.hits.len()));
         let reads = r.hover_reads.get_mut();
         reads.reserve(r.nodes.len().saturating_sub(reads.len()));
-        if r.escapes && parent != 0 {
-            self.views[parent as usize].escapes = true;
+        if parent != 0 {
+            let (room, escapes) = (r.hit_room, r.escapes);
+            let parent = &mut self.views[parent as usize];
+            parent.hit_room += room;
+            parent.escapes |= escapes;
         }
         b
     }
