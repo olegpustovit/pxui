@@ -31,6 +31,7 @@ canvas to each drawable. Use `Graphics::set_full_damage` to force a full canvas 
 |---|---|---|---|
 | Containers | `row/column/stack<F>(node: Node, f: F) -> Handle` (keyless, D25.1); `id<K, F>(key, f)` scopes descendant identities without adding a node; the instance getter `id() -> usize` is renamed `instance_id() -> usize` (D26) so `id` names one thing; `node<K>(key: K, node: Node) -> Handle` (HEAD takes `Key`; becomes key-first generic like every other call, codemod drops `.into()`); `within(&Handle, &mut dyn FnMut(&mut Ui))` | — | keyless + `id` U1b.6; `node` U1b.2; `enter/leave` → crate-private U1a.3 |
 | Pressable / disabled | `pressable<K, F>(key, node: Node, &Pressable, f: F /* (ui, State) */) -> Response`; `disabled<F>(bool, f)` | — | HEAD |
+| Vertical travel | `vertical_travel(&Handle, distance, threshold, exclude) -> VerticalTravel`. | — | ABI 2.54 |
 | Paint-only view | `paint_only_view(&Handle) -> Option<Handle>` for an outgoing page or decorative view. | — | ABI 2.53 |
 | Retained view | `view_of<K, T: Hash, F>(key, inputs: &T, f) -> Handle`; `set_view(&Handle, &ViewTransform)` (const clip, blur and saturation builders leave omitted fields alone. clip(None) lifts the clip) | — | U1b.4 |
 | Scroll | `scroll_view<K, F>(key, node: Node, f) -> Handle`; `scroll(&Handle) -> Scroll`; `set_scroll_offset`; `reveal` | scroll_view | U1b.5 |

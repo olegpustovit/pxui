@@ -1729,6 +1729,24 @@ pub struct PxuiGestureOut {
     /// Progress of the pull gesture.
     pub pull: f32,
 }
+/// Output of the signed vertical travel gesture.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PxuiVerticalTravelOut {
+    /// Number of bytes available at this address.
+    pub size: u32,
+    /// Held, settling and one-frame release or completion flags.
+    pub flags: u32,
+    /// Visual offset in points along the screen's Y axis.
+    pub offset: f32,
+    /// Finger displacement from this touch's start in points.
+    pub displacement: f32,
+    /// Signed Y speed at release in points per second.
+    pub velocity: f32,
+}
+impl Default for PxuiVerticalTravelOut {
+    fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, flags: 0, offset: 0.0, displacement: 0.0, velocity: 0.0 } }
+}
 impl Default for PxuiGestureOut {
     fn default() -> Self { Self { size: core::mem::size_of::<Self>() as u32, flags: 0, swipe: 0.0, back: 0.0, pull: 0.0 } }
 }
@@ -3610,6 +3628,7 @@ pub(crate) mod layout {
         check("PxuiDismissIn", size_of::<PxuiDismissIn>(), align_of::<PxuiDismissIn>(), &[("size", core::mem::offset_of!(PxuiDismissIn, size)), ("fraction", core::mem::offset_of!(PxuiDismissIn, fraction)), ("velocity", core::mem::offset_of!(PxuiDismissIn, velocity))]);
         check("PxuiDismissOut", size_of::<PxuiDismissOut>(), align_of::<PxuiDismissOut>(), &[("size", core::mem::offset_of!(PxuiDismissOut, size)), ("flags", core::mem::offset_of!(PxuiDismissOut, flags)), ("offset", core::mem::offset_of!(PxuiDismissOut, offset))]);
         check("PxuiGestureOut", size_of::<PxuiGestureOut>(), align_of::<PxuiGestureOut>(), &[("size", core::mem::offset_of!(PxuiGestureOut, size)), ("flags", core::mem::offset_of!(PxuiGestureOut, flags)), ("swipe", core::mem::offset_of!(PxuiGestureOut, swipe)), ("back", core::mem::offset_of!(PxuiGestureOut, back)), ("pull", core::mem::offset_of!(PxuiGestureOut, pull))]);
+        check("PxuiVerticalTravelOut", size_of::<PxuiVerticalTravelOut>(), align_of::<PxuiVerticalTravelOut>(), &[("size", core::mem::offset_of!(PxuiVerticalTravelOut, size)), ("flags", core::mem::offset_of!(PxuiVerticalTravelOut, flags)), ("offset", core::mem::offset_of!(PxuiVerticalTravelOut, offset)), ("displacement", core::mem::offset_of!(PxuiVerticalTravelOut, displacement)), ("velocity", core::mem::offset_of!(PxuiVerticalTravelOut, velocity))]);
         check("PxuiValueFieldDesc", size_of::<PxuiValueFieldDesc>(), align_of::<PxuiValueFieldDesc>(), &[("size", core::mem::offset_of!(PxuiValueFieldDesc, size)), ("flags", core::mem::offset_of!(PxuiValueFieldDesc, flags)), ("font_size", core::mem::offset_of!(PxuiValueFieldDesc, font_size)), ("fraction", core::mem::offset_of!(PxuiValueFieldDesc, fraction)), ("tracking", core::mem::offset_of!(PxuiValueFieldDesc, tracking)), ("line", core::mem::offset_of!(PxuiValueFieldDesc, line)), ("lead_color", core::mem::offset_of!(PxuiValueFieldDesc, lead_color)), ("trail_color", core::mem::offset_of!(PxuiValueFieldDesc, trail_color)), ("reserved", core::mem::offset_of!(PxuiValueFieldDesc, reserved)), ("x", core::mem::offset_of!(PxuiValueFieldDesc, x)), ("y", core::mem::offset_of!(PxuiValueFieldDesc, y)), ("width", core::mem::offset_of!(PxuiValueFieldDesc, width)), ("height", core::mem::offset_of!(PxuiValueFieldDesc, height)), ("display", core::mem::offset_of!(PxuiValueFieldDesc, display)), ("placeholder", core::mem::offset_of!(PxuiValueFieldDesc, placeholder)), ("lead", core::mem::offset_of!(PxuiValueFieldDesc, lead)), ("trail", core::mem::offset_of!(PxuiValueFieldDesc, trail)), ("label", core::mem::offset_of!(PxuiValueFieldDesc, label)), ("value", core::mem::offset_of!(PxuiValueFieldDesc, value))]);
         check("PxuiPaintInfo", size_of::<PxuiPaintInfo>(), align_of::<PxuiPaintInfo>(), &[("size", core::mem::offset_of!(PxuiPaintInfo, size)), ("rtl", core::mem::offset_of!(PxuiPaintInfo, rtl)), ("reserved", core::mem::offset_of!(PxuiPaintInfo, reserved)), ("font_size", core::mem::offset_of!(PxuiPaintInfo, font_size)), ("row_height", core::mem::offset_of!(PxuiPaintInfo, row_height)), ("density", core::mem::offset_of!(PxuiPaintInfo, density)), ("clip", core::mem::offset_of!(PxuiPaintInfo, clip)), ("clip_radius", core::mem::offset_of!(PxuiPaintInfo, clip_radius)), ("theme", core::mem::offset_of!(PxuiPaintInfo, theme))]);
         check("PxuiPopupDesc", size_of::<PxuiPopupDesc>(), align_of::<PxuiPopupDesc>(), &[("size", core::mem::offset_of!(PxuiPopupDesc, size)), ("has_stroke", core::mem::offset_of!(PxuiPopupDesc, has_stroke)), ("has_max_height", core::mem::offset_of!(PxuiPopupDesc, has_max_height)), ("dismiss_initial", core::mem::offset_of!(PxuiPopupDesc, dismiss_initial)), ("attached", core::mem::offset_of!(PxuiPopupDesc, attached)), ("stroke", core::mem::offset_of!(PxuiPopupDesc, stroke)), ("max_height", core::mem::offset_of!(PxuiPopupDesc, max_height)), ("x", core::mem::offset_of!(PxuiPopupDesc, x)), ("y", core::mem::offset_of!(PxuiPopupDesc, y)), ("width", core::mem::offset_of!(PxuiPopupDesc, width)), ("height", core::mem::offset_of!(PxuiPopupDesc, height)), ("label", core::mem::offset_of!(PxuiPopupDesc, label))]);

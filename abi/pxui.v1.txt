@@ -1,5 +1,5 @@
 # Append-only PXUI ABI snapshot.
-minor 53
+minor 54
 function pxui_a11y_fd int32_t pxui_a11y_fd ( PxuiA11y * a11y ) ;
 function pxui_a11y_pump int32_t pxui_a11y_pump ( PxuiA11y * a11y , PxuiA11yActionSpan * out ) ;
 function pxui_a11y_remove_surface int32_t pxui_a11y_remove_surface ( PxuiA11y * a11y , uint64_t surface ) ;
@@ -261,6 +261,7 @@ function pxui_ui_unfocus int32_t pxui_ui_unfocus ( PxuiUi * ui ) ;
 function pxui_ui_use_theme int32_t pxui_ui_use_theme ( PxuiUi * ui , const PxuiTheme * theme ) ;
 function pxui_ui_verify_views int32_t pxui_ui_verify_views ( PxuiUi * ui , uint8_t on ) ;
 function pxui_ui_verifying uint8_t pxui_ui_verifying ( PxuiUi * ui ) ;
+function pxui_ui_vertical_travel int32_t pxui_ui_vertical_travel ( PxuiUi * ui , const PxuiBox * box , float distance , float threshold , const PxuiBox * exclude , PxuiVerticalTravelOut * out ) ;
 function pxui_ui_view int32_t pxui_ui_view ( PxuiUi * ui , const PxuiKeyedDesc * keyed , uint64_t revision , PxuiBuild build , void * user , PxuiBox * out ) ;
 function pxui_ui_view_backdrop_blur int32_t pxui_ui_view_backdrop_blur ( PxuiUi * ui , const PxuiBox * box , float sigma ) ;
 function pxui_ui_view_backdrop_saturation int32_t pxui_ui_view_backdrop_saturation ( PxuiUi * ui , const PxuiBox * box , float saturation ) ;
@@ -438,6 +439,7 @@ layout PxuiU32MutSpan 16 8 0 8
 layout PxuiU8MutSpan 16 8 0 8
 layout PxuiUiDesc 12 4 0 4 8
 layout PxuiUiDescV1_60 16 4 0 4 8 12
+layout PxuiVerticalTravelOut 20 4 0 4 8 12 16
 layout Rect 16 4 0 4 8 12
 layout Rgba 4 1 0 1 2 3
 layout Role 1 1

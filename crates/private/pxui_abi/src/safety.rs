@@ -1194,6 +1194,8 @@ fn every_box_taking_export_answers_a_foreign_handle_with_the_stale_status() {
         ("view_opacity", Box::new(|u, h| unsafe { pxui_ui_view_opacity(u, h, 0.5) })),
         ("view_scale", Box::new(|u, h| unsafe { pxui_ui_view_scale(u, h, 1.0) })),
         ("view_clip", Box::new(|u, h| unsafe { pxui_ui_view_clip(u, h, &PxuiRect::default()) })),
+        ("paint_only_view", Box::new(|u, h| unsafe { pxui_ui_paint_only_view(u, h, &mut PxuiBox::default()) })),
+        ("vertical_travel", Box::new(|u, h| unsafe { pxui_ui_vertical_travel(u, h, -100.0, 0.4, core::ptr::null(), &mut pxui_types::ffi::PxuiVerticalTravelOut::default()) })),
         ("view_transform_about", Box::new(move |u, h| unsafe { pxui_ui_view_transform_about(u, h, 1.0, transform.as_ptr(), 0.0, 0.0) })),
         ("view_backdrop_blur", Box::new(|u, h| unsafe { pxui_ui_view_backdrop_blur(u, h, 1.0) })),
         ("view_backdrop_saturation", Box::new(|u, h| unsafe { pxui_ui_view_backdrop_saturation(u, h, 1.0) })),
@@ -1358,7 +1360,7 @@ fn enum_values_are_range_checked_on_input() {
         let rc = in_frame(ui, &mut |ui| { let mut open = 0u8; unsafe { pxui_ui_modal(ui, &pxui_types::ffi::PxuiKeyedDesc::new("m", ""), &sheet, None, core::ptr::null_mut(), &mut open, &mut PxuiBox::default()) } });
         assert_eq!(rc == 0, accepted, "sheet present {present}: {}", error(ui));
     }
-    for (target, accepted) in [(4u32, true), (5, false)] {
+    for (target, accepted) in [(4u32, true), (5, true), (6, true), (7, false)] {
         let mut key: PxuiKeyframeDesc = unsafe { core::mem::zeroed() };
         key.size = core::mem::size_of::<PxuiKeyframeDesc>() as u32;
         (key.target, key.look, key.curve) = (target, pxui_types::ffi::PxuiLookDesc::default(), pxui_types::ffi::PxuiCurveDesc { kind: 2, omega: 20.0, ..pxui_types::ffi::PxuiCurveDesc::default() });

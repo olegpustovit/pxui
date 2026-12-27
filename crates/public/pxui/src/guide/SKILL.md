@@ -320,6 +320,7 @@ choose its own states with `cell.look(ui, &states)` and use `cell.hovered` to re
 100,000-song library costs what a screen costs. The `id` closure gives each row its model id (the key; unique among
 rows). `view_of(key, &inputs, |ui| ..)` rebuilds its subtree only when `inputs` (anything `Hash`) changes: list in
 | Keep outgoing paint without input or accessibility | `ui.paint_only_view(&previous_handle)` keeps a still-cached view without calling its builder. A current handle makes a decorative view inert. |
+| Direct vertical presentation or dismissal | `ui.vertical_travel(&region, signed_distance, threshold, exclude)` gives point travel, release speed and a catchable settle. |
 `inputs` everything the closure reads, or it goes stale. `row`, `column` and `stack` take a `Node` and the children
 closure and no key: each is the n-th container of its scope. Put a container under `if`, `match` or a loop, or one that
 animates, inside `ui.id(key, |ui| ..)` so its identity survives siblings coming and going.

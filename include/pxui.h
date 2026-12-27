@@ -58,7 +58,7 @@ typedef struct PxuiTextWorker PxuiTextWorker;
 typedef struct PxuiTheme PxuiTheme;
 /* abi_built: the version the app was built against, PXUI_ABI_BUILT (major << 16 | minor); pxui_ui_create refuses 0, another major and a newer minor (PXUI_ERR_VERSION). */
 typedef struct { uint32_t size, platform; int32_t font_size; uint32_t abi_built; } PxuiUiDesc;
-#define PXUI_ABI_BUILT ((2u << 16) | 53u)
+#define PXUI_ABI_BUILT ((2u << 16) | 54u)
 typedef struct { const uint8_t *ptr; size_t len; } PxuiStr;
 /* Autocorrect: 0/1; capitalization: none/sentences/words/letters (0..3); action: Return/Done/Search (0..2). */
 /* size-prefixed (16 bytes); pxui_ui_text_input_options needs the caller's size to cover it. */
@@ -453,6 +453,8 @@ typedef struct { uint32_t size, kinds; float reveal, threshold; } PxuiGestureIn;
    64 back cancel (this frame), 128 refresh fired (this frame), 256 refreshing. swipe is the signed shift to paint a
    swiped row's content at (mirrored right to left), back is progress 0..1, pull the pull-down in points. */
 typedef struct { uint32_t size, flags; float swipe, back, pull; } PxuiGestureOut;
+/* Vertical travel release flags: held=1, settling=2, released=4, cancelled=8, committed=16, returned=32. */
+typedef struct { uint32_t size, flags; float offset, displacement, velocity; } PxuiVerticalTravelOut;
 /* row-swipe action widths in points, 0 disables a side (leading follows the layout direction), and the finger
    travel that commits the edge action on release (0: no full swipe). Initialize size before calling. */
 typedef struct { uint32_t size; float leading, trailing, full; } PxuiSwipeIn;
@@ -1248,6 +1250,9 @@ int32_t pxui_ui_reveal_descendant(PxuiUi *ui, const PxuiBox *scroll, const PxuiB
 int32_t pxui_ui_keep_scroll_on_prepend(PxuiUi *ui, const PxuiBox *list, size_t count);
 /* read, and with `in` set (may be NULL) request a node's touch gestures; commands bit 0 closes a swiped row,
    bit 1 ends a refresh. Touch only; mouse and trackpad are unchanged. */
+/* Signed distance and displacement in points, positive down. Threshold is projected progress from 0 to 1.
+   exclude may be NULL. Read while the region stays mounted. */
+int32_t pxui_ui_vertical_travel(PxuiUi *ui, const PxuiBox *box, float distance, float threshold, const PxuiBox *exclude, PxuiVerticalTravelOut *out);
 int32_t pxui_ui_gesture(PxuiUi *ui, const PxuiBox *box, const PxuiGestureIn *in, uint32_t commands, PxuiGestureOut *out);
 /* enable a node's row swipe with actions on both sides and a full-swipe commit, keeping its other gestures;
    call after pxui_ui_gesture each build. Extra PxuiGestureOut flags: 512 commit leading and 1024 commit trailing (this
@@ -1584,6 +1589,7 @@ PXUI_STATIC_ASSERT(sizeof(PxuiProseAreaResult) == 96 && offsetof(PxuiProseAreaRe
 PXUI_STATIC_ASSERT(sizeof(PxuiProseAreaDesc) == 296 && offsetof(PxuiProseAreaDesc, size) == 0 && offsetof(PxuiProseAreaDesc, flags) == 4 && offsetof(PxuiProseAreaDesc, key) == 8 && offsetof(PxuiProseAreaDesc, name) == 24 && offsetof(PxuiProseAreaDesc, value) == 40 && offsetof(PxuiProseAreaDesc, placeholder) == 56 && offsetof(PxuiProseAreaDesc, body) == 72 && offsetof(PxuiProseAreaDesc, heading) == 136 && offsetof(PxuiProseAreaDesc, preview) == 200 && offsetof(PxuiProseAreaDesc, marks) == 216 && offsetof(PxuiProseAreaDesc, measure) == 240 && offsetof(PxuiProseAreaDesc, max_bytes) == 244 && offsetof(PxuiProseAreaDesc, preview_at) == 248 && offsetof(PxuiProseAreaDesc, selection) == 252 && offsetof(PxuiProseAreaDesc, command) == 260 && offsetof(PxuiProseAreaDesc, preview_inks) == 264 && offsetof(PxuiProseAreaDesc, selection_inks) == 272 && offsetof(PxuiProseAreaDesc, caret_ink) == 284 && offsetof(PxuiProseAreaDesc, placeholder_ink) == 288, "PxuiProseAreaDesc layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiMenuContext) == 80 && offsetof(PxuiMenuContext, size) == 0 && offsetof(PxuiMenuContext, flags) == 4 && offsetof(PxuiMenuContext, placement) == 5 && offsetof(PxuiMenuContext, reserved) == 6 && offsetof(PxuiMenuContext, bounds) == 8 && offsetof(PxuiMenuContext, clearance) == 24 && offsetof(PxuiMenuContext, margin) == 28 && offsetof(PxuiMenuContext, group_gap) == 32 && offsetof(PxuiMenuContext, shift) == 36 && offsetof(PxuiMenuContext, input_from) == 40 && offsetof(PxuiMenuContext, reserved2) == 44 && offsetof(PxuiMenuContext, opened_at) == 48 && offsetof(PxuiMenuContext, closed_at) == 56 && offsetof(PxuiMenuContext, enter) == 64 && offsetof(PxuiMenuContext, leave) == 72, "PxuiMenuContext layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiTravel) == 16 && offsetof(PxuiTravel, size) == 0 && offsetof(PxuiTravel, flags) == 4 && offsetof(PxuiTravel, delta) == 8, "PxuiTravel layout");
+PXUI_STATIC_ASSERT(sizeof(PxuiVerticalTravelOut) == 20 && offsetof(PxuiVerticalTravelOut, size) == 0 && offsetof(PxuiVerticalTravelOut, flags) == 4 && offsetof(PxuiVerticalTravelOut, offset) == 8 && offsetof(PxuiVerticalTravelOut, displacement) == 12 && offsetof(PxuiVerticalTravelOut, velocity) == 16, "PxuiVerticalTravelOut layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiDiagnostics) == 160 && offsetof(PxuiDiagnostics, size) == 0 && offsetof(PxuiDiagnostics, timing) == 4 && offsetof(PxuiDiagnostics, has_text_layouts) == 5 && offsetof(PxuiDiagnostics, has_cpu) == 6 && offsetof(PxuiDiagnostics, reserved) == 7 && offsetof(PxuiDiagnostics, rebuilt_prefix) == 8 && offsetof(PxuiDiagnostics, calls) == 24 && offsetof(PxuiDiagnostics, text_layouts) == 32 && offsetof(PxuiDiagnostics, rebuilt) == 40 && offsetof(PxuiDiagnostics, phase_nanos) == 48 && offsetof(PxuiDiagnostics, phase_cpu_nanos) == 104, "PxuiDiagnostics layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiFooterConfig) == 88 && offsetof(PxuiFooterConfig, size) == 0 && offsetof(PxuiFooterConfig, row) == 8 && offsetof(PxuiFooterConfig, has_right) == 40 && offsetof(PxuiFooterConfig, right) == 48 && offsetof(PxuiFooterConfig, hints) == 64 && offsetof(PxuiFooterConfig, variant) == 80, "PxuiFooterConfig layout");
 PXUI_STATIC_ASSERT(sizeof(PxuiFooterDesc) == 40 && offsetof(PxuiFooterDesc, size) == 0 && offsetof(PxuiFooterDesc, has_right) == 4 && offsetof(PxuiFooterDesc, reserved) == 5 && offsetof(PxuiFooterDesc, right) == 8 && offsetof(PxuiFooterDesc, ptr) == 24, "PxuiFooterDesc layout");

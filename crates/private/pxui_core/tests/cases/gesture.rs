@@ -204,13 +204,98 @@ fn gliding_back_tracks_the_finger_and_can_be_caught() {
     let before = scene.step(2.35, &[]).nav.back;
     assert!(before > 0.0 && before < 0.2);
     let caught = scene.step(2.36, &[touch(Began, (25.0, 100.0), 2.36)]).nav;
-    assert_eq!((caught.flags, caught.back), (BACK_ACTIVE, before));
+    assert_eq!(caught.flags, BACK_ACTIVE);
+    assert!(caught.back > 0.0 && caught.back <= before);
     let pulled = scene.step(2.38, &[touch(Moved, (45.0, 100.0), 2.38)]).nav;
-    assert!((pulled.back - before - 0.1).abs() < 1e-6);
+    assert!((pulled.back - caught.back - 0.1).abs() < 1e-6);
     scene.step(2.39, &[touch(Ended, (45.0, 100.0), 2.39)]);
     assert_eq!(scene.step(3.0, &[]).nav.flags, BACK_COMMIT);
     assert_eq!(scene.step(3.1, &[]).nav.flags, 0);
     scene.ui.destroy();
+}
+
+fn vertical_travel_keeps_taps_and_seek_then_projects_a_catchable_settle() {
+    use pxui_core::ui::vertical::*;
+
+    let mut ui = new_ui(None);
+    let mut frame = frame_at(vec![], 2.0, 0.0, Vec::with_capacity(16));
+    let mut step = |at, point, phase, distance| {
+        frame.input.t = at;
+        frame.input.events.clear();
+        if let Some(phase) = phase { frame.input.events.push(touch(phase, point, at)); }
+        let mut result = None;
+        let mut scroll = None;
+        ui.frame(&frame, &mut |ui| {
+            let region = ui.box_("region", BoxOpts::default().w(Size::Px(200.0)).h(Size::Px(200.0)));
+            let saved = ui.enter(&region);
+            let tile = |x| BoxOpts::default().at((x, 50.0)).w(Size::Px(37.0)).h(Size::Px(100.0)).flags(Flags::CLICKABLE);
+            let play = ui.box_("play", tile(0.0));
+            let seek = ui.box_("seek", tile(50.0));
+            let cover = ui.box_("cover", tile(100.0));
+            ui.gesture(&seek, Some(GestureCfg { kinds: TOUCH_DRAG, ..Default::default() }), 0);
+            let list = ui.box_("list", BoxOpts::default().at((150.0, 50.0)).w(Size::Px(36.0)).h(Size::Px(100.0)).flags(Flags::SCROLL | Flags::CLIP));
+            let pane = ui.enter(&list);
+            ui.box_("content", BoxOpts::default().w(Size::Px(36.0)).h(Size::Px(260.0)).flags(Flags::CLICKABLE));
+            ui.leave(pane);
+            scroll = Some(list);
+            ui.leave(saved);
+            let travel = ui.vertical_travel(&region, distance, 0.4, play.box_key);
+            result = Some((travel, ui.signal(&play).clicked, ui.signal(&cover).clicked, ui.signal(&seek).drag.1));
+        });
+        let (travel, play, cover, seek) = result.unwrap();
+        (travel, play, cover, seek, ui.scroll_offset(&scroll.unwrap()))
+    };
+    step(0.0, (0.0, 0.0), None, -180.0);
+    step(0.1, (20.0, 100.0), Some(Began), -180.0);
+    assert!(step(0.13, (20.0, 100.0), Some(Ended), -180.0).1);
+    step(0.2, (120.0, 100.0), Some(Began), -180.0);
+    assert!(step(0.25, (120.0, 100.0), Some(Ended), -180.0).2);
+    step(0.4, (60.0, 100.0), Some(Began), -180.0);
+    let (state, _, _, drag, _) = step(0.43, (60.0, 75.0), Some(Moved), -180.0);
+    assert_eq!(state.flags, 0);
+    assert_eq!(drag, -25.0);
+    step(0.44, (60.0, 75.0), Some(Ended), -180.0);
+
+    step(1.0, (120.0, 100.0), Some(Began), -180.0);
+    let state = step(1.03, (120.0, 80.0), Some(Moved), -180.0).0;
+    assert_eq!((state.flags, state.offset, state.displacement), (HELD, -20.0, -20.0));
+    step(1.06, (120.0, 70.0), Some(Moved), -180.0);
+    let release = step(1.07, (120.0, 70.0), Some(Ended), -180.0).0;
+    assert_eq!(release.flags, SETTLING | RELEASED);
+    assert!((release.velocity + 500.0).abs() < 0.1);
+    let between = step(1.12, (0.0, 0.0), None, -180.0).0;
+    assert!(between.offset < -30.0 && between.offset > -180.0);
+    let catch = step(1.12, (120.0, 100.0), Some(Began), -180.0).0;
+    assert_eq!((catch.flags, catch.offset), (HELD, between.offset));
+    let (state, _, clicked, _, _) = step(1.15, (120.0, 80.0), Some(Moved), -180.0);
+    assert!(!clicked);
+    assert!((state.offset - catch.offset + 20.0).abs() < 0.001);
+    assert_eq!(step(1.16, (120.0, 80.0), Some(Cancelled), -180.0).0.flags, SETTLING | CANCELLED);
+    assert_eq!(step(1.8, (0.0, 0.0), None, -180.0).0.flags, RETURNED);
+    assert_eq!(step(2.0, (0.0, 0.0), None, 180.0).0.flags, 0);
+    step(2.1, (120.0, 100.0), Some(Began), 180.0);
+    let state = step(2.13, (120.0, 400.0), Some(Moved), 180.0).0;
+    assert!(state.offset > 180.0 && state.offset < 194.0);
+    assert_eq!(state.displacement, 300.0);
+    step(2.15, (120.0, 400.0), Some(Ended), 180.0);
+    let state = step(2.8, (0.0, 0.0), None, 180.0).0;
+    assert_eq!((state.flags, state.offset), (COMMITTED, 180.0));
+    step(3.0, (0.0, 0.0), None, -180.0);
+    step(3.1, (165.0, 115.0), Some(Began), -180.0);
+    let (state, _, _, _, scroll) = step(3.14, (165.0, 75.0), Some(Moved), -180.0);
+    assert!(state.flags == 0 && scroll > 0.0, "an upward touch in scrolling content stays with the list");
+    step(3.15, (165.0, 75.0), Some(Ended), -180.0);
+    for i in 0..5 {
+        let t = 4.0 + f64::from(i);
+        mem_sys::local_reset();
+        step(t, (120.0, 100.0), Some(Began), -180.0);
+        step(t + 0.04, (120.0, 60.0), Some(Moved), -180.0);
+        step(t + 0.06, (120.0, 60.0), Some(Ended), -180.0);
+        step(t + 0.3, (0.0, 0.0), None, -180.0);
+        step(t + 0.7, (0.0, 0.0), None, -180.0);
+        if i >= 2 { assert_eq!(mem_sys::local_alloc_count(), 0, "warm travel {i}"); }
+    }
+    ui.destroy();
 }
 
 fn edge_back_progress_commit_cancel_and_direction() {
@@ -631,6 +716,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("gesture_row_swipe_axis_lock_offset_snap_and_close", row_swipe_axis_lock_offset_snap_and_close),
     ("gesture_row_swipe_both_sides_open_full_swipe_commit_close_and_mirror", row_swipe_both_sides_open_full_swipe_commit_close_and_mirror),
     ("gesture_gliding_back_tracks_the_finger_and_can_be_caught", gliding_back_tracks_the_finger_and_can_be_caught),
+    ("gesture_vertical_travel_keeps_taps_and_seek_then_projects_a_catchable_settle", vertical_travel_keeps_taps_and_seek_then_projects_a_catchable_settle),
     ("gesture_edge_back_progress_commit_cancel_and_direction", edge_back_progress_commit_cancel_and_direction),
     ("gesture_pull_to_refresh_threshold_hold_and_end", pull_to_refresh_threshold_hold_and_end),
     ("gesture_dismiss_commits_by_distance_or_velocity_and_cancels_otherwise", dismiss_commits_by_distance_or_velocity_and_cancels_otherwise),

@@ -89,7 +89,7 @@ pub type Handle = pxui_types::PxuiBox;
 mod text;
 pub use text::{pragmasevka, PreparedText, RetiredText, Text, TextStyle, TextWorker, UiText};
 pub use pxui_types::text::{Ellipsis, TextAlign, Wrap};
-pub use box_ops::{NodeFields, PayloadRef, DropRef, GestureOpts, GestureState, Scroll, SwipeActions, ViewTransform};
+pub use box_ops::{NodeFields, PayloadRef, DropRef, GestureOpts, GestureState, Scroll, SwipeActions, VerticalTravel, ViewTransform};
 mod paint;
 pub use paint::{Fill, Paint, Stroke};
 mod widgets;

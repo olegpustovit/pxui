@@ -12,6 +12,7 @@ library!(lib {
     fn pxui_ui_keep_scroll_on_prepend(ui: *mut PxuiUi, list: *const PxuiBox, count: usize) -> i32;
     fn pxui_ui_dismiss(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiDismissIn, out: *mut pxui_types::ffi::PxuiDismissOut) -> i32;
     fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiSwipeIn) -> i32;
+    fn pxui_ui_vertical_travel(ui: *mut PxuiUi, box_: *const PxuiBox, distance: f32, threshold: f32, exclude: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32;
     fn pxui_ui_gesture(ui: *mut PxuiUi, box_: *const PxuiBox, request: *const pxui_types::ffi::PxuiGestureIn, commands: u32, out: *mut pxui_types::ffi::PxuiGestureOut) -> i32;
     fn pxui_ui_set_at(ui: *mut PxuiUi, box_: *const PxuiBox, x: f32, y: f32) -> i32;
     fn pxui_ui_node_fields(ui: *mut PxuiUi, box_: *const PxuiBox, out: *mut pxui_types::ffi::PxuiNodeFields) -> i32;
@@ -338,6 +339,61 @@ pub struct GestureState {
     pub dismiss_cancelled: bool,
     /// points to translate the node down by (negative while rubber-banding upward)
     pub dismiss: f32,
+}
+
+/// The finger and settle state of a nominated vertical region.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VerticalTravel {
+    /// A captured contact is directly driving the surface.
+    pub held: bool,
+    /// The surface is settling to either endpoint and can be caught again.
+    pub settling: bool,
+    /// The contact lifted on this frame.
+    pub released: bool,
+    /// The contact was cancelled on this frame.
+    pub cancelled: bool,
+    /// The surface reached the far endpoint on this frame.
+    pub committed: bool,
+    /// The surface settled back at its starting endpoint on this frame.
+    pub returned: bool,
+    /// The surface's signed offset in points, including its settle.
+    pub offset: f32,
+    /// The latest contact's signed movement from touch-down in points.
+    pub displacement: f32,
+    /// Signed points per second on release, positive down.
+    pub velocity: f32,
+}
+
+impl Ui {
+    /// Captures a vertical drag starting inside `region` and settles to an endpoint on release.
+    /// Declare the region every build while the surface is being driven, keeping any new modal out
+    /// of the touch path until it commits. Negative distance opens upward, positive moves downward.
+    /// Distance is in logical points. The projected release must cross `threshold` of the full
+    /// distance to commit. A tap stays a tap, and a touch-drag child or excluded subtree keeps its
+    /// own contact. Call after any other gesture declaration on this same region.
+    /// Allocates: never on a warm frame.
+    /// Panics: outside a build, when the handles are stale, distance magnitude falls outside
+    /// 1 to 65536 points, or threshold falls outside 0 to 1.
+    ///
+    /// ```
+    /// pxui::doc::frames(1, &mut |ui| {
+    ///     let bar = ui.node("mini", pxui::Node::row().w_px(100.0).h_px(40.0));
+    ///     let lift = ui.vertical_travel(&bar, -180.0, 0.4, None);
+    ///     assert!(!lift.held);
+    /// });
+    /// ```
+    #[inline]
+    #[track_caller]
+    pub fn vertical_travel(&mut self, region: &Handle, distance: f32, threshold: f32, exclude: Option<&Handle>) -> VerticalTravel {
+        let mut out = pxui_types::ffi::PxuiVerticalTravelOut::default();
+        let exclude = exclude.map_or(core::ptr::null(), |b| b);
+        check(self, unsafe { lib::pxui_ui_vertical_travel(self.0.as_ptr(), region, distance, threshold, exclude, &mut out) });
+        VerticalTravel {
+            held: out.flags & 1 != 0, settling: out.flags & 2 != 0, released: out.flags & 4 != 0,
+            cancelled: out.flags & 8 != 0, committed: out.flags & 16 != 0, returned: out.flags & 32 != 0,
+            offset: out.offset, displacement: out.displacement, velocity: out.velocity,
+        }
+    }
 }
 
 impl Ui {

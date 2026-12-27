@@ -21,6 +21,7 @@ struct Gesture {
     swipe: i64,
     edge: i64,
     dismiss: i64,
+    vertical: i64,
     // Frame time of touch down; the revealed amount a swipe began from; the screen's width.
     down: f64,
     base: f64,
@@ -30,10 +31,42 @@ struct Gesture {
     vy: f64,
 }
 
+// A bounded tail of samples covers 90 ms even at a 120 Hz touch rate.
+struct Speed {
+    samples: [(f64, (f64, f64)); 16],
+    next: usize,
+    len: usize,
+}
+
+impl Speed {
+    const EMPTY: Self = Self { samples: [(0.0, (0.0, 0.0)); 16], next: 0, len: 0 };
+
+    fn push(&mut self, time: f64, point: (f64, f64)) {
+        self.samples[self.next] = (time, point);
+        self.next = (self.next + 1) % self.samples.len();
+        self.len = (self.len + 1).min(self.samples.len());
+    }
+
+    fn lift(&self, time: f64) -> (f64, f64) {
+        let at = |i| self.samples[(self.samples.len() + self.next - 1 - i) % self.samples.len()];
+        let (last, b) = at(0);
+        if self.len < 2 || time - last > 0.07 { return (0.0, 0.0); }
+        let (mut first, mut a) = at(1);
+        for i in 2..self.len {
+            let (t, p) = at(i);
+            if last - t > 0.09 { break; }
+            (first, a) = (t, p);
+        }
+        let dt = (last - first).max(0.008);
+        ((b.0 - a.0) / dt, (b.1 - a.1) / dt)
+    }
+}
+
 pub(super) struct Touches {
     pub(super) using_touch: bool,
     fingers: [Option<Id>; 16],
     gesture: Option<Gesture>,
+    speed: Speed,
     blocked: bool,
     // shortcut: 16 contacts; overflow cancels until focus resets, grow only if a host needs more.
     overflow: bool,
@@ -47,6 +80,7 @@ impl Touches {
         using_touch: false,
         fingers: [None; 16],
         gesture: None,
+        speed: Speed::EMPTY,
         blocked: false,
         overflow: false,
         clock: 0.0,
@@ -119,6 +153,7 @@ impl Ui {
             4 => self.swipe_end(g.swipe, -vx * s, clock, cancelled),
             5 => self.back_end(g.edge, vx * s, g.width, clock, cancelled),
             7 => self.dismiss_end(g.dismiss, vy, clock, cancelled),
+            8 => self.travel_end(g.vertical, vy, clock, cancelled),
             _ => {}
         }
     }
@@ -256,13 +291,20 @@ impl Ui {
             let at = |ui: &mut Self, kind| if claimed { 0 } else { ui.gesture_at(point, kind) };
             let press = if caught { 0 } else { at(self, LONG_PRESS) };
             let (swipe, edge, dismiss) = (at(self, ROW_SWIPE), at(self, EDGE_BACK), at(self, DISMISS));
-            // A contact that may become a swipe, back or long press waits like one on a scroll.
+            let vertical = if claimed { 0 } else { self.travel_at(point, owner) };
+            // A possible gesture waits like a scroll. Child taps still get their ordinary release.
             let caught_back = self.catch_back(edge);
+            let caught_travel = if caught_back.is_none() { self.catch_travel(vertical) } else { None };
             let mode = if caught_back.is_some() { 5 }
-                else if scroll == [0, 0] && owner != 0 && press == 0 && swipe == 0 && edge == 0 && dismiss == 0 { 1 } else { 0 };
+                else if caught_travel.is_some() { 8 }
+                else if scroll == [0, 0] && owner != 0 && press == 0 && swipe == 0 && edge == 0 && dismiss == 0 && vertical == 0 { 1 } else { 0 };
+            let owner = if mode == 5 || owner == 0 && self.uses_back_glide(edge) { edge }
+                else if mode == 8 || owner == 0 && vertical != 0 { vertical } else { owner };
+            self.touches.speed = Speed::EMPTY;
+            if vertical != 0 || self.uses_back_glide(edge) { self.touches.speed.push(t.time, t.point); }
             self.touches.gesture = Some(Gesture {
                 id,
-                owner: if mode == 5 { edge } else { owner },
+                owner,
                 start: t.point,
                 point: t.point,
                 time: t.time,
@@ -275,8 +317,9 @@ impl Ui {
                 swipe,
                 edge,
                 dismiss,
+                vertical,
                 down: self.touches.clock,
-                base: caught_back.unwrap_or(0.0),
+                base: caught_back.or(caught_travel).unwrap_or(0.0),
                 width: self.gesture_width(edge),
                 vx: 0.0,
                 vy: 0.0,
@@ -325,7 +368,7 @@ impl Ui {
         let travel = (t.point.0 - gesture.start.0, t.point.1 - gesture.start.1);
         let mut actions = none;
         if t.phase == TouchPhase::Moved {
-            let slop = if gesture.edge != 0 && self.uses_back_glide(gesture.edge) { 9.0 } else { 64.0 };
+            let slop = if gesture.vertical != 0 || gesture.edge != 0 && self.uses_back_glide(gesture.edge) { 9.0 } else { 64.0 };
             if gesture.axis == 0 && travel.0 * travel.0 + travel.1 * travel.1 >= slop {
                 gesture.axis = if travel.1.abs() >= travel.0.abs() {
                     1
@@ -345,6 +388,13 @@ impl Ui {
                     gesture.owner = gesture.edge;
                 } else {
                     gesture.edge = 0;
+                }
+            }
+            if gesture.mode == 0 && gesture.axis != 0 && gesture.vertical != 0 {
+                if gesture.axis == 1 && self.travel_accepts(gesture.vertical, travel.1, gesture.scroll[0], gesture.caught) {
+                    (gesture.mode, gesture.owner) = (8, gesture.vertical);
+                } else {
+                    gesture.vertical = 0;
                 }
             }
             // A downward vertical drag on a dismiss node takes it unless an inner scroll not at its top owns it.
@@ -393,6 +443,11 @@ impl Ui {
                 self.dismiss_move(gesture.dismiss, gesture.base + travel.1);
             } else if gesture.mode == 5 && gesture.width > 0.0 {
                 self.back_move(gesture.edge, gesture.base + travel.0 * s / gesture.width);
+            } else if gesture.mode == 8 {
+                self.travel_move(gesture.vertical, gesture.base + travel.1, travel.1);
+            }
+            if gesture.mode == 8 || gesture.mode == 5 && self.uses_back_glide(gesture.edge) {
+                self.touches.speed.push(t.time, t.point);
             }
             if matches!(gesture.mode, 2 | 3) {
                 let axis = usize::from(gesture.mode == 3);
@@ -445,12 +500,17 @@ impl Ui {
                     value.scroll_drag_x += delta as f32;
                 }
             }
-            let special = matches!(gesture.mode, 4..=7);
+            if gesture.mode == 8 && gesture.point != t.point {
+                self.travel_move(gesture.vertical, gesture.base + travel.1, travel.1);
+            }
+            let special = matches!(gesture.mode, 4..=8);
             self.finish_touch(gesture, special, t.time);
             self.touches.gesture = None;
             // a lift after a pause carries no flick; one at the last point keeps the last segment's
             let dt = t.time - gesture.time;
-            let v = if dt > 0.1 {
+            let v = if gesture.mode == 8 || gesture.mode == 5 && self.uses_back_glide(gesture.edge) {
+                self.touches.speed.lift(t.time)
+            } else if dt > 0.1 {
                 (0.0, 0.0)
             } else if dt > 0.0 && gesture.point != t.point {
                 ((t.point.0 - gesture.point.0) / dt, (t.point.1 - gesture.point.1) / dt)

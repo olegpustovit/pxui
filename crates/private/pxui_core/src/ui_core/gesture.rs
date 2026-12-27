@@ -14,6 +14,7 @@ pub const TOUCH_DRAG: u32 = 32;
 pub const GLIDING_BACK: u32 = 64;
 /// Internal kind bit of a dismiss node (set by `Ui::dismiss`, never by `gesture`).
 pub(super) const DISMISS: u32 = 16;
+pub(super) const VERTICAL_TRAVEL: u32 = 128;
 /// `Ui::dismiss` flags: finger down or settling, and the release verdict (this frame).
 pub const DISMISSING: u32 = 8192;
 pub const DISMISS_COMMIT: u32 = 16384;
@@ -107,19 +108,47 @@ impl Spring {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct GlideSettle {
+    from: f32,
+    to: f32,
+    start: f64,
+    duration: f32,
+    c: f32,
+}
+
+impl GlideSettle {
+    pub(super) fn new(from: f64, to: f64, v0: f64, start: f64, reduced: bool) -> Self {
+        let distance = to - from;
+        let mut duration = if reduced { 0.12 } else { 0.56 };
+        let mut c = 15.0;
+        if distance == 0.0 { duration = 0.0; }
+        else {
+            c -= v0 * duration / distance;
+            if c < 0.0 { duration = 15.0 * distance / v0; c = 0.0; }
+        }
+        Self { from: from as f32, to: to as f32, start, duration: duration as f32, c: c as f32 }
+    }
+
+    pub(super) fn at(self, now: f64) -> (f64, bool) {
+        let age = (now - self.start).max(0.0) as f32;
+        let p = pxui_types::Curve::Glide { duration: self.duration, c: self.c }.at(age);
+        (f64::from(self.from + (self.to - self.from) * p), age >= self.duration)
+    }
+}
+
+#[derive(Clone, Copy)]
 enum BackSettle {
     Spring(Spring),
-    Glide { from: f32, to: f32, start: f64, duration: f32, c: f32 },
+    Glide(GlideSettle),
 }
 
 impl BackSettle {
     fn at(self, now: f64) -> (f64, bool) {
         match self {
             Self::Spring(spring) => spring.at(now),
-            Self::Glide { from, to, start, duration, c } => {
-                let age = (now - start).max(0.0) as f32;
-                let p = pxui_types::Curve::Glide { duration, c }.at(age);
-                (f64::from((from + (to - from) * p).clamp(0.0, 1.0)), age >= duration)
+            Self::Glide(glide) => {
+                let (p, done) = glide.at(now);
+                (p.clamp(0.0, 1.0), done)
             }
         }
     }
@@ -144,6 +173,7 @@ pub(super) struct GSlot {
     pub(super) back_active: bool,
     pub(super) back: f32,
     back_spring: Option<(BackSettle, bool)>,
+    pub(super) travel: super::vertical::Travel,
     pub(super) refreshing: bool,
     dismiss_fraction: f32,
     dismiss_velocity: f32,
@@ -156,7 +186,7 @@ pub(super) struct GSlot {
 impl GSlot {
     pub(super) const REST: GSlot = GSlot {
         kinds: 0, reveal: 0.0, threshold: 0.0, leading: 0.0, full: 0.0, highlighted: false, swiping: false, open: 0, swipe: 0.0, swipe_raw: 0.0, swipe_spring: None,
-        back_active: false, back: 0.0, back_spring: None, refreshing: false, dismiss_fraction: 0.0, dismiss_velocity: 0.0, dismiss: 0.0, dismiss_dragging: false, dismiss_spring: None, pulses: 0, pulse_frame: -1,
+        back_active: false, back: 0.0, back_spring: None, travel: super::vertical::Travel::REST, refreshing: false, dismiss_fraction: 0.0, dismiss_velocity: 0.0, dismiss: 0.0, dismiss_dragging: false, dismiss_spring: None, pulses: 0, pulse_frame: -1,
     };
     pub(super) fn hold(&self) -> f64 {
         if self.refreshing { -f64::from(self.threshold_or_default()) } else { 0.0 }
@@ -184,7 +214,7 @@ impl Ui {
         s.pulses |= bits;
     }
 
-    fn gsettle_push(&mut self, slot: usize) {
+    pub(super) fn gsettle_push(&mut self, slot: usize) {
         if !self.gsettle.contains(&slot) {
             self.gsettle.push(slot);
         }
@@ -280,9 +310,13 @@ impl Ui {
     pub(super) fn catch_back(&mut self, key: i64) -> Option<f64> {
         let slot = self.table.find(key)?;
         let gesture = &mut self.gestures[slot];
-        let (BackSettle::Glide { .. }, _) = gesture.back_spring? else { return None };
+        let (BackSettle::Glide(glide), _) = gesture.back_spring? else { return None };
         gesture.back_spring = None;
-        Some(f64::from(gesture.back))
+        let (p, _) = glide.at(self.touches.clock);
+        let p = p.clamp(0.0, 1.0);
+        gesture.back = p as f32;
+        self.mark_key(key);
+        Some(p)
     }
 
     pub(super) fn back_move(&mut self, key: i64, progress: f64) {
@@ -304,16 +338,8 @@ impl Ui {
             else if velocity.abs() >= BACK_VELOCITY { velocity > 0.0 } else { at >= 0.5 };
         let to = f64::from(u8::from(commit));
         let settle = if gliding {
-            let distance = to - at;
-            let mut duration = if reduced { 0.12 } else { 0.56 };
             let v0 = if (at == 0.0 && v0 < 0.0) || (at == 1.0 && v0 > 0.0) { 0.0 } else { v0 };
-            let mut c = 15.0;
-            if distance == 0.0 { duration = 0.0; }
-            else {
-                c -= v0 * duration / distance;
-                if c < 0.0 { duration = 15.0 * distance / v0; c = 0.0; }
-            }
-            BackSettle::Glide { from: at as f32, to: to as f32, start: now, duration: duration as f32, c: c as f32 }
+            BackSettle::Glide(GlideSettle::new(at, to, v0, now, reduced))
         } else {
             BackSettle::Spring(Spring { from: at, to, v0, t0: now, eps: 0.002 })
         };
@@ -394,6 +420,7 @@ impl Ui {
         list.retain(|&slot| {
             let mut live = false;
             let s = &mut self.gestures[slot];
+            live |= s.travel.tick(t, frame);
             if let Some(sp) = s.swipe_spring {
                 let (x, done) = sp.at(t);
                 s.swipe = x as f32;

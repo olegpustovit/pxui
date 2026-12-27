@@ -49,6 +49,7 @@ mod string_pool;
 mod touch;
 mod files;
 pub mod gesture;
+pub mod vertical;
 mod modal_motion;
 pub(crate) use modal_motion::ModalWay;
 mod reorder;

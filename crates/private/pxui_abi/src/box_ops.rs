@@ -290,6 +290,25 @@ export!(pub unsafe fn pxui_ui_swipe_actions(ui: *mut PxuiUi, box_: *const PxuiBo
     0
 });
 
+export!(pub unsafe fn pxui_ui_vertical_travel(ui: *mut PxuiUi, box_: *const PxuiBox, distance: f32, threshold: f32, exclude: *const PxuiBox, out: *mut pxui_types::ffi::PxuiVerticalTravelOut) -> i32 {
+    enter!(ui);
+    let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
+    if !(1.0..=65536.0).contains(&distance.abs()) || !(0.0..=1.0).contains(&threshold) {
+        return unsafe { fail(ui, "invalid vertical travel distance or threshold") };
+    }
+    let Some(out) = sized_mut!(out) else { return unsafe { fail(ui, "invalid vertical travel output") }; };
+    if !e.is_build_record(&b) { return unsafe { crate::state::fail_code(ui, "stale vertical travel region", crate::PXUI_ERR_STALE) }; }
+    let exclude = if let Some(raw) = unsafe { exclude.as_ref() } {
+        let Some(handle) = crate::state::core_box(e, *raw).filter(|handle| e.live(handle)) else {
+            return unsafe { crate::state::fail_code(ui, "stale vertical travel exclusion", crate::PXUI_ERR_STALE) };
+        };
+        handle.box_key
+    } else { 0 };
+    let state = e.vertical_travel(&b, distance, threshold, exclude);
+    *out = pxui_types::ffi::PxuiVerticalTravelOut { flags: state.flags, offset: state.offset, displacement: state.displacement, velocity: state.velocity, ..Default::default() };
+    0
+});
+
 // ABI 1.41: take the vertical drag-to-dismiss on a node (after `pxui_ui_gesture` each build) and read it.
 export!(pub unsafe fn pxui_ui_dismiss(ui: *mut PxuiUi, box_: *const PxuiBox, in_: *const pxui_types::ffi::PxuiDismissIn, out: *mut pxui_types::ffi::PxuiDismissOut) -> i32 {
     let (e, b) = match unsafe { boxed(ui, box_) } { Ok(v) => v, Err(code) => return code };
