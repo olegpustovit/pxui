@@ -96,6 +96,26 @@ impl Ui {
         }
     }
 
+    /// The visible paper and any ink outside it from the previous displayed frame.
+    pub(crate) fn menu_plate_contains(&self, key: i64, point: (f32, f32)) -> Option<bool> {
+        let modal = self.staged.iter().find(|s| s.key == key && s.phase == Phase::Shown)?;
+        let plate = modal.plate.as_ref()?;
+        let PlateParts::Print { paper, menu: true, .. } = plate.parts else { return None };
+        if !self.live(&paper) { return None; }
+        let view = self.views.get(self.slots[paper.box_slot].view as usize)?;
+        if view.alpha > 0.0 && view.cover(view.screen).intersect(view.outer).contains(point) {
+            return Some(true);
+        }
+        let target = self.topmost(point);
+        let mut ink = false;
+        if target != key && let Some(hit) = self.hit_index(target)
+            && (plate.step_id.is_some() || self.views[self.hits[hit].view as usize].alpha > 0.0)
+        {
+            self.hit_ancestors(self.hits[hit].parent, &mut |parent| ink |= parent == key);
+        }
+        Some(ink)
+    }
+
     pub(crate) fn menu_step_changed(&self, key: i64, id: u64) -> bool {
         !self.staged.iter().any(|s| s.key == key && s.phase != Phase::Leaving && s.plate.is_some_and(|plate| plate.step_id == Some(id)))
     }

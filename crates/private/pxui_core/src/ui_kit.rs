@@ -847,9 +847,10 @@ impl Ui {
                 Event::FocusLost => dismissed |= opts.role != Role::Dialog,
                 Event::PointerPressed(_, point) => {
                     if opts.dismiss_outside && (slot.is_some() || opts.dismiss_initial)
-                        && !rect.contains(p32(*point))
+                        && !self.menu_plate_contains(key, p32(*point)).unwrap_or_else(|| rect.contains(p32(*point)))
                         && !keep.iter().any(|r| r.contains(p32(*point)))
-                        && !attached.iter().any(|key| self.slot_for(*key).is_some_and(|slot| self.slot_rect(slot).contains(p32(*point))))
+                        && !attached.iter().any(|key| self.menu_plate_contains(*key, p32(*point))
+                            .unwrap_or_else(|| self.slot_for(*key).is_some_and(|slot| self.slot_rect(slot).contains(p32(*point)))))
                     {
                         dismissed = true;
                     }

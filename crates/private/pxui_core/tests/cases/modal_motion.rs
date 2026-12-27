@@ -425,6 +425,20 @@ fn menu_step_replaces_input_focus_and_accessibility_on_the_change() {
     m.ui.destroy();
 }
 
+fn menu_step_counts_a_press_on_paper_outside_the_new_bounds_as_inside() {
+    let mut m = MenuPage::new(false);
+    m.step(1.0, Some(1), &[]);
+    m.step(1.5, Some(1), &[]);
+    m.step(2.0, Some(0), &[]);
+    let paper = m.paper().unwrap();
+    let point = (60, 48);
+    assert!(paper[0] < point.0 as f32 && paper[2] > point.0 as f32);
+    let press = m.step(2.001, Some(0), &[move_to(point), press(point), release(point)]);
+    assert!(!press.dismissed);
+    assert_eq!(press.chosen, None);
+    m.ui.destroy();
+}
+
 fn menu_step_reduced_motion_and_warm_frames() {
     let mut m = MenuPage::new(true);
     let a = m.paper().unwrap();
@@ -487,6 +501,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("menu_step_paper_and_rows_share_the_prototype_timing", menu_step_paper_and_rows_share_the_prototype_timing),
     ("menu_step_reversal_keeps_paper_position_and_speed", menu_step_reversal_keeps_paper_position_and_speed),
     ("menu_step_replaces_input_focus_and_accessibility_on_the_change", menu_step_replaces_input_focus_and_accessibility_on_the_change),
+    ("menu_step_counts_a_press_on_paper_outside_the_new_bounds_as_inside", menu_step_counts_a_press_on_paper_outside_the_new_bounds_as_inside),
     ("menu_step_reduced_motion_and_warm_frames", menu_step_reduced_motion_and_warm_frames),
     ("printed_plate_instant_scrim_arrives_full_and_keeps_its_exit", printed_plate_instant_scrim_arrives_full_and_keeps_its_exit),
     ("bottom_plate_moves_full_ink_and_scrim_together", bottom_plate_moves_full_ink_and_scrim_together),

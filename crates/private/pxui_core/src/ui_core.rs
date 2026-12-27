@@ -534,6 +534,8 @@ struct ViewRec {
     fit: (f32, f32),
     delta: (f32, f32),
     box_clip: Rect,
+    /// A menu row carries the laid-out viewport clip with its printed pose.
+    moving_box_clip: bool,
     /// its painter table index (0: none, the table was full) and the view whose entry moves its
     /// instances (itself, or with no index its parent's)
     index: u16,
@@ -622,6 +624,7 @@ impl ViewRec {
             fit: (0.0, 0.0),
             delta: (0.0, 0.0),
             box_clip: UNBOUNDED,
+            moving_box_clip: false,
             index: 0,
             xf: 0,
             offset: (0.0, 0.0),
@@ -10842,6 +10845,7 @@ impl Ui {
         };
         let r = &mut self.views[v as usize];
         r.stamp = stamp;
+        let mut local_clip = None;
         if r.index == 0 {
             (r.shift, r.alpha, r.outer) = (pshift, palpha, pouter);
             // its instances ride its parent's entry: the parent's own transform is not around it
@@ -10856,6 +10860,11 @@ impl Ui {
                 r.pa = [pa[0] * scale[0], pa[1] * scale[1], pa[2] * scale[0], pa[3] * scale[1]];
                 r.pb = [pb[0] + pa[0] * shift[0] + pa[1] * shift[1], pb[1] + pa[2] * shift[0] + pa[3] * shift[1]];
             }
+            let box_clip = if r.moving_box_clip {
+                let c = Rect::new(c.x + r.shift.0 - r.delta.0, c.y + r.shift.1 - r.delta.1, c.w, c.h);
+                local_clip = Some(c);
+                r.cover(c)
+            } else { box_clip };
             r.outer = box_clip.intersect(pouter).intersect(r.clip.unwrap_or(UNBOUNDED));
             if reveal != [0.0f32; 4] {
                 let b = r.built_rect;
@@ -10865,7 +10874,7 @@ impl Ui {
         }
         r.flat = r.plain() && r.parent_plain();
         let b = r.built_rect;
-        r.screen = Rect::new(b.x + r.shift.0, b.y + r.shift.1, b.w, b.h).intersect(r.outer);
+        r.screen = Rect::new(b.x + r.shift.0, b.y + r.shift.1, b.w, b.h).intersect(local_clip.unwrap_or(r.outer));
         if tracked && r.entry() != old_entry {
             if let Some((old_cover, old_drawn)) = old_cover {
                 let cover = if r.flat { r.screen } else { r.cover(r.screen) };

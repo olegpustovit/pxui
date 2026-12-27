@@ -27,7 +27,7 @@ impl Ui {
     ///
     /// Call it every frame the menu is open and stop when `dismissed` or `chosen` comes back: a `chosen` index is the row clicked (or
     /// Enter on the focused row) and the menu has closed itself, `chosen_id` that row's `MenuItem::id`; Escape, focus loss or a press
-    /// outside set `dismissed`. With `popup_plate_step`, a choice leaves the menu mounted and the app can
+    /// outside set `dismissed`. During plate motion the outside press uses the visible paper and rows. With `popup_plate_step`, a choice leaves the menu mounted and the app can
     /// declare a new step or stop declaring it to close. A disabled row is never chosen and empty text is a separator. Build it before the content it shields; it
     /// floats at the root inside `Ui::content_rect`, and a menu taller than those bounds scrolls. Its width follows its longest row and
     /// `Menu::w_px`, up to the content width. Rows with a submenu open it beside the menu; its rows are numbered after the menu's own.
@@ -315,6 +315,29 @@ mod tests {
             Event::pointer(Event::POINTER_RELEASED, 0, f64::from(at.x + 8.0), f64::from(at.y + 8.0))];
         ui.frame(&FrameIn::new(320.0, 240.0).time(8.0).events(&events), &mut build).unwrap();
         assert_eq!(chosen.get(), Some(0));
+    }
+
+    #[test]
+    fn menu_plate_click_tracks_the_visible_menu() {
+        use crate::{Point, PopupPlate, Rect};
+        let mut ui = Ui::new(&crate::UiDesc::DEFAULT).unwrap();
+        ui.set_a11y(true);
+        let result = Cell::new(Chosen::default());
+        let mut build = |ui: &mut Ui| {
+            let plate = PopupPlate { beat: 0.0, ink_start: 0.0, ink_end: 0.01,
+                ..PopupPlate::menu(Rect::new(390.0, 44.0, 26.0, 26.0)) };
+            ui.popup_plate(&plate);
+            result.set(ui.menu("plate", Point::new(20.0, 44.0), &[MenuItem::new("Play")], &Menu::DEFAULT));
+        };
+        for t in [0.0, 0.016, 0.05] {
+            ui.frame(&FrameIn::new(650.0, 400.0).time(t), &mut build).unwrap();
+        }
+        let r = testing::find(&ui, Role::MenuItem, "Play").unwrap();
+        let (x, y) = (f64::from(r.x + r.w * 0.5), f64::from(r.y + r.h * 0.5));
+        assert!(x > 200.0, "displayed row must be outside the resting sheet: {r:?}");
+        let events = [Event::pointer(Event::POINTER_PRESSED, 0, x, y), Event::pointer(Event::POINTER_RELEASED, 0, x, y)];
+        ui.frame(&FrameIn::new(650.0, 400.0).time(0.051).events(&events), &mut build).unwrap();
+        assert_eq!(result.get().chosen, Some(0), "visible row click dismissed={}", result.get().dismissed);
     }
 
     #[test]

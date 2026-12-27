@@ -399,5 +399,6 @@ impl Ui {
             .as_mut()
             .expect("plate rows are collected only while building a plate")[index] = Some(row);
         self.view_in(row, "plate-row", self.frame_index(), true, false, f);
+        if let Some(view) = self.view_id(&row) { self.views[view as usize].moving_box_clip = true; }
     }
 }
