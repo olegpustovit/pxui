@@ -31,7 +31,8 @@ pub(super) fn lay_out_node(t:&mut Text,memo:&std::cell::Cell<Option<(u64,u64)>>,
             .map(|w|pxui_text::layout_key(style,w,fingerprint,&[]));
         for key in Some(key).into_iter().chain(last).chain(Some(natural)).chain(recent) {
             if let Some(metrics)=t.reusable_layout(key,value,style,width) {
-                if keep {memo.set(Some((key,fingerprint)));}
+                // Keep the serving width even if a streamed layout displaces this label's recent-width hint.
+                memo.set(Some((key,fingerprint)));
                 return Some((key,metrics));
             }
         }
@@ -42,6 +43,6 @@ pub(super) fn lay_out_node(t:&mut Text,memo:&std::cell::Cell<Option<(u64,u64)>>,
         .filter(|old| *old!=key && !t.has_layout(key) && keep && t.can_rekey_append(*old,value,style,width));
     if ahead && t.defer(key,value,style,width,spans) { return Some((key,Metrics::default())); }
     let metrics=t.layout_spans_from(from,key,value,style,width,spans)?;
-    if keep {memo.set(Some((key,fingerprint)));}
+    if keep || reuse {memo.set(Some((key,fingerprint)));}
     Some((key,metrics))
 }
