@@ -312,6 +312,33 @@ fn covered_glyph_damage_preserves_instances_and_uploads() {
     ui.destroy();
 }
 
+fn growing_wrapped_view_reserves_paint_storage() {
+    let mut ui = new_ui(None);
+    let mut frame = frame_at(vec![], 1.0, 0.0, vec![]);
+    frame.input.size = (600, 300);
+    let text = "a".repeat(1800);
+    let style = Style { line_height: 18.0, wrap: pxui_core::text::Wrap::Word, ..Style::default() };
+    let mut capacity = 0;
+    for (tick, len) in [40, 60, 300, 400, 900, 1800].into_iter().enumerate() {
+        frame.input.t = tick as f64 / 60.0;
+        ui.frame(&frame, &mut |ui| {
+            ui.view_of("transcript", &(tick as u64), &mut |ui| {
+                let label = ui.node("reply".into(), Node::DEFAULT.w(Size::Px(580.0)).h(Size::Fit));
+                assert!(ui.text_line_box(&label, &text[..len], &style, &[]));
+            });
+        });
+        let layer = &ui.output().draw[0];
+        assert_eq!(layer.instances.iter().filter(|i| i.kind == pxui_core::draw::kind::MASK).count(), len);
+        if len <= 60 { assert_eq!(layer.stream_spare, 0); }
+        if len == 400 {
+            assert!(layer.stream_spare > 0);
+            capacity = layer.instances.capacity();
+        }
+        if len > 400 { assert_eq!(layer.instances.capacity(), capacity); }
+    }
+    ui.destroy();
+}
+
 fn growing_measured_row_paints_its_settled_glyphs() {
     let mut ui = new_ui(None);
     let mut frame = frame_at(vec![], 2.0, 0.0, vec![]);
@@ -368,6 +395,7 @@ fn growing_measured_row_paints_its_settled_glyphs() {
 }
 
 pub const CASES: &[(&str, fn())] = &[
+    ("growing_wrapped_view_reserves_paint_storage", growing_wrapped_view_reserves_paint_storage),
     ("growing_measured_row_paints_its_settled_glyphs", growing_measured_row_paints_its_settled_glyphs),
     ("covered_glyph_damage_preserves_instances_and_uploads", covered_glyph_damage_preserves_instances_and_uploads),
     ("pxui_bench", pxui_bench),

@@ -5045,7 +5045,9 @@ impl Ui {
         let growing = line_box && spans.is_empty() && style.max_lines != 1 && style.wrap != pxui_text::Wrap::None && {
             let node = &self.slots[slot];
             let (prior, grew) = node.previous_wrapped;
-            node.owner == 0 && prior != 0 && (text.len() > prior || (grew && text.len() == prior))
+            // A retained view can reuse a slot for a different short label on each build.
+            let enough = if node.owner == 0 { 1 } else { 256 };
+            prior >= enough && (text.len() > prior || (grew && text.len() == prior))
         };
         if growing {
             // Source text stays available to layout and accessibility after its glyphs scroll away.
@@ -7349,10 +7351,14 @@ impl Paint {
                 let from = self.layers[self.layer].instances.len();
                 self.paint_layout(at,below,Some(look.text),key,metrics,o,!spans.is_empty(),rich.growing);
                 if let Some(marks) = marks { self.ink_selected(marks); }
-                if rich.growing && self.view == 0 {
-                    let capacity = self.text.wrapped_draw_capacity(key, self.clip_rect.h);
+                if rich.growing {
+                    // A moving view retains offscreen glyphs. Share one extra viewport across its labels.
+                    let height = if self.view == 0 { self.clip_rect.h } else { 2.0 * self.clip_rect.h };
+                    let capacity = self.text.wrapped_draw_capacity(key, height);
                     let layer = &mut self.layers[self.layer];
-                    layer.stream_spare += capacity.saturating_sub(layer.instances.len() - from);
+                    let spare = capacity.saturating_sub(layer.instances.len() - from);
+                    if self.view == 0 { layer.stream_spare += spare; }
+                    else { layer.stream_spare = layer.stream_spare.max(spare); }
                 }
             }
         } else if !text.is_empty() && node.flags.any(Flags::FIT_TEXT_PIXEL) {

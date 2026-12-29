@@ -170,6 +170,30 @@ mod text_identity_cases {
     }
 
     #[test]
+    fn plain_label_remembers_its_layout_after_other_measures_displace_the_width_hint() {
+        let mut text=Text::new(&[pxui_text::PRAGMASEVKA]);
+        let style=Style { wrap:pxui_text::Wrap::None, ellipsis:pxui_text::Ellipsis::End, max_lines:1, ..Style::default() };
+        let value="Session 30";
+        let memo=std::cell::Cell::new(None);
+        let measure=|text:&mut Text,width| {
+            let key=pxui_text::content_key(&style,width,value,&[]);
+            text.layout(key,value,&style,width);
+            key
+        };
+        let measured=measure(&mut text,1200.0);
+        let draw=|text:&mut Text|lay_out_node(text,&memo,Flags(0),&style,264.0,value,&[],false).unwrap();
+        let first=draw(&mut text);
+        assert_eq!(first.0,measured);
+        measure(&mut text,24.0);
+        measure(&mut text,36.0);
+        let natural=pxui_text::content_key(&style,0.0,value,&[]);
+        assert!(!text.recent_widths(natural).contains(&1200.0));
+        let layouts=text.layout_count();
+        assert_eq!(draw(&mut text),first);
+        assert_eq!(text.layout_count(),layouts);
+    }
+
+    #[test]
     fn alternating_text_keeps_both_layouts_and_growing_text_moves_its_own() {
         let style=Style::default();
         // the second pair's longer text extends the shorter one, which moves the first layout once
