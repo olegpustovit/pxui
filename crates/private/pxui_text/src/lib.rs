@@ -762,7 +762,9 @@ impl Glyphs {
 
 /// Nearest quarter-pixel phase for unhinted grayscale text, at every size.
 fn glyph_x(pos: f32) -> (i32, SubpixelBin) {
-    let quarter = pos.mul_add(4.0, 0.5).floor() as i32;
+    // Scaling by four is exact in the pixel range. A cast already floors positive coordinates.
+    let shifted = pos * 4.0 + 0.5;
+    let quarter = if shifted < 0.0 { shifted.floor() as i32 } else { shifted as i32 };
     let phases = [SubpixelBin::Zero, SubpixelBin::One, SubpixelBin::Two, SubpixelBin::Three];
     (quarter.div_euclid(4), phases[quarter.rem_euclid(4) as usize])
 }
@@ -1759,34 +1761,34 @@ impl Text {
         for run in e.buf.layout_runs() {
             while line<run.line_i { base+=e.buf.lines[line].text().len()+e.buf.lines[line].ending().as_str().len(); line+=1; }
             let oy = (origin.1 + run.line_y) * scale;
+            let baseline_y = oy.round() as i32;
             for lg in run.glyphs {
-                let p={
-                    let ppem=lg.font_size*scale;
-                    let (x,x_bin)=glyph_x((lg.x+lg.font_size*lg.x_offset).mul_add(scale,ox));
-                    let y=(lg.y-lg.font_size*lg.y_offset).mul_add(scale,oy).round() as i32;
-                    let cache_key=CacheKey { font_id:lg.font_id, glyph_id:lg.glyph_id, font_size_bits:ppem.to_bits(), x_bin, y_bin:SubpixelBin::Zero, font_weight:lg.font_weight, flags:lg.cache_key_flags };
-                    cosmic_text::PhysicalGlyph { cache_key, x, y }
+                let x = lg.x + lg.font_size * lg.x_offset;
+                let y = lg.y - lg.font_size * lg.y_offset;
+                let (px, x_bin) = glyph_x(if scale == 1.0 { x + ox } else { x.mul_add(scale, ox) });
+                let py = if y == 0.0 { baseline_y } else { y.mul_add(scale, oy).round() as i32 };
+                let key = CacheKey {
+                    font_id: lg.font_id, glyph_id: lg.glyph_id, font_size_bits: (lg.font_size * scale).to_bits(),
+                    x_bin, y_bin: SubpixelBin::Zero, font_weight: lg.font_weight, flags: lg.cache_key_flags,
                 };
                 if plain_masks && let Some((paint, Some(inverse), out, _)) = draw.as_mut() {
                     // Keep common glyphs at the same subpixel phase from displacing one another.
-                    let hot = (7 * p.cache_key.glyph_id as usize + p.cache_key.x_bin as usize) & (hot_slots.len() - 1);
-                    if hot_slots[hot].as_ref().is_none_or(|(key, _)| *key != p.cache_key) {
-                        let slot = g.slot(p.cache_key);
+                    let hot = (7 * lg.glyph_id as usize + x_bin as usize) & (hot_slots.len() - 1);
+                    if hot_slots[hot].as_ref().is_none_or(|(cached, _)| *cached != key) {
+                        let slot = g.slot(key);
                         if slot_epoch != g.evictions {
                             hot_slots.fill(None);
                             slot_epoch = g.evictions;
                             last_shelf = None;
                         }
                         let Some(slot) = slot else { e.cached = false; continue; };
-                        hot_slots[hot] = Some((p.cache_key, (slot, packed_uv(g.uv(&slot)))));
+                        hot_slots[hot] = Some((key, (slot, packed_uv(g.uv(&slot)))));
                     }
                     let (_, (slot, atlas_uv)) = hot_slots[hot].as_ref().expect("cached atlas slot");
                     let atlas_uv = *atlas_uv;
                     if keep {
-                        let x = lg.x + lg.font_size * lg.x_offset;
-                        let y = lg.y - lg.font_size * lg.y_offset;
                         translates_x = translates_x && glyph_x_translates(x * scale);
-                        e.glyphs.push(CachedGlyph { key: p.cache_key, x, y, line_y: run.line_y, physical: (p.x, p.y), slot: *slot, uv: g.uv(slot), atlas_uv, color: None, clip: UNCLIPPED });
+                        e.glyphs.push(CachedGlyph { key, x, y, line_y: run.line_y, physical: (px, py), slot: *slot, uv: g.uv(slot), atlas_uv, color: None, clip: UNCLIPPED });
                     }
                     if slot.w != 0 && slot.h != 0 {
                         let (word, bit) = shelf_bit(slot.kind, slot.shelf);
@@ -1797,8 +1799,8 @@ impl Text {
                             g.atlases[idx(slot.kind)].shelves[slot.shelf as usize].used = g.frame;
                             last_shelf = Some(shelf);
                         }
-                        let x = (p.x + slot.left) as f32;
-                        let y = (p.y - slot.top) as f32;
+                        let x = (px + slot.left) as f32;
+                        let y = (py - slot.top) as f32;
                         if y + slot.h as f32 <= visible_y[0] || y >= visible_y[1] { continue; }
                         let rect = [x, y, x + slot.w as f32, y + slot.h as f32].map(|p| p * *inverse);
                         if slot.kind.is_mask() {
@@ -1811,16 +1813,15 @@ impl Text {
                     }
                     continue;
                 }
-                let Some(slot)=g.slot(p.cache_key) else { e.cached=false; continue; };
+                let Some(slot)=g.slot(key) else { e.cached=false; continue; };
                 glyph_parts(&run,lg,base,spans,&mut |clip,color| {
                     if keep {
-                        let (x,y)=(lg.x+lg.font_size*lg.x_offset,lg.y-lg.font_size*lg.y_offset);
                         translates_x = translates_x && glyph_x_translates(x * scale);
                         let uv = g.uv(&slot);
-                        e.glyphs.push(CachedGlyph { key:p.cache_key,x,y,line_y:run.line_y,physical:(p.x,p.y),slot,uv,atlas_uv:packed_uv(uv),color,clip });
+                        e.glyphs.push(CachedGlyph { key,x,y,line_y:run.line_y,physical:(px,py),slot,uv,atlas_uv:packed_uv(uv),color,clip });
                         if slot.w>0 && slot.h>0 { let (word,bit)=shelf_bit(slot.kind,slot.shelf); e.shelves[word]|=bit; }
                     }
-                    g.emit(slot,p.x,p.y,color,&mut |glyph|emit_clipped(glyph,clip.map(|v|v.mul_add(scale,origin.0*scale)), &mut |glyph| {
+                    g.emit(slot,px,py,color,&mut |glyph|emit_clipped(glyph,clip.map(|v|v.mul_add(scale,origin.0*scale)), &mut |glyph| {
                         emit_glyph(glyph, scale, visible_y, &mut draw, f);
                     }));
                 });
@@ -2489,6 +2490,14 @@ mod layout_cache_tests {
         ] {
             assert_eq!(glyph_x(x), expected, "x = {x}");
             assert_eq!(glyph_x(x + 24.0), (expected.0 + 24, expected.1));
+        }
+        for n in -256..=256 {
+            let edge = (n as f32 + 0.5) * 0.25;
+            for x in [edge.next_down(), edge, edge.next_up()] {
+                let quarter = x.mul_add(4.0, 0.5).floor() as i32;
+                let (pixel, phase) = glyph_x(x);
+                assert_eq!(pixel * 4 + phase as i32, quarter, "x = {x}");
+            }
         }
         assert!(!glyph_x_translates(f32::from_bits(0.125_f32.to_bits() - 1)));
         assert!(!glyph_x_translates(f32::from_bits(0.125_f32.to_bits() + 1)));

@@ -776,13 +776,13 @@ fn integral_origins_draw_the_same_quads_as_a_walk() {
     let mut actual = Vec::with_capacity(source.len());
     let mut breaks = Vec::new();
     let mut expected = Vec::with_capacity(source.len());
-    for density in [1, 2, 3] {
-        let scale = density as f32;
-        for (i, at) in [(0.0, 0.0), (0.0, 0.0), (55.0, 0.0), (55.5, 0.0), (-21.0, 4.0), (1919.0, -2.5), (7.375, 14.0)].into_iter().enumerate() {
+    let scales = [1.0, 1.5, 2.0, 3.0];
+    for scale in scales {
+        for (i, at) in [(0.0, 0.0), (0.0, 0.0), (55.0, 0.0), (55.5, 0.0), (-21.0, 4.0), (1919.0, -2.5), (7.375, 14.0), (-0.125, -0.5)].into_iter().enumerate() {
             actual.clear();
             expected.clear();
             let before = mem_sys::local_alloc_count();
-            cached.draw_at_baseline(1, at, density as f32, draw, &mut actual, &mut breaks);
+            cached.draw_at_baseline(1, at, scale, draw, &mut actual, &mut breaks);
             if i == 1 {
                 assert_eq!(mem_sys::local_alloc_count(), before);
             }
@@ -799,7 +799,7 @@ fn integral_origins_draw_the_same_quads_as_a_walk() {
             assert_eq!(actual, expected);
         }
     }
-    assert_eq!(cached.glyph_walks(), 3);
+    assert_eq!(cached.glyph_walks(), scales.len() as u64);
 }
 
 #[test]
