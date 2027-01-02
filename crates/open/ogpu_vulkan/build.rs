@@ -15,7 +15,7 @@ fn run(program: &PathBuf, dir: &PathBuf, args: &[&str]) -> bool {
 }
 
 /// Builds the Wayland test shim where libwayland headers exist; the `wayland_probe` cfg gates the test that uses it.
-/// libwayland-client's headers: pkg-config's include directories, else /usr/include.
+/// Use the target pkg-config directories; only a native build can fall back to /usr/include.
 fn wayland_probe() {
     println!("cargo:rustc-check-cfg=cfg(wayland_probe)");
     println!("cargo:rerun-if-changed=tests/wayland_probe.c");
@@ -24,7 +24,9 @@ fn wayland_probe() {
     }
     let pkg = Command::new("pkg-config").args(["--cflags-only-I", "wayland-client"]).output().ok().filter(|o| o.status.success());
     let mut dirs: Vec<String> = pkg.map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().filter_map(|f| f.strip_prefix("-I")).map(str::to_owned).collect()).unwrap_or_default();
-    dirs.push("/usr/include".to_owned());
+    if env::var_os("HOST") == env::var_os("TARGET") {
+        dirs.push("/usr/include".to_owned());
+    }
     if !dirs.iter().any(|d| std::path::Path::new(d).join("wayland-client.h").is_file()) {
         return;
     }
