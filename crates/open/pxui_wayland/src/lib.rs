@@ -202,6 +202,7 @@ const DELETE: i32 = 19;
 const PASTE_MEDIA: i32 = 20;
 const MODIFIERS: i32 = 21;
 const PINCH: i32 = 22;
+const LEAVE: i32 = 23;
 
 #[repr(C)]
 struct ClipboardFormat {
@@ -585,6 +586,7 @@ impl Window {
             AXIS_SOURCE => self.scroll.source(raw.a),
             AXIS_STOP => self.scroll.stop(raw.time),
             FRAME => self.scroll.frame(events),
+            LEAVE => self.scroll.leave(events),
             FOCUS if raw.a != 0 => events.push(Event::FocusGained),
             FOCUS => {
                 self.repeat.clear();

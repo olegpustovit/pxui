@@ -447,6 +447,47 @@ pub fn layout_scroll_picks_the_box_that_moves_that_way() {
     ui.destroy();
 }
 
+/// Fingers move the page through a box under them that cannot go their way, whatever their first wobble was.
+pub fn layout_scroll_passes_boxes_that_cannot_move() {
+    use input::ScrollPhase::*;
+    // what lies under the pointer, its flags and its content's size
+    for (name, flags, body, wobble) in [
+        ("a box with nothing to scroll", Flags::SCROLL, px(50.0, 50.0), (0.0, 1.0)),
+        ("a box at its top", Flags::SCROLL, px(50.0, 400.0), (0.0, 1.0)),
+        ("a sideways row, after a sideways wobble", Flags::SCROLL_X, px(400.0, 50.0), (1.0, 0.5)),
+        ("a box at its top, after a wobble down", Flags::SCROLL, px(50.0, 400.0), (0.5, -1.0)),
+    ] {
+        let mut ui = new_ui(None);
+        let page = RefCell::new(None);
+        let mut build = |ui: &mut Ui| {
+            let outer = ui.node("page".into(), px(100.0, 100.0).flags(Flags::SCROLL | Flags::CLIP).at(0.0, 0.0));
+            let saved = ui.enter(&outer);
+            ui.node("above".into(), px(100.0, 200.0));
+            let inner = ui.node("inner".into(), px(100.0, 100.0).flags(flags | Flags::CLIP));
+            let within = ui.enter(&inner);
+            let body = ui.node("body".into(), body);
+            ui.leave(within);
+            ui.node("below".into(), px(100.0, 200.0));
+            ui.leave(saved);
+            *page.borrow_mut() = Some(outer);
+            vec![body]
+        };
+        lay(&mut ui, 0.0, vec![Event::PointerMoved((50.0, 50.0))], &mut build);
+        ui.set_scroll_offset(&page.borrow().unwrap(), 200.0);
+        lay(&mut ui, 0.1, vec![], &mut build);
+        let mut pad = |delta, phase, time| {
+            lay(&mut ui, time, vec![Event::TrackpadScrolled { delta, phase, time }], &mut build);
+            ui.scroll_offset(&page.borrow().unwrap())
+        };
+        pad(wobble, Touched, 1.0);
+        pad((0.0, 6.0), Moved, 1.01);
+        let at = pad((0.0, 20.0), Moved, 1.02);
+        // the first few points may have gone to the box under the pointer
+        check((173.0..=180.0).contains(&at), &format!("{name}: the page is at {at}"));
+        ui.destroy();
+    }
+}
+
 /// Sideways scrolling stretches past an edge and springs back, and coasts and bounces off the far
 /// edge, as down does; right to left the fingers move the content as they move.
 pub fn layout_scroll_x_elastic() {
@@ -1513,6 +1554,7 @@ pub const CASES: &[(&str, fn())] = &[
     ("layout_rtl", layout_rtl),
     ("layout_scroll_x_elastic", layout_scroll_x_elastic),
     ("layout_scroll_picks_the_box_that_moves_that_way", layout_scroll_picks_the_box_that_moves_that_way),
+    ("layout_scroll_passes_boxes_that_cannot_move", layout_scroll_passes_boxes_that_cannot_move),
     ("layout_scroll_x_sign", layout_scroll_x_sign),
     ("layout_gestures_travel", layout_gestures_travel),
     ("layout_scroll_x_settles_grid", layout_scroll_x_settles_grid),

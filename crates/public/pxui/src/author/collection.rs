@@ -1934,6 +1934,35 @@ mod tests {
         assert!(ui.scroll(&body.get().unwrap()).settled < last, "wheel input takes priority over following");
     }
 
+    /// Fingers that rest on the trackpad hold a followed list, however little they moved it, while it grows under them.
+    #[test]
+    fn fingers_at_rest_hold_a_list_that_follows_its_end() {
+        let count = Cell::new(400);
+        let body = Cell::new(None);
+        let mut build = |ui: &mut Ui| {
+            let section = SectionList::new(count.get()).row_h(20.0).measured().follow_end(true);
+            body.set(Some(ui.section_list("log", &section, &|index| index as i64, &mut |ui, part, _| if let SectionPart::Row(_) = part {
+                ui.node("message", Node::DEFAULT.h_px(20.0));
+            }).handle));
+        };
+        let mut ui = crate::doc::frames(4, &mut build);
+        let end = ui.scroll(&body.get().unwrap()).settled;
+        for step in 0..30 {
+            let time = 1.0 + f64::from(step) / 60.0;
+            let mut events = vec![crate::Event::pointer(crate::Event::POINTER_MOVED, 0, 100.0, 100.0)];
+            // one point every third frame, as a slow drag arrives
+            if step % 3 == 0 {
+                let mut event = crate::Event::pointer(crate::Event::TRACKPAD_SCROLLED, u32::from(step != 0) as _, 0.0, 1.0);
+                event.value = time;
+                events.push(event);
+            }
+            count.set(400 + step as usize);
+            ui.frame(&FrameIn::new(320.0, 240.0).time(time).events(&events), &mut build).unwrap();
+            let (at, wanted) = (ui.scroll(&body.get().unwrap()).settled, end - (step / 3 + 1) as f32);
+            assert!((at - wanted).abs() < 0.01, "step {step}: at {at}, the fingers are at {wanted}");
+        }
+    }
+
     #[test]
     fn leaving_the_end_of_a_measured_section_keeps_what_is_in_view() {
         let follow = Cell::new(true);

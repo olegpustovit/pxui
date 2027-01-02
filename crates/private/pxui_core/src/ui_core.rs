@@ -1036,6 +1036,9 @@ struct HitRec {
     view: u32,
 }
 
+/// Points the fingers travel before a gesture keeps its box: the first event alone can be a wobble the other way.
+const GESTURE_SLOP: f64 = 8.0;
+
 /// One axis of a scroll box in motion: the overscroll (input travel `raw`, shown as `visual`), the
 /// last input and frame times, and a trackpad's coast or its bounce off an edge.
 #[derive(Clone, Copy)]
@@ -1475,6 +1478,8 @@ pub struct Ui {
     l_content_w: Vec<f32>,
     /// the horizontal scroll of each retained slot (`SCROLL_X`)
     scroll_xs: Vec<f32>,
+    /// how far each slot's content can scroll, down and sideways, as of its last layout
+    rooms: Vec<[f32; 2]>,
     /// each slot's scroll motion down (0) and sideways (1), beside the slots (scans of the slots
     /// stay small)
     glides: [Vec<Glide>; 2],
@@ -1604,8 +1609,13 @@ pub struct Ui {
     pub(crate) edit_scroll_x: f32,
     window_ground: Option<Rgba>,
     gesture_key: i64,
-    /// the fingers have not moved since they touched
-    gesture_resting: bool,
+    /// the gesture may still change its box: the fingers have hardly moved, or its box cannot go their way
+    gesture_open: bool,
+    /// the fingers have moved less than `GESTURE_SLOP` since they touched, and how far
+    gesture_fresh: bool,
+    gesture_sum: (f64, f64),
+    /// where the pointer was when they touched
+    gesture_from: (f32, f32),
     /// the box the fingers last lifted from: where the system's momentum of that gesture is reported
     coast_key: i64,
     gesture_time: f64,
@@ -1887,6 +1897,7 @@ impl Ui {
             l_content: Vec::new(),
             l_content_w: Vec::new(),
             scroll_xs: Vec::new(),
+            rooms: Vec::new(),
             glides: [Vec::new(), Vec::new()],
             gestures: Vec::new(),
             gsettle: Vec::new(),
@@ -1978,7 +1989,10 @@ impl Ui {
             edit_scroll_x: 0.0,
             window_ground: None,
             gesture_key: 0,
-            gesture_resting: false,
+            gesture_open: false,
+            gesture_fresh: false,
+            gesture_sum: (0.0, 0.0),
+            gesture_from: (0.0, 0.0),
             coast_key: 0,
             gesture_time: f64::NAN,
             gesture_velocity: (0.0, 0.0),
@@ -3134,6 +3148,7 @@ impl Ui {
                 self.scroll_y.push(0.0);
                 self.thumbs.push([(f32::NAN, f64::NEG_INFINITY); 2]);
                 self.scroll_xs.push(0.0);
+                self.rooms.push([0.0; 2]);
                 self.glides[0].push(Glide::REST);
                 self.glides[1].push(Glide::REST);
                 self.gestures.push(gesture::GSlot::REST);
@@ -3165,6 +3180,7 @@ impl Ui {
         self.scroll_y[slot] = 0.0;
         self.thumbs[slot] = [(f32::NAN, f64::NEG_INFINITY); 2];
         self.scroll_xs[slot] = 0.0;
+        self.rooms[slot] = [0.0; 2];
         (self.glides[0][slot], self.glides[1][slot]) = (Glide::REST, Glide::REST);
         self.gestures[slot] = gesture::GSlot::REST;
         self.table.add(key, slot);
@@ -3448,14 +3464,53 @@ impl Ui {
         self.scroll_target_flags(point, Flags::SCROLL | Flags::SCROLL_X | Flags::GESTURES)
     }
 
-    /// The scroll box a motion of `delta` goes to: one that moves along its larger axis when there is one, so the page under
-    /// a row that scrolls only sideways still moves up and down.
+    /// The scroll box a motion of `delta` goes to: one with room along its larger axis when there is one, so the page under a row
+    /// that scrolls only sideways, or under a box whose content fits, still moves.
     fn scroll_target_along(&mut self, point: (f32, f32), delta: (f64, f64)) -> i64 {
-        let axis = if delta.0.abs() > delta.1.abs() { Flags::SCROLL_X } else { Flags::SCROLL };
-        match if delta == (0.0, 0.0) { 0 } else { self.scroll_target_flags(point, axis | Flags::GESTURES) } { 0 => self.scroll_target(point), key => key }
+        if delta == (0.0, 0.0) { return self.scroll_target(point); }
+        let ax = usize::from(delta.0.abs() > delta.1.abs());
+        match self.scroll_target_room(point, ax) { 0 => self.scroll_target(point), key => key }
+    }
+
+    /// As `scroll_target_along`, but a box that can still go that way comes first: fingers that start over a box at its edge
+    /// move the page around it.
+    fn gesture_target(&mut self, point: (f32, f32), delta: (f64, f64)) -> i64 {
+        if delta != (0.0, 0.0) {
+            let axis = if delta.0.abs() > delta.1.abs() { Flags::SCROLL_X } else { Flags::SCROLL };
+            let key = self.scroll_target_where(point, axis | Flags::GESTURES, &|ui, hit| ui.can_scroll(hit.key, delta) || hit.flags.any(Flags::GESTURES));
+            if key != 0 { return key; }
+        }
+        self.scroll_target_along(point, delta)
+    }
+
+    /// Whether the scroll box `key` has content left the way a motion of `delta` goes.
+    fn can_scroll(&self, key: i64, delta: (f64, f64)) -> bool {
+        let Some(slot) = self.table.find(key) else { return false };
+        let (ax, offset, toward) = if delta.0.abs() > delta.1.abs() {
+            (1, self.scroll_xs[slot], if self.dir == Direction::Rtl { -delta.0 } else { delta.0 })
+        } else {
+            (0, self.scroll_y[slot], -delta.1)
+        };
+        if toward > 0.0 { offset < self.rooms[slot][ax] - 0.5 } else { offset > 0.5 }
+    }
+
+    /// The topmost box at `point` that has more content than it shows along axis `ax` (0 down, 1 sideways).
+    fn scroll_target_room(&mut self, point: (f32, f32), ax: usize) -> i64 {
+        let axis = [Flags::SCROLL, Flags::SCROLL_X][ax];
+        self.scroll_target_where(point, axis | Flags::GESTURES, &|ui, hit| hit.flags.any(Flags::GESTURES)
+            || ui.has_room(hit.key, ax))
+    }
+
+    /// Whether the scroll box `key` has more content than it shows along axis `ax`, or is pulled to refresh.
+    fn has_room(&self, key: i64, ax: usize) -> bool {
+        self.table.find(key).is_some_and(|slot| self.rooms[slot][ax] > 0.5 || (ax == 0 && self.gestures[slot].kinds & gesture::REFRESH != 0))
     }
 
     fn scroll_target_flags(&mut self, point: (f32, f32), wanted: Flags) -> i64 {
+        self.scroll_target_where(point, wanted, &|_, _| true)
+    }
+
+    fn scroll_target_where(&mut self, point: (f32, f32), wanted: Flags, able: &dyn Fn(&Ui, &HitRec) -> bool) -> i64 {
         let mut blocker = 0;
         let mut index = self.hit_count as i64 - 1;
         while index >= 0 {
@@ -3463,9 +3518,9 @@ impl Ui {
             if self.hit_contains(i, point) {
                 let flags = self.hits[i].flags;
                 let key = self.hits[i].key;
-                if flags.any(wanted) {
+                if flags.any(wanted) && able(self, &self.hits[i]) {
                     return if blocker == 0 || self.hit_within(blocker, key) { key } else { 0 };
-                } else if blocker == 0 && flags.any(Flags::BLOCKING) {
+                } else if blocker == 0 && flags.any(Flags::BLOCKING | wanted) {
                     blocker = key;
                 }
             }
@@ -3558,6 +3613,10 @@ impl Ui {
             self.coast_key = key;
         }
         self.gesture_key = 0;
+    }
+
+    fn stretched(&self, key: i64) -> bool {
+        self.table.find(key).is_some_and(|slot| self.glides.iter().any(|axis| axis[slot].visual != 0.0))
     }
 
     /// Keeps the storage of the last frame's signals for this frame's.
@@ -3877,20 +3936,29 @@ impl Ui {
                     }
                     Event::TrackpadScrolled { delta: (horizontal, vertical), phase, time } => {
                         let mut touched = *phase == ScrollPhase::Touched;
-                        // Fingers that rest first choose their box again when they first move, by the way they go.
-                        if touched || self.gesture_key == 0 || self.gesture_resting {
-                            let scroll = self.scroll_target_along(self.pointer, (*horizontal, *vertical));
+                        let begins = touched || self.gesture_key == 0;
+                        if begins {
+                            (self.gesture_open, self.gesture_fresh, self.gesture_sum) = (true, true, (0.0, 0.0));
+                            self.gesture_from = self.pointer;
+                            self.gesture_time = f64::NAN;
+                            self.gesture_velocity = (0.0, 0.0);
+                        }
+                        // The fingers choose their box until they have clearly gone one way, and after that while it has nowhere to go.
+                        // A box they already stretch past its edge stays theirs, so they can take it back.
+                        if self.gesture_open && (self.gesture_fresh || !self.stretched(self.gesture_key)) {
+                            self.gesture_sum = (self.gesture_sum.0 + horizontal, self.gesture_sum.1 + vertical);
+                            let way = if self.gesture_fresh { self.gesture_sum } else { (*horizontal, *vertical) };
+                            let scroll = self.gesture_target(self.gesture_from, way);
                             let target = self.modal_target(scroll);
-                            if touched || self.gesture_key == 0 {
-                                self.gesture_time = f64::NAN;
+                            if !begins && target != self.gesture_key {
                                 self.gesture_velocity = (0.0, 0.0);
-                            } else if target != self.gesture_key {
                                 self.lift();
                                 touched = true;
                             }
                             self.coast_key = 0;
                             self.gesture_key = target;
-                            self.gesture_resting = (*horizontal, *vertical) == (0.0, 0.0);
+                            self.gesture_fresh &= self.gesture_sum.0.hypot(self.gesture_sum.1) < GESTURE_SLOP;
+                            self.gesture_open = self.gesture_fresh || !(self.can_scroll(target, way) || self.hits[..self.hit_count].iter().any(|hit| hit.key == target && hit.flags.any(Flags::GESTURES)));
                         }
                         let dt = time - self.gesture_time;
                         // the offset's velocity: the fingers' y shrinks it, their x grows it (see `Event::Scrolled` above)
@@ -6272,6 +6340,7 @@ impl Ui {
     /// edge), fingers lifted in motion coast and bounce, a stretch left alone decays.
     fn glide(&mut self, ax: usize, time: f64, index: usize, max_scroll: f64, (wheel, drag, touch, lift): (f32, f32, bool, bool)) {
         let slot = self.boxes[index].slot;
+        self.rooms[slot][ax] = max_scroll as f32;
         // Virtual rows are selected before arrange: a smaller extent must bound the offset now.
         let offset = *self.offset_mut(ax, slot);
         let bounded = 0.0f64.max(max_scroll.min(offset as f64)) as f32;

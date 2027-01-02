@@ -221,6 +221,8 @@ pub struct Scroll {
     stopped: bool,
     time_ms: u32,
     touching: bool,
+    /// when the fingers last moved
+    moved_ms: u32,
     /// continuous units per notch, learned from frames that carried both (0: not yet)
     units: f64,
 }
@@ -241,11 +243,17 @@ impl Scroll {
         self.stopped = true;
         self.time_ms = time_ms;
     }
+    /// The pointer left the window: the fingers' axis_stop goes to another surface, so their gesture ends here.
+    pub fn leave(&mut self, out: &mut Vec<Event>) {
+        if std::mem::take(&mut self.touching) {
+            out.push(Event::TrackpadScrolled { delta: (0.0, 0.0), phase: ScrollPhase::Lifted, time: f64::from(self.moved_ms) / 1000.0 });
+        }
+    }
     /// Fingers become TrackpadScrolled (Touched, Moved..., Lifted on axis_stop); wheels become Scrolled in
     /// notches. Wayland's axes grow rightwards and downwards; Rays' y grows away from the user.
     pub fn frame(&mut self, out: &mut Vec<Event>) {
-        let (touching, units) = (self.touching, self.units);
-        let frame = std::mem::replace(self, Scroll { touching, units, ..Scroll::default() });
+        let (touching, moved_ms, units) = (self.touching, self.moved_ms, self.units);
+        let frame = std::mem::replace(self, Scroll { touching, moved_ms, units, ..Scroll::default() });
         let [dx, dy] = frame.delta;
         let time = f64::from(frame.time_ms) / 1000.0;
         let finger = frame.source == Some(SOURCE_FINGER) || (frame.source.is_none() && touching);
@@ -253,7 +261,7 @@ impl Scroll {
             if dx != 0.0 || dy != 0.0 {
                 let phase = if touching { ScrollPhase::Moved } else { ScrollPhase::Touched };
                 out.push(Event::TrackpadScrolled { delta: (dx, -dy), phase, time });
-                self.touching = true;
+                (self.touching, self.moved_ms) = (true, frame.time_ms);
             }
             if frame.stopped && self.touching {
                 out.push(Event::TrackpadScrolled { delta: (0.0, 0.0), phase: ScrollPhase::Lifted, time });
@@ -487,6 +495,19 @@ mod tests {
             Event::TrackpadScrolled { delta: (2.0, -0.0), phase: ScrollPhase::Moved, time: 1.016 },
             Event::TrackpadScrolled { delta: (0.0, 0.0), phase: ScrollPhase::Lifted, time: 1.032 },
         ]);
+        // the pointer leaves under the fingers: their gesture ends, once, and the next one begins anew
+        out.clear();
+        for time in [2000, 3000] {
+            scroll.source(SOURCE_FINGER);
+            scroll.axis(0, -4.0, time);
+            scroll.frame(&mut out);
+            scroll.leave(&mut out);
+            scroll.leave(&mut out);
+        }
+        assert_eq!(out, [2.0, 3.0].map(|time| [
+            Event::TrackpadScrolled { delta: (0.0, 4.0), phase: ScrollPhase::Touched, time },
+            Event::TrackpadScrolled { delta: (0.0, 0.0), phase: ScrollPhase::Lifted, time },
+        ]).concat());
         // a step-less wheel frame after one with steps uses the learned 15 units a notch
         out.clear();
         scroll.source(0);

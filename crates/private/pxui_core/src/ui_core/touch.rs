@@ -264,9 +264,14 @@ impl Ui {
             // A touch-drag node under the contact takes it now, with no arbitration against scrolls or the swipes and presses of rows beneath it.
             let claim = self.gesture_at(p32(t.point), TOUCH_DRAG);
             let claimed = claim != 0 && owner != 0 && self.hit_within(owner, claim);
-            let vertical = if claimed { 0 } else { self.scroll_target_flags(p32(t.point), Flags::SCROLL) };
-            let horizontal = if claimed { 0 } else { self.scroll_target_flags(p32(t.point), Flags::SCROLL_X) };
-            let scroll = [vertical, horizontal].map(|key| {
+            // a box whose content fits leaves the contact to the one around it
+            let scroll = [(0, Flags::SCROLL), (1, Flags::SCROLL_X)].map(|(ax, axis)| {
+                let point = p32(t.point);
+                match if claimed { 0 } else { self.scroll_target_where(point, axis, &|ui, hit| ui.has_room(hit.key, ax)) } {
+                    0 if !claimed => self.scroll_target_flags(point, axis),
+                    key => key,
+                }
+            }).map(|key| {
                 if self.modal_target(key) == key {
                     key
                 } else {

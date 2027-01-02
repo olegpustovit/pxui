@@ -38,7 +38,7 @@ enum { CURSOR_PICTURE = -1, PICTURE_SIDE = 256, PICTURE_SLOTS = 4, PICTURE_BYTES
 /* Mirrors translate::Raw on the Rust side. */
 enum { RW_KEY = 1, RW_MOTION, RW_BUTTON, RW_AXIS, RW_AXIS_DISCRETE, RW_AXIS_SOURCE, RW_AXIS_STOP, RW_FRAME,
        RW_FOCUS, RW_CLOSE, RW_PREEDIT, RW_COMMIT, RW_PASTE, RW_VISIBLE, RW_RELATIVE, RW_DRAG, RW_DRAG_END, RW_DROP,
-       RW_DELETE, RW_PASTE_MEDIA, RW_MODIFIERS, RW_PINCH };
+       RW_DELETE, RW_PASTE_MEDIA, RW_MODIFIERS, RW_PINCH, RW_LEAVE };
 /* Protocol bits reported by rw_protocols. */
 enum { HAS_VIEWPORTER = 1, HAS_FRACTIONAL = 2, HAS_CURSOR_SHAPE = 4, HAS_DECORATION = 8, HAS_TEXT_INPUT = 16,
        HAS_DATA_DEVICE = 32, HAS_SEAT = 64, HAS_POINTER = 128, HAS_KEYBOARD = 256, SERVER_DECORATED = 512,
@@ -566,7 +566,10 @@ static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, str
   set_cursor_now(w); /* a pointer entering a surface has no cursor until the client sets one */
   push_kind(w, RW_MOTION, 0, 0, 0, wl_fixed_to_double(x), wl_fixed_to_double(y));
 }
-static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) { (void)data; (void)p; (void)serial; (void)s; }
+static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
+  (void)p; (void)serial; (void)s;
+  push_kind(data, RW_LEAVE, 0, 0, 0, 0, 0);
+}
 static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
   (void)p;
   push_kind(data, RW_MOTION, 0, 0, time, wl_fixed_to_double(x), wl_fixed_to_double(y));
